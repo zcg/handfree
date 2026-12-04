@@ -1,0 +1,157 @@
+//! `$FREEHAND_HOME/models.json`: the model list a service reports and the context windows and prices of an
+//! external catalog, merged into the cache that new sessions and `tokencode models` read.
+use crate::auth::{self, HttpFail};
+use crate::config::truthy;
+use crate::providers::ProviderKind;
+use crate::{home, pyjson, settings};
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+
+pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
+
+fn known_models(cache: &Map<String, Value>) -> Map<String, Value> {
+    cache.get("models").and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
+fn merge(prev: Option<&Value>, update: impl IntoIterator<Item = (String, Value)>) -> Value {
+    let mut merged = prev.and_then(Value::as_object).cloned().unwrap_or_default();
+    merged.extend(update);
+    Value::Object(merged)
+}
+
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn http_text(e: HttpFail) -> String {
+    e.to_string()
+}
+
+fn write_cache(data: &Value) -> Result<(), String> {
+    let path = home::home().join("models.json");
+    home::atomic_write_json(&path, data).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// What the Anthropic SDK that FreeHand uses sends: a Bearer key and this API version.
+const ANTHROPIC_VERSION: &str = "2026-10-21";
+
+fn anthropic_models(key: &str, base: &str) -> Result<Vec<Value>, String> {
+    let mut models = vec![];
+    let mut after: Option<String> = None;
+    loop {
+        let mut url = format!("{}/v1/models", base.trim_end_matches('/'));
+        if let Some(id) = &after {
+            url.push_str(&format!("?after_id={id}"));
+        }
+        let page = auth::http_agent(FETCH_TIMEOUT).get(&url).set("Authorization", &format!("Bearer {key}")).set("anthropic-version", ANTHROPIC_VERSION).call();
+        let page = match page {
+            Ok(r) => serde_json::from_str::<Value>(&r.into_string().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
+            Err(ureq::Error::Status(code, r)) => return Err(http_text(HttpFail::Status { code, reason: r.status_text().to_string(), body: String::new() })),
+            Err(ureq::Error::Transport(t)) => return Err(http_text(HttpFail::Transport(t.to_string()))),
+        };
+        for m in page["data"].as_array().into_iter().flatten() {
+            models.push(json!({"slug": m["id"], "display_name": m["display_name"], "context_window": m["max_input_tokens"], "visibility": "list"}));
+        }
+        match (page["has_more"].as_bool(), page["last_id"].as_str()) {
+            (Some(true), Some(last)) => after = Some(last.to_string()),
+            _ => return Ok(models),
+        }
+    }
+}
+
+/// Fetches the model list with its metadata (context windows) and caches it in `$FREEHAND_HOME/models.json`.
+pub fn refresh_models(token: &str, api_base: &str, provider_name: &str) -> Result<Vec<Value>, String> {
+    let models: Vec<Value> = if provider_name == ProviderKind::Anthropic.name() {
+        anthropic_models(token, api_base)?
+    } else {
+        let data = auth::get_json(&format!("{}/models", api_base.trim_end_matches('/')), (!token.is_empty()).then_some(token), FETCH_TIMEOUT).map_err(http_text)?;
+        match data["models"].as_array().filter(|m| !m.is_empty()) {
+            Some(models) => models.clone(),
+            None => data["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|m| m.is_object())
+                .map(|m| {
+                    let first = |keys: &[&Value]| keys.iter().find(|v| truthy(v)).map_or(Value::Null, |v| (*v).clone());
+                    json!({
+                        "slug": m["id"],
+                        "display_name": first(&[&m["name"], &m["display_name"]]),
+                        "context_window": first(&[&m["context_window"], &m["context_length"], &m["max_model_len"], &m["input_token_limit"], &m["top_provider"]["context_length"]]),
+                    })
+                })
+                .collect(),
+        }
+    };
+    let _lock = settings::lock().map_err(|e| format!("cannot lock {}: {e}", home::home().display()))?;
+    let mut known = known_models(&settings::models_cache());
+    for m in &models {
+        let Some(slug) = m["slug"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let update = ["display_name", "context_window", "visibility", "input_modalities"].iter().filter(|k| !m[**k].is_null()).map(|k| (k.to_string(), m[*k].clone()));
+        let merged = merge(known.get(slug), update);
+        known.insert(slug.to_string(), merged);
+    }
+    write_cache(&json!({"fetched": home::now(), "models": known}))?;
+    Ok(models)
+}
+
+fn number(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|_| v.is_number())
+}
+
+/// Syncs model context windows and per-token pricing from an external JSON catalog (default models.dev) into
+/// models.json. Returns how many model entries were updated; 0 when catalog sync is disabled.
+pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
+    let settings = settings::load_settings();
+    let target = match url {
+        Some(u) => u.to_string(),
+        None => match settings.get("model_catalog_url") {
+            None => DEFAULT_CATALOG_URL.to_string(),
+            Some(v) if !truthy(v) => return Ok(0),
+            Some(v) => v.as_str().map_or_else(|| pyjson::default(v), str::to_string),
+        },
+    };
+    if target.is_empty() {
+        return Ok(0);
+    }
+    let raw = auth::get_json(&target, None, Duration::from_secs(15)).map_err(http_text)?;
+    let Some(raw) = raw.as_object() else { return Ok(0) };
+    let mut updates: Map<String, Value> = Map::new();
+    for prov in raw.values() {
+        let Some(models) = prov.get("models").and_then(Value::as_object) else { continue };
+        for (slug, info) in models {
+            let Some(info) = info.as_object() else { continue };
+            let mut entry = Map::new();
+            if let Some(name) = info.get("name").filter(|v| truthy(v)) {
+                entry.insert("display_name".into(), json!(name.as_str().map_or_else(|| pyjson::default(name), str::to_string)));
+            }
+            if let Some(ctx) = info.get("limit").and_then(|l| l.get("context")).and_then(number).filter(|c| *c > 0.0) {
+                entry.insert("context_window".into(), json!(ctx as i64));
+            }
+            if let Some(cost) = info.get("cost").and_then(Value::as_object) {
+                if let (Some(input), Some(output)) = (cost.get("input").and_then(number), cost.get("output").and_then(number)) {
+                    let (input, output) = (input / 1e6, output / 1e6);
+                    let cache_read = cost.get("cache_read").and_then(number).unwrap_or(0.0) / 1e6;
+                    let cache_write = cost.get("cache_write").and_then(number).map_or(input, |w| w / 1e6);
+                    entry.insert("pricing".into(), json!({"input": input, "cached_input": cache_read, "cache_write": cache_write, "output": output}));
+                }
+            }
+            if !entry.is_empty() {
+                let short = slug.rsplit('/').next().unwrap_or(slug);
+                for key in [slug.as_str(), short] {
+                    updates.insert(key.to_string(), Value::Object(entry.clone()));
+                }
+            }
+        }
+    }
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let _lock = settings::lock().map_err(|e| format!("cannot lock {}: {e}", home::home().display()))?;
+    let mut known = known_models(&settings::models_cache());
+    for (slug, entry) in &updates {
+        let merged = merge(known.get(slug), entry.as_object().cloned().unwrap_or_default());
+        known.insert(slug.clone(), merged);
+    }
+    let now = home::now();
+    write_cache(&json!({"fetched": now, "catalog_synced": home::now(), "models": known}))?;
+    Ok(updates.len())
+}

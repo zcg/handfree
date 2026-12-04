@@ -1,0 +1,4 @@
+# only messages
+
+Freehand session `20261130-000101-msgonly` · @HOME@/work · openai-responses None · started None
+

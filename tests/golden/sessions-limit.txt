@@ -1,0 +1,2 @@
+20261201-120000-abc123  2026-09-21 17:00    12 calls    0.12M in  Fixture <session> & more  @HOME@/work
+msgonly  2026-09-21 16:10     0 calls    0.00M in  only messages  @HOME@/work

@@ -1,0 +1,8 @@
+# word word word word word word word word word word word word word word word…
+
+Freehand session `20261130-000004-t5` · @HOME@/work · openai-responses None · started 2026-11-30T00:00:00+0000
+
+---
+
+2 model calls · 0 tool calls · input 1,500,004 tokens (0% cached) · output 0 · cost unknown
+

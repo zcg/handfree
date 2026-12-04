@@ -1,0 +1,8 @@
+# plain string content for chat completions
+
+Freehand session `20261130-000001-t2` · @HOME@/work · openai-responses None · started 2026-11-30T00:00:00+0000
+
+---
+
+2 model calls · 0 tool calls · input 1,500,001 tokens (0% cached) · output 0 · cost unknown
+

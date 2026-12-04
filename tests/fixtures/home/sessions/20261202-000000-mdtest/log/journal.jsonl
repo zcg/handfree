@@ -1,0 +1,192 @@
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 0"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "plain paragraph\nwith soft break"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"plain paragraph\\nwith soft break\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 1"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "Setext H1\n=========\n\nSetext H2\n---------\n\n###### h6 ##"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"Setext H1\\n=========\\n\\nSetext H2\\n---------\\n\\n###### h6 ##\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 2"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "- a\n- b\n\n  para in b\n- c"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"- a\\n- b\\n\\n  para in b\\n- c\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 3"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "- item\n  ```\n  code in item\n  ```\n- next"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"- item\\n  ```\\n  code in item\\n  ```\\n- next\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 4"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "- item\n  > quote in item\n- next"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"- item\\n  > quote in item\\n- next\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 5"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "- # heading in item\n- text"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"- # heading in item\\n- text\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 6"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "1. one\n1. two\n1. three\n\n0. zero start\n1. next"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"1. one\\n1. two\\n1. three\\n\\n0. zero start\\n1. next\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 7"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "5. five\n6. six\n   - sub\n7. seven"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"5. five\\n6. six\\n   - sub\\n7. seven\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 8"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "* star\n+ plus\n- minus"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"* star\\n+ plus\\n- minus\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 9"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "- [ ] not a task\n- [x] done"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"- [ ] not a task\\n- [x] done\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 10"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "> a\n>\n> b\n>> nested\n\n> - list in quote\n> - two"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"> a\\n>\\n> b\\n>> nested\\n\\n> - list in quote\\n> - two\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 11"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "<https://example.com/x> and <me@example.com> and http://bare.example.com"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"<https://example.com/x> and <me@example.com> and http://bare.example.com\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 12"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "[ref link][1] and [collapsed][] and [shortcut]\n\n[1]: https://example.com/one \"One\"\n[collapsed]: /rel path\n[shortcut]: <https://example.com/s>"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"[ref link][1] and [collapsed][] and [shortcut]\\n\\n[1]: https://example.com/one \\\"One\\\"\\n[collapsed]: /rel path\\n[shortcut]: <https://example.com/s>\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 13"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "[js](javascript:alert(1)) [data](data:text/html;base64,AAAA) [ok](mailto:a@b.c) [f](file:///etc/passwd)"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"[js](javascript:alert(1)) [data](data:text/html;base64,AAAA) [ok](mailto:a@b.c) [f](file:///etc/passwd)\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 14"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "![img](data:image/png;base64,AAAA) ![](x.png) ![a **b** `c`](u.png)"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"![img](data:image/png;base64,AAAA) ![](x.png) ![a **b** `c`](u.png)\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 15"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "[![nested](i.png)](https://example.com)"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"[![nested](i.png)](https://example.com)\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 16"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "*a* _b_ **c** __d__ ***e*** a*b*c snake_case_word *unclosed"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"*a* _b_ **c** __d__ ***e*** a*b*c snake_case_word *unclosed\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 17"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "~~strike~~ ~single~ ~~~ not fence"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"~~strike~~ ~single~ ~~~ not fence\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 18"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "`` code with ` backtick `` and ` spaced ` and `a\\`b`"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"`` code with ` backtick `` and ` spaced ` and `a\\\\`b`\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 19"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "Hard\\\nbreak and trailing  \nspaces"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"Hard\\\\\\nbreak and trailing  \\nspaces\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 20"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "Entities: &amp; &lt; &copy; &#35; &#x263a; &unknown; a & b < c > d \"q\" 'single'"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"Entities: &amp; &lt; &copy; &#35; &#x263a; &unknown; a & b < c > d \\\"q\\\" 'single'\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 21"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "Escapes: \\* \\_ \\# \\[ \\] \\< \\> \\\\ \\a"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"Escapes: \\\\* \\\\_ \\\\# \\\\[ \\\\] \\\\< \\\\> \\\\\\\\ \\\\a\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 22"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "<span>inline html</span> and <!-- comment --> and <br> text"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"<span>inline html</span> and <!-- comment --> and <br> text\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 23"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "<div>\nblock\n</div>\n\nafter"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"<div>\\nblock\\n</div>\\n\\nafter\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 24"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "<script>alert(1)</script>"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"<script>alert(1)</script>\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 25"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "| h1 | h2 | h3 |\n|:---|---:|:--:|\n| `a|b` | \\| pipe | **b** |\n| only |\n| x | y | z | extra |"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"| h1 | h2 | h3 |\\n|:---|---:|:--:|\\n| `a|b` | \\\\| pipe | **b** |\\n| only |\\n| x | y | z | extra |\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 26"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "| head |\n|------|"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"| head |\\n|------|\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 27"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "a | b\n--|--\n1 | 2\n\ntext right after"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"a | b\\n--|--\\n1 | 2\\n\\ntext right after\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 28"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "```\nno lang\n```\n\n```rust extra words\nfn main() {}\n```\n\n~~~\ntilde\n~~~\n\n````md\n```inner```\n````"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"```\\nno lang\\n```\\n\\n```rust extra words\\nfn main() {}\\n```\\n\\n~~~\\ntilde\\n~~~\\n\\n````md\\n```inner```\\n````\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 29"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "```js\nunterminated fence\nstill code"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"```js\\nunterminated fence\\nstill code\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 30"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "    indented\n\n    two blocks\n\ntext"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"    indented\\n\\n    two blocks\\n\\ntext\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 31"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "***\n___\n- - -\n"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"***\\n___\\n- - -\\n\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 32"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "# Title with `code` and *em* #\n\nParagraph right after\n## No space after hashes?\n#NoSpace"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"# Title with `code` and *em* #\\n\\nParagraph right after\\n## No space after hashes?\\n#NoSpace\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 33"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "Line one\n\n\n\nLine two after blanks"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"Line one\\n\\n\\n\\nLine two after blanks\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 34"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "1) paren list\n2) two\n\n- mixed\n1. restart"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"1) paren list\\n2) two\\n\\n- mixed\\n1. restart\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 35"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "- a\n    - deep indent\n        - deeper\n- b"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"- a\\n    - deep indent\\n        - deeper\\n- b\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 36"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "text\n- list right after text\n- two\ntext after"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"text\\n- list right after text\\n- two\\ntext after\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 37"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "Emoji \ud83d\ude00 and CJK \u65e5\u672c\u8a9e\u3001**\u592a\u5b57** and combining \u00e9"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"Emoji \\ud83d\\ude00 and CJK \\u65e5\\u672c\\u8a9e\\u3001**\\u592a\\u5b57** and combining \\u00e9\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 38"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "Tabs\there\n\n\tcode with tab"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"Tabs\\there\\n\\n\\tcode with tab\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 39"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "foo\u00a0bar nbsp and trailing backslash\\"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"foo\\u00a0bar nbsp and trailing backslash\\\\\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 40"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "[link with `code`](/u 'single title') [t](/u (paren title)) [n](</with space> \"x\")"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"[link with `code`](/u 'single title') [t](/u (paren title)) [n](</with space> \\\"x\\\")\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 41"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "[empty]() [spaces](  /a  ) [bad](/a b)"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"[empty]() [spaces](  /a  ) [bad](/a b)\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 42"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "http://example.com/a_b_c and www.example.com and foo@bar.com"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"http://example.com/a_b_c and www.example.com and foo@bar.com\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 43"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "Term\n: definition-like\n\nFootnote[^1]\n\n[^1]: note"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"Term\\n: definition-like\\n\\nFootnote[^1]\\n\\n[^1]: note\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 44"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "$x^2$ and $$y$$ math"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"$x^2$ and $$y$$ math\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 45"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "1. a\n\n   b\n2. c"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"1. a\\n\\n   b\\n2. c\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 46"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "- a\n\n\n- b"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"- a\\n\\n\\n- b\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 47"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "> quote\nlazy continuation\n\n> ```\n> code\n> ```"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"> quote\\nlazy continuation\\n\\n> ```\\n> code\\n> ```\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 48"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "&nbsp;&amp;copy; &#0; &#x110000;"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"&nbsp;&amp;copy; &#0; &#x110000;\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 49"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "a  \nb  \n\n  c"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"a  \\nb  \\n\\n  c\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 50"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "<a href=\"x\">raw anchor</a> [md](/y)"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"<a href=\\\"x\\\">raw anchor</a> [md](/y)\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 51"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "<https://example.com/\u00fcn\u00efcode> [u](https://example.com/\u00fcn\u00efcode?q=a b&r=\u00e9#frag%41)"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"<https://example.com/\\u00fcn\\u00efcode> [u](https://example.com/\\u00fcn\\u00efcode?q=a b&r=\\u00e9#frag%41)\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 52"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "+ plus list\n+ two\n\n* then star list"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"+ plus list\\n+ two\\n\\n* then star list\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 53"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "***bold italic*** **bold *nested em* done** *em **nested strong** done*"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"***bold italic*** **bold *nested em* done** *em **nested strong** done*\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 54"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "\n\nleading blank lines"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"\\n\\nleading blank lines\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 55"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": ""}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 56"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "   "}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"   \"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 57"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "- \n- empty items\n-"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"- \\n- empty items\\n-\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 58"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "1.\n2. text"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"1.\\n2. text\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 59"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "# \n\n#\n"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"# \\n\\n#\\n\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 60"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "|a|b|\n|-|-|\n|1|2|\n\n|c|\n|-|\n|3|"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"|a|b|\\n|-|-|\\n|1|2|\\n\\n|c|\\n|-|\\n|3|\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 61"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "line  \n  \nword"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"line  \\n  \\nword\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 62"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "![alt\ntext](u.png)"}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"![alt\\ntext](u.png)\"}"}
+{"ts": 1, "turn": 1, "kind": "user", "text": "case 63"}
+{"ts": 1, "turn": 1, "kind": "assistant", "text": "Setext\n===\n- list\n\n==="}
+{"ts": 1, "turn": 1, "kind": "tool_call", "tool": "finish", "args": "{\"summary\": \"Setext\\n===\\n- list\\n\\n===\"}"}

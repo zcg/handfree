@@ -1,0 +1,90 @@
+{
+ "items": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "go"
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "signature": "sig-abc",
+     "thinking": "Check 日本 first.",
+     "type": "thinking"
+    },
+    {
+     "id": "toolu_bash_1",
+     "input": {
+      "command": "echo hi"
+     },
+     "name": "bash",
+     "type": "tool_use"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "tool_result",
+     "tool_use_id": "toolu_bash_1",
+     "content": "hi\n[exit 0, 0.0s]"
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": "[harness] turn 1 | context 1,000 / 1,000,000 tokens | total in 1,000 (cached 850) out 40 | $0.00 | 0.1 min elapsed"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "text": "ok",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[harness] turn 2 | context 1,000 / 1,000,000 tokens | total in 2,000 (cached 1,700) out 80 | $0.00 | 0.1 min elapsed"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "second"
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "text": "again",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[harness] turn 3 | context 1,000 / 1,000,000 tokens | total in 3,000 (cached 2,550) out 120 | $0.00 | 0.1 min elapsed"
+    }
+   ]
+  }
+ ]
+}

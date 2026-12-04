@@ -1,0 +1,26 @@
+[package]
+name = "tokencode"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Rust port of the FreeHand agent core: one loop, one bash tool"
+
+[[bin]]
+name = "tokencode"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+base64 = "0.22"
+regex-lite = "0.1"
+ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,23 @@
+{
+ "provider": "openai-responses",
+ "model": "gpt-6.1-sol",
+ "reasoning_effort": "high",
+ "workdir": "@HOME@/work",
+ "auth": "auto",
+ "api_key_env": "OPENAI_API_KEY",
+ "retry_budget_s": null,
+ "api_base": "http://127.0.0.1:42123",
+ "max_turns": null,
+ "reasoning_summary": "auto",
+ "progress_updates": true,
+ "gateway": null,
+ "connection_id": "current",
+ "model_defaults": {
+  "reasoning_effort": "high",
+  "context_window": null,
+  "max_output_tokens": null,
+  "request_extra": null
+ },
+ "context_window": 500000,
+ "project_instructions": false
+}

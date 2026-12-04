@@ -1,0 +1,9 @@
+20261203-194908-39ecd3 · 5 requests (1 failed) · 1 context edits · trace 0.0 MB
+   #  turn  items   new  outcome
+   1     1      1     1  failed: 503
+   2     1      1     0  ok · 1,000 in, 10 out
+   3     2      5     4  ok · 1,000 in, 10 out
+      edit (mid-turn): 4 items removed, 0 written, 1 in the transcript after it
+   4     3      6     5  ok · 1,000 in, 10 out
+   5     4     10     4  ok · 1,000 in, 10 out
+freehand trace ID --request N prints a request exactly as sent; --verify checks them all.

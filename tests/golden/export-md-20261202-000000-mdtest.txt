@@ -1,0 +1,924 @@
+# md
+
+Freehand session `20261202-000000-mdtest` · @HOME@/work · openai-responses None · started 2026-12-02T00:00:00+0000
+
+## You
+
+case 0
+
+## Model
+
+plain paragraph
+with soft break
+
+**Finished:** plain paragraph
+with soft break
+
+## You
+
+case 1
+
+## Model
+
+Setext H1
+=========
+
+Setext H2
+---------
+
+###### h6 ##
+
+**Finished:** Setext H1
+=========
+
+Setext H2
+---------
+
+###### h6 ##
+
+## You
+
+case 2
+
+## Model
+
+- a
+- b
+
+  para in b
+- c
+
+**Finished:** - a
+- b
+
+  para in b
+- c
+
+## You
+
+case 3
+
+## Model
+
+- item
+  ```
+  code in item
+  ```
+- next
+
+**Finished:** - item
+  ```
+  code in item
+  ```
+- next
+
+## You
+
+case 4
+
+## Model
+
+- item
+  > quote in item
+- next
+
+**Finished:** - item
+  > quote in item
+- next
+
+## You
+
+case 5
+
+## Model
+
+- # heading in item
+- text
+
+**Finished:** - # heading in item
+- text
+
+## You
+
+case 6
+
+## Model
+
+1. one
+1. two
+1. three
+
+0. zero start
+1. next
+
+**Finished:** 1. one
+1. two
+1. three
+
+0. zero start
+1. next
+
+## You
+
+case 7
+
+## Model
+
+5. five
+6. six
+   - sub
+7. seven
+
+**Finished:** 5. five
+6. six
+   - sub
+7. seven
+
+## You
+
+case 8
+
+## Model
+
+* star
++ plus
+- minus
+
+**Finished:** * star
++ plus
+- minus
+
+## You
+
+case 9
+
+## Model
+
+- [ ] not a task
+- [x] done
+
+**Finished:** - [ ] not a task
+- [x] done
+
+## You
+
+case 10
+
+## Model
+
+> a
+>
+> b
+>> nested
+
+> - list in quote
+> - two
+
+**Finished:** > a
+>
+> b
+>> nested
+
+> - list in quote
+> - two
+
+## You
+
+case 11
+
+## Model
+
+<https://example.com/x> and <me@example.com> and http://bare.example.com
+
+**Finished:** <https://example.com/x> and <me@example.com> and http://bare.example.com
+
+## You
+
+case 12
+
+## Model
+
+[ref link][1] and [collapsed][] and [shortcut]
+
+[1]: https://example.com/one "One"
+[collapsed]: /rel path
+[shortcut]: <https://example.com/s>
+
+**Finished:** [ref link][1] and [collapsed][] and [shortcut]
+
+[1]: https://example.com/one "One"
+[collapsed]: /rel path
+[shortcut]: <https://example.com/s>
+
+## You
+
+case 13
+
+## Model
+
+[js](javascript:alert(1)) [data](data:text/html;base64,AAAA) [ok](mailto:a@b.c) [f](file:///etc/passwd)
+
+**Finished:** [js](javascript:alert(1)) [data](data:text/html;base64,AAAA) [ok](mailto:a@b.c) [f](file:///etc/passwd)
+
+## You
+
+case 14
+
+## Model
+
+![img](data:image/png;base64,AAAA) ![](x.png) ![a **b** `c`](u.png)
+
+**Finished:** ![img](data:image/png;base64,AAAA) ![](x.png) ![a **b** `c`](u.png)
+
+## You
+
+case 15
+
+## Model
+
+[![nested](i.png)](https://example.com)
+
+**Finished:** [![nested](i.png)](https://example.com)
+
+## You
+
+case 16
+
+## Model
+
+*a* _b_ **c** __d__ ***e*** a*b*c snake_case_word *unclosed
+
+**Finished:** *a* _b_ **c** __d__ ***e*** a*b*c snake_case_word *unclosed
+
+## You
+
+case 17
+
+## Model
+
+~~strike~~ ~single~ ~~~ not fence
+
+**Finished:** ~~strike~~ ~single~ ~~~ not fence
+
+## You
+
+case 18
+
+## Model
+
+`` code with ` backtick `` and ` spaced ` and `a\`b`
+
+**Finished:** `` code with ` backtick `` and ` spaced ` and `a\`b`
+
+## You
+
+case 19
+
+## Model
+
+Hard\
+break and trailing  
+spaces
+
+**Finished:** Hard\
+break and trailing  
+spaces
+
+## You
+
+case 20
+
+## Model
+
+Entities: &amp; &lt; &copy; &#35; &#x263a; &unknown; a & b < c > d "q" 'single'
+
+**Finished:** Entities: &amp; &lt; &copy; &#35; &#x263a; &unknown; a & b < c > d "q" 'single'
+
+## You
+
+case 21
+
+## Model
+
+Escapes: \* \_ \# \[ \] \< \> \\ \a
+
+**Finished:** Escapes: \* \_ \# \[ \] \< \> \\ \a
+
+## You
+
+case 22
+
+## Model
+
+<span>inline html</span> and <!-- comment --> and <br> text
+
+**Finished:** <span>inline html</span> and <!-- comment --> and <br> text
+
+## You
+
+case 23
+
+## Model
+
+<div>
+block
+</div>
+
+after
+
+**Finished:** <div>
+block
+</div>
+
+after
+
+## You
+
+case 24
+
+## Model
+
+<script>alert(1)</script>
+
+**Finished:** <script>alert(1)</script>
+
+## You
+
+case 25
+
+## Model
+
+| h1 | h2 | h3 |
+|:---|---:|:--:|
+| `a|b` | \| pipe | **b** |
+| only |
+| x | y | z | extra |
+
+**Finished:** | h1 | h2 | h3 |
+|:---|---:|:--:|
+| `a|b` | \| pipe | **b** |
+| only |
+| x | y | z | extra |
+
+## You
+
+case 26
+
+## Model
+
+| head |
+|------|
+
+**Finished:** | head |
+|------|
+
+## You
+
+case 27
+
+## Model
+
+a | b
+--|--
+1 | 2
+
+text right after
+
+**Finished:** a | b
+--|--
+1 | 2
+
+text right after
+
+## You
+
+case 28
+
+## Model
+
+```
+no lang
+```
+
+```rust extra words
+fn main() {}
+```
+
+~~~
+tilde
+~~~
+
+````md
+```inner```
+````
+
+**Finished:** ```
+no lang
+```
+
+```rust extra words
+fn main() {}
+```
+
+~~~
+tilde
+~~~
+
+````md
+```inner```
+````
+
+## You
+
+case 29
+
+## Model
+
+```js
+unterminated fence
+still code
+
+**Finished:** ```js
+unterminated fence
+still code
+
+## You
+
+case 30
+
+## Model
+
+    indented
+
+    two blocks
+
+text
+
+**Finished:**     indented
+
+    two blocks
+
+text
+
+## You
+
+case 31
+
+## Model
+
+***
+___
+- - -
+
+
+**Finished:** ***
+___
+- - -
+
+
+## You
+
+case 32
+
+## Model
+
+# Title with `code` and *em* #
+
+Paragraph right after
+## No space after hashes?
+#NoSpace
+
+**Finished:** # Title with `code` and *em* #
+
+Paragraph right after
+## No space after hashes?
+#NoSpace
+
+## You
+
+case 33
+
+## Model
+
+Line one
+
+
+
+Line two after blanks
+
+**Finished:** Line one
+
+
+
+Line two after blanks
+
+## You
+
+case 34
+
+## Model
+
+1) paren list
+2) two
+
+- mixed
+1. restart
+
+**Finished:** 1) paren list
+2) two
+
+- mixed
+1. restart
+
+## You
+
+case 35
+
+## Model
+
+- a
+    - deep indent
+        - deeper
+- b
+
+**Finished:** - a
+    - deep indent
+        - deeper
+- b
+
+## You
+
+case 36
+
+## Model
+
+text
+- list right after text
+- two
+text after
+
+**Finished:** text
+- list right after text
+- two
+text after
+
+## You
+
+case 37
+
+## Model
+
+Emoji 😀 and CJK 日本語、**太字** and combining é
+
+**Finished:** Emoji 😀 and CJK 日本語、**太字** and combining é
+
+## You
+
+case 38
+
+## Model
+
+Tabs	here
+
+	code with tab
+
+**Finished:** Tabs	here
+
+	code with tab
+
+## You
+
+case 39
+
+## Model
+
+foo bar nbsp and trailing backslash\
+
+**Finished:** foo bar nbsp and trailing backslash\
+
+## You
+
+case 40
+
+## Model
+
+[link with `code`](/u 'single title') [t](/u (paren title)) [n](</with space> "x")
+
+**Finished:** [link with `code`](/u 'single title') [t](/u (paren title)) [n](</with space> "x")
+
+## You
+
+case 41
+
+## Model
+
+[empty]() [spaces](  /a  ) [bad](/a b)
+
+**Finished:** [empty]() [spaces](  /a  ) [bad](/a b)
+
+## You
+
+case 42
+
+## Model
+
+http://example.com/a_b_c and www.example.com and foo@bar.com
+
+**Finished:** http://example.com/a_b_c and www.example.com and foo@bar.com
+
+## You
+
+case 43
+
+## Model
+
+Term
+: definition-like
+
+Footnote[^1]
+
+[^1]: note
+
+**Finished:** Term
+: definition-like
+
+Footnote[^1]
+
+[^1]: note
+
+## You
+
+case 44
+
+## Model
+
+$x^2$ and $$y$$ math
+
+**Finished:** $x^2$ and $$y$$ math
+
+## You
+
+case 45
+
+## Model
+
+1. a
+
+   b
+2. c
+
+**Finished:** 1. a
+
+   b
+2. c
+
+## You
+
+case 46
+
+## Model
+
+- a
+
+
+- b
+
+**Finished:** - a
+
+
+- b
+
+## You
+
+case 47
+
+## Model
+
+> quote
+lazy continuation
+
+> ```
+> code
+> ```
+
+**Finished:** > quote
+lazy continuation
+
+> ```
+> code
+> ```
+
+## You
+
+case 48
+
+## Model
+
+&nbsp;&amp;copy; &#0; &#x110000;
+
+**Finished:** &nbsp;&amp;copy; &#0; &#x110000;
+
+## You
+
+case 49
+
+## Model
+
+a  
+b  
+
+  c
+
+**Finished:** a  
+b  
+
+  c
+
+## You
+
+case 50
+
+## Model
+
+<a href="x">raw anchor</a> [md](/y)
+
+**Finished:** <a href="x">raw anchor</a> [md](/y)
+
+## You
+
+case 51
+
+## Model
+
+<https://example.com/ünïcode> [u](https://example.com/ünïcode?q=a b&r=é#frag%41)
+
+**Finished:** <https://example.com/ünïcode> [u](https://example.com/ünïcode?q=a b&r=é#frag%41)
+
+## You
+
+case 52
+
+## Model
+
++ plus list
++ two
+
+* then star list
+
+**Finished:** + plus list
++ two
+
+* then star list
+
+## You
+
+case 53
+
+## Model
+
+***bold italic*** **bold *nested em* done** *em **nested strong** done*
+
+**Finished:** ***bold italic*** **bold *nested em* done** *em **nested strong** done*
+
+## You
+
+case 54
+
+## Model
+
+
+
+leading blank lines
+
+**Finished:** 
+
+leading blank lines
+
+## You
+
+case 55
+
+**Finished:** 
+
+## You
+
+case 56
+
+## Model
+
+   
+
+**Finished:**    
+
+## You
+
+case 57
+
+## Model
+
+- 
+- empty items
+-
+
+**Finished:** - 
+- empty items
+-
+
+## You
+
+case 58
+
+## Model
+
+1.
+2. text
+
+**Finished:** 1.
+2. text
+
+## You
+
+case 59
+
+## Model
+
+# 
+
+#
+
+
+**Finished:** # 
+
+#
+
+
+## You
+
+case 60
+
+## Model
+
+|a|b|
+|-|-|
+|1|2|
+
+|c|
+|-|
+|3|
+
+**Finished:** |a|b|
+|-|-|
+|1|2|
+
+|c|
+|-|
+|3|
+
+## You
+
+case 61
+
+## Model
+
+line  
+  
+word
+
+**Finished:** line  
+  
+word
+
+## You
+
+case 62
+
+## Model
+
+![alt
+text](u.png)
+
+**Finished:** ![alt
+text](u.png)
+
+## You
+
+case 63
+
+## Model
+
+Setext
+===
+- list
+
+===
+
+**Finished:** Setext
+===
+- list
+
+===
+
+---
+
+0 model calls · 0 tool calls · input 0 tokens (0% cached) · output 0 · $0.00 at API prices
+

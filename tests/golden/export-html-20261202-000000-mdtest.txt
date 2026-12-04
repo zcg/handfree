@@ -1,0 +1,851 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>md · Freehand</title><style>
+:root { --bg:#ffffff; --fg:#1f2328; --dim:#6e7781; --card:#f6f8fa; --line:#d8dee4; --accent:#0e8a7e; --ok:#1a7f37;
+  --err:#cf222e; --add:#dafbe1; --del:#ffebe9; --code:#eff1f3; --you:#eef6f5; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0d1117; --fg:#e6edf3; --dim:#8b949e; --card:#161b22; --line:#30363d;
+  --accent:#4fd1c5; --ok:#4eba65; --err:#ff6b6b; --add:#12301d; --del:#3d1a20; --code:#1f242c; --you:#122624; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",
+  Helvetica,Arial,sans-serif; }
+main { max-width:880px; margin:0 auto; padding:40px 20px 80px; }
+header h1 { font-size:24px; line-height:1.3; margin:0 0 8px; }
+.meta { color:var(--dim); font-size:13px; }
+.stats { display:flex; flex-wrap:wrap; gap:8px; margin:16px 0 32px; }
+.stat { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:6px 12px; font-size:13px; }
+.stat b { display:block; font-size:16px; }
+.entry { margin:18px 0; }
+.you { background:var(--you); border-left:3px solid var(--accent); border-radius:6px; padding:10px 14px;
+  white-space:pre-wrap; overflow-wrap:anywhere; }
+.label { font-size:12px; color:var(--dim); text-transform:uppercase; letter-spacing:.04em; margin-bottom:4px; }
+.reply > :first-child { margin-top:0; } .reply > :last-child { margin-bottom:0; }
+.reply pre, pre.out { background:var(--code); border-radius:6px; padding:10px 12px; overflow-x:auto; font-size:13px;
+  line-height:1.45; }
+code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.92em; }
+.reply :not(pre) > code { background:var(--code); padding:1px 5px; border-radius:4px; }
+.reply table { border-collapse:collapse; } .reply td, .reply th { border:1px solid var(--line); padding:4px 10px; }
+details.tool { border:1px solid var(--line); border-radius:8px; background:var(--card); }
+details.tool > summary { cursor:pointer; padding:8px 12px; list-style:none; display:flex; gap:8px; align-items:baseline;
+  font-size:14px; }
+details.tool > summary::-webkit-details-marker { display:none; }
+details.tool[open] > summary { border-bottom:1px solid var(--line); }
+.dot { color:var(--ok); } .bad .dot { color:var(--err); }
+.name { font-weight:600; } .arg { font-family:ui-monospace,Menlo,monospace; font-size:13px; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; } .side { color:var(--dim); font-size:12px; white-space:nowrap; }
+details.tool .body { padding:4px 12px 12px; }
+pre.out { margin:8px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.diff { font-family:ui-monospace,Menlo,monospace; font-size:13px; line-height:1.45; overflow-x:auto; margin-top:8px; }
+.diff div { white-space:pre; padding:0 8px; } .diff .a { background:var(--add); } .diff .d { background:var(--del); }
+.diff .f { color:var(--dim); padding-top:6px; }
+.note { color:var(--dim); font-size:13px; text-align:center; margin:22px 0; }
+.note::before, .note::after { content:"—"; margin:0 8px; color:var(--line); }
+.done { border-left:3px solid var(--ok); padding:2px 14px; }
+img.att { max-width:100%; border-radius:6px; border:1px solid var(--line); margin-top:8px; display:block; }
+footer { color:var(--dim); font-size:12px; margin-top:48px; text-align:center; }
+</style></head><body><main><header><h1>md</h1><div class="meta"> ·  · @HOME@/work · started 2026-12-02 00:00</div></header><div class="stats"><div class="stat"><b>0</b>Model calls</div><div class="stat"><b>0</b>Tool calls</div><div class="stat"><b>0</b>Input tokens</div><div class="stat"><b>–</b>Cached</div><div class="stat"><b>0</b>Output tokens</div><div class="stat"><b>$0.00</b>Cost</div><div class="stat"><b>0</b>Context edits</div></div><div class="entry"><div class="label">You</div><div class="you">case 0</div></div>
+<div class="entry reply"><p>plain paragraph
+with soft break</p>
+</div>
+<div class="entry done reply"><p>plain paragraph
+with soft break</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 1</div></div>
+<div class="entry reply"><h1>Setext H1</h1>
+<h2>Setext H2</h2>
+<h6>h6</h6>
+</div>
+<div class="entry done reply"><h1>Setext H1</h1>
+<h2>Setext H2</h2>
+<h6>h6</h6>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 2</div></div>
+<div class="entry reply"><ul>
+<li>
+<p>a</p>
+</li>
+<li>
+<p>b</p>
+<p>para in b</p>
+</li>
+<li>
+<p>c</p>
+</li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li>
+<p>a</p>
+</li>
+<li>
+<p>b</p>
+<p>para in b</p>
+</li>
+<li>
+<p>c</p>
+</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 3</div></div>
+<div class="entry reply"><ul>
+<li>item<pre><code>code in item
+</code></pre>
+</li>
+<li>next</li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li>item<pre><code>code in item
+</code></pre>
+</li>
+<li>next</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 4</div></div>
+<div class="entry reply"><ul>
+<li>item
+<blockquote>
+<p>quote in item</p>
+</blockquote>
+</li>
+<li>next</li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li>item
+<blockquote>
+<p>quote in item</p>
+</blockquote>
+</li>
+<li>next</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 5</div></div>
+<div class="entry reply"><ul>
+<li>
+<h1>heading in item</h1>
+</li>
+<li>text</li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li>
+<h1>heading in item</h1>
+</li>
+<li>text</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 6</div></div>
+<div class="entry reply"><ol>
+<li>
+<p>one</p>
+</li>
+<li>
+<p>two</p>
+</li>
+<li>
+<p>three</p>
+</li>
+<li>
+<p>zero start</p>
+</li>
+<li>
+<p>next</p>
+</li>
+</ol>
+</div>
+<div class="entry done reply"><ol>
+<li>
+<p>one</p>
+</li>
+<li>
+<p>two</p>
+</li>
+<li>
+<p>three</p>
+</li>
+<li>
+<p>zero start</p>
+</li>
+<li>
+<p>next</p>
+</li>
+</ol>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 7</div></div>
+<div class="entry reply"><ol start="5">
+<li>five</li>
+<li>six
+<ul>
+<li>sub</li>
+</ul>
+</li>
+<li>seven</li>
+</ol>
+</div>
+<div class="entry done reply"><ol start="5">
+<li>five</li>
+<li>six
+<ul>
+<li>sub</li>
+</ul>
+</li>
+<li>seven</li>
+</ol>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 8</div></div>
+<div class="entry reply"><ul>
+<li>star</li>
+</ul>
+<ul>
+<li>plus</li>
+</ul>
+<ul>
+<li>minus</li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li>star</li>
+</ul>
+<ul>
+<li>plus</li>
+</ul>
+<ul>
+<li>minus</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 9</div></div>
+<div class="entry reply"><ul>
+<li>[ ] not a task</li>
+<li>[x] done</li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li>[ ] not a task</li>
+<li>[x] done</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 10</div></div>
+<div class="entry reply"><blockquote>
+<p>a</p>
+<p>b</p>
+<blockquote>
+<p>nested</p>
+</blockquote>
+</blockquote>
+<blockquote>
+<ul>
+<li>list in quote</li>
+<li>two</li>
+</ul>
+</blockquote>
+</div>
+<div class="entry done reply"><blockquote>
+<p>a</p>
+<p>b</p>
+<blockquote>
+<p>nested</p>
+</blockquote>
+</blockquote>
+<blockquote>
+<ul>
+<li>list in quote</li>
+<li>two</li>
+</ul>
+</blockquote>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 11</div></div>
+<div class="entry reply"><p><a href="https://example.com/x">https://example.com/x</a> and <a href="mailto:me@example.com">me@example.com</a> and http://bare.example.com</p>
+</div>
+<div class="entry done reply"><p><a href="https://example.com/x">https://example.com/x</a> and <a href="mailto:me@example.com">me@example.com</a> and http://bare.example.com</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 12</div></div>
+<div class="entry reply"><p><a href="https://example.com/one" title="One">ref link</a> and [collapsed][] and [shortcut]</p>
+<p>[collapsed]: /rel path
+[shortcut]: <a href="https://example.com/s">https://example.com/s</a></p>
+</div>
+<div class="entry done reply"><p><a href="https://example.com/one" title="One">ref link</a> and [collapsed][] and [shortcut]</p>
+<p>[collapsed]: /rel path
+[shortcut]: <a href="https://example.com/s">https://example.com/s</a></p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 13</div></div>
+<div class="entry reply"><p>[js](javascript:alert(1)) [data](data:text/html;base64,AAAA) <a href="mailto:a@b.c">ok</a> [f](file:///etc/passwd)</p>
+</div>
+<div class="entry done reply"><p>[js](javascript:alert(1)) [data](data:text/html;base64,AAAA) <a href="mailto:a@b.c">ok</a> [f](file:///etc/passwd)</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 14</div></div>
+<div class="entry reply"><p><img src="data:image/png;base64,AAAA" alt="img" /> <img src="x.png" alt="" /> <img src="u.png" alt="a b c" /></p>
+</div>
+<div class="entry done reply"><p><img src="data:image/png;base64,AAAA" alt="img" /> <img src="x.png" alt="" /> <img src="u.png" alt="a b c" /></p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 15</div></div>
+<div class="entry reply"><p><a href="https://example.com"><img src="i.png" alt="nested" /></a></p>
+</div>
+<div class="entry done reply"><p><a href="https://example.com"><img src="i.png" alt="nested" /></a></p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 16</div></div>
+<div class="entry reply"><p><em>a</em> <em>b</em> <strong>c</strong> <strong>d</strong> <em><strong>e</strong></em> a<em>b</em>c snake_case_word *unclosed</p>
+</div>
+<div class="entry done reply"><p><em>a</em> <em>b</em> <strong>c</strong> <strong>d</strong> <em><strong>e</strong></em> a<em>b</em>c snake_case_word *unclosed</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 17</div></div>
+<div class="entry reply"><p><s>strike</s> ~single~ ~~~ not fence</p>
+</div>
+<div class="entry done reply"><p><s>strike</s> ~single~ ~~~ not fence</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 18</div></div>
+<div class="entry reply"><p><code>code with ` backtick</code> and <code>spaced</code> and <code>a\</code>b`</p>
+</div>
+<div class="entry done reply"><p><code>code with ` backtick</code> and <code>spaced</code> and <code>a\</code>b`</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 19</div></div>
+<div class="entry reply"><p>Hard<br />
+break and trailing<br />
+spaces</p>
+</div>
+<div class="entry done reply"><p>Hard<br />
+break and trailing<br />
+spaces</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 20</div></div>
+<div class="entry reply"><p>Entities: &amp; &lt; © # ☺ &amp;unknown; a &amp; b &lt; c &gt; d &quot;q&quot; 'single'</p>
+</div>
+<div class="entry done reply"><p>Entities: &amp; &lt; © # ☺ &amp;unknown; a &amp; b &lt; c &gt; d &quot;q&quot; 'single'</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 21</div></div>
+<div class="entry reply"><p>Escapes: * _ # [ ] &lt; &gt; \ \a</p>
+</div>
+<div class="entry done reply"><p>Escapes: * _ # [ ] &lt; &gt; \ \a</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 22</div></div>
+<div class="entry reply"><p>&lt;span&gt;inline html&lt;/span&gt; and &lt;!-- comment --&gt; and &lt;br&gt; text</p>
+</div>
+<div class="entry done reply"><p>&lt;span&gt;inline html&lt;/span&gt; and &lt;!-- comment --&gt; and &lt;br&gt; text</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 23</div></div>
+<div class="entry reply"><p>&lt;div&gt;
+block
+&lt;/div&gt;</p>
+<p>after</p>
+</div>
+<div class="entry done reply"><p>&lt;div&gt;
+block
+&lt;/div&gt;</p>
+<p>after</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 24</div></div>
+<div class="entry reply"><p>&lt;script&gt;alert(1)&lt;/script&gt;</p>
+</div>
+<div class="entry done reply"><p>&lt;script&gt;alert(1)&lt;/script&gt;</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 25</div></div>
+<div class="entry reply"><table>
+<thead>
+<tr>
+<th style="text-align:left">h1</th>
+<th style="text-align:right">h2</th>
+<th style="text-align:center">h3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">`a</td>
+<td style="text-align:right">b`</td>
+<td style="text-align:center">| pipe</td>
+</tr>
+<tr>
+<td style="text-align:left">only</td>
+<td style="text-align:right"></td>
+<td style="text-align:center"></td>
+</tr>
+<tr>
+<td style="text-align:left">x</td>
+<td style="text-align:right">y</td>
+<td style="text-align:center">z</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="entry done reply"><table>
+<thead>
+<tr>
+<th style="text-align:left">h1</th>
+<th style="text-align:right">h2</th>
+<th style="text-align:center">h3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left">`a</td>
+<td style="text-align:right">b`</td>
+<td style="text-align:center">| pipe</td>
+</tr>
+<tr>
+<td style="text-align:left">only</td>
+<td style="text-align:right"></td>
+<td style="text-align:center"></td>
+</tr>
+<tr>
+<td style="text-align:left">x</td>
+<td style="text-align:right">y</td>
+<td style="text-align:center">z</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 26</div></div>
+<div class="entry reply"><table>
+<thead>
+<tr>
+<th>head</th>
+</tr>
+</thead>
+</table>
+</div>
+<div class="entry done reply"><table>
+<thead>
+<tr>
+<th>head</th>
+</tr>
+</thead>
+</table>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 27</div></div>
+<div class="entry reply"><table>
+<thead>
+<tr>
+<th>a</th>
+<th>b</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>2</td>
+</tr>
+</tbody>
+</table>
+<p>text right after</p>
+</div>
+<div class="entry done reply"><table>
+<thead>
+<tr>
+<th>a</th>
+<th>b</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>2</td>
+</tr>
+</tbody>
+</table>
+<p>text right after</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 28</div></div>
+<div class="entry reply"><pre><code>no lang
+</code></pre>
+<pre><code class="language-rust">fn main() {}
+</code></pre>
+<pre><code>tilde
+</code></pre>
+<pre><code class="language-md">```inner```
+</code></pre>
+</div>
+<div class="entry done reply"><pre><code>no lang
+</code></pre>
+<pre><code class="language-rust">fn main() {}
+</code></pre>
+<pre><code>tilde
+</code></pre>
+<pre><code class="language-md">```inner```
+</code></pre>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 29</div></div>
+<div class="entry reply"><pre><code class="language-js">unterminated fence
+still code</code></pre>
+</div>
+<div class="entry done reply"><pre><code class="language-js">unterminated fence
+still code</code></pre>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 30</div></div>
+<div class="entry reply"><pre><code>indented
+
+two blocks
+</code></pre>
+<p>text</p>
+</div>
+<div class="entry done reply"><pre><code>indented
+
+two blocks
+</code></pre>
+<p>text</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 31</div></div>
+<div class="entry reply"><hr />
+<hr />
+<hr />
+</div>
+<div class="entry done reply"><hr />
+<hr />
+<hr />
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 32</div></div>
+<div class="entry reply"><h1>Title with <code>code</code> and <em>em</em></h1>
+<p>Paragraph right after</p>
+<h2>No space after hashes?</h2>
+<p>#NoSpace</p>
+</div>
+<div class="entry done reply"><h1>Title with <code>code</code> and <em>em</em></h1>
+<p>Paragraph right after</p>
+<h2>No space after hashes?</h2>
+<p>#NoSpace</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 33</div></div>
+<div class="entry reply"><p>Line one</p>
+<p>Line two after blanks</p>
+</div>
+<div class="entry done reply"><p>Line one</p>
+<p>Line two after blanks</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 34</div></div>
+<div class="entry reply"><ol>
+<li>paren list</li>
+<li>two</li>
+</ol>
+<ul>
+<li>mixed</li>
+</ul>
+<ol>
+<li>restart</li>
+</ol>
+</div>
+<div class="entry done reply"><ol>
+<li>paren list</li>
+<li>two</li>
+</ol>
+<ul>
+<li>mixed</li>
+</ul>
+<ol>
+<li>restart</li>
+</ol>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 35</div></div>
+<div class="entry reply"><ul>
+<li>a
+<ul>
+<li>deep indent
+<ul>
+<li>deeper</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>b</li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li>a
+<ul>
+<li>deep indent
+<ul>
+<li>deeper</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>b</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 36</div></div>
+<div class="entry reply"><p>text</p>
+<ul>
+<li>list right after text</li>
+<li>two
+text after</li>
+</ul>
+</div>
+<div class="entry done reply"><p>text</p>
+<ul>
+<li>list right after text</li>
+<li>two
+text after</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 37</div></div>
+<div class="entry reply"><p>Emoji 😀 and CJK 日本語、<strong>太字</strong> and combining é</p>
+</div>
+<div class="entry done reply"><p>Emoji 😀 and CJK 日本語、<strong>太字</strong> and combining é</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 38</div></div>
+<div class="entry reply"><p>Tabs	here</p>
+<pre><code>code with tab
+</code></pre>
+</div>
+<div class="entry done reply"><p>Tabs	here</p>
+<pre><code>code with tab
+</code></pre>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 39</div></div>
+<div class="entry reply"><p>foo bar nbsp and trailing backslash\</p>
+</div>
+<div class="entry done reply"><p>foo bar nbsp and trailing backslash\</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 40</div></div>
+<div class="entry reply"><p><a href="/u" title="single title">link with <code>code</code></a> <a href="/u" title="paren title">t</a> <a href="/with%20space" title="x">n</a></p>
+</div>
+<div class="entry done reply"><p><a href="/u" title="single title">link with <code>code</code></a> <a href="/u" title="paren title">t</a> <a href="/with%20space" title="x">n</a></p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 41</div></div>
+<div class="entry reply"><p><a href="">empty</a> <a href="/a">spaces</a> [bad](/a b)</p>
+</div>
+<div class="entry done reply"><p><a href="">empty</a> <a href="/a">spaces</a> [bad](/a b)</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 42</div></div>
+<div class="entry reply"><p>http://example.com/a_b_c and www.example.com and foo@bar.com</p>
+</div>
+<div class="entry done reply"><p>http://example.com/a_b_c and www.example.com and foo@bar.com</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 43</div></div>
+<div class="entry reply"><p>Term
+: definition-like</p>
+<p>Footnote<a href="note">^1</a></p>
+</div>
+<div class="entry done reply"><p>Term
+: definition-like</p>
+<p>Footnote<a href="note">^1</a></p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 44</div></div>
+<div class="entry reply"><p>$x^2$ and $$y$$ math</p>
+</div>
+<div class="entry done reply"><p>$x^2$ and $$y$$ math</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 45</div></div>
+<div class="entry reply"><ol>
+<li>
+<p>a</p>
+<p>b</p>
+</li>
+<li>
+<p>c</p>
+</li>
+</ol>
+</div>
+<div class="entry done reply"><ol>
+<li>
+<p>a</p>
+<p>b</p>
+</li>
+<li>
+<p>c</p>
+</li>
+</ol>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 46</div></div>
+<div class="entry reply"><ul>
+<li>
+<p>a</p>
+</li>
+<li>
+<p>b</p>
+</li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li>
+<p>a</p>
+</li>
+<li>
+<p>b</p>
+</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 47</div></div>
+<div class="entry reply"><blockquote>
+<p>quote
+lazy continuation</p>
+</blockquote>
+<blockquote>
+<pre><code>code
+</code></pre>
+</blockquote>
+</div>
+<div class="entry done reply"><blockquote>
+<p>quote
+lazy continuation</p>
+</blockquote>
+<blockquote>
+<pre><code>code
+</code></pre>
+</blockquote>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 48</div></div>
+<div class="entry reply"><p> &amp;copy; � �</p>
+</div>
+<div class="entry done reply"><p> &amp;copy; � �</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 49</div></div>
+<div class="entry reply"><p>a<br />
+b</p>
+<p>c</p>
+</div>
+<div class="entry done reply"><p>a<br />
+b</p>
+<p>c</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 50</div></div>
+<div class="entry reply"><p>&lt;a href=&quot;x&quot;&gt;raw anchor&lt;/a&gt; <a href="/y">md</a></p>
+</div>
+<div class="entry done reply"><p>&lt;a href=&quot;x&quot;&gt;raw anchor&lt;/a&gt; <a href="/y">md</a></p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 51</div></div>
+<div class="entry reply"><p><a href="https://example.com/%C3%BCn%C3%AFcode">https://example.com/ünïcode</a> [u](https://example.com/ünïcode?q=a b&amp;r=é#frag%41)</p>
+</div>
+<div class="entry done reply"><p><a href="https://example.com/%C3%BCn%C3%AFcode">https://example.com/ünïcode</a> [u](https://example.com/ünïcode?q=a b&amp;r=é#frag%41)</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 52</div></div>
+<div class="entry reply"><ul>
+<li>plus list</li>
+<li>two</li>
+</ul>
+<ul>
+<li>then star list</li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li>plus list</li>
+<li>two</li>
+</ul>
+<ul>
+<li>then star list</li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 53</div></div>
+<div class="entry reply"><p><em><strong>bold italic</strong></em> <strong>bold <em>nested em</em> done</strong> <em>em <strong>nested strong</strong> done</em></p>
+</div>
+<div class="entry done reply"><p><em><strong>bold italic</strong></em> <strong>bold <em>nested em</em> done</strong> <em>em <strong>nested strong</strong> done</em></p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 54</div></div>
+<div class="entry reply"><p>leading blank lines</p>
+</div>
+<div class="entry done reply"><p>leading blank lines</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 55</div></div>
+<div class="entry reply"></div>
+<div class="entry done reply"></div>
+<div class="entry"><div class="label">You</div><div class="you">case 56</div></div>
+<div class="entry reply"></div>
+<div class="entry done reply"></div>
+<div class="entry"><div class="label">You</div><div class="you">case 57</div></div>
+<div class="entry reply"><ul>
+<li></li>
+<li>empty items</li>
+<li></li>
+</ul>
+</div>
+<div class="entry done reply"><ul>
+<li></li>
+<li>empty items</li>
+<li></li>
+</ul>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 58</div></div>
+<div class="entry reply"><ol>
+<li></li>
+<li>text</li>
+</ol>
+</div>
+<div class="entry done reply"><ol>
+<li></li>
+<li>text</li>
+</ol>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 59</div></div>
+<div class="entry reply"><h1></h1>
+<h1></h1>
+</div>
+<div class="entry done reply"><h1></h1>
+<h1></h1>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 60</div></div>
+<div class="entry reply"><table>
+<thead>
+<tr>
+<th>a</th>
+<th>b</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>2</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>c</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="entry done reply"><table>
+<thead>
+<tr>
+<th>a</th>
+<th>b</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>2</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>c</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 61</div></div>
+<div class="entry reply"><p>line</p>
+<p>word</p>
+</div>
+<div class="entry done reply"><p>line</p>
+<p>word</p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 62</div></div>
+<div class="entry reply"><p><img src="u.png" alt="alt
+text" /></p>
+</div>
+<div class="entry done reply"><p><img src="u.png" alt="alt
+text" /></p>
+</div>
+<div class="entry"><div class="label">You</div><div class="you">case 63</div></div>
+<div class="entry reply"><h1>Setext</h1>
+<ul>
+<li>list</li>
+</ul>
+<p>===</p>
+</div>
+<div class="entry done reply"><h1>Setext</h1>
+<ul>
+<li>list</li>
+</ul>
+<p>===</p>
+</div><footer>Exported from X on T · session 20261202-000000-mdtest</footer></main></body></html>
+

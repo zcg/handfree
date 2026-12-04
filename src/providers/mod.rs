@@ -1,0 +1,378 @@
+//! Model providers: how the transcript is sent to an API and how the reply is added back to it. Each keeps the
+//! transcript in its own API's native format, so what the model edits in transcript.json is what is sent.
+//!
+//! A normalized response is a JSON object with "output" (provider-native), "usage" in the Responses shape
+//! (input_tokens incl. cached, input_tokens_details.cached_tokens / cache_write_tokens, output_tokens), "status"
+//! ("completed" or "incomplete"), "incomplete_details" and "model".
+
+pub mod anthropic;
+pub mod chat;
+pub mod convert;
+pub mod http;
+pub mod responses;
+pub mod sse;
+
+use crate::config::Config;
+use serde_json::{json, Value};
+
+pub const IMAGE_REMOVED: &str = "[harness] an attached image was removed because the API rejected it as invalid image data]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    Responses,
+    Anthropic,
+    Chat,
+}
+
+pub const NAMES: [&str; 3] = ["openai-responses", "anthropic", "openai-chat"];
+
+impl ProviderKind {
+    pub fn parse(name: Option<&str>) -> Result<ProviderKind, String> {
+        match name.unwrap_or("") {
+            "" | "openai-responses" => Ok(ProviderKind::Responses),
+            "anthropic" => Ok(ProviderKind::Anthropic),
+            "openai-chat" => Ok(ProviderKind::Chat),
+            other => Err(format!("unknown provider '{other}'; choose one of {}", NAMES.join(", "))),
+        }
+    }
+
+    pub fn of(cfg: &Config) -> Result<ProviderKind, String> {
+        match cfg.get("provider") {
+            Value::Null => Ok(ProviderKind::Responses),
+            Value::String(s) => ProviderKind::parse(Some(s)),
+            other => ProviderKind::parse(Some(&crate::pyjson::default(other))),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ProviderKind::Responses => "openai-responses",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::Chat => "openai-chat",
+        }
+    }
+
+    /// Its own address; Chat Completions has none (set api_base for the service you use).
+    pub fn api_base(self) -> &'static str {
+        match self {
+            ProviderKind::Responses => "https://api.openai.com/v1",
+            ProviderKind::Anthropic => "https://api.anthropic.com",
+            ProviderKind::Chat => "",
+        }
+    }
+
+    pub fn api_key_env(self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+            _ => "OPENAI_API_KEY",
+        }
+    }
+
+    /// What an image is called in this API's transcript format (fills {image_part} in the prompt).
+    pub fn image_part(self) -> &'static str {
+        match self {
+            ProviderKind::Responses => "an input_image part",
+            ProviderKind::Anthropic => "an image block",
+            ProviderKind::Chat => "an image_url part",
+        }
+    }
+
+    /// A user message from Responses-style parts (input_text / input_image).
+    pub fn user(self, parts: Vec<Value>) -> Value {
+        match self {
+            ProviderKind::Responses => json!({"type": "message", "role": "user", "content": parts}),
+            ProviderKind::Anthropic => anthropic::user(&parts),
+            ProviderKind::Chat => chat::user(&parts),
+        }
+    }
+
+    pub fn user_text(self, text: &str) -> Value {
+        self.user(vec![json!({"type": "input_text", "text": text})])
+    }
+
+    pub fn note(self, text: &str) -> Value {
+        match self {
+            ProviderKind::Responses => {
+                json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]})
+            }
+            ProviderKind::Anthropic => json!({"role": "user", "content": [{"type": "text", "text": text}]}),
+            ProviderKind::Chat => json!({"role": "user", "content": text}),
+        }
+    }
+
+    /// A harness note appended where the API takes one.
+    pub fn add_note(self, items: &mut Vec<Value>, model: &str, text: &str) {
+        match self {
+            ProviderKind::Anthropic => anthropic::add_note(items, model, text),
+            _ => items.push(self.note(text)),
+        }
+    }
+
+    pub fn tool_result(self, call_id: &Value, output: &str) -> Value {
+        match self {
+            ProviderKind::Responses => json!({"type": "function_call_output", "call_id": call_id, "output": output}),
+            ProviderKind::Anthropic => {
+                json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": output}]})
+            }
+            ProviderKind::Chat => json!({"role": "tool", "tool_call_id": call_id, "content": output}),
+        }
+    }
+
+    pub fn digest(self, resp: &Value, keep_reasoning: bool) -> Digest {
+        match self {
+            ProviderKind::Responses => responses::digest(resp, keep_reasoning),
+            ProviderKind::Anthropic => anthropic::digest(resp, keep_reasoning),
+            ProviderKind::Chat => chat::digest(resp, keep_reasoning),
+        }
+    }
+
+    /// Call IDs that have no result yet.
+    pub fn open_calls(self, items: &[Value]) -> Vec<Value> {
+        match self {
+            ProviderKind::Responses => responses::open_calls(items),
+            ProviderKind::Anthropic => anthropic::open_calls(items),
+            ProviderKind::Chat => chat::open_calls(items),
+        }
+    }
+
+    /// Gives every call without a result an error result, in place; returns how many were added.
+    pub fn pair_calls(self, items: &mut Vec<Value>, text: &str) -> usize {
+        match self {
+            ProviderKind::Responses => responses::pair_calls(items, text),
+            ProviderKind::Anthropic => anthropic::pair_calls(items, text),
+            ProviderKind::Chat => chat::pair_calls(items, text),
+        }
+    }
+
+    pub fn strip_images(self, items: &mut [Value]) -> usize {
+        match self {
+            ProviderKind::Responses => strip_parts(items, "input_image", "input_text"),
+            ProviderKind::Anthropic => anthropic::strip_images(items),
+            ProviderKind::Chat => strip_parts(items, "image_url", "text"),
+        }
+    }
+
+    pub fn strip_reasoning(self, items: &mut Vec<Value>) -> usize {
+        match self {
+            ProviderKind::Responses => {
+                let before = items.len();
+                items.retain(|it| it["type"] != "reasoning");
+                before - items.len()
+            }
+            ProviderKind::Anthropic => anthropic::strip_reasoning(items),
+            ProviderKind::Chat => chat::strip_reasoning(items),
+        }
+    }
+}
+
+/// Replaces every `image_type` part of a message's content list with a text stand-in.
+fn strip_parts(items: &mut [Value], image_type: &str, text_type: &str) -> usize {
+    let mut removed = 0;
+    for it in items.iter_mut() {
+        let Some(content) = it.get_mut("content").and_then(Value::as_array_mut) else { continue };
+        for part in content.iter_mut() {
+            if part["type"] == image_type {
+                removed += 1;
+                *part = json!({"type": text_type, "text": IMAGE_REMOVED});
+            }
+        }
+    }
+    removed
+}
+
+/// A tool call from a response.
+#[derive(Clone, Debug)]
+pub struct ToolCall {
+    pub call_id: Value,
+    pub name: Value,
+    pub arguments: String,
+    /// Why it must not run (Anthropic: the response was cut off before the call was complete).
+    pub invalid: Option<String>,
+}
+
+impl ToolCall {
+    pub fn name(&self) -> String {
+        match &self.name {
+            Value::String(s) => s.clone(),
+            Value::Null => "None".to_string(),
+            other => crate::pyjson::default(other),
+        }
+    }
+}
+
+/// What a response adds to the transcript, the tool calls to run, and the reply text.
+pub struct Digest {
+    pub items: Vec<Value>,
+    pub calls: Vec<ToolCall>,
+    pub text: String,
+}
+
+/// Why a model call did not return a response. Mirrors the exceptions the Python runtime distinguishes.
+#[derive(Debug)]
+pub enum SendError {
+    /// The API answered with an error status.
+    Status { status: u16, body: String, retry_after: Option<f64> },
+    /// The stream (or a 200 body) reported a failure.
+    StreamFailure { code: Option<String>, body: String, retry_after: Option<f64> },
+    /// The reply ended before it was complete.
+    Interrupted(String),
+    /// No answer: the connection, before a response started.
+    Network(http::NetError),
+    /// A 200 body that is not JSON.
+    Unparseable(String),
+    /// A failure retrying cannot fix (bad URL, certificate rejected).
+    Fatal(String),
+    Cancelled,
+}
+
+impl SendError {
+    pub fn stream_failure(code: Option<String>, body: String) -> SendError {
+        let retry_after = serde_json::from_str::<Value>(&body).ok().and_then(|data| {
+            let err = if crate::config::truthy(&data["error"]) { data["error"].clone() } else { data };
+            err["retry_after_ms"].as_f64().map(|ms| (ms / 1000.0).max(0.0))
+        });
+        SendError::StreamFailure { code, body, retry_after }
+    }
+}
+
+/// What a provider needs from the session to send one request, and where it reports back.
+pub struct Request<'a> {
+    pub cfg: &'a Config,
+    pub prompt: &'a str,
+    pub items: &'a [Value],
+    pub tools: &'a Value,
+    pub session_id: &'a str,
+    /// Message counts of the last requests (Claude prompt-cache breakpoints).
+    pub request_ends: &'a mut Vec<usize>,
+    /// The service rejected `stream_options` (Chat Completions): leave it out for the rest of the session.
+    pub no_stream_options: &'a mut bool,
+    pub token: Option<&'a str>,
+    /// Signed in with ChatGPT rather than an API key.
+    pub chatgpt: bool,
+}
+
+/// The agent's side of a request in flight.
+pub trait Exchange {
+    /// The request exactly as it is about to go out; `key` names its item list.
+    fn sending(&mut self, body: &Value, key: &str, cache_points: Option<&[usize]>);
+    /// A streamed event, in the Responses API's event names.
+    fn on_stream(&mut self, kind: &str, data: &Value) -> Result<(), SendError>;
+    fn cancelled(&self) -> bool;
+}
+
+pub fn send(kind: ProviderKind, req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
+    match kind {
+        ProviderKind::Responses => responses::send(req, ex),
+        ProviderKind::Anthropic => anthropic::send(req, ex),
+        ProviderKind::Chat => chat::send(req, ex),
+    }
+}
+
+pub fn text_of(parts: &Value) -> String {
+    match parts {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| matches!(p["type"].as_str(), Some("text" | "output_text")))
+            .filter_map(|p| p["text"].as_str())
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// (media type, base64 data) from a data: URL.
+pub fn data_url(url: &str) -> Option<(&str, &str)> {
+    url.strip_prefix("data:")?.split_once(";base64,")
+}
+
+/// The name a request carries for `model`. `accounts` maps a gateway prefix to one account behind it; LiteLLM
+/// names that deployment `<prefix without its dash>/<model>@<account>`.
+pub fn deployment(model: &str, accounts: &Value) -> String {
+    if let Value::Object(accounts) = accounts {
+        for (prefix, account) in accounts {
+            let account = match account {
+                Value::String(s) => s.clone(),
+                v if crate::config::truthy(v) => crate::pyjson::default(v),
+                _ => continue,
+            };
+            if !prefix.is_empty() && model.starts_with(prefix.as_str()) && model.len() > prefix.len() {
+                return format!("{}/{}@{account}", prefix.trim_end_matches('-'), &model[prefix.len()..]);
+            }
+        }
+    }
+    model.to_string()
+}
+
+/// Seconds without response data before a call is given up on (`stream_idle_timeout_ms`).
+pub fn response_timeout(cfg: &Config) -> f64 {
+    let ms = match cfg.get("stream_idle_timeout_ms") {
+        Value::Null => 300000.0,
+        v => crate::config::number(v).unwrap_or(300000.0),
+    };
+    (ms / 1000.0).max(0.001)
+}
+
+/// A non-streamed reply that came with HTTP 200: an error body is a stream failure, anything not `complete` an
+/// interrupted reply, so the call is retried rather than a partial reply kept in the transcript.
+pub fn check_json_reply(data: Value, complete: impl Fn(&Value) -> bool) -> Result<Value, SendError> {
+    if !data.is_object() {
+        let kind = match data {
+            Value::Array(_) => "list",
+            Value::String(_) => "str",
+            Value::Number(ref n) if n.is_f64() => "float",
+            Value::Number(_) => "int",
+            Value::Bool(_) => "bool",
+            _ => "NoneType",
+        };
+        return Err(SendError::Interrupted(format!("the API returned {kind} instead of a response object")));
+    }
+    if crate::config::truthy(&data["error"]) {
+        let err = if data["error"].is_object() { data["error"].clone() } else { json!({"message": text_or_json(&data["error"])}) };
+        let code = err["code"].as_str().or_else(|| err["type"].as_str()).filter(|c| !c.is_empty()).map(str::to_string);
+        return Err(SendError::stream_failure(code, crate::pyjson::default(&json!({"error": err}))));
+    }
+    if !complete(&data) {
+        let shown: String = crate::pyjson::default(&data).chars().take(500).collect();
+        return Err(SendError::Interrupted(format!("the API returned an unfinished response: {shown}")));
+    }
+    Ok(data)
+}
+
+fn text_or_json(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => crate::pyjson::default(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deployment_names_the_account_behind_a_prefix() {
+        let accounts = json!({"gw-": "team-a"});
+        assert_eq!(deployment("gw-gpt-6-astra", &accounts), "gw/gpt-6-astra@team-a");
+        assert_eq!(deployment("gpt-6-astra", &accounts), "gpt-6-astra");
+        assert_eq!(deployment("gw-", &accounts), "gw-");
+    }
+
+    #[test]
+    fn stripping_images_leaves_a_marker() {
+        let mut items = vec![json!({"role": "user", "content": [{"type": "input_image", "image_url": "x"}]})];
+        assert_eq!(ProviderKind::Responses.strip_images(&mut items), 1);
+        assert_eq!(items[0]["content"][0]["text"], IMAGE_REMOVED);
+    }
+
+    #[test]
+    fn json_reply_with_error_is_a_stream_failure() {
+        let err = check_json_reply(json!({"error": {"code": "x", "retry_after_ms": 1500}}), |_| true).unwrap_err();
+        match err {
+            SendError::StreamFailure { code, retry_after, .. } => {
+                assert_eq!(code.as_deref(), Some("x"));
+                assert_eq!(retry_after, Some(1.5));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

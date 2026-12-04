@@ -1,0 +1,8 @@
+# Fix the login bug in the settings page please, it crashes whenever anyone…
+
+Freehand session `20261130-000000-t1` · @HOME@/work · openai-responses None · started 2026-11-30T00:00:00+0000
+
+---
+
+2 model calls · 0 tool calls · input 1,500,000 tokens (0% cached) · output 0 · cost unknown
+

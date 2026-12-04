@@ -1,0 +1,30 @@
+# go
+
+Freehand session `20261203-194923-9a6a32` · @HOME@/work · anthropic claude-opus-5-5 · started 2026-12-03T19:49:23-0800
+
+## You
+
+go
+
+````console
+$ echo hi
+hi
+[exit 0, 0.0s]
+````
+
+## Model
+
+ok
+
+## You
+
+second
+
+## Model
+
+again
+
+---
+
+3 model calls · 1 tool calls · input 3,000 tokens (85% cached) · output 120 · $0.00 at API prices
+

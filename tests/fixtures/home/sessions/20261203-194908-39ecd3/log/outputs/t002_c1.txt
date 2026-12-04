@@ -1,0 +1,1 @@
+$ python3 -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['items']=d['items'][:1]; json.dump(d, open(p, 'w'))" @HOME@/sessions/20261203-194908-39ecd3/transcript.json

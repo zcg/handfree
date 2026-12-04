@@ -1,0 +1,5 @@
+Token use in the last 100000 days (Freehand sessions; Codex and Claude Code from their local logs)
+                            sessions   calls     input  cached    output  est. cost at API prices
+Freehand · None                    7      10     7.50M      0%    0.000M  $0.00 + unpriced
+Freehand · gpt-6.1-sol             3      20     0.13M     79%    0.005M  $1.25
+Freehand · claude-opus-5-5         1       3     0.00M     85%    0.000M  $0.00

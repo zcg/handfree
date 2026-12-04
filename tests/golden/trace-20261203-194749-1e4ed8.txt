@@ -1,0 +1,7 @@
+20261203-194749-1e4ed8 · 4 requests (0 failed) · 0 context edits · trace 0.0 MB
+   #  turn  items   new  outcome
+   1     1      1     1  ok · 1,000 in, 50 out
+   2     2      5     4  ok · 1,001 in, 50 out
+   3     3      9     4  ok · 1,002 in, 50 out
+   4     4     13     4  ok · 1,003 in, 50 out
+freehand trace ID --request N prints a request exactly as sent; --verify checks them all.

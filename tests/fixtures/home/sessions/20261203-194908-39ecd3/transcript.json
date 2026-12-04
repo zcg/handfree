@@ -1,0 +1,118 @@
+{
+ "items": [
+  {
+   "type": "message",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "edit your context please"
+    }
+   ]
+  },
+  {
+   "type": "reasoning",
+   "id": "rs3",
+   "summary": [],
+   "encrypted_content": "enc3"
+  },
+  {
+   "type": "function_call",
+   "id": "fc3",
+   "call_id": "c3",
+   "name": "bash",
+   "arguments": "{\"command\": \"python3 -c \\\"import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['items']=d['items'][:1]; json.dump(d, open(p, 'w'))\\\" @HOME@/sessions/20261203-194908-39ecd3/transcript.json\"}"
+  },
+  {
+   "type": "function_call_output",
+   "call_id": "c3",
+   "output": "[exit 0, 0.0s]"
+  },
+  {
+   "type": "message",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "[harness] loaded your edited transcript.json (5 -> 1 items; the 3 items of the current turn were appended after them)."
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "[harness] turn 2 | context 1,000 / 500,000 tokens | total in 2,000 (cached 0) out 20 | $0.00 | 0.0 min elapsed"
+    }
+   ]
+  },
+  {
+   "type": "reasoning",
+   "id": "rs4",
+   "summary": [],
+   "encrypted_content": "enc4"
+  },
+  {
+   "type": "message",
+   "role": "assistant",
+   "id": "msg1",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "done 很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长",
+     "annotations": []
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "[harness] turn 3 | context 1,000 / 500,000 tokens | total in 3,000 (cached 0) out 30 | $0.01 | 0.0 min elapsed"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "again"
+    }
+   ]
+  },
+  {
+   "type": "reasoning",
+   "id": "rs5",
+   "summary": [],
+   "encrypted_content": "enc5"
+  },
+  {
+   "type": "message",
+   "role": "assistant",
+   "id": "msg1",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "done 很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长",
+     "annotations": []
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "[harness] turn 4 | context 1,000 / 500,000 tokens | total in 4,000 (cached 0) out 40 | $0.01 | 0.0 min elapsed"
+    }
+   ]
+  }
+ ]
+}

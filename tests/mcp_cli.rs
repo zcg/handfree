@@ -1,0 +1,317 @@
+//! `tokencode mcp` and `tokencode skills` as a user runs them, against fake servers over both transports.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+
+const FAKE_STDIO_SERVER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mcp.py");
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Home {
+        let dir = std::env::temp_dir().join(format!("tokencode-cli-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Home(dir)
+    }
+
+    fn tokencode(&self, args: &[&str]) -> Output {
+        self.tokencode_in(&self.0, args, "")
+    }
+
+    fn tokencode_in(&self, cwd: &Path, args: &[&str], stdin: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tokencode"))
+            .args(args)
+            .current_dir(cwd)
+            .env("FREEHAND_HOME", self.0.join("home"))
+            .env("MY_SECRET", "secret-1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn config(&self) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(self.0.join("home/config.json")).unwrap()).unwrap()
+    }
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap()
+}
+
+fn add_stdio_server(home: &Home, extra: &[&str]) {
+    let mut args = vec!["mcp", "add", "files", "--env", "FAKE_TOKEN=${MY_SECRET}"];
+    args.extend(extra);
+    args.extend(["--", "python3", FAKE_STDIO_SERVER]);
+    let added = home.tokencode(&args);
+    assert_eq!(code(&added), 0, "{}", err(&added));
+}
+
+#[test]
+fn a_server_is_added_listed_and_removed_in_config_json() {
+    let home = Home::new("config");
+    add_stdio_server(&home, &[]);
+    assert_eq!(
+        home.config()["mcp_servers"]["files"],
+        json!({"command": "python3", "args": [FAKE_STDIO_SERVER], "env": {"FAKE_TOKEN": "${MY_SECRET}"}})
+    );
+    let text = std::fs::read_to_string(home.0.join("home/config.json")).unwrap();
+    assert!(text.starts_with("{\n \"mcp_servers\": {\n  \"files\": {\n"), "indent of one space, as FreeHand writes: {text}");
+    assert!(text.ends_with("}\n"));
+    assert_eq!(out(&home.tokencode(&["mcp"])), format!("files  python3 {FAKE_STDIO_SERVER}\n"));
+    assert_eq!(code(&home.tokencode(&["mcp", "add", "both", "--url", "http://x", "--", "cmd"])), 2);
+    assert_eq!(code(&home.tokencode(&["mcp", "add", "bad name", "--url", "http://x"])), 2);
+    assert_eq!(code(&home.tokencode(&["mcp", "add", "x", "--env", "NOEQUALS", "--", "cmd"])), 2);
+    assert_eq!(code(&home.tokencode(&["mcp", "remove", "files"])), 0);
+    assert_eq!(home.config()["mcp_servers"], json!({}));
+    assert_eq!(code(&home.tokencode(&["mcp", "remove", "files"])), 1);
+    let tools = home.tokencode(&["mcp", "tools", "files"]);
+    assert_eq!(code(&tools), 2);
+    assert!(err(&tools).contains("No MCP server is called 'files'"));
+}
+
+#[test]
+fn adding_a_server_keeps_the_other_settings_and_their_order() {
+    let home = Home::new("order");
+    std::fs::create_dir_all(home.0.join("home")).unwrap();
+    std::fs::write(home.0.join("home/config.json"), "{\"zeta\": 1, \"model\": \"m\", \"alpha\": [1]}").unwrap();
+    assert_eq!(code(&home.tokencode(&["mcp", "add", "d", "--url", "http://x/mcp"])), 0);
+    let text = std::fs::read_to_string(home.0.join("home/config.json")).unwrap();
+    assert!(text.find("zeta").unwrap() < text.find("model").unwrap());
+    assert!(text.find("model").unwrap() < text.find("alpha").unwrap());
+    assert!(text.contains("\"mcp_servers\""));
+    std::fs::write(home.0.join("home/config.json"), "[1]").unwrap();
+    assert_eq!(code(&home.tokencode(&["mcp"])), 2);
+}
+
+#[test]
+fn tools_are_listed_and_called_over_standard_input_and_output() {
+    let home = Home::new("stdio");
+    add_stdio_server(&home, &[]);
+    let listed = home.tokencode(&["mcp", "tools", "files"]);
+    assert_eq!(out(&listed), "echo  Say it back.\nfail  Always fails.\n");
+    let one = out(&home.tokencode(&["mcp", "tools", "files", "echo"]));
+    assert!(one.contains("Second line.") && one.contains("\"required\": [\n  \"text\"\n ]"), "{one}");
+    let missing = home.tokencode(&["mcp", "tools", "files", "nope"]);
+    assert_eq!(code(&missing), 1);
+    assert!(err(&missing).contains("it has: echo, fail"));
+    let json_listing = out(&home.tokencode(&["mcp", "tools", "files", "--json"]));
+    assert_eq!(serde_json::from_str::<Value>(&json_listing).unwrap().as_array().unwrap().len(), 2);
+
+    let called = home.tokencode(&["mcp", "call", "files", "echo", "{\"text\": \"hi\"}"]);
+    assert_eq!((code(&called), out(&called)), (0, "hi | roots: -32601 | token: secret-1\n".to_string()));
+    let piped = home.tokencode_in(&home.0, &["mcp", "call", "files", "echo", "-"], "{\"text\": \"from stdin\"}");
+    assert!(out(&piped).starts_with("from stdin |"));
+    let failed = home.tokencode(&["mcp", "call", "files", "fail"]);
+    assert_eq!((code(&failed), out(&failed)), (1, "it broke\n".to_string()));
+    let unknown = home.tokencode(&["mcp", "call", "files", "nope"]);
+    assert_eq!(code(&unknown), 1);
+    assert!(err(&unknown).contains("files: Unknown tool: nope"));
+    assert_eq!(code(&home.tokencode(&["mcp", "call", "files", "echo", "[1]"])), 2);
+    assert_eq!(code(&home.tokencode(&["mcp", "call", "files", "echo", "{not json"])), 2);
+}
+
+#[test]
+fn a_server_that_does_not_start_or_dies_says_why() {
+    let home = Home::new("dies");
+    assert_eq!(code(&home.tokencode(&["mcp", "add", "gone", "--", "/no-such-command"])), 0);
+    let gone = home.tokencode(&["mcp", "tools", "gone"]);
+    assert_eq!(code(&gone), 1);
+    assert!(err(&gone).contains("gone: could not start `/no-such-command` (No such file or directory)"), "{}", err(&gone));
+    let script = home.0.join("dies.py");
+    std::fs::write(&script, "import sys\nprint('missing API key', file=sys.stderr)\nsys.exit(3)\n").unwrap();
+    assert_eq!(code(&home.tokencode(&["mcp", "add", "dies", "--", "python3", script.to_str().unwrap()])), 0);
+    let dies = home.tokencode(&["mcp", "tools", "dies"]);
+    assert_eq!(code(&dies), 1);
+    let message = err(&dies);
+    assert!(message.contains("dies: the server stopped (exit status 3)") && message.contains("missing API key"), "{message}");
+}
+
+struct FakeHttpServer {
+    url: String,
+    seen: Arc<Mutex<Vec<Value>>>,
+}
+
+fn respond(stream: &mut std::net::TcpStream, status: &str, kind: &str, body: &str, extra: &str) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+
+fn fake_http_server() -> FakeHttpServer {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}/mcp", listener.local_addr().unwrap().port());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            let mut headers = std::collections::HashMap::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.trim().split_once(':') {
+                    headers.insert(k.to_lowercase(), v.trim().to_string());
+                }
+            }
+            if let Some(n) = headers.get("content-length") {
+                length = n.parse().unwrap();
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let m: Value = serde_json::from_slice(&body).unwrap();
+            log.lock().unwrap().push(json!({
+                "method": m["method"], "auth": headers.get("authorization"),
+                "session": headers.get("mcp-session-id"), "version": headers.get("mcp-protocol-version")}));
+            if headers.get("authorization").map(String::as_str) != Some("Bearer tok-9") {
+                respond(&mut stream, "401 Unauthorized", "application/json", "{\"error\": \"no\"}", "");
+            } else if m["method"] == "initialize" {
+                let reply = json!({"jsonrpc": "2.0", "id": m["id"],
+                                   "result": {"protocolVersion": "2025-03-26", "capabilities": {}}});
+                respond(&mut stream, "200 OK", "application/json", &reply.to_string(), "Mcp-Session-Id: s-1\r\n");
+            } else if m.get("id").is_none() {
+                respond(&mut stream, "202 Accepted", "text/plain", "", "");
+            } else if m["method"] == "tools/list" {
+                let reply = json!({"jsonrpc": "2.0", "id": m["id"],
+                                   "result": {"tools": [{"name": "search", "description": "Search the docs."}]}});
+                respond(&mut stream, "200 OK", "application/json", &reply.to_string(), "");
+            } else {
+                let events = [
+                    json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}),
+                    json!({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [
+                        {"type": "text", "text": format!("found: {}", m["params"]["arguments"]["q"].as_str().unwrap())}]}}),
+                ];
+                let body: String = events.iter().map(|e| format!("event: message\ndata: {e}\n\n")).collect();
+                respond(&mut stream, "200 OK", "text/event-stream", &body, "");
+            }
+        }
+    });
+    FakeHttpServer { url, seen }
+}
+
+#[test]
+fn tools_are_listed_and_called_over_http_with_json_and_event_stream_answers() {
+    let home = Home::new("http");
+    let server = fake_http_server();
+    let added = home.tokencode(&["mcp", "add", "docs", "--url", &server.url, "--header", "Authorization=Bearer ${DOCS_TOKEN}"]);
+    assert_eq!(code(&added), 0);
+    let denied = home.tokencode(&["mcp", "tools", "docs"]);
+    assert_eq!(code(&denied), 1);
+    assert!(err(&denied).contains("docs: the server answered HTTP 401"), "{}", err(&denied));
+
+    let run_with_token = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tokencode"))
+            .args(args)
+            .env("FREEHAND_HOME", home.0.join("home"))
+            .env("DOCS_TOKEN", "tok-9")
+            .output()
+            .unwrap()
+    };
+    let listed = run_with_token(&["mcp", "tools", "docs"]);
+    assert_eq!(out(&listed), "search  Search the docs.\n", "{}", err(&listed));
+    let called = run_with_token(&["mcp", "call", "docs", "search", "{\"q\": \"sandbox\"}"]);
+    assert_eq!(out(&called), "found: sandbox\n", "{}", err(&called));
+    assert!(!std::fs::read_to_string(home.0.join("home/config.json")).unwrap().contains("tok-9"));
+    let seen = server.seen.lock().unwrap();
+    let last = seen.last().unwrap();
+    assert_eq!(last["method"], "tools/call");
+    assert_eq!(last["session"], "s-1");
+    assert_eq!(last["version"], "2025-03-26");
+}
+
+#[test]
+fn a_persistent_server_stays_up_between_calls_until_told_to_stop() {
+    let home = Home::new("persistent");
+    add_stdio_server(&home, &["--persistent"]);
+    assert_eq!(out(&home.tokencode(&["mcp"])), format!("files  python3 {FAKE_STDIO_SERVER} (persistent)\n"));
+    let first = home.tokencode(&["mcp", "call", "files", "pid"]);
+    assert_eq!(code(&first), 0, "{}", err(&first));
+    let second = home.tokencode(&["mcp", "call", "files", "pid"]);
+    assert_eq!(out(&first), out(&second), "both calls reach the same server process");
+    assert_eq!(out(&home.tokencode(&["mcp", "tools", "files"])), "echo  Say it back.\nfail  Always fails.\n");
+    let echoed = home.tokencode(&["mcp", "call", "files", "echo", "{\"text\": \"hi\"}"]);
+    assert_eq!(out(&echoed), "hi | roots: -32601 | token: secret-1\n");
+
+    let sockets: Vec<PathBuf> = std::fs::read_dir(home.0.join("home/mcp"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "sock"))
+        .collect();
+    assert_eq!(sockets.len(), 1);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&sockets[0]).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let server_pid: i32 = out(&first).trim().parse().unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(&sockets[0]).unwrap();
+    stream.write_all(b"{\"op\": \"stop\"}\n").unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert_eq!(reply.trim(), "{\"ok\":true}");
+    for _ in 0..100 {
+        if !sockets[0].exists() && unsafe { libc::kill(server_pid, 0) } != 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the daemon left its socket or the server process behind");
+}
+
+#[test]
+fn a_non_persistent_server_is_started_for_each_call() {
+    let home = Home::new("fresh");
+    add_stdio_server(&home, &[]);
+    let first = out(&home.tokencode(&["mcp", "call", "files", "pid"]));
+    let second = out(&home.tokencode(&["mcp", "call", "files", "pid"]));
+    assert_ne!(first, second);
+    assert!(!home.0.join("home/mcp").exists());
+}
+
+#[test]
+fn skills_are_listed_from_the_persons_directory_and_a_trusted_project() {
+    let home = Home::new("skills");
+    let skill = |root: &Path, name: &str, description: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {description}\n---\nsteps")).unwrap();
+    };
+    skill(&home.0.join("home/skills"), "mine", "my own");
+    let project = home.0.join("proj").canonicalize().unwrap_or_else(|_| {
+        std::fs::create_dir_all(home.0.join("proj")).unwrap();
+        home.0.join("proj").canonicalize().unwrap()
+    });
+    skill(&project.join(".agents/skills"), "theirs", "the project's");
+
+    let untrusted = home.tokencode_in(&project, &["skills"], "");
+    let text = out(&untrusted);
+    assert!(text.contains("mine  my own\n") && !text.contains("theirs"), "{text}");
+    assert!(text.contains("This folder is not trusted, so its own skills are left out."));
+
+    let config = json!({"projects": {project.to_str().unwrap(): "trusted"}});
+    std::fs::write(home.0.join("home/config.json"), config.to_string()).unwrap();
+    let trusted = out(&home.tokencode_in(&project, &["skills"], ""));
+    assert!(trusted.contains("theirs  the project's\n") && !trusted.contains("not trusted"), "{trusted}");
+}
