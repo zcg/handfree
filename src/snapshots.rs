@@ -1101,7 +1101,7 @@ fn longest_match(
                 runs.len[j] = k;
                 runs.round[j] = runs.round_now;
                 if k > bestsize {
-                    (besti, bestj, bestsize) = (i + 1 - k, j + 1 - k, k);
+                    (besti, bestj, bestsize) = (i + 1 - k as usize, j + 1 - k as usize, k);
                 }
             }
         }
@@ -1111,10 +1111,12 @@ fn longest_match(
         bestj -= 1;
         bestsize += 1;
     }
-    while besti + bestsize < ahi && bestj + bestsize < bhi && a[besti + bestsize] == b[bestj + bestsize] {
+    let mut reach = bestsize as usize;
+    while besti + reach < ahi && bestj + reach < bhi && a[besti + reach] == b[bestj + reach] {
         bestsize += 1;
+        reach = bestsize as usize;
     }
-    Some((besti, bestj, bestsize))
+    Some((besti, bestj, bestsize as usize))
 }
 
 /// A path as a gitignore pattern that matches only itself.
@@ -1170,107 +1172,4 @@ fn session_indexes(root: &Path) -> Vec<(PathBuf, PathBuf)> {
 fn append_text(path: &Path, text: &str) -> Result<(), SnapshotError> {
     let mut file = fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| SnapshotError(e.to_string()))?;
     file.write_all(text.as_bytes()).map_err(|e| SnapshotError(e.to_string()))
-}
-
-#[cfg(test)]
-mod audit_probe {
-    use super::*;
-
-    fn build(lines: &[&str], sep: (u8, Option<u8>), trailing: bool) -> Vec<u8> {
-        let mut out = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                out.push(sep.0);
-                if let Some(second) = sep.1 {
-                    out.push(second);
-                }
-            }
-            out.extend_from_slice(line.as_bytes());
-        }
-        if trailing && !lines.is_empty() {
-            out.push(sep.0);
-            if let Some(second) = sep.1 {
-                out.push(second);
-            }
-        }
-        out
-    }
-
-    fn report(index: usize, a: &[u8], b: &[u8]) {
-        let (la, lb) = (splitlines(a), splitlines(b));
-        let mut parts: Vec<String> = Vec::new();
-        match diff_blocks(&la, &lb) {
-            None => parts.push("budget".to_string()),
-            Some(blocks) => {
-                for block in blocks {
-                    match block {
-                        Block::Equal(n) => parts.push(format!("equal:{n}:{n}")),
-                        Block::Delete(n) => parts.push(format!("delete:{n}:0")),
-                        Block::Insert(n) => parts.push(format!("insert:0:{n}")),
-                        Block::Replace(d, i) => parts.push(format!("replace:{d}:{i}")),
-                    }
-                }
-            }
-        }
-        let got = match counts(a, b) {
-            Some((added, deleted)) => format!("{added} {deleted}"),
-            None => "none".to_string(),
-        };
-        println!("CASE {index} LINES {} {} OPCODES {} COUNTS {got}", la.len(), lb.len(), parts.join(" "));
-    }
-
-    #[test]
-    fn probe() {
-        let lf: (u8, Option<u8>) = (10, None);
-        let cr: (u8, Option<u8>) = (13, None);
-        let crlf: (u8, Option<u8>) = (13, Some(10));
-        let empty: &[&str] = &[];
-        let cases: Vec<(&[&str], (u8, Option<u8>), bool, &[&str], (u8, Option<u8>), bool)> = vec![
-            (&["a", "b", "c"], lf, true, &["a", "b", "c"], lf, true),
-            (empty, lf, false, &["a"], lf, true),
-            (&["a"], lf, true, empty, lf, false),
-            (empty, lf, false, empty, lf, false),
-            (&["a", "a", "a"], lf, true, &["a", "a", "a", "a"], lf, true),
-            (&["a", "a", "a", "b"], lf, true, &["a", "b", "b", "b"], lf, true),
-            (&["a", "b", "a", "b", "a"], lf, true, &["b", "a", "b", "a", "b"], lf, true),
-            (&["x", "y", "z", "w"], lf, true, &["x", "y", "z", "w"], lf, true),
-            (&["a", "b"], lf, false, &["a", "b"], lf, true),
-            (&["a", "b"], lf, true, &["a", "b"], lf, false),
-            (&["a", "b", "c"], lf, true, &["a", "x", "c"], lf, true),
-            (&["a", "b"], lf, true, &["b", "a"], lf, true),
-            (&["a", "b", "c", "d"], lf, true, &["a", "d"], lf, true),
-            (&["1", "2", "3", "4", "5"], lf, true, &["2", "4", "6"], lf, true),
-            (&["a", "b", "c"], lf, true, &["c", "b", "a"], lf, true),
-            (&["aa", "ab", "ac"], lf, true, &["ab", "ac", "aa"], lf, true),
-            (&["p", "q", "r", "s", "t", "u", "v", "w"], lf, true, &["p", "q", "r", "X", "t", "u", "v", "w"], lf, true),
-            (&["one", "two", "three", "four", "five"], lf, true, &["zero", "one", "three", "four", "five", "six"], lf, true),
-            (&["a", "b", "c"], cr, true, &["a", "b", "c"], cr, true),
-            (&["a", "b", "c"], crlf, true, &["a", "x", "c"], crlf, true),
-            (&["a", "b", "c"], lf, true, &["a", "b", "c"], crlf, true),
-            (&["a"], lf, false, &["a"], lf, false),
-            (&["a", "b", "a", "b"], lf, true, &["a", "b"], lf, true),
-            (&["a", "b", "c", "d", "e", "f"], lf, true, &["f", "e", "d", "c", "b", "a"], lf, true),
-        ];
-        for (index, (al, asep, at, bl, bsep, bt)) in cases.iter().enumerate() {
-            report(index, &build(al, *asep, *at), &build(bl, *bsep, *bt));
-        }
-        // generated: repeats, and one difference in a long run
-        let same: Vec<String> = (0..30).map(|_| "a".to_string()).collect();
-        let other: Vec<String> = (0..30).map(|_| "b".to_string()).collect();
-        let mut mid: Vec<String> = (0..40).map(|_| "a".to_string()).collect();
-        mid[20] = "b".to_string();
-        let same_r: Vec<&str> = same.iter().map(String::as_str).collect();
-        let other_r: Vec<&str> = other.iter().map(String::as_str).collect();
-        let mid_r: Vec<&str> = mid.iter().map(String::as_str).collect();
-        report(100, &build(&same_r, lf, true), &build(&other_r, lf, true));
-        report(101, &build(&same_r, lf, true), &build(&mid_r, lf, true));
-        report(102, &build(&mid_r, lf, true), &build(&same_r, lf, true));
-        // past the budget: 8000 lines that all repeat is 64 million pairs
-        let big_a: Vec<String> = (0..8000).map(|_| "a".to_string()).collect();
-        let mut big_b: Vec<String> = (0..8000).map(|_| "a".to_string()).collect();
-        big_b[4000] = "b".to_string();
-        let big_a_r: Vec<&str> = big_a.iter().map(String::as_str).collect();
-        let big_b_r: Vec<&str> = big_b.iter().map(String::as_str).collect();
-        report(200, &build(&big_a_r, lf, true), &build(&big_b_r, lf, true));
-    }
 }
