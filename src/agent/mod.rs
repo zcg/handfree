@@ -24,13 +24,13 @@ use crate::hooks::SessionHooks;
 use crate::pricing;
 use crate::progress;
 use crate::providers::{self, http::NetError, Exchange, ProviderKind, Request, SendError};
+use crate::platform;
 use crate::pyjson;
 use crate::shellenv;
 use failures::{error_detail, failure_text, image_input_error, ModelError, USAGE_LIMIT_CODE};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -162,18 +162,7 @@ pub struct Agent {
 }
 
 fn user_name() -> String {
-    for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
-        if let Ok(name) = std::env::var(var) {
-            if !name.is_empty() {
-                return name;
-            }
-        }
-    }
-    let pw = unsafe { libc::getpwuid(libc::getuid()) };
-    if pw.is_null() {
-        return "the current user".into();
-    }
-    unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_string_lossy().into_owned()
+    platform::user_name()
 }
 
 fn int(v: &Value) -> i64 {
@@ -256,7 +245,7 @@ impl Agent {
     }
 
     pub fn tools(&self) -> Value {
-        transcript::tool_specs(&self.user)
+        transcript::tool_specs(&self.user, self.cfg.text("shell"))
     }
 
     fn turn(&self) -> i64 {
@@ -330,10 +319,13 @@ impl Agent {
             let _ = fs::write(&p, &raw);
             raw
         });
-        // The prompt names the transcript by its real path, and an image in the words of the transcript's API.
+        // The prompt names the transcript by its real path, an image in the words of the transcript's API, and
+        // the shell the commands really run in.
+        let shell = platform::shell_name(self.cfg.text("shell"));
         self.prompt = String::from_utf8_lossy(&raw)
             .replace("{transcript_path}", &self.h.join("transcript.json").display().to_string())
-            .replace("{image_part}", self.provider.image_part());
+            .replace("{image_part}", self.provider.image_part())
+            .replace("{shell}", &shell);
         if self.cfg.get("progress_updates") == &Value::Bool(true) {
             self.prompt.push_str(progress::PROMPT);
         }
@@ -345,7 +337,7 @@ impl Agent {
         self.provider.add_note(&mut self.items, &model, text);
     }
 
-    fn flush_notes(&mut self) {
+    pub(crate) fn flush_notes(&mut self) {
         if !self.notes.is_empty() {
             let text = std::mem::take(&mut self.notes).join("\n");
             self.append_note(&text);
@@ -1074,7 +1066,13 @@ impl Agent {
         if !(1..=86400).contains(&timeout) {
             return Ok(format!("bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"));
         }
-        let cwd = PathBuf::from(self.cfg.text_or("workdir", "/app"));
+        // The workdir a session runs its commands in: config.json's `workdir`, else the directory the session
+        // was started in (FreeHand's `/app` default is the container image's working directory, which is where a
+        // headless run on a workstation is started too).
+        let cwd = match self.cfg.get("workdir") {
+            v if truthy(v) => PathBuf::from(self.cfg.text_or("workdir", "/app")),
+            _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
         let _ = fs::create_dir_all(&cwd);
         let outfile = self.out_path(k);
         let mut env = shellenv::filter_env(std::env::vars().collect(), self.cfg.get("shell_environment_policy"));
@@ -1089,34 +1087,36 @@ impl Agent {
             let out = fs::File::create(&outfile)?;
             use std::io::Write;
             (&out).write_all(prefix.as_bytes())?;
-            let shell = which("bash").or_else(|| which("sh")).unwrap_or_else(|| PathBuf::from("bash"));
-            let mut child = Command::new(shell)
-                .arg("-lc")
+            let shell = platform::shell(self.cfg.text("shell").as_deref())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
+            let mut command = Command::new(&shell.program);
+            command
+                .args(&shell.args)
                 .arg(&cmd)
                 .current_dir(&cwd)
                 .env_clear()
                 .envs(&env)
                 .stdin(Stdio::null())
                 .stdout(out.try_clone()?)
-                .stderr(out)
-                .process_group(0)
-                .spawn()?;
+                .stderr(out);
+            platform::detach_process_group(&mut command);
+            let mut child = command.spawn()?;
             let deadline = started + Duration::from_secs(timeout as u64);
-            let kill = |child: &std::process::Child| unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
             loop {
                 if let Some(status) = child.try_wait()? {
-                    return Ok((status.code().unwrap_or_else(|| -status.signal().unwrap_or(0)), false));
+                    return Ok((platform::exit_code(status), false));
                 }
                 if cancel::requested() {
-                    kill(&child);
+                    platform::kill_tree(&child);
                     child.wait()?;
                     return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
                 }
                 if Instant::now() >= deadline {
-                    // The child leads its own process group, so this reaches everything it started.
-                    kill(&child);
+                    // The child leads its own process group (Unix) or tree (Windows), so this reaches
+                    // everything it started.
+                    platform::kill_tree(&child);
                     let status = child.wait()?;
-                    return Ok((status.code().unwrap_or_else(|| -status.signal().unwrap_or(0)), true));
+                    return Ok((platform::exit_code(status), true));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1559,10 +1559,6 @@ enum SummaryFailure {
 enum BashError {
     Cancelled,
     Io(std::io::Error),
-}
-
-fn which(name: &str) -> Option<PathBuf> {
-    std::env::var("PATH").ok()?.split(':').map(|d| Path::new(d).join(name)).find(|p| p.is_file())
 }
 
 /// The output file whole, or its two ends with a marker between them when it is too large to read.

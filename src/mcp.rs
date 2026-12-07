@@ -126,12 +126,13 @@ struct Stdio {
 
 impl Stdio {
     fn start(spec: &Value) -> Result<Stdio> {
+        let literal = truthy(&spec["_literal"]);
         let command = py_str(&spec["command"]);
         let args: Vec<String> = spec["args"].as_array().into_iter().flatten().map(py_str).collect();
         let mut cmd = Command::new(&command);
         cmd.args(&args).stdin(ProcStdio::piped()).stdout(ProcStdio::piped()).stderr(ProcStdio::piped());
         for (key, value) in spec["env"].as_object().into_iter().flatten() {
-            cmd.env(key, expand(value));
+            cmd.env(key, if literal { py_str(value) } else { expand(value) });
         }
         if truthy(&spec["cwd"]) {
             cmd.current_dir(py_str(&spec["cwd"]));
@@ -209,11 +210,13 @@ impl Stdio {
     }
 
     fn wait_for_exit(&mut self, limit: Duration) -> String {
-        use std::os::unix::process::ExitStatusExt;
         let deadline = Instant::now() + limit;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return exit_status_text(status.code(), status.signal()),
+                Ok(Some(status)) => {
+                    let (code, signal) = crate::platform::exit_code_parts(status);
+                    return exit_status_text(code, signal);
+                }
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
                 _ => return "unknown".to_string(),
             }
@@ -259,8 +262,9 @@ struct Http {
 
 impl Http {
     fn start(spec: &Value, timeout: Duration) -> Http {
+        let literal = truthy(&spec["_literal"]);
         let headers =
-            spec["headers"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), expand(v))).collect();
+            spec["headers"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), if literal { py_str(v) } else { expand(v) })).collect();
         let agent = ureq::AgentBuilder::new().timeout_connect(timeout).timeout_read(timeout).build();
         Http {
             url: py_str(&spec["url"]),
@@ -495,6 +499,10 @@ impl Drop for Client {
 
 /// A persistent stdio server is reached through the daemon (started on demand); any other starts for this call.
 pub fn open_client(name: &str, spec: &Value, timeout: Duration) -> Result<Box<dyn McpSession>> {
+    // A server an ACP client supplied is reached through its broker, not started here.
+    if spec.get("_acp_socket").is_some() {
+        return crate::acp_mcp::open_client(name, spec, timeout);
+    }
     if is_persistent_stdio(spec) {
         return Ok(Box::new(daemon::PersistentClient::open(name, spec, timeout)?));
     }
@@ -697,7 +705,19 @@ pub fn run(args: &[String]) -> i32 {
         Some(Value::Object(map)) => map.clone(),
         _ => Map::new(),
     };
-    let known = servers(&settings);
+    // Inside an ACP session (FREEHAND_SESSION) the client supplies servers of its own, reached through its
+    // broker; what it dropped is a tombstone the broker refuses.
+    let session = std::env::var("FREEHAND_SESSION").ok().filter(|s| !s.is_empty());
+    let known = match &session {
+        Some(dir) if matches!(action, "list" | "tools" | "call") => match crate::acp_mcp::servers(&settings, Path::new(dir)) {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        },
+        _ => servers(&settings),
+    };
     let positional = |n: usize| parsed.positionals.get(n).map(String::as_str);
     match action {
         "list" => list(&known),
@@ -732,7 +752,13 @@ pub fn run(args: &[String]) -> i32 {
 
 fn list(known: &[(String, Value)]) -> i32 {
     for (name, spec) in known {
-        let tag = if truthy(&spec["persistent"]) { " (persistent)" } else { "" };
+        let tag = if truthy(&spec["persistent"]) {
+            " (persistent)"
+        } else if spec.get("_acp_socket").is_some() {
+            " (ACP session server)"
+        } else {
+            ""
+        };
         println!("{name}  {}{tag}", describe(spec));
     }
     if known.is_empty() {

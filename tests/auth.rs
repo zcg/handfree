@@ -3,15 +3,47 @@
 mod support;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
 use support::*;
 
 fn auth_json(s: &Scratch) -> Value {
     read_json(&s.home().join("auth.json"))
 }
 
+/// The mode bits of a file (Unix), or the mode that means the same privacy on Windows: a DACL whose only entry
+/// grants the current user.
 fn mode(path: &std::path::Path) -> u32 {
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+    #[cfg(windows)]
+    {
+        // Windows has no mode bits: the equivalent of 0600 is an ACL whose only entry is the current user. The
+        // DACL is read back through icacls, which prints one `PRINCIPAL:(rights)` per entry in the language the
+        // system is set to (so `ACCESS_ALLOWED` is not in it): the entries are the tokens that carry `:(`, and the
+        // first line holds the path followed by the first of them.
+        let out = std::process::Command::new("icacls").arg(path).output().expect("icacls");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let principals: Vec<String> = text
+            .lines()
+            .flat_map(|line| line.split_whitespace())
+            .filter_map(|token| token.split_once(":(").map(|(name, _)| name.to_lowercase()))
+            .collect();
+        let me = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
+        assert_eq!(principals.len(), 1, "only the current user may be granted access: {text}");
+        let owner = &principals[0];
+        assert!(
+            owner == &me || owner.ends_with(&format!("\\{me}")),
+            "the only entry must be the current user ({me}), not {owner}: {text}"
+        );
+        // 0700 for a directory and 0600 for a file: what this privacy means in mode bits.
+        if path.is_dir() {
+            0o700
+        } else {
+            0o600
+        }
+    }
 }
 
 fn b64url(data: &[u8]) -> String {

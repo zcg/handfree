@@ -1,13 +1,16 @@
 //! Files under FreeHand's home ($FREEHAND_HOME, default ~/.freehand) and the small helpers every module needs to
 //! read and write them the way FreeHand does.
 
+use crate::platform;
 use crate::pyjson;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use crate::platform::{FileLock, LocalTime};
 
 pub fn home() -> PathBuf {
     match std::env::var("FREEHAND_HOME") {
@@ -17,7 +20,12 @@ pub fn home() -> PathBuf {
 }
 
 pub fn user_home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()))
+    platform::user_home()
+}
+
+/// Creates a directory only the current user can read (0700, or a one-entry ACL on Windows).
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    platform::create_private_dir(path)
 }
 
 pub fn sessions_dir() -> PathBuf {
@@ -33,11 +41,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; n];
-    if let Ok(mut source) = fs::File::open("/dev/urandom") {
-        let _ = source.read_exact(&mut buf);
-    }
-    buf
+    platform::random_bytes(n)
 }
 
 pub fn random_hex(bytes: usize) -> String {
@@ -88,34 +92,22 @@ pub fn atomic_write_json(path: &Path, data: &Value) -> std::io::Result<()> {
 /// Replaces `path` through a uniquely named temporary file beside it. With `mode`, the file ends with exactly
 /// those permissions whatever the umask (credentials are 0600).
 pub fn atomic_write(path: &Path, text: &str, mode: Option<u32>) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), random_hex(3)));
-    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode.unwrap_or(0o666)).open(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    if let Some(mode) = mode {
-        file.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    fs::write(&tmp, text.as_bytes())?;
+    if mode.is_some() {
+        // Credentials and other private files: readable by this user alone (mode 0600, or a one-entry ACL).
+        platform::restrict_to_current_user(&tmp, false)?;
     }
     fs::rename(&tmp, path)
 }
 
 /// `%Y-%m-%dT%H:%M:%SZ` of a Unix time.
 pub fn iso_utc(seconds: f64) -> String {
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::gmtime_r(&(seconds.floor() as _), &mut tm) };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    )
+    platform::iso_utc(seconds)
 }
 
 pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
@@ -124,88 +116,10 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     f.write_all(b"\n")
 }
 
-/// An exclusive advisory lock on `path` for as long as the value lives.
-pub struct FileLock {
-    file: fs::File,
-}
-
-impl FileLock {
-    pub fn acquire(path: &Path, wait: bool) -> std::io::Result<Option<FileLock>> {
-        use std::os::unix::io::AsRawFd;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = fs::OpenOptions::new().create(true).append(true).read(true).open(path)?;
-        let flags = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
-        if unsafe { libc::flock(file.as_raw_fd(), flags) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Ok(None);
-            }
-            return Err(err);
-        }
-        Ok(Some(FileLock { file }))
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-pub struct LocalTime {
-    pub year: i32,
-    pub month: u32,
-    pub day: u32,
-    pub hour: u32,
-    pub minute: u32,
-    pub second: u32,
-    pub gmtoff: i64,
-}
+/// An exclusive lock on `path` for as long as the value lives (`flock` on Unix, `LockFileEx` on Windows).
 
 pub fn local_time(seconds: f64) -> LocalTime {
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&(seconds as _), &mut tm) };
-    LocalTime {
-        year: tm.tm_year + 1900,
-        month: (tm.tm_mon + 1) as u32,
-        day: tm.tm_mday as u32,
-        hour: tm.tm_hour as u32,
-        minute: tm.tm_min as u32,
-        second: tm.tm_sec as u32,
-        gmtoff: tm.tm_gmtoff as i64,
-    }
-}
-
-impl LocalTime {
-    /// `%Y%m%d-%H%M%S`
-    pub fn compact(&self) -> String {
-        format!("{:04}{:02}{:02}-{:02}{:02}{:02}", self.year, self.month, self.day, self.hour, self.minute, self.second)
-    }
-
-    /// `%Y-%m-%d`
-    pub fn date(&self) -> String {
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
-    }
-
-    /// `%Y-%m-%d %H:%M`
-    pub fn minutes(&self) -> String {
-        format!("{} {:02}:{:02}", self.date(), self.hour, self.minute)
-    }
-
-    /// `%H:%M:%S`
-    pub fn clock(&self) -> String {
-        format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second)
-    }
-
-    /// `%Y-%m-%dT%H:%M:%S%z`
-    pub fn iso(&self) -> String {
-        let sign = if self.gmtoff < 0 { '-' } else { '+' };
-        let off = self.gmtoff.abs();
-        format!("{}T{}{sign}{:02}{:02}", self.date(), self.clock(), off / 3600, off % 3600 / 60)
-    }
+    platform::local_time(seconds)
 }
 
 #[cfg(test)]

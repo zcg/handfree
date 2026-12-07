@@ -274,7 +274,29 @@ pub fn browser_login(scratch: &Scratch, auth: &FakeAuth, extra: &[&str], browser
     let mut seen = String::new();
     let url = loop {
         let mut line = String::new();
-        assert!(stdout.read_line(&mut line).unwrap() > 0, "tokencode login ended before printing the sign-in link: {seen}");
+        if stdout.read_line(&mut line).unwrap() == 0 {
+            // The child closed stdout without printing the link. What it said on stderr and how it ended is the
+            // only way to tell a crash from a refusal, so both are read here: stderr on its own thread, so a child
+            // that keeps it open cannot hang the test.
+            let mut err_pipe = child.stderr.take();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                if let Some(mut err) = err_pipe.take() {
+                    let _ = err.read_to_string(&mut text);
+                }
+                let _ = sender.send(text);
+            });
+            let stderr = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| "<the child kept stderr open for 5s>".to_string());
+            let code = child.try_wait().ok().flatten().and_then(|status| status.code());
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "tokencode login ended before printing the sign-in link (exit {code:?})\n--- stdout ---\n{seen}\n--- stderr ---\n{stderr}"
+            );
+        }
         seen.push_str(&line);
         if line.starts_with("http") {
             break line.trim().to_string();

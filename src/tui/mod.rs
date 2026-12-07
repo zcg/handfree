@@ -1,0 +1,2394 @@
+//! The live bottom of the interactive screen and the arrow-key pickers.
+//!
+//! Everything the agent prints scrolls above. Below it, while the model works, the thread's live end: an activity
+//! line (what it is doing, for how long, what is queued); then the input between two rules; then either suggestions
+//! for `/` commands and `@` files, the shortcut list (`?`), or a footer with the model, the context bar and cost on
+//! the left and hints on the right.
+//! When the model shrinks its context the bar moves up to a stage above the input, plays a slam there (meter.rs)
+//! and moves back.
+//!
+//! prompt_toolkit's buffer, key-binding registry, layout and fragment renderer are not available here: the subset
+//! this screen uses is built on `crossterm` (raw mode, key and mouse events, ANSI output).
+
+use crate::inputs::FileIndex;
+use crate::meter::{self, Kind};
+use crate::style::{self, Palette};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::{cursor, queue, style as ct, terminal};
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+pub mod host;
+
+pub use host::{Host, Interactive};
+
+/// The shortcuts `?` lists, in the order it shows them.
+pub const SHORTCUTS: [(&str, &str); 18] = [
+    ("/", "commands"),
+    ("@", "mention a file"),
+    ("!", "shell command"),
+    ("enter", "send"),
+    ("alt+enter", "new line"),
+    ("↑ ↓", "history"),
+    ("ctrl+r", "search history"),
+    ("ctrl+g", "edit in $EDITOR"),
+    ("alt+p", "switch model"),
+    ("esc", "stop the model"),
+    ("esc esc", "rewind, or clear"),
+    ("ctrl+o", "command output"),
+    ("ctrl+v", "paste an image"),
+    ("pgup pgdn", "scroll"),
+    ("ctrl+f", "search"),
+    ("alt+↑ ↓", "your messages"),
+    ("ctrl+l", "redraw"),
+    ("ctrl+d", "quit"),
+];
+pub const MENU_ROWS: usize = 8;
+pub const BAR_MIN: usize = 8; // cells: a context bar shorter than this is a percentage instead
+pub const SPIN: &str = "◜◠◝◞◡◟"; // a pen going round, for something being waited for
+pub const PICKER_ROWS: usize = 10;
+pub const PICKER_SHORT: usize = 6; // rows: a list this short is shown whole, wrapped if need be
+pub const PICKER_LABEL: usize = 36; // cells: beside labels longer than this, details drift too far
+pub const TAIL_LINES: usize = 5; // of a running command's output, while it runs
+/// The thread's marks at the start of a log line: left out of what a drag copies.
+pub const GUTTER: [&str; 4] = [" ├─ ", " ╰─ ", " │", " › "];
+
+// ---- styled text ---------------------------------------------------------------------------------------------- //
+
+/// How a run of text is drawn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub fg: Option<String>,
+    pub bg: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
+}
+
+impl Style {
+    pub fn fg(colour: &str) -> Style {
+        Style { fg: Some(colour.to_string()), ..Style::default() }
+    }
+
+    pub fn bg(colour: &str) -> Style {
+        Style { bg: Some(colour.to_string()), ..Style::default() }
+    }
+
+    pub fn bold() -> Style {
+        Style { bold: true, ..Style::default() }
+    }
+
+    pub fn on(mut self, colour: &str) -> Style {
+        self.bg = Some(colour.to_string());
+        self
+    }
+
+    /// The SGR sequence that turns this style on.
+    pub fn ansi(&self) -> String {
+        let mut out = String::new();
+        if self.bold {
+            out.push_str("\x1b[1m");
+        }
+        if self.italic {
+            out.push_str("\x1b[3m");
+        }
+        if self.underline {
+            out.push_str("\x1b[4m");
+        }
+        if self.reverse {
+            out.push_str("\x1b[7m");
+        }
+        if let Some(fg) = &self.fg {
+            out.push_str(&format!("\x1b[38;2;{};{};{}m", style::parse(fg)[0], style::parse(fg)[1], style::parse(fg)[2]));
+        }
+        if let Some(bg) = &self.bg {
+            out.push_str(&format!("\x1b[48;2;{};{};{}m", style::parse(bg)[0], style::parse(bg)[1], style::parse(bg)[2]));
+        }
+        out
+    }
+}
+
+/// A row of styled text: prompt_toolkit's fragments, with the style as a value rather than a class name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Line {
+    pub parts: Vec<(Style, String)>,
+}
+
+impl Line {
+    pub fn new() -> Line {
+        Line { parts: Vec::new() }
+    }
+
+    pub fn push(&mut self, ch: char, style: Style) {
+        self.parts.push((style, ch.to_string()));
+    }
+
+    pub fn add(&mut self, text: &str, style: Style) {
+        if !text.is_empty() {
+            self.parts.push((style, text.to_string()));
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.parts.iter().map(|(_, t)| t.as_str()).collect()
+    }
+
+    pub fn width(&self) -> usize {
+        self.parts.iter().map(|(_, t)| style::width(t)).sum()
+    }
+
+    /// The row with cells start..end shown reversed (a selection), or in `mark` (a match).
+    pub fn highlight(&self, start: usize, end: usize, mark: &Style) -> Line {
+        let mut out = Line::new();
+        let mut col = 0;
+        for (st, text) in &self.parts {
+            for ch in text.chars() {
+                let w = style::char_width(ch);
+                let mut style = st.clone();
+                if start <= col && col < end {
+                    style.bold |= mark.bold;
+                    style.underline |= mark.underline;
+                    style.reverse |= mark.reverse;
+                    if let Some(fg) = &mark.fg {
+                        style.fg = Some(fg.clone());
+                    }
+                    if let Some(bg) = &mark.bg {
+                        style.bg = Some(bg.clone());
+                    }
+                }
+                out.push(ch, style);
+                col += w;
+            }
+        }
+        out
+    }
+}
+
+/// What a log line's ANSI escapes say, as fragments: prompt_toolkit's `ANSI` reads no OSC, so its words stay.
+pub fn parse_ansi(line: &str) -> Line {
+    let line = strip_osc(line);
+    let line = line.rsplit('\r').next().unwrap_or(&line);
+    let mut out = Line::new();
+    let mut style = Style::default();
+    let mut text = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            text.push(ch);
+            continue;
+        }
+        if chars.peek() != Some(&'[') {
+            continue;
+        }
+        chars.next();
+        let mut code = String::new();
+        while let Some(&c) = chars.peek() {
+            chars.next();
+            if c.is_ascii_digit() || c == ';' || c == ':' {
+                code.push(c);
+            } else {
+                break;
+            }
+        }
+        if !text.is_empty() {
+            out.add(&text, style.clone());
+            text.clear();
+        }
+        let numbers: Vec<&str> = code.split(';').collect();
+        let mut i = 0;
+        while i < numbers.len() {
+            let n = numbers[i];
+            match n {
+                "0" | "" => style = Style::default(),
+                "1" => style.bold = true,
+                "3" => style.italic = true,
+                "4" => style.underline = true,
+                "7" => style.reverse = true,
+                "22" => style.bold = false,
+                "23" => style.italic = false,
+                "24" => style.underline = false,
+                "27" => style.reverse = false,
+                "39" => style.fg = None,
+                "49" => style.bg = None,
+                "38" | "48" => {
+                    // 38;2;r;g;b or 38;5;n
+                    let target = if n == "38" { &mut style.fg } else { &mut style.bg };
+                    if numbers.get(i + 1) == Some(&"2") && numbers.len() > i + 4 {
+                        let channel = |k: usize| numbers.get(k).and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+                        *target = Some(style::hex([channel(i + 2), channel(i + 3), channel(i + 4)]));
+                        i += 4;
+                    } else if numbers.get(i + 1) == Some(&"5") && numbers.len() > i + 2 {
+                        let index = numbers[i + 2].parse::<u8>().unwrap_or(0);
+                        *target = Some(xterm(index));
+                        i += 2;
+                    }
+                }
+                _ => {
+                    if let Ok(index) = n.parse::<u8>() {
+                        if (30..=37).contains(&index) {
+                            style.fg = Some(xterm(index - 30));
+                        } else if (90..=97).contains(&index) {
+                            style.fg = Some(xterm(index - 90 + 8));
+                        } else if (40..=47).contains(&index) {
+                            style.bg = Some(xterm(index - 40));
+                        } else if (100..=107).contains(&index) {
+                            style.bg = Some(xterm(index - 100 + 8));
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    if !text.is_empty() {
+        out.add(&text, style);
+    }
+    out
+}
+
+/// The 16 colours and the 216-colour cube and greys of a 256-colour index.
+fn xterm(index: u8) -> String {
+    const BASE: [&str; 16] = [
+        "#000000", "#800000", "#008000", "#808000", "#000080", "#800080", "#008080", "#c0c0c0", "#808080", "#ff0000", "#00ff00",
+        "#ffff00", "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
+    ];
+    if index < 16 {
+        return BASE[index as usize].to_string();
+    }
+    if index < 232 {
+        let n = index as u32 - 16;
+        let step = |v: u32| [0, 95, 135, 175, 215, 255][v as usize];
+        return style::hex([step(n / 36), step(n / 6 % 6), step(n % 6)]);
+    }
+    let grey = 8 + (index as u32 - 232) * 10;
+    style::hex([grey as u8, grey as u8, grey as u8])
+}
+
+/// Operating system commands (`ESC ] ... BEL` or `ESC \`) carry no text.
+fn strip_osc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' || chars.peek() != Some(&']') {
+            out.push(ch);
+            continue;
+        }
+        chars.next();
+        while let Some(c) = chars.next() {
+            if c == '\x07' {
+                break;
+            }
+            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                chars.next();
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// `text` in lines of at most `width` cells, broken at spaces where there are some: a command the person is
+/// asked about has to be readable to its end, however narrow the window.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let mut word = word.to_string();
+        while style::width(&word) > width {
+            // a word longer than the line is cut where the line ends
+            let room = width.saturating_sub(style::width(&line)).saturating_sub(if line.is_empty() { 0 } else { 1 });
+            let head = if room > 0 { style::cells(&word, 0, room) } else { String::new() };
+            let mut joined = line.clone();
+            if !line.is_empty() && !head.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(&head);
+            lines.push(joined);
+            line = String::new();
+            word = word[head.len()..].to_string();
+        }
+        if !line.is_empty() && style::width(&line) + 1 + style::width(&word) > width {
+            lines.push(std::mem::take(&mut line));
+            line = word;
+        } else if line.is_empty() {
+            line = word;
+        } else {
+            line = format!("{line} {word}");
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+pub fn ago(ts: f64, now: f64) -> String {
+    let s = ((now - ts).max(0.0)) as i64;
+    if s < 60 {
+        "just now".into()
+    } else if s < 3600 {
+        format!("{}m ago", s / 60)
+    } else if s < 86400 {
+        format!("{}h ago", s / 3600)
+    } else if s < 2 * 86400 {
+        "yesterday".into()
+    } else if s < 30 * 86400 {
+        format!("{}d ago", s / 86400)
+    } else {
+        crate::platform::local_time(ts).date()
+    }
+}
+
+pub fn duration(seconds: f64) -> String {
+    let s = seconds as i64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, s % 3600 / 60)
+    }
+}
+
+// ---- the log above the input ---------------------------------------------------------------------------------- //
+
+/// A place in the log: (line, cell in the line).
+pub type Pos = (usize, usize);
+
+/// Everything the session prints, for the full screen: the pane above the input shows the newest lines, or earlier
+/// ones while scrolled back (wheel, PgUp/PgDn). Dragging over it selects text, copied when the button is released.
+pub struct ScreenLog {
+    pub lines: Vec<String>,
+    /// Lines scrolled back from the newest.
+    pub offset: usize,
+    pub page: usize,
+    /// The log line at the pane's first row, as last drawn.
+    pub top: usize,
+    pub height: usize,
+    /// Of the pane, as last drawn.
+    pub width: usize,
+    /// (where the drag started, where it is)
+    pub sel: Option<(Pos, Pos)>,
+    /// Ctrl-F: what is searched for, marked wherever it is shown.
+    pub query: String,
+    /// The match moved to last.
+    pub found: Option<Pos>,
+    /// The lines your messages start on.
+    pub marks: Vec<usize>,
+    pressed: (Instant, Pos),
+    copied: Option<String>,
+}
+
+impl ScreenLog {
+    pub fn new() -> ScreenLog {
+        ScreenLog {
+            lines: vec![String::new()],
+            offset: 0,
+            page: 10,
+            top: 0,
+            height: 0,
+            width: 0,
+            sel: None,
+            query: String::new(),
+            found: None,
+            marks: Vec::new(),
+            pressed: (Instant::now(), (usize::MAX, usize::MAX)),
+            copied: None,
+        }
+    }
+
+    /// What a drag released, for the terminal to copy; taken once.
+    pub fn take_copied(&mut self) -> Option<String> {
+        self.copied.take()
+    }
+
+    pub fn write(&mut self, text: &str) {
+        let parts: Vec<&str> = text.split('\n').collect();
+        if let Some(first) = parts.first() {
+            self.lines.last_mut().map(|last| last.push_str(first));
+        }
+        for part in &parts[1..] {
+            self.lines.push(part.to_string());
+        }
+        if self.offset > 0 {
+            // reading earlier output: keep it where it is
+            self.offset += parts.len() - 1;
+        }
+    }
+
+    /// The line the next print starts on.
+    pub fn mark(&self) -> usize {
+        self.lines.len() - 1
+    }
+
+    /// The log from line `start` on, drawn again: all of it (`whole`: a new width, or ctrl+o), which starts at the
+    /// newest lines, or its end, which keeps the view where it is while scrolled back.
+    pub fn splice(&mut self, start: usize, text: &str, whole: bool) {
+        let before = self.lines.len();
+        self.lines.truncate(start);
+        for line in text.split('\n') {
+            self.lines.push(line.to_string());
+        }
+        if whole {
+            self.offset = 0;
+            self.sel = None;
+        } else if self.offset > 0 {
+            self.offset = (self.offset + self.lines.len()).saturating_sub(before);
+        }
+    }
+
+    pub fn scroll(&mut self, lines: isize) {
+        self.offset = (self.offset as isize + lines).max(0) as usize;
+    }
+
+    /// The lines there are to show: a last line still empty is where the next print goes, not a line.
+    fn count(&self) -> usize {
+        if self.lines.last().is_some_and(|l| l.is_empty()) {
+            self.lines.len() - 1
+        } else {
+            self.lines.len()
+        }
+    }
+
+    pub fn plain(&self, n: usize) -> String {
+        self.lines.get(n).map(|line| parse_ansi(line).text()).unwrap_or_default()
+    }
+
+    /// Scroll so that log line `line` is on the pane's row `row` (as far as the log goes).
+    pub fn show_line(&mut self, line: usize, row: usize) {
+        let height = if self.height > 0 { self.height } else { 20 };
+        self.offset = (self.count() as isize - (line as isize - row as isize) - height as isize).max(0) as usize;
+    }
+
+    pub fn bottom(&mut self) {
+        self.offset = 0;
+    }
+
+    pub fn end_search(&mut self) {
+        self.query.clear();
+        self.found = None;
+    }
+
+    fn ordered(&self) -> Option<(Pos, Pos)> {
+        let sel = self.sel?;
+        if sel.0 == sel.1 {
+            return None;
+        }
+        Some((sel.0.min(sel.1), sel.0.max(sel.1)))
+    }
+
+    /// The pane's lines, as drawn for a pane `height` rows tall, with the search and the selection marked.
+    pub fn view(&mut self, height: usize, p: &Palette) -> Vec<Line> {
+        let count = self.count();
+        self.page = height.saturating_sub(2).max(1);
+        self.height = height;
+        self.offset = self.offset.min(count.saturating_sub(height));
+        let end = count - self.offset;
+        self.top = end.saturating_sub(height);
+        let shown: Vec<(usize, String)> = self.lines[self.top..end].iter().cloned().enumerate().map(|(i, l)| (self.top + i, l)).collect();
+        let sel = self.ordered();
+        let query = self.query.to_lowercase();
+        let found = self.found;
+        let mut out = Vec::with_capacity(shown.len());
+        for (n, line) in shown {
+            let mut frags = parse_ansi(&line);
+            if !query.is_empty() {
+                let text = frags.text().to_lowercase();
+                let mut at = text.find(&query);
+                while let Some(start) = at {
+                    let col = style::width(&text[..start]);
+                    let current = found == Some((n, col));
+                    let mark = if current {
+                        Style { fg: Some(p.band.to_string()), bg: Some(p.accent.to_string()), bold: true, ..Style::default() }
+                    } else {
+                        Style { fg: Some(p.warn.to_string()), bg: Some(p.band.to_string()), underline: true, ..Style::default() }
+                    };
+                    frags = frags.highlight(col, col + style::width(&query), &mark);
+                    at = text[start + query.len()..].find(&query).map(|i| i + start + query.len());
+                }
+            }
+            if let Some(sel) = sel {
+                if sel.0 .0 <= n && n <= sel.1 .0 {
+                    let from = if n == sel.0 .0 { sel.0 .1 } else { 0 };
+                    let to = if n == sel.1 .0 { sel.1 .1 } else { usize::MAX };
+                    frags = frags.highlight(from, to, &Style { reverse: true, ..Style::default() });
+                }
+            }
+            out.push(frags);
+        }
+        if self.offset > 0 {
+            if let Some(last) = out.last_mut() {
+                let mut line = Line::new();
+                line.add(&format!("  \u{2193} {} newer lines \u{b7} scroll down, PgDn or End", self.offset), Style::fg(p.dim));
+                *last = line;
+            }
+        }
+        out
+    }
+
+    /// Mark `query` everywhere and scroll to a match: the one moved to last while it still matches (as more is
+    /// typed), else the nearest above it (`step` -1) or below it (+1). From the newest output at first; at either
+    /// end it goes round. Returns (which match, how many).
+    pub fn search(&mut self, query: &str, step: i32) -> (usize, usize) {
+        self.query = query.to_string();
+        let q = query.to_lowercase();
+        let mut hits: Vec<Pos> = Vec::new();
+        if !q.is_empty() {
+            for n in 0..self.count() {
+                let text = self.plain(n).to_lowercase();
+                let mut at = text.find(&q);
+                while let Some(start) = at {
+                    hits.push((n, style::width(&text[..start])));
+                    at = text[start + q.len()..].find(&q).map(|i| i + start + q.len());
+                }
+            }
+        }
+        if hits.is_empty() {
+            self.found = None;
+            return (0, 0);
+        }
+        let here = self.found.unwrap_or((self.count(), 0));
+        let pick = if step == 0 && hits.contains(&here) {
+            hits.iter().position(|h| *h == here).unwrap_or(0)
+        } else if step <= 0 {
+            hits.iter().rposition(|h| *h < here).unwrap_or(hits.len() - 1)
+        } else {
+            hits.iter().position(|h| *h > here).unwrap_or(0)
+        };
+        self.found = Some(hits[pick]);
+        let height = if self.height > 0 { self.height } else { 20 };
+        self.show_line(hits[pick].0, (height / 2).saturating_sub(1));
+        (pick + 1, hits.len())
+    }
+
+    /// Scroll to the start of your message before (`step` -1) or after (+1) the one at the top of the pane; past
+    /// the last one, to the newest output. False when there is none that way.
+    pub fn to_mark(&mut self, step: i32) -> bool {
+        let mut marks = self.marks.clone();
+        marks.sort_unstable();
+        let top = self.top;
+        let ahead: Vec<usize> =
+            if step < 0 { marks.iter().copied().filter(|m| *m < top).collect() } else { marks.iter().copied().filter(|m| *m > top).collect() };
+        if ahead.is_empty() {
+            if step > 0 && self.offset > 0 {
+                self.bottom();
+                return true;
+            }
+            return false;
+        }
+        self.show_line(if step < 0 { ahead[ahead.len() - 1] } else { ahead[0] }, 0);
+        true
+    }
+
+    pub fn press(&mut self, row: usize, col: usize) {
+        let at = (self.top + row, col);
+        let last = self.pressed;
+        self.pressed = (Instant::now(), at);
+        self.sel = Some((at, at));
+        if last.1 == at && at.0 < self.lines.len() && self.pressed.0.duration_since(last.0) < Duration::from_millis(400) {
+            let text = self.plain(at.0); // a double click: the word under it
+            let mut start = 0;
+            let mut word = String::new();
+            for (i, ch) in text.char_indices() {
+                if is_word_char(ch) {
+                    word.push(ch);
+                } else {
+                    if let Some(sel) = word_span(&text, start, &word, at.0, col) {
+                        self.sel = Some(sel);
+                        return;
+                    }
+                    word.clear();
+                    start = i + ch.len_utf8();
+                }
+            }
+            if let Some(sel) = word_span(&text, start, &word, at.0, col) {
+                self.sel = Some(sel);
+            }
+        }
+    }
+
+    pub fn drag(&mut self, row: usize, col: usize) {
+        let Some(sel) = self.sel else { return };
+        if row == 0 && self.top > 0 {
+            // at an edge, the log scrolls under the drag
+            self.offset += 1;
+        } else if self.height > 0 && row + 1 >= self.height && self.offset > 0 {
+            self.offset -= 1;
+        }
+        let row = if self.height > 0 { row.min(self.height - 1) } else { row };
+        self.sel = Some((sel.0, (self.top + row, col)));
+    }
+
+    pub fn release(&mut self) {
+        let text = self.selected();
+        if !text.is_empty() {
+            self.copied = Some(text);
+        } else {
+            self.sel = None;
+        }
+    }
+
+    pub fn selected(&self) -> String {
+        let Some(sel) = self.ordered() else { return String::new() };
+        let mut out: Vec<String> = Vec::new();
+        for n in sel.0 .0..=sel.1 .0.min(self.lines.len().saturating_sub(1)) {
+            let text = self.plain(n);
+            let gutter = GUTTER.iter().find(|g| text.starts_with(*g)).map_or(0, |g| style::width(g));
+            let start = (if n == sel.0 .0 { sel.0 .1 } else { 0 }).max(gutter);
+            let end = if n == sel.1 .0 { sel.1 .1 } else { usize::MAX };
+            out.push(style::cells(&text, start, end).trim_end().to_string());
+        }
+        if out.len() > 1 {
+            // textwrap.dedent: the common leading whitespace goes
+            let indent = out.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+            out.iter().map(|l| l.get(indent..).unwrap_or(l).to_string()).collect::<Vec<_>>().join("\n")
+        } else {
+            out.join("\n")
+        }
+    }
+}
+
+/// The word starting at byte `start` of `text`, when `col` is inside it: (from, to) in cells.
+fn word_span(text: &str, start: usize, word: &str, line: usize, col: usize) -> Option<(Pos, Pos)> {
+    let from = style::width(&text[..start]);
+    let to = from + style::width(word);
+    (!word.is_empty() && from <= col && col < to).then_some(((line, from), (line, to)))
+}
+
+/// `[\w./~:@%+=-]+`: what a double click selects.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '~' | ':' | '@' | '%' | '+' | '=' | '-')
+}
+
+// ---- the input buffer ----------------------------------------------------------------------------------------- //
+
+/// What pasted text and images stand for in the input until it is sent: removed whole, never in part.
+fn placeholders(text: &str) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'[' {
+            i += 1;
+            continue;
+        }
+        let rest = &text[i..];
+        if let Some(len) = pasted_placeholder(rest).or_else(|| image_placeholder(rest)) {
+            found.push((i, i + len));
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+/// `[Pasted text #N +M lines]`
+fn pasted_placeholder(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("[Pasted text #")?;
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = rest[digits..].strip_prefix(" +")?;
+    let lines = rest.chars().take_while(char::is_ascii_digit).count();
+    if lines == 0 {
+        return None;
+    }
+    let rest = rest[lines..].strip_prefix(" lines]")?;
+    Some(text.len() - rest.len())
+}
+
+/// `[Image #N]`
+fn image_placeholder(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("[Image #")?;
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = rest[digits..].strip_prefix(']')?;
+    Some(text.len() - rest.len())
+}
+
+/// The text being typed, with a cursor: prompt_toolkit's Buffer, as far as this screen uses it. Collapsed pastes
+/// and images are single editable units, and history is walked newest first.
+pub struct InputBuffer {
+    pub text: String,
+    /// A byte offset into `text`.
+    pub cursor: usize,
+    /// Newest first.
+    history: Vec<String>,
+    /// Where in `history` the up/down keys are; `None` is the text as typed.
+    at: Option<usize>,
+    /// The text as typed, before the first walk into the history.
+    typed: String,
+}
+
+impl InputBuffer {
+    pub fn new() -> InputBuffer {
+        InputBuffer { text: String::new(), cursor: 0, history: Vec::new(), at: None, typed: String::new() }
+    }
+
+    pub fn set_history(&mut self, history: Vec<String>) {
+        self.history = history;
+    }
+
+    pub fn strings(&self) -> &[String] {
+        &self.history
+    }
+
+    pub fn append_history(&mut self, text: &str) {
+        self.history.insert(0, text.to_string());
+    }
+
+    pub fn reset(&mut self, prefill: &str) {
+        self.text = prefill.to_string();
+        self.cursor = self.text.len();
+        self.at = None;
+        self.typed.clear();
+    }
+
+    /// Known complete input (history, an editor or a returned message): not a partial token edit.
+    pub fn restore(&mut self, text: &str, cursor: usize) {
+        self.text = text.to_string();
+        self.cursor = cursor.min(self.text.len());
+    }
+
+    /// The span an edit from `start` to `end` touches, grown to whole placeholders.
+    fn span(&self, start: usize, end: usize) -> (usize, usize) {
+        let (mut start, mut end) = (start, end);
+        for (from, to) in placeholders(&self.text) {
+            if start == end && from < start && start < to {
+                return (to, to);
+            }
+            if start < to && end > from {
+                start = start.min(from);
+                end = end.max(to);
+            }
+        }
+        (start, end)
+    }
+
+    pub fn insert(&mut self, data: &str) {
+        let (at, _) = self.span(self.cursor, self.cursor);
+        self.cursor = at;
+        self.text.insert_str(at, data);
+        self.cursor = at + data.len();
+        self.at = None;
+    }
+
+    /// The character before the cursor, as a char with its byte length; `None` at the start.
+    fn before(&self) -> Option<(usize, char)> {
+        self.text[..self.cursor].chars().next_back().map(|c| (c.len_utf8(), c))
+    }
+
+    /// The character after the cursor, as a char with its byte length; `None` at the end.
+    fn after(&self) -> Option<(usize, char)> {
+        self.text[self.cursor..].chars().next().map(|c| (c.len_utf8(), c))
+    }
+
+    /// Delete `count` characters before the cursor, taking a placeholder it touches out whole. What was deleted.
+    pub fn delete_before(&mut self, count: usize) -> String {
+        if count == 0 {
+            return String::new();
+        }
+        let mut start = self.cursor;
+        for _ in 0..count {
+            match self.before() {
+                Some((len, _)) => start -= len,
+                None => break,
+            }
+        }
+        let (start, end) = self.span(start, self.cursor);
+        let deleted = self.text[start..end].to_string();
+        self.text.replace_range(start..end, "");
+        self.cursor = start;
+        self.at = None;
+        deleted
+    }
+
+    /// Delete `count` characters after the cursor, taking a placeholder it touches out whole. What was deleted.
+    pub fn delete(&mut self, count: usize) -> String {
+        if count == 0 {
+            return String::new();
+        }
+        let mut end = self.cursor;
+        for _ in 0..count {
+            match self.after() {
+                Some((len, _)) => end += len,
+                None => break,
+            }
+        }
+        let (start, end) = self.span(self.cursor, end);
+        let deleted = self.text[start..end].to_string();
+        self.text.replace_range(start..end, "");
+        self.cursor = start;
+        self.at = None;
+        deleted
+    }
+
+    /// The span Backspace (`before` the cursor) or Delete would cut when it touches a placeholder.
+    pub fn placeholder_cut(&self, before: bool) -> Option<(usize, usize)> {
+        placeholders(&self.text).into_iter().find(|(from, to)| if before { *from < self.cursor && self.cursor <= *to } else { *from <= self.cursor && self.cursor < *to })
+    }
+
+    pub fn left(&mut self) {
+        if let Some((len, _)) = self.before() {
+            self.cursor -= len;
+        }
+    }
+
+    pub fn right(&mut self) {
+        if let Some((len, _)) = self.after() {
+            self.cursor += len;
+        }
+    }
+
+    /// To the start of the line (Home).
+    pub fn line_start(&mut self) {
+        self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+    }
+
+    /// To the end of the line (End).
+    pub fn line_end(&mut self) {
+        self.cursor = self.text[self.cursor..].find('\n').map_or(self.text.len(), |i| self.cursor + i);
+    }
+
+    pub fn word_left(&mut self) {
+        let head = &self.text[..self.cursor];
+        let trimmed = head.trim_end();
+        self.cursor = trimmed.rfind(|c: char| c.is_whitespace()).map_or(0, |i| i + 1);
+    }
+
+    pub fn word_right(&mut self) {
+        let tail = &self.text[self.cursor..];
+        let skip = tail.len() - tail.trim_start().len();
+        let rest = &tail[skip..];
+        let word = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        self.cursor += skip + word;
+    }
+
+    /// ↑: the next older entry, when the cursor is on the first line; else the line above.
+    pub fn up(&mut self) {
+        if !self.text[..self.cursor].contains('\n') {
+            self.history_step(1);
+            return;
+        }
+        let head = &self.text[..self.cursor];
+        let line_start = head.rfind('\n').unwrap_or(0);
+        let above = &head[..line_start];
+        let prev_start = above.rfind('\n').map_or(0, |i| i + 1);
+        let column = style::width(&head[line_start + 1..]);
+        let line = &self.text[prev_start..line_start];
+        self.cursor = prev_start + style::offset_at(line, column);
+    }
+
+    /// ↓: the next newer entry, when the cursor is on the last line; else the line below.
+    pub fn down(&mut self) {
+        let tail = &self.text[self.cursor..];
+        if !tail.contains('\n') {
+            self.history_step(-1);
+            return;
+        }
+        let line_end = self.cursor + tail.find('\n').unwrap_or(0);
+        let next_start = line_end + 1;
+        let next_end = self.text[next_start..].find('\n').map_or(self.text.len(), |i| next_start + i);
+        let column = style::width(&self.text[self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)..self.cursor]);
+        self.cursor = next_start + style::offset_at(&self.text[next_start..next_end], column);
+    }
+
+    fn history_step(&mut self, older: isize) {
+        if self.history.is_empty() {
+            return;
+        }
+        if self.at.is_none() {
+            self.typed = self.text.clone();
+        }
+        let at = match self.at {
+            None if older > 0 => 0,
+            None => return,
+            Some(at) => at as isize + older,
+        };
+        let at = at.clamp(-1, self.history.len() as isize - 1);
+        self.at = if at < 0 { None } else { Some(at as usize) };
+        let text = match self.at {
+            Some(i) => self.history[i].clone(),
+            None => self.typed.clone(),
+        };
+        self.text = text;
+        self.cursor = self.text.len();
+    }
+}
+
+// ---- the input area ------------------------------------------------------------------------------------------- //
+
+/// What `read()` returns when it is not a message: Ctrl-R (search what was sent), Alt-P (the model picker), or
+/// Ctrl-D (quit).
+pub enum Read {
+    Text(String),
+    History,
+    Model,
+    Rewind,
+    Quit,
+}
+
+/// One row of the `/` or `@` menu: (text to insert, label, description).
+pub type MenuRow = (String, String, String);
+
+/// The bottom of the screen: the input between two rules, and under it the menu, the shortcut list or the footer.
+/// One of these is read at a time; `read()` returns the text when Enter sends it.
+pub struct InputArea<'a> {
+    pub host: &'a mut dyn Host,
+    /// `/command` -> what it does.
+    pub commands: Vec<(String, String)>,
+    pub files: FileIndex,
+    /// Commands that take an argument: Enter puts them in the input with a space instead of running them.
+    pub needs_arg: Vec<String>,
+    pub history: crate::inputs::ProjectHistory,
+    pub log: ScreenLog,
+    pub buffer: InputBuffer,
+    /// Ctrl-F's query.
+    pub find: String,
+    /// Ctrl-F: "typing" the query, or "moving" between its matches.
+    pub finding: Option<&'static str>,
+    /// (which match, how many)
+    pub found: (usize, usize),
+    /// What was in the input when Ctrl-R or Alt-P left it.
+    pub left: String,
+    pub menu: Vec<MenuRow>,
+    pub menu_at: usize,
+    pub menu_closed: bool,
+    pub help: bool,
+    pub help_page: usize,
+    pub flash_text: String,
+    pub flash_until: Option<Instant>,
+    last_ctrl_c: Option<Instant>,
+    last_ctrl_d: Option<Instant>,
+    last_esc: Option<Instant>,
+    /// The context edit being animated.
+    pub slam: Option<meter::Slam>,
+    /// Where the footer's bar is: (column, cells).
+    pub bar_origin: (usize, usize),
+    pub bar_kind: Kind,
+    pub width: usize,
+    pub height: usize,
+    /// What the key that ended the read returned.
+    done: Option<Read>,
+}
+
+impl<'a> InputArea<'a> {
+    pub fn new(host: &'a mut dyn Host, commands: Vec<(String, String)>, files: FileIndex, history: crate::inputs::ProjectHistory, log: ScreenLog) -> InputArea<'a> {
+        let mut buffer = InputBuffer::new();
+        buffer.set_history(history.strings());
+        InputArea {
+            host,
+            commands,
+            files,
+            needs_arg: vec!["/rename".into()],
+            history,
+            log,
+            buffer,
+            find: String::new(),
+            finding: None,
+            found: (0, 0),
+            left: String::new(),
+            menu: Vec::new(),
+            menu_at: 0,
+            menu_closed: false,
+            help: false,
+            help_page: 0,
+            flash_text: String::new(),
+            flash_until: None,
+            last_ctrl_c: None,
+            last_ctrl_d: None,
+            last_esc: None,
+            slam: None,
+            bar_origin: (0, 12),
+            bar_kind: Kind::Wide,
+            width: 80,
+            height: 24,
+            done: None,
+        }
+    }
+
+    pub fn flash(&mut self, text: &str, seconds: f64) {
+        self.flash_text = text.to_string();
+        self.flash_until = Some(Instant::now() + Duration::from_secs_f64(seconds));
+    }
+
+    fn flashing(&self) -> bool {
+        self.flash_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn shell_mode(&self) -> bool {
+        self.buffer.text.starts_with('!')
+    }
+
+    fn text_changed(&mut self) {
+        self.menu_closed = false;
+        self.help = false;
+        let before = self.buffer.text[..self.buffer.cursor].to_string();
+        self.menu = self.suggest(&before);
+        self.menu_at = 0;
+    }
+
+    /// The commands or files that match what is typed before the cursor.
+    fn suggest(&mut self, before: &str) -> Vec<MenuRow> {
+        if before.starts_with('/') && !before.contains(' ') && !before.contains('\n') {
+            let all = self.commands.clone();
+            let starts: Vec<(String, String)> = all.iter().filter(|(c, _)| c.starts_with(before)).cloned().collect();
+            let inside: Vec<(String, String)> = all
+                .iter()
+                .filter(|(c, _)| !before[1..].is_empty() && c[1..].contains(&before[1..]) && !starts.iter().any(|(s, _)| s == c))
+                .cloned()
+                .collect();
+            return starts.into_iter().chain(inside).map(|(c, about)| (c.clone(), c, about)).collect();
+        }
+        let word = match before.chars().last() {
+            Some(last) if !last.is_whitespace() => before.split_whitespace().next_back().unwrap_or(""),
+            _ => "",
+        };
+        if word.starts_with('@') {
+            // a folder goes in without the space after it, and the menu stays open on what is inside it
+            return self
+                .files
+                .matches(&word[1..], 30)
+                .into_iter()
+                .map(|p| {
+                    let folder = p.ends_with('/');
+                    (format!("@{p}{}", if folder { "" } else { " " }), p.clone(), if folder { "folder".to_string() } else { String::new() })
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn menu_visible(&self) -> bool {
+        !self.menu.is_empty() && !self.menu_closed
+    }
+
+    /// Take the marked row: it replaces the token typed. Whether the menu closes after it.
+    fn accept_menu(&mut self) -> bool {
+        let insert = self.menu[self.menu_at].0.clone();
+        let before = self.buffer.text[..self.buffer.cursor].to_string();
+        let token = if insert.starts_with('/') { before } else { before.split_whitespace().next_back().unwrap_or("").to_string() };
+        self.buffer.delete_before(token.len());
+        self.buffer.insert(&insert);
+        self.menu_closed = !insert.ends_with('/');
+        let before = self.buffer.text[..self.buffer.cursor].to_string();
+        self.menu = self.suggest(&before);
+        self.menu_at = 0;
+        self.menu_closed = !insert.ends_with('/');
+        !insert.ends_with('/')
+    }
+
+    /// What is sent: the text, kept in the history unless it repeats the last entry.
+    fn submit(&mut self) -> Read {
+        let text = self.buffer.text.clone();
+        if !text.trim().is_empty() {
+            let kept = self.host.for_history(&text);
+            if !kept.trim().is_empty() && self.buffer.strings().first() != Some(&kept) {
+                self.history.append(&kept);
+                self.buffer.append_history(&kept);
+            }
+        }
+        Read::Text(text)
+    }
+
+    /// Esc Esc or Ctrl-C on what is typed: cleared, not lost; ↑ brings it back, as it does a sent message.
+    fn clear_input(&mut self) {
+        let text = self.buffer.text.clone();
+        if !text.is_empty() {
+            self.history.append(&text);
+            self.buffer.append_history(&text);
+        }
+        self.buffer.reset("");
+        self.flash("Cleared · ↑ brings it back", 2.0);
+        self.text_changed();
+    }
+
+    /// Put `text` in the input, before whatever is being typed there.
+    pub fn give_back(&mut self, text: &str) {
+        let typed = self.buffer.text.clone();
+        let joined = if typed.trim().is_empty() { text.to_string() } else { format!("{text}\n\n{typed}") };
+        self.buffer.restore(&joined, text.len());
+        self.text_changed();
+    }
+
+    fn start_find(&mut self) {
+        self.finding = Some("typing");
+        self.find.clear();
+        self.found = (0, 0);
+    }
+
+    fn find_changed(&mut self) {
+        if self.finding.is_some() {
+            self.finding = Some("typing");
+            self.found = self.log.search(&self.find.clone(), 0);
+        }
+    }
+
+    fn end_find(&mut self) {
+        self.finding = None;
+        self.log.end_search();
+    }
+
+    /// Animate the context bar from `before` to `after` (shares of the window).
+    pub fn play_slam(&mut self, before: f64, after: f64, note: &str, by_model: bool) {
+        self.slam = Some(meter::Slam::new(before, after, note, by_model));
+    }
+}
+
+impl<'a> InputArea<'a> {
+    /// Read one message: draws the screen, takes the keys, and returns what ended it. The host's turn runs in a
+    /// thread of its own meanwhile, so what it prints goes to the log while this waits.
+    pub fn read(&mut self, prefill: &str) -> Read {
+        self.buffer.reset(prefill);
+        self.menu_closed = false;
+        self.help = false;
+        self.text_changed();
+        if self.finding.is_some() {
+            self.end_find();
+        }
+        self.log.offset = 0; // back to the newest output
+        self.draw();
+        loop {
+            if let Some(done) = self.done.take() {
+                return done;
+            }
+            // The input polls for a key; how long it waits before it looks again depends on what is moving on the
+            // screen: the slam's frames while one plays, the activity line's light while the model works, and
+            // nothing much otherwise.
+            let every = if self.slam.is_some() {
+                Duration::from_secs_f64(1.0 / meter::REFRESH)
+            } else if self.host.busy() {
+                Duration::from_millis(33)
+            } else if self.finding.is_some() || self.flashing() {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(500)
+            };
+            if event::poll(every).unwrap_or(false) {
+                self.step();
+            }
+            if let Some(text) = self.log.take_copied() {
+                self.copy_to_clipboard(&text);
+                self.flash(&format!("Copied {} characters", text.chars().count()), 2.0);
+            }
+            self.draw();
+        }
+    }
+
+    /// Take one terminal event and act on it.
+    fn step(&mut self) -> bool {
+        let Ok(ev) = event::read() else { return false };
+        match ev {
+            Event::Resize(w, h) => {
+                self.width = w as usize;
+                self.height = h as usize;
+                self.log.width = self.width;
+                self.host.reflow(self.width);
+                true
+            }
+            Event::Paste(data) => {
+                let data = data.replace("\r\n", "\n").replace('\r', "\n");
+                if self.finding.is_some() {
+                    self.find.push_str(&data.replace('\n', " "));
+                    self.find_changed();
+                } else {
+                    let text = self.host.on_paste(&data);
+                    self.buffer.insert(&text);
+                    self.text_changed();
+                }
+                true
+            }
+            Event::Mouse(m) => {
+                if !self.host.mouse_capture() {
+                    return false;
+                }
+                let (col, row) = (m.column as usize, m.row as usize);
+                let input_top = self.input_top();
+                match m.kind {
+                    MouseEventKind::ScrollUp => self.log.scroll(3),
+                    MouseEventKind::ScrollDown => self.log.scroll(-3),
+                    MouseEventKind::Down(MouseButton::Left) if row < input_top => self.log.press(row, col),
+                    MouseEventKind::Drag(MouseButton::Left) if row < input_top => self.log.drag(row, col),
+                    MouseEventKind::Up(_) => self.log.release(),
+                    _ => return false,
+                }
+                true
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
+            _ => false,
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let finding = self.finding.is_some();
+        let moving = self.finding == Some("moving");
+        let menu = self.menu_visible();
+        let empty = self.buffer.text.is_empty();
+        let helping = self.help;
+        // ---- Ctrl-F: search what is on the full screen ----
+        if finding {
+            match key.code {
+                KeyCode::Esc => self.end_find(),
+                KeyCode::Char('f') if ctrl => {
+                    self.finding = Some("moving");
+                    self.found = self.log.search(&self.find.clone(), -1);
+                }
+                KeyCode::Enter | KeyCode::Up => {
+                    self.finding = Some("moving");
+                    self.found = self.log.search(&self.find.clone(), -1);
+                }
+                KeyCode::Char('p') if ctrl => {
+                    self.finding = Some("moving");
+                    self.found = self.log.search(&self.find.clone(), -1);
+                }
+                KeyCode::Down | KeyCode::Char('n') if ctrl || moving => {
+                    self.finding = Some("moving");
+                    self.found = self.log.search(&self.find.clone(), 1);
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.find.push(c);
+                    self.find_changed();
+                }
+                KeyCode::Backspace => {
+                    self.find.pop();
+                    self.find_changed();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                if self.host.busy() {
+                    self.host.interrupt();
+                } else if !empty {
+                    self.clear_input();
+                } else if self.last_ctrl_c.is_some_and(|at| at.elapsed() < Duration::from_millis(1500)) {
+                    self.done = Some(Read::Quit);
+                    return true;
+                } else {
+                    self.last_ctrl_c = Some(Instant::now());
+                    self.flash("Press Ctrl-C again to quit", 1.5);
+                }
+            }
+            KeyCode::Char('d') if ctrl => {
+                if !empty {
+                    self.buffer.delete(1);
+                    self.text_changed();
+                } else if self.host.busy() && self.last_ctrl_d.is_none_or(|at| at.elapsed() > Duration::from_secs(3)) {
+                    // said here, not in the conversation: it is about this key, not about the work
+                    self.last_ctrl_d = Some(Instant::now());
+                    self.flash("The model is working: Esc stops the turn; Ctrl-D again stops it and quits", 3.0);
+                } else {
+                    self.done = Some(Read::Quit);
+                    return true;
+                }
+            }
+            KeyCode::Char('l') if ctrl => return true, // whatever drew over the screen: drawn again
+            KeyCode::Char('o') if ctrl => {
+                self.host.expand_last();
+            }
+            KeyCode::Char('f') if ctrl => self.start_find(),
+            KeyCode::Char('r') if ctrl && !menu => {
+                // also while the model works: looking through what was sent changes nothing it is doing
+                self.left = self.buffer.text.clone();
+                self.done = Some(Read::History);
+                return true;
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') if alt => {
+                if self.host.busy() {
+                    self.flash("Alt-P switches the model once it is done (esc stops it)", 2.0);
+                } else {
+                    self.left = self.buffer.text.clone();
+                    self.done = Some(Read::Model);
+                    return true;
+                }
+            }
+            KeyCode::Char('g') if ctrl && !menu => self.edit_in_editor(),
+            KeyCode::Char('v') if ctrl => match self.host.paste_image() {
+                Some(token) if !token.is_empty() => {
+                    self.buffer.insert(&token);
+                    self.text_changed();
+                }
+                Some(_) => {} // refused: the session has said why
+                None => self.flash(
+                    &format!("No image on the clipboard ({} pastes text)", if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" }),
+                    2.0,
+                ),
+            },
+            KeyCode::Char('z') if ctrl => {} // to the shell, as every terminal program goes: nothing to suspend to here
+            KeyCode::Enter if alt || ctrl => {
+                self.buffer.insert("\n");
+                self.text_changed();
+            }
+            KeyCode::Char('j') if ctrl => {
+                self.buffer.insert("\n");
+                self.text_changed();
+            }
+            KeyCode::Enter if menu => {
+                let insert = self.menu[self.menu_at].0.clone();
+                if insert.starts_with('/') {
+                    let closed = self.accept_menu();
+                    if self.needs_arg.contains(&insert) {
+                        self.buffer.insert(" ");
+                        self.text_changed();
+                    } else if closed {
+                        let sent = self.submit();
+                        self.done = Some(sent);
+                        return true;
+                    }
+                } else {
+                    self.accept_menu();
+                }
+            }
+            KeyCode::Enter => {
+                if self.buffer.text[..self.buffer.cursor].ends_with('\\') {
+                    // a backslash before the cursor: a new line
+                    self.buffer.delete_before(1);
+                    self.buffer.insert("\n");
+                    self.text_changed();
+                } else {
+                    let sent = self.submit();
+                    self.done = Some(sent);
+                    return true;
+                }
+            }
+            KeyCode::Tab if menu => {
+                self.accept_menu();
+            }
+            KeyCode::Backspace => {
+                if let Some((start, end)) = self.buffer.placeholder_cut(true) {
+                    // a paste or an image stands in the input as one placeholder: taken out whole
+                    let text = self.buffer.text.clone();
+                    self.buffer.restore(&format!("{}{}", &text[..start], &text[end..]), start);
+                } else {
+                    self.buffer.delete_before(1);
+                }
+                self.text_changed();
+            }
+            KeyCode::Delete => {
+                if let Some((start, end)) = self.buffer.placeholder_cut(false) {
+                    let text = self.buffer.text.clone();
+                    self.buffer.restore(&format!("{}{}", &text[..start], &text[end..]), start);
+                } else {
+                    self.buffer.delete(1);
+                }
+                self.text_changed();
+            }
+            KeyCode::Up if ctrl || alt => {
+                if !self.log.to_mark(-1) {
+                    self.flash("No earlier message of yours", 1.5);
+                }
+            }
+            KeyCode::Down if ctrl || alt => {
+                self.log.to_mark(1);
+            }
+            KeyCode::Up if menu => self.menu_at = (self.menu_at + self.menu.len() - 1) % self.menu.len(),
+            KeyCode::Char('p') if ctrl && menu => self.menu_at = (self.menu_at + self.menu.len() - 1) % self.menu.len(),
+            KeyCode::Down if menu => self.menu_at = (self.menu_at + 1) % self.menu.len(),
+            KeyCode::Char('n') if ctrl && menu => self.menu_at = (self.menu_at + 1) % self.menu.len(),
+            KeyCode::Up if helping => self.help_page = self.help_page.saturating_sub(1),
+            KeyCode::Down if helping => self.help_page += 1,
+            KeyCode::Up if !menu => {
+                if empty && self.host.busy() && self.host.queued() > 0 {
+                    // with messages queued while the model works, ↑ on an empty input takes the last one back
+                    match self.host.take_back() {
+                        Some(text) => self.buffer.restore(&text, text.len()),
+                        None => self.flash("The model has read it already", 2.0),
+                    }
+                    self.text_changed();
+                } else {
+                    self.buffer.up();
+                }
+            }
+            KeyCode::Down if !menu => self.buffer.down(),
+            KeyCode::Left if ctrl => self.buffer.word_left(),
+            KeyCode::Right if ctrl => self.buffer.word_right(),
+            KeyCode::Left => self.buffer.left(),
+            KeyCode::Right => self.buffer.right(),
+            KeyCode::Home => self.buffer.line_start(),
+            KeyCode::End => {
+                if self.log.offset > 0 {
+                    self.log.bottom();
+                } else {
+                    self.buffer.line_end();
+                }
+            }
+            KeyCode::PageUp => {
+                if self.help {
+                    self.help_page = self.help_page.saturating_sub(1);
+                } else {
+                    self.log.scroll(self.log.page as isize);
+                }
+            }
+            KeyCode::PageDown => {
+                if self.help {
+                    self.help_page += 1;
+                } else {
+                    self.log.scroll(-(self.log.page as isize));
+                }
+            }
+            KeyCode::Esc => {
+                if menu {
+                    self.menu_closed = true;
+                } else if self.help {
+                    self.help = false;
+                } else if self.host.busy() {
+                    self.host.interrupt();
+                } else if self.last_esc.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                    // Esc Esc: clear the input, or rewind
+                    self.last_esc = None;
+                    if !empty {
+                        self.clear_input();
+                    } else {
+                        self.done = Some(Read::Rewind);
+                        return true;
+                    }
+                } else {
+                    self.last_esc = Some(Instant::now());
+                    self.flash(if empty { "Esc again to rewind" } else { "Esc again to clear the input" }, 1.0);
+                }
+            }
+            KeyCode::Char('?') if empty && !menu => {
+                self.help = !self.help;
+                self.help_page = 0;
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.buffer.insert(&c.to_string());
+                self.text_changed();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Ctrl-G: the message in $VISUAL or $EDITOR, the cursor at its end where the editor takes a line; what is
+    /// saved comes back into the input to read over and send.
+    fn edit_in_editor(&mut self) {
+        let text = self.host.expand_pastes(&self.buffer.text);
+        let path = std::env::temp_dir().join(format!("tokencode-{}.md", crate::home::random_hex(6)));
+        if std::fs::write(&path, &text).is_err() {
+            self.flash("Cannot write the file the editor opens", 4.0);
+            return;
+        }
+        let argv = editor_command(&path, &text);
+        let Some((program, args)) = argv.split_first() else { return };
+        let mut out = std::io::stdout();
+        let _ = queue!(out, terminal::LeaveAlternateScreen, cursor::Show);
+        let _ = out.flush();
+        let _ = terminal::disable_raw_mode();
+        let status = std::process::Command::new(program).args(args).status();
+        let _ = terminal::enable_raw_mode();
+        let mut out = std::io::stdout();
+        let _ = queue!(out, terminal::EnterAlternateScreen, terminal::Clear(terminal::ClearType::All));
+        let _ = out.flush();
+        match status {
+            Ok(code) if code.success() => {
+                if let Ok(new) = std::fs::read_to_string(&path) {
+                    let new = new.strip_suffix('\n').unwrap_or(&new).to_string();
+                    self.buffer.restore(&new, new.len());
+                    self.text_changed();
+                }
+            }
+            Ok(_) => {}
+            Err(_) => self.flash(&format!("Could not start the editor {program}: set $VISUAL or $EDITOR"), 4.0),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The terminal's own clipboard first; otherwise OSC 52, which asks the terminal itself (also over ssh).
+    fn copy_to_clipboard(&self, text: &str) {
+        let mut out = std::io::stdout();
+        let _ = queue!(out, ct::Print(format!("\x1b]52;c;{}\x07", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text))));
+        let _ = out.flush();
+    }
+}
+
+/// $VISUAL or $EDITOR (else nano or vi) on `path`, told to put the cursor at the end of `text` where its command
+/// line takes a place to start at: going on from where the input left off.
+pub fn editor_command(path: &std::path::Path, text: &str) -> Vec<String> {
+    let raw = std::env::var("VISUAL").ok().filter(|s| !s.trim().is_empty()).or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()));
+    let raw = raw.unwrap_or_else(|| if crate::platform::which("nano").is_some() { "nano".into() } else { "vi".into() });
+    let mut argv: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+    if argv.is_empty() {
+        argv.push("vi".into());
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let (line, col) = (lines.len(), lines.last().map_or(0, |l| l.chars().count()) + 1);
+    let name = std::path::Path::new(&argv[0]).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = name.split('.').next().unwrap_or(&name).to_string(); // vim.basic is vim
+    match name.as_str() {
+        "vim" | "nvim" | "gvim" | "mvim" => argv.push("+normal! G$".into()),
+        "vi" | "nvi" | "pico" => argv.push(format!("+{line}")),
+        "nano" | "rnano" => argv.push(format!("+{line},{col}")),
+        "emacs" | "emacsclient" | "micro" => argv.push(format!("+{line}:{col}")),
+        _ => {}
+    }
+    argv.push(path.display().to_string());
+    argv
+}
+
+impl<'a> InputArea<'a> {
+    /// The first screen row of the input block: the log takes the rows above it.
+    pub fn input_top(&mut self) -> usize {
+        self.height.saturating_sub(self.bottom_rows())
+    }
+
+    /// How many rows the bottom block takes: the busy rule, the activity line or the stage, the two rules, the
+    /// input, and the menu, the shortcut list or the footer under it.
+    fn bottom_rows(&mut self) -> usize {
+        let mut rows = 1; // the rule above the input
+        if self.slam.is_some() {
+            rows += meter::STAGE_ROWS;
+        } else if self.host.busy() {
+            rows += 1 + self.host.activity_rows();
+        }
+        rows += 1 + self.input_rows().max(1); // the input, and the rule under it
+        rows += if self.menu_visible() {
+            self.menu_lines().len().max(1)
+        } else if self.help {
+            self.help_lines().len().max(1)
+        } else {
+            1
+        };
+        rows
+    }
+
+    /// The input as rows of at most `width` cells: the first line carries the prompt, a shell command's `!` is its
+    /// own mark, and what a placeholder stands for is shown as it is typed.
+    fn input_lines(&self) -> Vec<Line> {
+        let p = self.host.palette();
+        let width = self.width.max(8);
+        let text = &self.buffer.text;
+        let mut rows: Vec<Line> = Vec::new();
+        let shell = self.shell_mode();
+        for (n, raw) in text.split('\n').enumerate() {
+            let mut rest = raw.to_string();
+            let mut first = Line::new();
+            if n == 0 {
+                if shell {
+                    let marks = if text.starts_with("!!") { 2 } else { 1 };
+                    first.add(&format!("{} ", "!".repeat(marks)), Style { fg: Some(p.shell.to_string()), bold: true, ..Style::default() });
+                    rest = rest.chars().skip(marks).collect();
+                } else {
+                    first.add("› ", Style { fg: Some(p.accent.to_string()), bold: true, ..Style::default() });
+                }
+            } else {
+                first.add("  ", Style::default());
+            }
+            let room = width.saturating_sub(first.width()).max(1);
+            let mut chunks = Vec::new();
+            while style::width(&rest) > room {
+                let cut = style::offset_at(&rest, room).max(1);
+                let (head, tail) = rest.split_at(cut);
+                chunks.push(head.to_string());
+                rest = tail.to_string();
+            }
+            chunks.push(rest);
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                if i > 0 {
+                    first.add("  ", Style::default());
+                }
+                first.add(&chunk, Style::default());
+                rows.push(std::mem::take(&mut first));
+            }
+        }
+        if rows.is_empty() {
+            rows.push(Line::new());
+        }
+        if text.is_empty() {
+            let hint = if self.host.busy() { "Write to the model; it reads this before its next step" } else { "Ask anything · / commands · @ files" };
+            rows[0].add(&style::fit(hint, width.saturating_sub(2)), Style::fg(p.dim));
+        }
+        rows
+    }
+
+    fn input_rows(&self) -> usize {
+        self.input_lines().len().min(12)
+    }
+
+    /// Where the cursor is on the screen: (column, row from the top of the input block).
+    pub fn cursor_place(&self) -> (usize, usize) {
+        let before = self.buffer.text[..self.buffer.cursor].split('\n').count() - 1;
+        let line_start = self.buffer.text[..self.buffer.cursor].rfind('\n').map_or(0, |i| i + 1);
+        let column = style::width(&self.buffer.text[line_start..self.buffer.cursor]);
+        // which wrapped row of that line the column falls on
+        let width = self.width.max(8);
+        let mut row = 0;
+        let mut used = 2;
+        for (n, line) in self.buffer.text.split('\n').enumerate() {
+            if n == before {
+                let mut at = 0;
+                for ch in line.chars() {
+                    if at >= column {
+                        break;
+                    }
+                    at += style::char_width(ch);
+                    used += style::char_width(ch);
+                    if used >= width {
+                        row += 1;
+                        used = 2;
+                    }
+                }
+                break;
+            }
+            let mut at = 2;
+            for ch in line.chars() {
+                at += style::char_width(ch);
+                if at >= width {
+                    row += 1;
+                    at = 2;
+                }
+            }
+            row += 1;
+            used = 2;
+        }
+        let row = row.min(self.input_rows().saturating_sub(1));
+        (used.min(width.saturating_sub(1)), row)
+    }
+
+    /// The `/` or `@` rows: the one Enter takes is marked and in the accent.
+    fn menu_lines(&self) -> Vec<Line> {
+        if self.menu.is_empty() {
+            return Vec::new();
+        }
+        let p = self.host.palette();
+        let start = self.menu_at.saturating_sub(MENU_ROWS / 2).min(self.menu.len().saturating_sub(MENU_ROWS));
+        let rows = &self.menu[start..(start + MENU_ROWS).min(self.menu.len())];
+        let width = self.width;
+        // as wide as the longest label of the whole list, so the descriptions do not shift while it scrolls
+        let label_w = (self.menu.iter().map(|r| style::width(&r.1)).max().unwrap_or(0) + 3).min(40).min(width.saturating_sub(4).max(10));
+        let mut out = Vec::new();
+        for (i, (_, label, desc)) in rows.iter().enumerate().map(|(i, r)| (i + start, r)) {
+            let sel = i == self.menu_at;
+            let mut line = Line::new();
+            line.add(if sel { " ❯ " } else { "   " }, Style::fg(p.accent));
+            let base = if sel { Style { fg: Some(p.accent.to_string()), bold: true, ..Style::default() } } else { Style::default() };
+            line.add(&style::pad(&style::fit(label, label_w.saturating_sub(1)), label_w), base);
+            if !desc.is_empty() && width.saturating_sub(label_w + 4) >= 12 {
+                let d = if sel { Style::fg(p.accent) } else { Style::fg(p.dim) };
+                line.add(&style::fit(desc, width - label_w - 4), d);
+            }
+            out.push(line);
+        }
+        if self.menu.len() > MENU_ROWS {
+            let mut line = Line::new();
+            line.add(&format!("   {} of {} · ↑↓ for more", self.menu_at + 1, self.menu.len()), Style::fg(p.dim));
+            out.push(line);
+        }
+        out
+    }
+
+    /// The shortcuts in as many columns as fit, each key in its own column so the eye can run down them.
+    fn help_lines(&mut self) -> Vec<Line> {
+        let p = self.host.palette();
+        let width = self.width;
+        let key_w = SHORTCUTS.iter().map(|(k, _)| style::width(k)).max().unwrap_or(0) + 1;
+        let what_w = SHORTCUTS.iter().map(|(_, w)| style::width(w)).max().unwrap_or(0) + 1;
+        let cols = ((width.saturating_sub(1)) / (2 + key_w + what_w)).clamp(1, 3);
+        let rows = SHORTCUTS.len().div_ceil(cols);
+        let mut lines = Vec::new();
+        for r in 0..rows {
+            // filled down the columns: related keys stay together
+            let mut line = Line::new();
+            for c in 0..cols {
+                let i = c * rows + r;
+                if let Some((key, what)) = SHORTCUTS.get(i) {
+                    line.add(&format!("  {}", style::pad(key, key_w)), Style::fg(p.accent));
+                    line.add(&style::pad(what, what_w), Style::fg(p.dim));
+                }
+            }
+            lines.push(line);
+        }
+        let available = self.height.saturating_sub(5 + if self.host.busy() { 2 } else { 0 }).max(2);
+        let paged = lines.len() > available;
+        let count = if paged { available - 1 } else { available };
+        let pages = lines.len().div_ceil(count).max(1);
+        self.help_page = self.help_page.min(pages - 1);
+        let mut out: Vec<Line> = lines[self.help_page * count..((self.help_page + 1) * count).min(lines.len())].to_vec();
+        if paged {
+            let mut line = Line::new();
+            line.add(&format!(" {}/{} · ↑↓ more · esc close", self.help_page + 1, pages), Style::fg(p.dim));
+            out.push(line);
+        }
+        out
+    }
+
+    fn hints(&self) -> Vec<(Style, String)> {
+        let p = self.host.palette();
+        let dim = Style::fg(p.dim);
+        if self.finding.is_some() {
+            let (which, count) = self.found;
+            let got = if self.find.is_empty() { "type to search".to_string() } else if count == 0 { "no match".to_string() } else { format!("{which} of {count}") };
+            return vec![(Style::fg(p.accent), got), (dim, " · enter/n older · N newer · esc close".into())];
+        }
+        if self.shell_mode() {
+            return vec![
+                (Style { fg: Some(p.shell.to_string()), bold: true, ..Style::default() }, "! shell".into()),
+                (dim, " · the model sees the output · !! keeps it private".into()),
+            ];
+        }
+        if self.host.busy() {
+            return vec![(dim, "enter queues a message".into())];
+        }
+        vec![(dim, "? for shortcuts".into())]
+    }
+
+    /// The model and a hint on the left; context and cost on the right. A row too short for all of it first
+    /// shortens the bar, then gives things up in this order: the bar (a percentage stays), the cost, the hint, the
+    /// rest of the right side. Something just said (a flash) takes the hint's place and is never given up. While a
+    /// slam plays the bar is up on the stage, so its place here stays empty.
+    fn footer_line(&mut self) -> Line {
+        let p = self.host.palette();
+        let width = self.width;
+        let (model, level, tail) = self.host.footer_parts();
+        let flash = self.flashing() && self.finding.is_none();
+        let hint: Vec<(Style, String)> = if flash { vec![(Style::fg(p.warn), self.flash_text.clone())] } else { self.hints() };
+        let keep = flash || self.finding.is_some(); // the search's count is never given up either
+        let pieces: Vec<&str> = tail.split(" · ").filter(|t| !t.is_empty()).collect();
+        let cost: Vec<&str> = pieces.iter().copied().filter(|t| t.contains('$')).collect();
+        let box_: Vec<&str> = pieces.iter().copied().filter(|t| !t.contains('$')).collect();
+        let size = |parts: &[(Style, String)]| parts.iter().map(|(_, t)| style::width(t)).sum::<usize>();
+        let nominal = if level.is_some() { meter::bar_width(width, self.bar_kind) } else { 0 };
+        let dim = Style::fg(p.dim);
+        let build = |n: usize, with_cost: bool, with_hint: bool, with_box: bool| -> (Vec<(Style, String)>, Vec<(Style, String)>, usize, String) {
+            let label = if n > 0 {
+                "context ".to_string()
+            } else if level.is_some() {
+                format!("{}% context", (level.unwrap_or(0.0) * 100.0).round() as i64)
+            } else {
+                String::new()
+            };
+            let mut right: Vec<(Style, String)> = if label.is_empty() { Vec::new() } else { vec![(dim.clone(), label.clone())] };
+            if n > 0 {
+                let cells = meter::footer(level.unwrap_or(0.0), n, p, self.bar_kind);
+                if self.slam.is_some() {
+                    right.push((Style::default(), " ".repeat(cells.len())));
+                } else {
+                    for cell in cells {
+                        right.push((Style { fg: cell.fg, bg: cell.bg, bold: cell.bold, ..Style::default() }, cell.ch.to_string()));
+                    }
+                }
+            }
+            for text in cost.iter().filter(|_| with_cost).chain(box_.iter().filter(|_| with_box)) {
+                let gap = if right.is_empty() { "" } else { "   " };
+                right.push((dim.clone(), format!("{gap}{text}")));
+            }
+            right.push((Style::default(), "  ".into()));
+            let mut left = vec![(dim.clone(), format!("  {model}"))];
+            if with_hint {
+                left.push((Style::default(), "   ".into()));
+                left.extend(hint.iter().cloned());
+            }
+            (left, right, n, label)
+        };
+        let mut chosen = None;
+        for (bar, with_cost, with_hint, with_box) in [(true, true, true, true), (false, true, true, true), (false, false, true, true), (false, false, keep, true), (false, false, keep, false)] {
+            let mut built = build(if bar { nominal } else { 0 }, with_cost, with_hint, with_box);
+            let mut over = size(&built.0) + size(&built.1) + 2;
+            over = over.saturating_sub(width);
+            if over > 0 && built.2.saturating_sub(over) >= BAR_MIN {
+                built = build(built.2 - over, with_cost, with_hint, with_box);
+                over = 0;
+            }
+            if over == 0 {
+                chosen = Some(built);
+                break;
+            }
+        }
+        let (left, right, n, label) = match chosen {
+            Some(built) => built,
+            // narrower still: what was just said, or the model
+            None => {
+                let left = if keep { vec![(Style::default(), "  ".into())].into_iter().chain(hint.iter().cloned()).collect() } else { vec![(dim.clone(), format!("  {}", style::fit(&model, width.saturating_sub(4).max(1))))] };
+                (left, Vec::new(), 0, String::new())
+            }
+        };
+        self.bar_origin = (width.saturating_sub(size(&right)) + style::width(&label), if n > 0 { n } else { 12 });
+        let mut line = Line::new();
+        for (st, text) in &left {
+            line.add(text, st.clone());
+        }
+        line.add(&" ".repeat(width.saturating_sub(size(&left) + size(&right))), Style::default());
+        for (st, text) in &right {
+            line.add(text, st.clone());
+        }
+        line
+    }
+
+    /// The rows between the activity line and the input while a slam plays.
+    fn stage_lines(&self) -> Vec<Line> {
+        let Some(slam) = &self.slam else { return Vec::new() };
+        meter::stage(slam, self.width, self.host.palette(), self.bar_origin, self.bar_kind)
+            .into_iter()
+            .map(|row| {
+                let mut line = Line::new();
+                for cell in row {
+                    line.add(&cell.ch.to_string(), Style { fg: cell.fg, bg: cell.bg, bold: cell.bold, ..Style::default() });
+                }
+                line
+            })
+            .collect()
+    }
+
+    /// The whole screen: the log above, then the block the input lives in, with the cursor where the text is.
+    pub fn draw(&mut self) {
+        if self.slam.as_ref().is_some_and(|s| s.done()) {
+            self.slam = None;
+        }
+        let p = self.host.palette();
+        let bottom = self.bottom_rows();
+        let log_height = self.height.saturating_sub(bottom);
+        let log = self.log.view(log_height, &p);
+        let mut out = std::io::stdout();
+        let _ = queue!(out, cursor::Hide, cursor::MoveTo(0, 0));
+        let mut row = 0;
+        for line in &log {
+            self.put(&mut out, row, line);
+            row += 1;
+        }
+        let rule = |shell: bool| {
+            let mut line = Line::new();
+            line.add(&"─".repeat(self.width), Style::fg(if shell { p.shell } else { p.rule }));
+            line
+        };
+        let shell = self.shell_mode();
+        if self.host.busy() {
+            let mut line = Line::new();
+            line.add(" ┆", Style::fg(p.rule));
+            self.put(&mut out, row, &line);
+            row += 1;
+        }
+        if self.slam.is_some() {
+            for line in self.stage_lines() {
+                self.put(&mut out, row, &line);
+                row += 1;
+            }
+        } else if self.host.busy() {
+            for line in self.host.activity() {
+                self.put(&mut out, row, &line);
+                row += 1;
+            }
+            self.put(&mut out, row, &Line::new());
+            row += 1;
+        }
+        self.put(&mut out, row, &rule(shell));
+        row += 1;
+        let finding = self.finding.is_some();
+        let mut cursor_row = row;
+        if finding {
+            let mut line = Line::new();
+            line.add("⌕ ", Style { fg: Some(p.accent.to_string()), bold: true, ..Style::default() });
+            line.add("search: ", Style::fg(p.dim));
+            line.add(&self.find, Style::default());
+            self.put(&mut out, row, &line);
+            row += 1;
+        } else {
+            let lines = self.input_lines();
+            let (col, at) = self.cursor_place();
+            for (i, line) in lines.iter().take(self.input_rows()).enumerate() {
+                self.put(&mut out, row, line);
+                if i == at {
+                    cursor_row = row;
+                }
+                row += 1;
+            }
+            cursor_row = cursor_row.min(self.height.saturating_sub(1));
+            let _ = col;
+        }
+        self.put(&mut out, row, &rule(shell));
+        row += 1;
+        if self.menu_visible() {
+            for line in self.menu_lines() {
+                self.put(&mut out, row, &line);
+                row += 1;
+            }
+        } else if self.help {
+            for line in self.help_lines() {
+                self.put(&mut out, row, &line);
+                row += 1;
+            }
+        } else {
+            let line = self.footer_line();
+            self.put(&mut out, row, &line);
+            row += 1;
+        }
+        while row < self.height {
+            self.put(&mut out, row, &Line::new());
+            row += 1;
+        }
+        let col = if finding { 9 + style::width(&self.find) } else { self.cursor_place().0 };
+        let _ = queue!(out, cursor::MoveTo(col as u16, cursor_row as u16), cursor::Show);
+        let _ = out.flush();
+    }
+
+    /// One row, cut to the screen's width and cleared to its end.
+    fn put(&self, out: &mut impl Write, row: usize, line: &Line) {
+        let _ = queue!(out, cursor::MoveTo(0, row as u16), ct::ResetColor);
+        let mut left = self.width;
+        for (st, text) in &line.parts {
+            if left == 0 {
+                break;
+            }
+            let shown = if style::width(text) > left { style::cells(text, 0, left) } else { text.clone() };
+            left -= style::width(&shown);
+            let _ = queue!(out, ct::Print(st.ansi()), ct::Print(shown), ct::Print("\x1b[0m"));
+        }
+        let _ = queue!(out, ct::Print("\x1b[0m"), terminal::Clear(terminal::ClearType::UntilNewLine));
+    }
+}
+
+// ---- pickers --------------------------------------------------------------------------------------------------- //
+
+/// What a picker returns: the index of the row picked, the text typed when it is offered as a row of its own, or
+/// `(action, row)` for a key that ends the question.
+pub enum Pick {
+    Row(usize),
+    Typed(String),
+    Action(String, Option<usize>),
+    None,
+}
+
+/// What a picker draws: the question, what it is about, the rows (the chosen one marked, in the accent, on a
+/// band) and the keys. A short list is read whole: its labels wrap, and details that do not fit beside them go
+/// under them. A long list keeps a row each and cuts what does not fit.
+pub fn picker_body(title: &str, rows: &[(String, String)], shown: &[usize], at: usize, width: usize, subtitle: &str, hint: &str, height: usize) -> Vec<Line> {
+    let p = style::palette("dark");
+    let mut out: Vec<Line> = Vec::new();
+    let mut line = Line::new();
+    line.add(&format!(" {}", style::fit(title, width.saturating_sub(2).max(8))), Style::bold());
+    out.push(line);
+    for para in subtitle.split('\n') {
+        for wrapped in wrap(para.trim(), width.saturating_sub(2).max(8)) {
+            let mut line = Line::new();
+            line.add(&format!(" {wrapped}"), Style::fg(p.dim));
+            out.push(line);
+        }
+    }
+    out.push(Line::new());
+    if shown.is_empty() {
+        let mut line = Line::new();
+        line.add("   nothing matches", Style::fg(p.dim));
+        out.push(line);
+    }
+    let pos = shown.iter().position(|i| *i == at).unwrap_or(0);
+    let start = pos.saturating_sub(PICKER_ROWS / 2).min(shown.len().saturating_sub(PICKER_ROWS));
+    let room = width.saturating_sub(4).max(12); // after the mark, and a cell free at the right edge
+    let label_max = shown.iter().map(|i| style::width(&rows[*i].0)).max().unwrap_or(0);
+    let detail_max = shown.iter().map(|i| style::width(&rows[*i].1)).max().unwrap_or(0);
+    let short = rows.len() <= PICKER_SHORT;
+    let stacked = detail_max > 0 && short && (label_max + 2 + detail_max > room || label_max > PICKER_LABEL);
+    let label_w = label_max.min(if stacked || detail_max == 0 { room } else { room.saturating_sub(14).max(10) });
+    let detail_w = if stacked { 0 } else { detail_max.min(room.saturating_sub(label_w + 2)) };
+    for i in &shown[start..(start + PICKER_ROWS).min(shown.len())] {
+        let sel = *i == at;
+        let (label, detail) = &rows[*i];
+        let band = if sel { Some(p.band) } else { None };
+        let desc = Style { fg: Some(if sel { p.accent.to_string() } else { p.dim.to_string() }), bg: band.map(str::to_string), ..Style::default() };
+        let mut parts = wrap(label, label_w);
+        let first = parts.remove(0);
+        let mut line = Line::new();
+        line.add(if sel { " ❯ " } else { "   " }, Style { fg: Some(p.accent.to_string()), bg: band.map(str::to_string), ..Style::default() });
+        let base = Style { fg: if sel { Some(p.accent.to_string()) } else { None }, bg: band.map(str::to_string), bold: sel, ..Style::default() };
+        line.add(&style::pad(&first, label_w), base.clone());
+        if detail_w > 0 {
+            line.add(&format!("  {}", style::pad(&style::fit(detail, detail_w), detail_w)), desc.clone());
+        }
+        let used = line.width();
+        if sel {
+            line.add(&" ".repeat(width.saturating_sub(used)), base.clone());
+        }
+        out.push(line);
+        for extra in parts {
+            let mut line = Line::new();
+            let text = style::pad(&format!("   {extra}"), if sel { width } else { 0 });
+            line.add(&text, base.clone());
+            out.push(line);
+        }
+        if stacked && !detail.is_empty() {
+            for extra in wrap(detail, room.saturating_sub(2)) {
+                let mut line = Line::new();
+                line.add(&style::pad(&format!("     {extra}"), if sel { width } else { 0 }), desc.clone());
+                out.push(line);
+            }
+        }
+    }
+    if shown.len() > PICKER_ROWS {
+        let mut line = Line::new();
+        line.add(&format!("   {} of {}", pos + 1, shown.len()), Style::fg(p.dim));
+        out.push(line);
+    }
+    let mut line = Line::new();
+    line.add("", Style::default());
+    out.push(line);
+    let mut line = Line::new();
+    line.add(&format!(" {}", style::fit(hint, width.saturating_sub(2).max(8))), Style::fg(p.dim));
+    out.push(line);
+    if out.len() > height {
+        // A compact page keeps the selected choice and cancel key visible even in a split terminal.
+        out.clear();
+        let mut line = Line::new();
+        line.add(&format!(" {}", style::fit(title, width.saturating_sub(2).max(1))), Style::bold());
+        out.push(line);
+        if !subtitle.is_empty() && height >= 6 {
+            let mut line = Line::new();
+            line.add(&format!(" {}", style::fit(&subtitle.split_whitespace().collect::<Vec<_>>().join(" "), width.saturating_sub(2).max(1))), Style::fg(p.dim));
+            out.push(line);
+        }
+        let count = height.saturating_sub(out.len() + 2).max(1);
+        let start = pos.saturating_sub(count / 2).min(shown.len().saturating_sub(count));
+        for i in &shown[start..(start + count).min(shown.len())] {
+            let selected = *i == at;
+            let mut line = Line::new();
+            line.add(if selected { " ❯ " } else { "   " }, if selected { Style::fg(p.accent) } else { Style::default() });
+            line.add(&style::fit(&rows[*i].0, width.saturating_sub(4).max(1)), if selected { Style { fg: Some(p.accent.to_string()), bold: true, ..Style::default() } } else { Style::default() });
+            out.push(line);
+        }
+        if shown.is_empty() {
+            let mut line = Line::new();
+            line.add("   nothing matches", Style::fg(p.dim));
+            out.push(line);
+        }
+        let mut line = Line::new();
+        line.add(&format!(" {} of {}", if shown.is_empty() { 0 } else { pos + 1 }, shown.len()), Style::fg(p.dim));
+        out.push(line);
+        let mut line = Line::new();
+        line.add(&format!(" {}", style::fit(hint, width.saturating_sub(2).max(1))), Style::fg(p.dim));
+        out.push(line);
+    }
+    out
+}
+
+/// Draw a question in place of the input, under the log, and take the keys until it ends.
+fn question(log: &mut ScreenLog, p: &Palette, body: &dyn Fn() -> Vec<Line>, key: &mut dyn FnMut(KeyEvent) -> bool, every: Duration) {
+    let mut out = std::io::stdout();
+    loop {
+        let (width, height) = terminal::size().unwrap_or((80, 24));
+        let (width, height) = (width as usize, height as usize);
+        let lines = body();
+        let log_height = height.saturating_sub(lines.len());
+        let view = log.view(log_height, p);
+        let _ = queue!(out, cursor::Hide, cursor::MoveTo(0, 0));
+        let mut row = 0;
+        for line in &view {
+            put_row(&mut out, row, line, width);
+            row += 1;
+        }
+        while row < log_height {
+            put_row(&mut out, row, &Line::new(), width);
+            row += 1;
+        }
+        for line in &lines {
+            put_row(&mut out, row, line, width);
+            row += 1;
+        }
+        let _ = queue!(out, cursor::Show);
+        let _ = out.flush();
+        if !event::poll(every).unwrap_or(false) {
+            continue;
+        }
+        let Ok(ev) = event::read() else { return };
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                if key(k) {
+                    return;
+                }
+            }
+            Event::Resize(_, _) => {}
+            _ => {}
+        }
+    }
+}
+
+/// One row of a question, cut to the width and cleared to its end.
+fn put_row(out: &mut impl Write, row: usize, line: &Line, width: usize) {
+    let _ = queue!(out, cursor::MoveTo(0, row as u16), ct::ResetColor);
+    let mut left = width;
+    for (st, text) in &line.parts {
+        if left == 0 {
+            break;
+        }
+        let shown = if style::width(text) > left { style::cells(text, 0, left) } else { text.clone() };
+        left -= style::width(&shown);
+        let _ = queue!(out, ct::Print(st.ansi()), ct::Print(shown), ct::Print("\x1b[0m"));
+    }
+    let _ = queue!(out, ct::Print("\x1b[0m"), terminal::Clear(terminal::ClearType::UntilNewLine));
+}
+
+/// An arrow-key list: ↑/↓ move, Enter picks, Esc cancels, typing filters. `typed` ("Use “{}”", detail) is offered
+/// as a row of its own when no label is exactly what was typed, and returned as text when picked. `actions` maps a
+/// key to a name that ends the question; `keys` says them in the hint.
+#[allow(clippy::too_many_arguments)]
+pub fn select(
+    log: &mut ScreenLog,
+    p: &Palette,
+    title: &str,
+    rows: &[(String, String)],
+    subtitle: &str,
+    initial: usize,
+    filterable: bool,
+    typed: Option<(&str, &str)>,
+    actions: &[(KeyCode, String)],
+    keys: &str,
+) -> Pick {
+    let mut pick = Pick::None;
+    let mut done = false;
+    let extra = rows.len();
+    // The rows a filter shows, and the row `at` moves to when it steps by `step`; `None` when nothing is shown.
+    fn shown_of(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>) -> Vec<usize> {
+        let q = filter.to_lowercase();
+        let mut found: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, detail))| label.to_lowercase().contains(&q) || detail.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some((_, _)) = typed {
+            if offered_of(rows, filter, typed) {
+                found.push(rows.len());
+            }
+        }
+        found
+    }
+    fn offered_of(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>) -> bool {
+        let q = filter.trim();
+        typed.is_some() && !q.is_empty() && !rows.iter().any(|(label, _)| label == q)
+    }
+    fn every_of(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>) -> Vec<(String, String)> {
+        if offered_of(rows, filter, typed) {
+            let mut all = rows.to_vec();
+            all.push((typed.unwrap().0.replace("{}", filter.trim()), typed.unwrap().1.to_string()));
+            all
+        } else {
+            rows.to_vec()
+        }
+    }
+    let step = |at: usize, filter: &str, step: isize| -> usize {
+        let idx = shown_of(rows, filter, typed);
+        if idx.is_empty() {
+            return at;
+        }
+        let pos = idx.iter().position(|i| *i == at).unwrap_or(0);
+        idx[(pos as isize + step).clamp(0, idx.len() as isize - 1) as usize]
+    };
+    let mut at = initial.min(rows.len().saturating_sub(1));
+    let mut filter = String::new();
+    let page = move |at: usize, filter: &str| -> Vec<Line> {
+        let mut hint = "↑↓ move · enter select · esc cancel".to_string();
+        if !keys.is_empty() {
+            hint.push_str(&format!(" · {keys}"));
+        }
+        if filterable {
+            hint.push_str(&if filter.is_empty() { " · type to filter".to_string() } else { format!(" · filter: {filter}") });
+        }
+        let (width, height) = terminal::size().unwrap_or((80, 24));
+        picker_body(title, &every_of(rows, &filter, typed), &shown_of(rows, &filter, typed), at, width as usize, subtitle, &hint, (height as usize).saturating_sub(2).max(4))
+    };
+    // The page is drawn from a snapshot of the state, so the key handler can change it.
+    let body = { let (at, filter) = (at, filter.clone()); move || page(at, &filter) };
+    let mut on_key = |key: KeyEvent| -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up => at = step(at, &filter, -1),
+            KeyCode::Char('p') if ctrl => at = step(at, &filter, -1),
+            KeyCode::Down => at = step(at, &filter, 1),
+            KeyCode::Char('n') if ctrl => at = step(at, &filter, 1),
+            KeyCode::PageUp => at = step(at, &filter, -(PICKER_ROWS as isize)),
+            KeyCode::PageDown => at = step(at, &filter, PICKER_ROWS as isize),
+            KeyCode::Enter => {
+                let idx = shown_of(rows, &filter, typed);
+                let chosen = if idx.contains(&at) { Some(at) } else { idx.first().copied() };
+                pick = match chosen {
+                    Some(i) if i == extra && offered_of(rows, &filter, typed) => Pick::Typed(filter.trim().to_string()),
+                    Some(i) => Pick::Row(i),
+                    None => Pick::None,
+                };
+                done = true;
+            }
+            KeyCode::Esc => {
+                pick = Pick::None;
+                done = true;
+            }
+            KeyCode::Char('c') if ctrl => {
+                pick = Pick::None;
+                done = true;
+            }
+            KeyCode::Char('d') if ctrl && !actions.iter().any(|(code, _)| *code == KeyCode::Char('d')) => {
+                pick = Pick::None;
+                done = true;
+            }
+            KeyCode::Backspace => {
+                filter.pop();
+            }
+            code => {
+                if let Some((_, name)) = actions.iter().find(|(c, _)| *c == code) {
+                    let idx = shown_of(rows, &filter, typed);
+                    let on = if idx.contains(&at) && at != extra { Some(at) } else { None };
+                    pick = Pick::Action(name.clone(), on);
+                    done = true;
+                } else if filterable {
+                    if let KeyCode::Char(c) = code {
+                        if !ctrl && !c.is_control() {
+                            filter.push(c);
+                            let idx = shown_of(rows, &filter, typed);
+                            if !idx.is_empty() && !idx.contains(&at) {
+                                at = idx[0];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        done
+    };
+    question(log, p, &body, &mut on_key, Duration::from_millis(200));
+    pick
+}
+
+pub fn confirm(log: &mut ScreenLog, p: &Palette, question: &str, yes: &str, no: &str) -> bool {
+    let rows = vec![(yes.to_string(), String::new()), (no.to_string(), String::new())];
+    matches!(select(log, p, question, &rows, "", 0, false, None, &[], ""), Pick::Row(0))
+}
+
+/// A line to type (`hidden`: shown as dots, its spaces dropped, as a key's are): Enter returns it, Esc gives it up.
+pub fn ask(log: &mut ScreenLog, p: &Palette, title: &str, subtitle: &str, default: &str, hidden: bool) -> Option<String> {
+    let mut text = default.to_string();
+    let mut result: Option<String> = None;
+    let mut done = false;
+    let shown_text = text.clone();
+    let body = move || {
+        let mut out = Vec::new();
+        let mut line = Line::new();
+        line.add(&format!(" {title}"), Style::bold());
+        out.push(line);
+        let (width, _) = terminal::size().unwrap_or((80, 24));
+        for para in subtitle.split('\n') {
+            for wrapped in wrap(para.trim(), (width as usize).saturating_sub(2).max(8)) {
+                let mut line = Line::new();
+                line.add(&format!(" {wrapped}"), Style::fg(p.dim));
+                out.push(line);
+            }
+        }
+        let mut line = Line::new();
+        line.add(" › ", Style { fg: Some(p.accent.to_string()), bold: true, ..Style::default() });
+        let shown = if hidden { "•".repeat(shown_text.chars().filter(|c| !c.is_whitespace()).count()) } else { shown_text.clone() };
+        line.add(&shown, Style::default());
+        out.push(line);
+        let count = if hidden && !shown_text.is_empty() { format!("{} characters · ", shown_text.chars().count()) } else { String::new() };
+        let mut line = Line::new();
+        line.add(&format!(" {count}enter {} · esc cancel", if hidden { "save" } else { "done" }), Style::fg(p.dim));
+        out.push(line);
+        out
+    };
+    let mut on_key = |key: KeyEvent| -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter => {
+                let value = if hidden { text.split_whitespace().collect::<String>() } else { text.trim().to_string() };
+                result = if value.is_empty() { None } else { Some(value) };
+                done = true;
+            }
+            KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('d') if ctrl || key.code == KeyCode::Esc => {
+                result = None;
+                done = true;
+            }
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(c) if !ctrl && !c.is_control() => text.push(c),
+            _ => {}
+        }
+        done
+    };
+    question(log, p, &body, &mut on_key, Duration::from_millis(500));
+    result
+}
+
+pub fn secret(log: &mut ScreenLog, p: &Palette, title: &str, subtitle: &str) -> Option<String> {
+    ask(log, p, title, subtitle, "", true)
+}
+
+/// Run `work` in a thread while a line says what is being waited for, so the screen stays alive (and on the full
+/// screen, what work prints to the log is seen). Returns (true, what work returned); Esc stops waiting and returns
+/// (false, None): the work is left to end by itself, unheard. `tail` gives the output so far (a command's): its
+/// last lines show under the line.
+pub fn wait<T: Send + 'static>(log: &mut ScreenLog, p: &Palette, label: &str, work: Box<dyn FnOnce() -> T + Send>, tail: Option<Box<dyn Fn() -> String + Send>>) -> (bool, Option<T>) {
+    let started = Instant::now();
+    let whole = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let box_ = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<T, String>>));
+    let for_work = box_.clone();
+    let worker = std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        *for_work.lock().unwrap() = Some(result.map_err(|_| "the work stopped unexpectedly".to_string()));
+    });
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished = box_.clone();
+    let body = || {
+        let secs = started.elapsed().as_secs_f64();
+        let (width, height) = terminal::size().unwrap_or((80, 24));
+        let (width, height) = (width as usize, height as usize);
+        let keys = " · esc to stop waiting".to_string() + if tail.is_some() { " · ctrl+o all of it" } else { "" };
+        let mut out = Vec::new();
+        let mut line = Line::new();
+        let spin: Vec<char> = SPIN.chars().collect();
+        line.add(&format!(" {} ", spin[(secs * 8.0) as usize % spin.len()]), Style::fg(p.accent));
+        line.add(label, Style::default());
+        line.add(&format!("  {}{keys}", duration(secs)), Style::fg(p.dim));
+        out.push(line);
+        let text = tail.as_ref().map(|t| t()).unwrap_or_default();
+        let mut lines: Vec<String> = text.trim_end_matches('\n').split('\n').map(str::to_string).collect();
+        let keep = if whole.load(std::sync::atomic::Ordering::SeqCst) { height.saturating_sub(6).max(3) } else { TAIL_LINES };
+        if lines.len() > keep {
+            let hidden = lines.len() - keep + 1;
+            let mut head = vec![format!("… +{hidden} lines")];
+            head.extend(lines[lines.len() - (keep - 1)..].iter().cloned());
+            lines = head;
+        }
+        for line in &lines {
+            let mut row = Line::new();
+            row.add("   │ ", Style::fg(p.rule));
+            row.add(&style::fit(&strip_osc(line).replace('\t', "    "), width.saturating_sub(6).max(10)), Style::fg(p.dim));
+            out.push(row);
+        }
+        out
+    };
+    let mut on_key = {
+        let (stopped, whole) = (stopped.clone(), whole.clone());
+        move |key: KeyEvent| -> bool {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('d') if ctrl || key.code == KeyCode::Esc => {
+                    stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return true;
+                }
+                KeyCode::Char('o') if ctrl => {
+                    whole.store(!whole.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            // the question ends when the work is done, or when Esc stopped the wait
+            finished.lock().unwrap().is_some() || stopped.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    };
+    question(log, p, &body, &mut on_key, Duration::from_millis(120));
+    if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        return (false, None);
+    }
+    let _ = worker.join();
+    let result = box_.lock().unwrap().take();
+    match result {
+        Some(Ok(value)) => (true, Some(value)),
+        Some(Err(problem)) => {
+            log.write(&format!("{problem}\n"));
+            (true, None)
+        }
+        None => (false, None),
+    }
+}

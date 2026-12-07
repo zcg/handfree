@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -194,7 +193,7 @@ impl Store {
     }
 
     fn write_private(&self, path: &std::path::Path, text: &str) -> Result<(), String> {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.root).map_err(|e| e.to_string())?;
+        home::create_private_dir(&self.root).map_err(|e| e.to_string())?;
         home::atomic_write(path, text, Some(0o600)).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
@@ -448,7 +447,17 @@ impl Callback {
     fn start(state: &str, port: u16) -> Result<Callback, AuthError> {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .or_else(|e| if port == 0 { Err(e) } else { TcpListener::bind(("127.0.0.1", 0)) })
-            .map_err(|e| AuthError::Failed(format!("cannot listen on 127.0.0.1: {e}")))?;
+            .map_err(|e| {
+                // WSAEPROVIDERFAILEDINIT: Winsock could not load its providers, which on Windows means the
+                // environment it needs is not there. Say what the environment holds, since nothing else shows it.
+                let hint = if e.raw_os_error() == Some(10106) {
+                    let environment = crate::platform::socket_environment();
+                    if environment.is_empty() { String::new() } else { format!(" [{environment}]") }
+                } else {
+                    String::new()
+                };
+                AuthError::Failed(format!("cannot listen on 127.0.0.1: {e}{hint}"))
+            })?;
         listener.set_nonblocking(true).map_err(|e| AuthError::Failed(e.to_string()))?;
         let port = listener.local_addr().map_err(|e| AuthError::Failed(e.to_string()))?.port();
         let (sender, results) = mpsc::channel();

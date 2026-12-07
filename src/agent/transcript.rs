@@ -23,11 +23,15 @@ pub fn truncate_middle(text: &str, limit: usize, full_path: Option<&str>) -> Str
 }
 
 /// The one tool, bash; its description names the account commands run as.
-pub fn tool_specs(user: &str) -> Value {
+pub fn tool_specs(user: &str, configured_shell: Option<&str>) -> Value {
+    // The tool is called `bash` for every shell, because that is the name the transcript, the journal and the
+    // goldens use; what the description promises is the shell the command really runs in.
+    let shell = crate::platform::shell_label(configured_shell);
+    let background = crate::platform::background_hint(configured_shell);
     json!([{
         "type": "function",
         "name": "bash",
-        "description": format!("Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."),
+        "description": format!("Run a shell command ({shell}) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: {background}  then read LOG later."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -279,5 +283,30 @@ mod tests {
         let after = vec![json!({"text": "x".repeat(50)})];
         let (est, _, _) = estimate_tokens(1000, &before, &after);
         assert!(est.unwrap() < 1000);
+    }
+
+    /// The description promises the shell the command really runs in, and the background-job idiom of that shell.
+    #[test]
+    fn the_description_follows_the_configured_shell() {
+        let ps = tool_specs("me", Some("pwsh"))[0]["description"].as_str().unwrap().to_string();
+        assert!(ps.contains("pwsh -NoProfile -Command"), "{ps}");
+        assert!(ps.contains("Start-Process"), "{ps}");
+        assert!(!ps.contains("nohup"), "{ps}");
+
+        let bash = tool_specs("me", Some("bash"))[0]["description"].as_str().unwrap().to_string();
+        assert!(bash.contains("bash -lc"), "{bash}");
+        assert!(bash.contains("nohup CMD > LOG 2>&1 &"), "{bash}");
+
+        let cmd = tool_specs("me", Some("cmd"))[0]["description"].as_str().unwrap().to_string();
+        assert!(cmd.contains("cmd /c"), "{cmd}");
+        assert!(cmd.contains("start /b"), "{cmd}");
+
+        // The tool keeps its name, and the rest of the wording is FreeHand's.
+        for spec in [tool_specs("me", Some("pwsh")), tool_specs("me", Some("bash"))] {
+            assert_eq!(spec[0]["name"], "bash");
+            let d = spec[0]["description"].as_str().unwrap();
+            assert!(d.contains("as me in the workdir from config.json"), "{d}");
+            assert!(d.contains("combined stdout+stderr and the exit code"), "{d}");
+        }
     }
 }

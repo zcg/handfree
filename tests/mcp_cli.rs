@@ -55,6 +55,52 @@ fn code(o: &Output) -> i32 {
     o.status.code().unwrap()
 }
 
+/// Whether a process is still running (signal 0 on Unix, a process query on Windows).
+fn process_alive(pid: i32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+            .unwrap_or(false)
+    }
+}
+
+/// The named pipe the daemon for `name` listens on (Windows): the one `tokencode` reports through its own state.
+#[cfg(windows)]
+fn pipe_name(home: &Home, name: &str) -> String {
+    let listed = home.tokencode(&["mcp", "call", name, "pid"]);
+    assert_eq!(code(&listed), 0, "{}", err(&listed));
+    // The pipe name carries the user's SID, the spec hash and the server's short name; find it by listing the
+    // machine's pipes and matching the short name.
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "[System.IO.Directory]::GetFiles('\\\\.\\pipe\\')"])
+        .output()
+        .expect("list pipes");
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.contains("tokencode-mcp-") && l.ends_with(name))
+        .unwrap_or_else(|| panic!("no tokencode pipe for {name} in:\n{text}"))
+        .to_string()
+}
+
+/// One request and one reply over a named pipe (Windows).
+#[cfg(windows)]
+fn pipe_call(pipe: &str, request: &[u8]) -> String {
+    use std::fs::OpenOptions;
+    let mut file = OpenOptions::new().read(true).write(true).open(pipe).expect("connect to the pipe");
+    file.write_all(request).unwrap();
+    let mut reply = String::new();
+    file.read_to_string(&mut reply).unwrap();
+    reply
+}
+
 fn add_stdio_server(home: &Home, extra: &[&str]) {
     let mut args = vec!["mcp", "add", "files", "--env", "FAKE_TOKEN=${MY_SECRET}"];
     args.extend(extra);
@@ -256,28 +302,50 @@ fn a_persistent_server_stays_up_between_calls_until_told_to_stop() {
     let echoed = home.tokencode(&["mcp", "call", "files", "echo", "{\"text\": \"hi\"}"]);
     assert_eq!(out(&echoed), "hi | roots: -32601 | token: secret-1\n");
 
-    let sockets: Vec<PathBuf> = std::fs::read_dir(home.0.join("home/mcp"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "sock"))
-        .collect();
-    assert_eq!(sockets.len(), 1);
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(std::fs::metadata(&sockets[0]).unwrap().permissions().mode() & 0o777, 0o600);
-
+    // The daemon listens on a socket private to its owner: a 0600 Unix socket, or a named pipe on Windows.
     let server_pid: i32 = out(&first).trim().parse().unwrap();
-    let mut stream = std::os::unix::net::UnixStream::connect(&sockets[0]).unwrap();
-    stream.write_all(b"{\"op\": \"stop\"}\n").unwrap();
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).unwrap();
-    assert_eq!(reply.trim(), "{\"ok\":true}");
-    for _ in 0..100 {
-        if !sockets[0].exists() && unsafe { libc::kill(server_pid, 0) } != 0 {
-            return;
+    let gone = || !process_alive(server_pid);
+
+    #[cfg(unix)]
+    {
+        let sockets: Vec<PathBuf> = std::fs::read_dir(home.0.join("home/mcp"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "sock"))
+            .collect();
+        assert_eq!(sockets.len(), 1);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&sockets[0]).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let mut stream = std::os::unix::net::UnixStream::connect(&sockets[0]).unwrap();
+        stream.write_all(b"{\"op\": \"stop\"}\n").unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply.trim(), "{\"ok\":true}");
+        for _ in 0..100 {
+            if !sockets[0].exists() && gone() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        panic!("the daemon left its socket or the server process behind");
     }
-    panic!("the daemon left its socket or the server process behind");
+
+    #[cfg(windows)]
+    {
+        // A named pipe has no file and no mode bits: the daemon answers `stop`, then the server process is gone.
+        let pipe = pipe_name(&home, "files");
+        assert!(pipe.starts_with(r"\\.\pipe\tokencode-mcp-"), "the daemon listens on a named pipe: {pipe}");
+        let reply = pipe_call(&pipe, b"{\"op\": \"stop\"}\n");
+        assert_eq!(reply.trim(), "{\"ok\":true}");
+        for _ in 0..100 {
+            if gone() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the daemon left the server process behind");
+    }
 }
 
 #[test]

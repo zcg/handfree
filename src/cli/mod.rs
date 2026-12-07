@@ -2,6 +2,7 @@
 //!
 //! Subcommands are dispatched in `main` below.
 
+mod interactive;
 mod print;
 
 use crate::account;
@@ -37,6 +38,12 @@ commands (each takes --help):
   stats                  tokens used and their cost at API prices
   mcp                    list, add, remove and call MCP servers
   skills                 the skills a session started here is told about
+  web                    the interface in a browser window, served to this machine only
+  doctor                 offline environment and security self-check (no API calls)
+  gc                     reclaim disk space under ~/.freehand (old trash, orphan traces, snapshots)
+  update                 upgrade Freehand with the tool that installed it (uv, pipx or pip)
+  check [SERVICE]        live check of a provider or sign-in with a tiny agent run
+  web                    the interface in a browser window, served to this machine only
   runtime                run the session in $FREEHAND_SESSION, as FreeHand's task container does";
 
 /// What `tokencode` was asked to do without a subcommand.
@@ -108,9 +115,8 @@ fn parse_run(argv: &[String]) -> Result<RunArgs, String> {
                 if args.task.is_some() {
                     return Err(format!("give the task once: after -p, or as '{other}' without -p"));
                 }
-                return Err(format!(
-                    "the interactive session is not part of tokencode; run the task headless with: tokencode -p '{other}'"
-                ));
+                // `tokencode "task"`: the interactive session starts with the task as its first message
+                args.task = Some(other.to_string());
             }
         }
         i += 1;
@@ -133,6 +139,8 @@ pub fn main(argv: Vec<String>) -> i32 {
             return 0;
         }
         Some("runtime") => return runtime(),
+        // The private worker behind an ACP session's MCP servers: this program started as itself.
+        Some(crate::acp_mcp::WORKER) => return crate::acp_mcp::run_worker(&argv[1..]),
         _ => {}
     }
     if let Err(problem) = crate::settings::read_settings() {
@@ -161,10 +169,7 @@ pub fn main(argv: Vec<String>) -> i32 {
     }
     match args.task.clone() {
         Some(task) => print::run(task, args),
-        None => {
-            eprintln!("The interactive session is not part of tokencode; use `tokencode -p \"<task>\"` (see tokencode --help).");
-            2
-        }
+        None => interactive::run(args),
     }
 }
 
@@ -193,6 +198,28 @@ fn subcommand(name: &str) -> Option<(fn(&[String]) -> i32, String)> {
         "stats" => (crate::stats::run, "usage: tokencode stats [--days DAYS] [--by-model]".into()),
         "mcp" => (crate::mcp::run, String::new()),
         "skills" => (crate::skills::run, "usage: tokencode skills".into()),
+        "web" => (
+            crate::server::run,
+            "usage: tokencode web [--port PORT] [--no-open] [--json]
+
+Serves the interface on 127.0.0.1 only, behind the token in the address it prints.".into(),
+        ),
+        "acp" => (
+            crate::acp::run,
+            "usage: tokencode acp [--model MODEL] [--effort LEVEL] [--provider NAME] [--api-base URL] [--api-key-env NAME]".into(),
+        ),
+        "doctor" => (crate::maintain::run_doctor, "usage: tokencode doctor".into()),
+        "gc" => (crate::maintain::run_gc, "usage: tokencode gc [--days DAYS] [--dry-run]".into()),
+        "update" => (crate::maintain::run_update, "usage: tokencode update".into()),
+        "check" => (
+            crate::checkcmd::run,
+            format!(
+                "usage: tokencode check [--provider {{{}}}] [--api-base API_BASE] [--api-key-env API_KEY_ENV] \
+                 [--model MODEL] [--effort {{low,medium,high}}] [{}]",
+                PROVIDERS.join(","),
+                services()
+            ),
+        ),
         _ => return None,
     };
     Some(found)

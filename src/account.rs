@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::providers::{self, ProviderKind};
 use crate::{connections, models, settings};
 use crate::config::truthy;
-use crate::{config, home, pyjson};
+use crate::{config, home, platform, pyjson};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
@@ -26,17 +26,12 @@ fn read_secret(prompt: &str) -> Option<String> {
     }
     eprint!("{prompt}");
     let _ = std::io::stderr().flush();
-    let mut term: libc::termios = unsafe { std::mem::zeroed() };
-    let hidden = unsafe { libc::tcgetattr(0, &mut term) } == 0;
-    if hidden {
-        let mut quiet = term;
-        quiet.c_lflag &= !libc::ECHO;
-        unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &quiet) };
-    }
+    // What is typed is not echoed: the terminal's echo is off on Unix, and the console's on Windows.
+    let hidden = platform::set_echo(false);
     let mut line = String::new();
     let read = stdin.lock().read_line(&mut line);
     if hidden {
-        unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &term) };
+        platform::set_echo(true);
     }
     eprintln!();
     read.ok().filter(|n| *n > 0).map(|_| line.trim().to_string())

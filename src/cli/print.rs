@@ -295,7 +295,7 @@ pub fn run(task: String, args: RunArgs) -> i32 {
                 }
                 return 2;
             }
-            let task_md = session::context_block(&cwd, trusted) + task.trim() + "\n";
+            let task_md = session::context_block(&cwd, trusted, cfg.text("shell")) + task.trim() + "\n";
             if let Err(e) = std::fs::write(d.join("task.md"), task_md) {
                 eprintln!("cannot write the task: {e}");
                 return 2;

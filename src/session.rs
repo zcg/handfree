@@ -5,6 +5,7 @@
 
 use crate::config::truthy;
 use crate::home::{self, local_time, now, read_json};
+use crate::platform;
 use crate::pyjson;
 use crate::settings::{self, git_root};
 use serde_json::{json, Map, Value};
@@ -158,11 +159,30 @@ pub fn all_sessions() -> Vec<SessionInfo> {
 
 /// Sessions started in `cwd`, most recently used first.
 pub fn for_cwd(cwd: &Path, interactive_only: bool) -> Vec<SessionInfo> {
-    let cwd = cwd.display().to_string();
     let found = session_dirs().into_iter().filter_map(|d| info(&d)).filter(|s| {
-        s.cwd() == Some(cwd.as_str()) && (s.turns != 0 || s.has_messages) && (s.interactive() || !interactive_only)
+        s.cwd().is_some_and(|recorded| same_path(Path::new(recorded), cwd))
+            && (s.turns != 0 || s.has_messages)
+            && (s.interactive() || !interactive_only)
     });
     newest_first(found.collect())
+}
+
+/// Whether two paths name the same directory, whatever the spelling: a session records its `cwd` as the tool that
+/// created it wrote it (the Python tool and a shell write forward slashes, a Windows process has backslashes, and a
+/// drive letter may differ in case), so the two are compared as paths rather than as strings.
+pub fn same_path(recorded: &Path, here: &Path) -> bool {
+    fn key(path: &Path) -> String {
+        // Canonicalize when both sides exist (this also resolves a short 8.3 name), else compare the spellings.
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let text = path.to_string_lossy().replace('\\', "/");
+        let text = text.strip_prefix("//?/").unwrap_or(&text).to_string();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    }
+    key(recorded) == key(here)
 }
 
 /// The one session directory whose name starts with `prefix`.
@@ -250,31 +270,23 @@ pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
 }
 
 fn uname() -> (String, String, String) {
-    let mut info: libc::utsname = unsafe { std::mem::zeroed() };
-    if unsafe { libc::uname(&mut info) } != 0 {
-        return ("Linux".into(), String::new(), String::new());
-    }
-    let field = |chars: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(chars.as_ptr()) }.to_string_lossy().into_owned();
-    (field(&info.sysname), field(&info.release), field(&info.machine))
+    platform::os_info()
 }
 
 fn macos_version() -> String {
-    std::process::Command::new("sw_vers")
-        .arg("-productVersion")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+    platform::macos_version()
 }
 
-pub fn environment(cwd: &Path) -> String {
+pub fn environment(cwd: &Path, configured_shell: Option<&str>) -> String {
     let (system, release, machine) = uname();
     let os_name = if system == "Darwin" { format!("macOS {}", macos_version()) } else { format!("{system} {release}") };
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "sh".into());
-    let shell = Path::new(&shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(shell);
+    // The shell a command actually runs in, which on Windows is PowerShell and not the one $SHELL names, and
+    // which the person may have set to Git Bash or cmd.
+    let shell = platform::shell_label(configured_shell);
     let mut lines = vec![
         format!("cwd: {}", cwd.display()),
         format!("os: {os_name} ({machine})"),
-        format!("shell: {shell} (commands run in bash -lc)"),
+        format!("shell: {shell} (commands run in {shell})"),
         format!("date: {}", local_time(now()).date()),
     ];
     if let Some(root) = git_root(cwd) {
@@ -294,9 +306,9 @@ fn instruction_block(file: &Path, tag: &str, max_chars: usize) -> String {
 
 /// Environment and instructions, sent once at the start of a session as part of the first message. `project` is
 /// false in a folder the person does not trust, whose AGENTS.md and skills are then left out.
-pub fn context_block(cwd: &Path, project: bool) -> String {
+pub fn context_block(cwd: &Path, project: bool, configured_shell: Option<&str>) -> String {
     let max_chars = 40000;
-    let mut parts = vec![format!("<environment>\n{}\n</environment>", environment(cwd))];
+    let mut parts = vec![format!("<environment>\n{}\n</environment>", environment(cwd, configured_shell))];
     let mine = home::home().join("AGENTS.md");
     if mine.is_file() {
         parts.push(instruction_block(&mine, "user_instructions", max_chars));
@@ -311,9 +323,244 @@ pub fn context_block(cwd: &Path, project: bool) -> String {
     format!("<context>\n{}\n</context>\n\n", parts.join("\n"))
 }
 
+
+// ---- trash (the web's soft delete) ----------------------------------------------------------------------------- //
+
+/// The marker a trashed session carries: `gc` measures a session's time in the trash from it.
+pub const TRASHED_AT: &str = ".trashed-at";
+
+/// Take a session out of every list by moving it to trash/ under FreeHand's home (as the web's delete does): not
+/// deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere.
+pub fn trash(d: &Path) -> Result<PathBuf, String> {
+    // Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
+    // moved: a turn starting meanwhile in another process is refused instead of writing into it.
+    fs::create_dir_all(d.join(".state")).map_err(|e| format!("cannot create {}/.state: {e}", d.display()))?;
+    let lock_path = d.join(".state").join("session.lock");
+    let lock = home::FileLock::acquire(&lock_path, false).map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+    let Some(_lock) = lock else {
+        return Err("the model is working in that session in another Freehand; stop it there first".to_string());
+    };
+    let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut target = home::home().join("trash").join(&name);
+    fs::create_dir_all(target.parent().unwrap_or(Path::new("."))).map_err(|e| format!("cannot create {}: {e}", target.display()))?;
+    if target.exists() {
+        target = target.with_file_name(format!("{name}-{}", now() as i64));
+    }
+    // Write the timestamp before the session becomes visible to gc.
+    fs::write(d.join(TRASHED_AT), b"").map_err(|e| format!("cannot write {}/{}: {e}", d.display(), TRASHED_AT))?;
+    // The lock is held by an open file inside the folder; on Windows the rename only succeeds while the handle
+    // allows the delete, so the lock is dropped first and a turn that starts meanwhile is refused by the rename.
+    drop(_lock);
+    fs::rename(d, &target).map_err(|e| format!("cannot move {} to {}: {e}", d.display(), target.display()))?;
+    Ok(target)
+}
+
+// ---- naming a session after its first exchange ------------------------------------------------------------------ //
+
+pub const TITLE_PROMPT: &str = "You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.";
+
+/// Whether sessions are named automatically (`session_titles` in config.json; "off" turns it off).
+pub fn auto_titles() -> bool {
+    settings::load_settings().get("session_titles").and_then(Value::as_str) != Some("off")
+}
+
+/// What the model answered with, as a title: its first non-empty line without the wrapping, the label and the
+/// full stop models like to add. Empty when there is nothing to keep.
+pub fn clean_title(reply: &str) -> String {
+    let line = reply.trim().lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut line = line.to_string();
+    for _ in 0..2 {
+        // **Title: "x"**: the wrapping, the label, the wrapping again
+        line = line.trim().trim_start_matches('#').trim().trim_matches(|c| matches!(c, '*' | '_' | '`' | '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}' | '\u{300c}' | '\u{300d}' | '\u{300e}' | '\u{300f}')).trim().to_string();
+        if let Some(rest) = strip_title_label(&line) {
+            line = rest.to_string();
+        }
+    }
+    line.trim_end_matches(['.', '\u{3002}', '!', '\u{ff01}']).trim().chars().take(80).collect()
+}
+
+/// `^(title|标题)\s*[:：]\s*`, case-insensitively.
+fn strip_title_label(line: &str) -> Option<&str> {
+    for label in ["title", "\u{6807}\u{9898}"] {
+        if line.len() >= label.len() {
+            let (head, rest) = line.split_at(label.len());
+            if head.eq_ignore_ascii_case(label) || head == label {
+                let rest = rest.trim_start();
+                if let Some(after) = rest.strip_prefix([':', '\u{ff1a}']) {
+                    return Some(after.trim_start());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Name a session after its first exchange, with one small call to its own model, and keep the name. Nothing is
+/// done when the person named it already, or when the call fails: the first line of their message stays the name.
+/// The model of the session never sees this call, and its tokens are not in the session's cost.
+pub fn auto_title(d: &Path) -> Option<String> {
+    if read_json(&d.join("session.json")).and_then(|s| s.get("title").cloned()).is_some_and(|t| truthy(&t)) {
+        return None;
+    }
+    let entries = crate::export::timeline(d);
+    let asked = entries
+        .iter()
+        .find_map(|e| match e {
+            crate::export::Entry::User { text, queued: false, .. } => Some(text.trim()),
+            _ => None,
+        })
+        .unwrap_or("");
+    let said = entries
+        .iter()
+        .find_map(|e| match e {
+            crate::export::Entry::Assistant { text } => Some(text.trim()),
+            _ => None,
+        })
+        .unwrap_or("");
+    if asked.is_empty() {
+        return None;
+    }
+    let mut cfg = read_json(&d.join("config.json"))?.as_object()?.clone();
+    // A scratch session in the system temporary directory: its own journal, its own trace, its own cost.
+    let base = std::env::temp_dir().join(format!("tokencode-title-{}-{}", std::process::id(), &home::uuid4_hex()[..6]));
+    let h = base.join("title");
+    fs::create_dir_all(&h).ok()?;
+    let outcome = title_call(&h, &mut cfg, asked, said);
+    let _ = fs::remove_dir_all(&base);
+    let (reply, calls) = outcome?;
+    let title = clean_title(&reply);
+    if title.is_empty() || calls {
+        return None;
+    }
+    // Named by the person meanwhile: theirs stays.
+    if read_json(&d.join("session.json")).and_then(|s| s.get("title").cloned()).is_some_and(|t| truthy(&t)) {
+        return None;
+    }
+    set_title(d, &title).ok()?;
+    Some(title)
+}
+
+/// One model call in a session of its own; the reply's text and whether it asked for a tool.
+fn title_call(h: &Path, cfg: &mut Map<String, Value>, asked: &str, said: &str) -> Option<(String, bool)> {
+    let workdir = h.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    cfg.insert("workdir".into(), json!(workdir));
+    cfg.insert("reasoning_effort".into(), json!("low"));
+    cfg.insert("max_turns".into(), json!(1));
+    cfg.insert("status_line".into(), json!(false));
+    cfg.insert("progress_updates".into(), json!(false));
+    fs::write(h.join("config.json"), crate::pyjson::default(&Value::Object(cfg.clone()))).ok()?;
+    fs::write(h.join("prompt.md"), TITLE_PROMPT).ok()?;
+    let mut agent = crate::agent::Agent::open(h).ok()?;
+    agent.log_to_stderr = false;
+    agent.start().ok()?;
+    let take = |text: &str, limit: usize| text.chars().take(limit).collect::<String>();
+    let began = if said.is_empty() { String::new() } else { format!("
+
+The reply began:
+{}", take(said, 1000)) };
+    let text = format!("The person wrote:
+{}{began}", take(asked, 2000));
+    let item = agent.provider.user_text(&text);
+    agent.items = vec![item];
+    let resp = agent.call_model().ok()?;
+    let digest = agent.provider.digest(&resp, false);
+    Some((digest.text, !digest.calls.is_empty()))
+}
+
+/// A model selected in an older connection must not overwrite a different new-session default.
+pub fn save_session_setting(config: &Map<String, Value>, key: &str, value: Value) -> Result<(), String> {
+    let _lock = settings::lock().map_err(|e| format!("config.lock cannot be opened ({e})."))?;
+    let mut data = settings::read_settings()?;
+    if data.get("active_connection").is_some_and(truthy)
+        && config.get("connection_id") != data.get("active_connection")
+    {
+        return Ok(());
+    }
+    if config.get("gateway") != data.get("gateway") {
+        return Ok(());
+    }
+    if !config.get("gateway").is_some_and(truthy) {
+        let same = match (crate::connections::identity(config), crate::connections::identity(&data)) {
+            (Ok(mine), Ok(theirs)) => mine == theirs,
+            _ => false,
+        };
+        if !same {
+            return Ok(());
+        }
+    }
+    data.insert(key.to_string(), value);
+    settings::sync_connection(&mut data);
+    settings::write_settings(&data).map_err(|e| format!("{} cannot be written ({e}).", settings::settings_path().display()))
+}
+
+// ---- the first time in a folder --------------------------------------------------------------------------------- //
+
+/// What a person answers when asked whether they trust a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustAnswer {
+    Yes,
+    No,
+    /// They backed out; nothing is recorded.
+    None,
+}
+
+/// The first time in a folder: whether the person trusts what is in it. `TrustAnswer::None` when they backed out.
+/// The choice is recorded with `set_trust`; a folder whose trust is already decided is not asked about.
+pub fn ask_trust(cwd: &Path, answer: TrustAnswer) -> Result<Option<bool>, String> {
+    match answer {
+        TrustAnswer::None => Ok(None),
+        TrustAnswer::Yes => {
+            settings::set_trust(cwd, true)?;
+            Ok(Some(true))
+        }
+        TrustAnswer::No => {
+            settings::set_trust(cwd, false)?;
+            Ok(Some(false))
+        }
+    }
+}
+
+/// The question and its two choices, as the interactive interface shows them.
+pub fn trust_question(cwd: &Path) -> String {
+    format!(
+        "Do you trust the files in this folder?\n{}\n Either way, commands run with your permissions: tokencode has no sandbox. Use a container for code you do not trust.\n  1) Yes, I trust this folder - its AGENTS.md and project skills are loaded\n  2) No - its AGENTS.md and project skills are left out",
+        settings::project_key(cwd)
+    )
+}
+
+/// Reads one answer from a terminal for `ask_trust`: "1"/"y"/"yes" trusts, "2"/"n"/"no" does not, anything else backs out.
+pub fn read_trust_answer(prompt: &str) -> TrustAnswer {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return TrustAnswer::None;
+    }
+    print!("{prompt}\nTrust this folder? [1/2] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if stdin.lock().read_line(&mut line).is_err() {
+        return TrustAnswer::None;
+    }
+    match line.trim().to_lowercase().as_str() {
+        "1" | "y" | "yes" => TrustAnswer::Yes,
+        "2" | "n" | "no" => TrustAnswer::No,
+        _ => TrustAnswer::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The environment block names the shell the commands really run in, whatever the person configured.
+    #[test]
+    fn the_environment_block_names_the_configured_shell() {
+        let cwd = std::env::current_dir().unwrap();
+        let ps = environment(&cwd, Some("pwsh"));
+        assert!(ps.contains("shell: pwsh -NoProfile -Command (commands run in pwsh -NoProfile -Command)"), "{ps}");
+        assert!(environment(&cwd, Some("bash")).contains("shell: bash -lc"));
+        assert!(environment(&cwd, Some("cmd")).contains("shell: cmd /c"));
+    }
 
     #[test]
     fn long_titles_end_at_a_word() {
@@ -324,3 +571,4 @@ mod tests {
         assert_eq!(clip_title("short", 80), "short");
     }
 }
+

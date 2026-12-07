@@ -1,0 +1,746 @@
+//! The Windows side of the platform layer, on top of `windows-sys` (the Microsoft windows-rs bindings): the types,
+//! constants and entry points the rest of the crate needs, and nothing else. Every function here has a Unix
+//! counterpart in the parent module with the same contract.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use std::ptr;
+use std::time::Duration;
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, TRUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+};
+use windows_sys::Win32::Security::Authorization::{
+    SetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
+use windows_sys::Win32::Security::{
+    AddAccessAllowedAceEx, EqualSid, GetAce, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount,
+    GetTokenInformation, InitializeAcl, IsValidSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PSID,
+    PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, UnlockFileEx, WriteFile,
+};
+use windows_sys::Win32::System::Console::{
+    GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler, SetConsoleMode, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+    ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+};
+use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+};
+use windows_sys::Win32::System::Environment::SetEnvironmentVariableW;
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemDirectoryW, GetVersionExW, GetWindowsDirectoryW, OSVERSIONINFOEXW,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, WaitForSingleObject,
+};
+
+type PCWSTR = *const u16;
+
+// -- small helpers --------------------------------------------------------------------------------------------- //
+
+fn wide(text: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn raw_error() -> WIN32_ERROR {
+    unsafe { GetLastError() }
+}
+
+fn last_error() -> io::Error {
+    io::Error::from_raw_os_error(raw_error() as i32)
+}
+
+// -- random bytes --------------------------------------------------------------------------------------------- //
+
+/// Fills `buf` from the system generator. False when the generator cannot be read, so the caller can fall back.
+pub fn random_bytes(buf: &mut [u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    // RtlGenRandom is the documented system generator behind `BCryptGenRandom`; it takes a `ULONG` length.
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn SystemFunction036(buffer: *mut u8, length: u32) -> u8;
+    }
+    unsafe { SystemFunction036(buf.as_mut_ptr(), buf.len() as u32) != 0 }
+}
+
+// -- Ctrl-C --------------------------------------------------------------------------------------------------- //
+
+/// Makes Ctrl-C and Ctrl-Break reach the harness as a normal shutdown instead of killing the process outright.
+///
+/// The handler does nothing itself: it only has to exist, so the console does not terminate the process before the
+/// runtime's own cancellation path runs. Returning `TRUE` says the event was handled.
+pub fn install_console_ctrl_handler() {
+    unsafe extern "system" fn handler(_event: u32) -> i32 {
+        // Returning TRUE says the event was handled, which keeps the console from terminating the process before
+        // the runtime's own cancellation runs. The handler deliberately does nothing else: it cannot touch the
+        // runtime's state from here.
+        TRUE
+    }
+    unsafe {
+        SetConsoleCtrlHandler(Some(handler), TRUE);
+    }
+}
+
+/// Turns the console's echo on or off, so a key can be read without showing it. False when there is no console
+/// (stdin is redirected), which is not an error: there is simply nothing to hide.
+pub fn set_echo(on: bool) -> bool {
+    unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return false;
+        }
+        let mut mode = 0u32;
+        if GetConsoleMode(handle, &mut mode) == 0 {
+            return false;
+        }
+        let wanted = if on { mode | ENABLE_ECHO_INPUT } else { mode & !ENABLE_ECHO_INPUT };
+        if wanted == mode {
+            return true;
+        }
+        SetConsoleMode(handle, wanted) != 0
+    }
+}
+
+// -- the current user ----------------------------------------------------------------------------------------- //
+
+// The process token and the buffer its `TOKEN_USER` is read into.
+fn token_user() -> Option<(HANDLE, Vec<u8>)> {
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), 0x0008 /* TOKEN_QUERY */, &mut token) == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        // The first call reports the size; it is expected to fail with ERROR_INSUFFICIENT_BUFFER.
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        if GetTokenInformation(token, TokenUser, buffer.as_mut_ptr() as *mut _, needed, &mut needed) == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        Some((token, buffer))
+    }
+}
+
+/// The current user's SID in its text form, e.g. `S-1-5-21-…-1001`.
+pub fn current_user_sid() -> Option<String> {
+    let (token, buffer) = token_user()?;
+    let sid: PSID = unsafe { (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let text = unsafe {
+        if IsValidSid(sid) == 0 {
+            None
+        } else {
+            let count = *GetSidSubAuthorityCount(sid);
+            // A SID is revision (1 byte), sub-authority count (1 byte), identifier authority (6 bytes,
+            // big-endian), then the sub-authorities. The authority therefore starts at offset 2, not at the end
+            // of an 8-byte header: reading it from offset 6 walks into the first sub-authority and prints a
+            // nonsense authority, which is what once made every pipe name and lock owner wrong.
+            let bytes = std::slice::from_raw_parts((sid as *const u8).add(2), 6);
+            let authority = bytes.iter().fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
+            let mut text = format!("S-1-{authority}");
+            for index in 0..count {
+                text.push_str(&format!("-{}", *GetSidSubAuthority(sid, index as u32)));
+            }
+            Some(text)
+        }
+    };
+    unsafe { CloseHandle(token) };
+    text
+}
+
+// -- a file private to the current user ------------------------------------------------------------------------ //
+
+/// Replaces the ACL of `path` with one entry: the current user, full control. Inherited entries are dropped
+/// (`PROTECTED_DACL_SECURITY_INFORMATION`), which is what makes a file private on Windows.
+///
+/// A directory's entry is also inheritable. Without that, a file created inside the private directory inherits
+/// nothing at all and is born with an empty DACL, which nobody can open: the next process to want `<home>/auth.lock`
+/// is refused with `ERROR_ACCESS_DENIED`, and every command that writes credentials fails.
+pub fn restrict_to_current_user(path: &Path, directory: bool) -> io::Result<()> {
+    let (token, buffer) = token_user().ok_or_else(|| io::Error::other("cannot read the current user's token"))?;
+    let sid: PSID = unsafe { (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let ace_flags = if directory { OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE } else { 0 };
+    let result = unsafe {
+        let sid_len = GetLengthSid(sid) as usize;
+        // One ACCESS_ALLOWED_ACE whose variable-length SID starts at `SidStart`.
+        let ace_size = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + sid_len;
+        let acl_size = std::mem::size_of::<ACL>() + ace_size;
+        let mut acl = vec![0u8; acl_size];
+        if InitializeAcl(acl.as_mut_ptr() as *mut ACL, acl_size as u32, ACL_REVISION as u32) == 0 {
+            Err(last_error())
+        } else if AddAccessAllowedAceEx(acl.as_mut_ptr() as *mut ACL, ACL_REVISION, ace_flags, FILE_ALL_ACCESS, sid) == 0 {
+            Err(last_error())
+        } else {
+            let name = wide_path(path);
+            let status = SetNamedSecurityInfoW(
+                name.as_ptr() as PCWSTR,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                acl.as_ptr() as *const ACL,
+                ptr::null(),
+            );
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(status as i32))
+            }
+        }
+    };
+    unsafe { CloseHandle(token) };
+    result
+}
+
+/// The mode `stat` would report for `path`: 0600 when the ACL grants the current user alone, 0666 otherwise.
+///
+/// Windows has no mode bits, so this is the closest honest answer: what `restrict_to_current_user` writes reads
+/// back as private, and anything that inherits entries does not.
+pub fn file_mode(path: &Path) -> u32 {
+    if is_private_to_current_user(path) {
+        0o600
+    } else {
+        0o666
+    }
+}
+
+/// Whether the DACL of `path` grants access to the current user and to nobody else.
+pub fn is_private_to_current_user(path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+
+    let Some((token, buffer)) = token_user() else { return false };
+    let me: PSID = unsafe { (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let name = wide_path(path);
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut descriptor: *mut _ = ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr() as PCWSTR,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    let mut private = false;
+    if status == 0 && !dacl.is_null() {
+        // windows-sys 0.101 has no `GetAceCount` binding; `AceCount` is the header field the Win32 macro reads.
+        let count = unsafe { (*dacl).AceCount };
+        private = count == 1 && unsafe {
+            let mut ace: *mut _ = ptr::null_mut();
+            if GetAce(dacl, 0, &mut ace) == 0 {
+                false
+            } else {
+                let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
+                let owner = std::ptr::addr_of!(allowed.SidStart) as PSID;
+                EqualSid(owner, me) != 0
+            }
+        };
+    }
+    unsafe {
+        if !descriptor.is_null() {
+            LocalFree(descriptor as _);
+        }
+        CloseHandle(token);
+    }
+    private
+}
+
+// -- an exclusive file lock ------------------------------------------------------------------------------------ //
+
+/// `LockFileEx` over the first byte. Without `wait` the call fails at once when another process holds the lock.
+pub fn lock_file(file: &fs::File, wait: bool) -> io::Result<bool> {
+    let handle = file.as_raw_handle() as HANDLE;
+    let mut overlapped = OVERLAPPED::default();
+    let mut flags = LOCKFILE_EXCLUSIVE_LOCK;
+    if !wait {
+        flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    }
+    if unsafe { LockFileEx(handle, flags, 0, 1, 0, &mut overlapped) } != 0 {
+        return Ok(true);
+    }
+    let err = last_error();
+    match err.raw_os_error() {
+        Some(code) if code == ERROR_LOCK_VIOLATION as i32 => Ok(false),
+        _ => Err(err),
+    }
+}
+
+pub fn unlock_file(file: &fs::File) {
+    let handle = file.as_raw_handle() as HANDLE;
+    let mut overlapped = OVERLAPPED::default();
+    unsafe {
+        UnlockFileEx(handle, 0, 1, 0, &mut overlapped);
+    }
+}
+
+// -- the OS version -------------------------------------------------------------------------------------------- //
+
+pub fn os_info() -> (String, String, String) {
+    let mut info = OSVERSIONINFOEXW::default();
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOEXW>() as u32;
+    unsafe { GetVersionExW(&mut info as *mut _ as *mut _) };
+    let release = format!("{}.{}.{}", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber);
+    let machine = match std::env::var("PROCESSOR_ARCHITECTURE").as_deref() {
+        Ok("ARM64") => "arm64".to_string(),
+        Ok("x86") => "x86".to_string(),
+        _ => "x86_64".to_string(),
+    };
+    ("Windows".into(), release, machine)
+}
+
+// -- opening a file or URL with the default application -------------------------------------------------------- //
+
+// `ShellExecuteW` with the default verb: starts the program associated with the target and returns at once.
+// Returns the instance handle, or an error code of 32 or less when it could not start.
+//
+// Declared by hand rather than through windows-sys, because the shell API is not in the feature set the platform
+// layer enables; it is the one entry point here that comes from outside it.
+#[link(name = "shell32")]
+extern "system" {
+    pub fn ShellExecuteW(
+        hwnd: *mut core::ffi::c_void,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+    ) -> *mut core::ffi::c_void;
+}
+
+// -- what Winsock needs to start -------------------------------------------------------------------------------- //
+
+/// Makes sure this process can initialise Winsock, and returns whether it had to repair the environment to do so.
+///
+/// A process started with a cleared environment (a test harness, a service, a CI runner that passes `env_clear`)
+/// has no `SystemRoot`. Winsock resolves its providers through `%SystemRoot%\System32\mswsock.dll`, so without it
+/// the very first `socket()` call fails with `WSAEPROVIDERFAILEDINIT` (10106) and nothing that needs the network
+/// works: not the sign-in callback listener, not an HTTP request. `GetSystemDirectoryW` needs no environment, so
+/// the value is put back from it when it is missing or empty; a process that already has one is left alone.
+pub fn ensure_winsock_environment() -> bool {
+    if std::env::var_os("SystemRoot").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    let Some(root) = windows_directory() else { return false };
+    let value: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut repaired = false;
+    // `SystemRoot` is what Winsock resolves its providers through; `SYSTEMROOT` and `WINDIR` are the spellings
+    // other parts of the system use for the same directory, and a child that starts with an empty environment
+    // needs them too.
+    for name in ["SystemRoot", "SYSTEMROOT", "WINDIR"] {
+        let name = wide(name);
+        // SAFETY: both strings are NUL-terminated and outlive the call, and this runs as the first statement of
+        // `main`, before any thread exists that could be reading the environment.
+        if unsafe { SetEnvironmentVariableW(name.as_ptr() as PCWSTR, value.as_ptr()) } != 0 {
+            repaired = true;
+        }
+    }
+    repaired
+}
+
+/// The Windows directory (`C:\WINDOWS`), which is what `SystemRoot` has to be.
+///
+/// `GetSystemDirectoryW` answers `C:\WINDOWS\System32`, which is not the same thing: Winsock loads its providers
+/// from `%SystemRoot%\System32\mswsock.dll`, so a `SystemRoot` that already ends in `System32` sends it looking in
+/// `C:\WINDOWS\System32\System32` and every socket call fails with `WSAEPROVIDERFAILEDINIT` (10106).
+fn windows_directory() -> Option<String> {
+    let mut buffer = vec![0u16; 260];
+    // The length is in characters and does not count the terminator the call writes.
+    let len = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len > 0 && len < buffer.len() {
+        return Some(String::from_utf16_lossy(&buffer[..len]));
+    }
+    // No answer from the API: take the system directory and drop its last component.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return None;
+    }
+    let system = String::from_utf16_lossy(&buffer[..len]);
+    let trimmed = system.trim_end_matches(['\\', '/']);
+    let (root, last) = trimmed.rsplit_once('\\')?;
+    last.eq_ignore_ascii_case("System32").then(|| root.to_string())
+}
+
+/// What the environment holds for Winsock, for an error message that has to explain a socket failure.
+pub fn winsock_environment() -> String {
+    format!(
+        "SystemRoot={:?} SYSTEMROOT={:?} WINDIR={:?}",
+        std::env::var("SystemRoot"),
+        std::env::var("SYSTEMROOT"),
+        std::env::var("WINDIR")
+    )
+}
+
+// -- named pipes ----------------------------------------------------------------------------------------------- //
+
+/// Whether a daemon is listening on `name`.
+///
+/// A named pipe has no file to stat, so this has to open it, and opening a pipe *connects* to the instance that is
+/// waiting for a client. Closing that handle at once therefore takes the daemon's only free instance and throws it
+/// away, which is why nothing may call this just to find out whether a daemon is there: a caller that wants to talk
+/// to the daemon has to connect and use the connection (`PipeStream::connect`). This stays for a caller that only
+/// needs the answer, and it reports `true` only when a client can really be served, i.e. when an instance is free
+/// or `WaitNamedPipe` says one will be in a moment.
+pub fn pipe_exists(name: &str) -> bool {
+    let wide_name = wide(name);
+    // ERROR_PIPE_BUSY: the daemon is there, every instance is taken. That is "it exists", not "it is missing".
+    if unsafe { WaitNamedPipeW(wide_name.as_ptr() as PCWSTR, 0) } != 0 {
+        return true;
+    }
+    if raw_error() == ERROR_SEM_TIMEOUT {
+        return true;
+    }
+    let handle = unsafe {
+        CreateFileW(
+            wide_name.as_ptr() as PCWSTR,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return raw_error() == ERROR_PIPE_BUSY;
+    }
+    unsafe { CloseHandle(handle) };
+    true
+}
+
+/// A named pipe the daemon listens on. The instance waiting for a client is created before it is needed and its
+/// `ConnectNamedPipe` is already pending, so a client that arrives between two polls is not refused.
+pub struct PipeListener {
+    name: Vec<u16>,
+    pending: Option<(HANDLE, HANDLE)>,
+}
+
+impl PipeListener {
+    pub fn bind(name: &str) -> Option<PipeListener> {
+        let mut listener = PipeListener { name: wide(name), pending: None };
+        if !listener.new_instance() {
+            return None;
+        }
+        Some(listener)
+    }
+
+    /// Creates one instance and starts waiting on it. False when the pipe cannot be created.
+    fn new_instance(&mut self) -> bool {
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                self.name.as_ptr() as PCWSTR,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                ptr::null(),
+            )
+        };
+        if pipe == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let event = unsafe { CreateEventW(ptr::null(), TRUE, 0, ptr::null()) };
+        if event.is_null() {
+            unsafe { CloseHandle(pipe) };
+            return false;
+        }
+        let mut overlapped = OVERLAPPED::default();
+        overlapped.hEvent = event;
+        if unsafe { ConnectNamedPipe(pipe, &mut overlapped) } == 0 {
+            let code = raw_error();
+            // ERROR_PIPE_CONNECTED: a client was already there, which is a connection like any other.
+            if code != ERROR_IO_PENDING && code != ERROR_PIPE_CONNECTED {
+                unsafe {
+                    CloseHandle(pipe);
+                    CloseHandle(event);
+                }
+                return false;
+            }
+        }
+        self.pending = Some((pipe, event));
+        true
+    }
+
+    /// Waits up to `poll` for a client. `None` on timeout; the listener stays bound either way.
+    pub fn accept(&mut self, poll: Duration) -> Option<PipeStream> {
+        let (pipe, event) = self.pending.take()?;
+        // The event belongs to the ConnectNamedPipe that is already pending on this instance, so it must not be
+        // reset here: a client that arrived since the last poll has already signalled it, and resetting would
+        // lose that client for good.
+        let mut overlapped = OVERLAPPED::default();
+        overlapped.hEvent = event;
+        let waited = unsafe { WaitForSingleObject(event, poll.as_millis().min(u32::MAX as u128) as u32) };
+        if waited == WAIT_TIMEOUT {
+            // Nobody came: keep this instance pending and say so, rather than dropping the client that may be
+            // arriving right now.
+            self.pending = Some((pipe, event));
+            return None;
+        }
+        if waited != WAIT_OBJECT_0 {
+            unsafe {
+                CancelIo(pipe);
+                CloseHandle(pipe);
+                CloseHandle(event);
+            }
+            // That instance is gone; without a new one no client could ever connect again, and every later
+            // poll would answer `None` at once.
+            self.new_instance();
+            return None;
+        }
+        let mut transferred = 0u32;
+        let completed = unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, FALSE) } != 0;
+        unsafe { CloseHandle(event) };
+        // A client that opened and closed at once is not a failure of the server: drop that instance and go on
+        // waiting on the next one.
+        if !completed {
+            unsafe {
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+            if !self.new_instance() {
+                return None;
+            }
+            return None;
+        }
+        // The next client needs an instance waiting for it before it connects.
+        if !self.new_instance() {
+            unsafe { CloseHandle(pipe) };
+            return None;
+        }
+        Some(PipeStream { handle: pipe, timeout: std::cell::Cell::new(Duration::from_secs(30)) })
+    }
+}
+
+impl Drop for PipeListener {
+    fn drop(&mut self) {
+        if let Some((pipe, event)) = self.pending.take() {
+            unsafe {
+                CancelIo(pipe);
+                CloseHandle(pipe);
+                CloseHandle(event);
+            }
+        }
+    }
+}
+
+/// One connection to a named pipe.
+pub struct PipeStream {
+    handle: HANDLE,
+    /// Set through a `&self` on the platform wrapper, so it lives in a `Cell`.
+    timeout: std::cell::Cell<Duration>,
+}
+
+const FALSE: i32 = 0;
+
+impl PipeStream {
+    pub fn connect(name: &str, timeout: Duration) -> io::Result<PipeStream> {
+        let wide_name = wide(name);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let handle = unsafe {
+                CreateFileW(
+                    wide_name.as_ptr() as PCWSTR,
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    // Every read and write below is overlapped, so the handle has to be: on a synchronous handle
+                    // ReadFile blocks until the peer writes, and a daemon that never answers would hang the caller
+                    // for good instead of timing out.
+                    FILE_FLAG_OVERLAPPED,
+                    ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                return Ok(PipeStream { handle, timeout: std::cell::Cell::new(timeout) });
+            }
+            // Every instance is busy: the server is alive but has no free slot yet, so wait and try again. Any
+            // other error is the answer.
+            let code = raw_error();
+            if code != ERROR_PIPE_BUSY && code != ERROR_FILE_NOT_FOUND && code != ERROR_SEM_TIMEOUT {
+                return Err(last_error());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("no daemon answered on {name}")));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn set_timeout(&self, timeout: Duration) {
+        self.timeout.set(timeout);
+    }
+
+    /// Reads until the first newline, which is how one request is framed. An empty result means the peer closed.
+    pub fn read_request(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match self.handle_read(&mut chunk) {
+                // A closed pipe and a timeout both end the request: what was read so far is the answer.
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let piece = &chunk[..n];
+                    match piece.iter().position(|b| *b == b'\n') {
+                        // The newline frames the request, so it is part of it: the Unix side returns it too.
+                        Some(at) => {
+                            out.extend_from_slice(&piece[..=at]);
+                            break;
+                        }
+                        None => out.extend_from_slice(piece),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut written = 0usize;
+        while written < data.len() {
+            let mut chunk = [0u8; 4096];
+            let take = (data.len() - written).min(chunk.len());
+            chunk[..take].copy_from_slice(&data[written..written + take]);
+            let n = self.handle_write(&chunk[..take])?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "the pipe closed while writing"));
+            }
+            written += n;
+        }
+        Ok(())
+    }
+
+    /// One overlapped read, waited on with the stream's timeout.
+    fn handle_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let handle = self.handle;
+        self.overlapped(move |overlapped| unsafe {
+            ReadFile(handle, buf.as_mut_ptr() as *mut _, buf.len() as u32, ptr::null_mut(), overlapped)
+        })
+    }
+
+    fn handle_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let handle = self.handle;
+        self.overlapped(move |overlapped| unsafe {
+            WriteFile(handle, buf.as_ptr(), buf.len() as u32, ptr::null_mut(), overlapped)
+        })
+    }
+
+    /// Runs one overlapped operation and waits for it, so a peer that never answers cannot block the caller.
+    fn overlapped(&mut self, op: impl FnOnce(&mut OVERLAPPED) -> i32) -> io::Result<usize> {
+        let handle = self.handle;
+        let timeout = self.timeout.get();
+        let event = unsafe { CreateEventW(ptr::null(), TRUE, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(last_error());
+        }
+        let mut overlapped = OVERLAPPED::default();
+        overlapped.hEvent = event;
+        let started = op(&mut overlapped);
+        let code = raw_error();
+        if started == 0 && code != ERROR_IO_PENDING {
+            unsafe { CloseHandle(event) };
+            return Err(last_error());
+        }
+        if started != 0 {
+            // It finished inside the call. Such a completion never goes through the queue, so the event is not
+            // signalled: waiting on it would burn the whole timeout (120s for one MCP call) on every write that
+            // fits in the pipe's buffer, which is what made a call look like a hang.
+            let mut transferred = 0u32;
+            let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, FALSE) };
+            unsafe { CloseHandle(event) };
+            return if ok == 0 { Err(last_error()) } else { Ok(transferred as usize) };
+        }
+        let waited = unsafe { WaitForSingleObject(event, timeout.as_millis().min(u32::MAX as u128) as u32) };
+        if waited != WAIT_OBJECT_0 {
+            unsafe {
+                CancelIo(handle);
+                CloseHandle(event);
+            }
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the pipe did not answer in time"));
+        }
+        let mut transferred = 0u32;
+        let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, FALSE) };
+        unsafe { CloseHandle(event) };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        Ok(transferred as usize)
+    }
+
+    /// Everything the peer has sent, for a reply that is not newline-framed.
+    pub fn read_to_end(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = self.handle_read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        out
+    }
+}
+
+impl Read for PipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.handle_read(buf)
+    }
+}
+
+impl Write for PipeStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.handle_write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for PipeStream {
+    fn drop(&mut self) {
+        // Disconnect before closing, so the server's instance is free for the next client instead of being left
+        // in a state where only a reconnect can revive it.
+        unsafe {
+            DisconnectNamedPipe(self.handle);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+// -- the process ----------------------------------------------------------------------------------------------- //
+
+/// The id of this process, for a name that has to be unique to it.
+pub fn process_id() -> u32 {
+    unsafe { GetCurrentProcessId() }
+}
+
+// Keep the two console events named: a handler that ignores them would stop Ctrl-Break from reaching the runtime.
+const _: [u32; 2] = [CTRL_C_EVENT, CTRL_BREAK_EVENT];

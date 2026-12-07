@@ -193,7 +193,11 @@ mod tests {
             "# The project's own\nFix it the project's way.\n\n42"
         );
         assert_eq!(expand(&project, "/fix-issue 42", false, &[]).unwrap(), "Fix issue 42, with a test.");
-        assert!(expand(&project, "/deploy staging", true, &[]).unwrap().contains("deploy/SKILL.md first"));
+        // The skill's path is printed as the platform spells it, and as the canonical form of the folder
+        // (`skill_dirs` canonicalizes the cwd), so the expectation is built the same way.
+        let root = project.canonicalize().unwrap_or_else(|_| project.clone());
+        let skill = root.join(".agents/skills/deploy/SKILL.md");
+        assert!(expand(&project, "/deploy staging", true, &[]).unwrap().contains(&format!("{} first", skill.display())));
         assert!(expand(&project, "/deploy", false, &[]).is_none(), "an untrusted folder's skills stay out");
         assert!(expand(&project, "/init", false, &[]).unwrap().starts_with("Look through this repository"));
         assert!(expand(&project, "/review", false, &[]).unwrap().contains("Do not change any file."));

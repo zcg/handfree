@@ -10,6 +10,7 @@ name = "tokencode"
 path = "src/main.rs"
 
 [dependencies]
+jiff = { version = "1", default-features = false, features = ["std", "tz-system"] }
 libc = "0.2"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -17,6 +18,32 @@ sha2 = "0.10"
 base64 = "0.22"
 regex-lite = "0.1"
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
+# The interactive terminal: raw mode, key and mouse events, and ANSI output. Its default features are the
+# windows, events and bracketed-paste ones, which is all the terminal layer needs.
+crossterm = "0.29"
+# SIGINT and SIGTERM (and the console closing on Windows) stop a running turn: `tokencode acp` must not be killed
+# mid-turn by an editor that stops it with SIGTERM. `termination` is what adds SIGTERM to Ctrl-C.
+ctrlc = { version = "3", features = ["termination"] }
+
+# Windows only: the Microsoft windows-rs bindings for the Win32 entry points the platform layer needs (file
+# locks, named pipes, console control, the user's SID, the time zone). Not built on Unix, so the Linux static
+# binary is unchanged. The features are the exact API surface src/platform/win.rs imports.
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+]
 
 [profile.release]
 opt-level = "s"

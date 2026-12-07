@@ -23,21 +23,78 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 fn set_mtime(path: &Path, secs: i64) {
-    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-    let times = [libc::timeval { tv_sec: secs, tv_usec: 0 }, libc::timeval { tv_sec: secs, tv_usec: 0 }];
-    assert_eq!(unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) }, 0);
+    // The standard library sets a file's modification time on both platforms (what `utimes` did on Unix).
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64);
+    file.set_modified(when).unwrap();
 }
 
 fn substitute_home(dir: &Path, home: &str) {
+    // The fixtures hold the home as `@HOME@`. It appears at more than one escape depth: plainly in `session.json`,
+    // and inside `args`, which is a JSON string that itself holds JSON. So the replacement goes through the JSON
+    // parser: decode, replace in the value, encode again. A path is a path once decoded, and one pass is then
+    // correct at every depth, where escaping by hand has to count backslashes per layer.
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         let path = entry.path();
         if path.is_dir() {
             substitute_home(&path, home);
         } else if let Ok(text) = std::fs::read_to_string(&path) {
-            if text.contains("@HOME@") {
-                std::fs::write(&path, text.replace("@HOME@", home)).unwrap();
+            if !text.contains("@HOME@") {
+                continue;
+            }
+            let replaced = match path.extension().and_then(|e| e.to_str()) {
+                Some("json") => replace_in_json(&text, home),
+                Some("jsonl") => replace_in_jsonl(&text, home),
+                _ => Some(text.replace("@HOME@", home)),
+            };
+            if let Some(text) = replaced {
+                std::fs::write(&path, text).unwrap();
             }
         }
+    }
+}
+
+/// `@HOME@` -> `home` in every string of a JSON document, re-encoded.
+fn replace_in_json(text: &str, home: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
+    replace_in_value(&mut value, home);
+    Some(serde_json::to_string(&value).unwrap())
+}
+
+/// The same for a journal: one JSON document per line, and a line that is not JSON is left as it is.
+fn replace_in_jsonl(text: &str, home: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        match serde_json::from_str::<serde_json::Value>(line.trim_end_matches(['\r', '\n'])) {
+            Ok(mut value) => {
+                replace_in_value(&mut value, home);
+                out.push_str(&serde_json::to_string(&value).unwrap());
+                out.push('\n');
+            }
+            Err(_) => out.push_str(line),
+        }
+    }
+    Some(out)
+}
+
+fn replace_in_value(value: &mut serde_json::Value, home: &str) {
+    match value {
+        // A string may be the text of another JSON document, which is how the journal stores a tool call's
+        // `args`. The home inside that text belongs to the inner document, so it is escaped for it: recurse, then
+        // re-encode. A string that is not JSON is replaced as it stands.
+        serde_json::Value::String(text) if text.contains("@HOME@") => {
+            if let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(text) {
+                if inner.is_object() || inner.is_array() {
+                    replace_in_value(&mut inner, home);
+                    *text = serde_json::to_string(&inner).unwrap();
+                    return;
+                }
+            }
+            *text = text.replace("@HOME@", home);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| replace_in_value(item, home)),
+        serde_json::Value::Object(fields) => fields.iter_mut().for_each(|(_, field)| replace_in_value(field, home)),
+        _ => {}
     }
 }
 
@@ -64,6 +121,19 @@ fn fixture(label: &str) -> Scratch {
 /// export footer's version and time.
 fn normalise(text: &str, home: &Path) -> String {
     let mut text = text.replace(home.to_str().unwrap(), "@HOME@").replace("`tokencode sessions`", "`freehand sessions`").replace("tokencode trace ID", "freehand trace ID");
+    // On Windows the home is printed with backslashes and the fixtures record it with forward slashes, so both
+    // spellings are folded onto the `@HOME@` the goldens carry. A path inside JSON output carries its backslashes
+    // escaped, which is a third and fourth spelling of the same directory.
+    let raw = home.to_str().unwrap();
+    let slashed = raw.replace('\\', "/");
+    let escaped = raw.replace('\\', "\\\\");
+    let escaped_slashed = slashed.replace('/', "\\/");
+    for spelling in [raw, slashed.as_str(), escaped.as_str(), escaped_slashed.as_str()] {
+        text = text.replace(spelling, "@HOME@");
+    }
+    // The goldens are checked out with CRLF (`core.autocrlf=true`) while the program writes LF. Fold both onto LF so
+    // the comparison is about the text, not about how git spelled the file on this platform.
+    text = text.replace("\r\n", "\n");
     if let Some(at) = text.find("Exported from ") {
         let end = text[at..].find(" ·").map_or(text.len(), |e| at + e);
         text.replace_range(at..end, "Exported from X on T");
@@ -72,7 +142,8 @@ fn normalise(text: &str, home: &Path) -> String {
 }
 
 fn golden(name: &str) -> String {
-    std::fs::read_to_string(fixture_root().join("golden").join(format!("{name}.txt"))).unwrap_or_else(|_| panic!("missing golden {name}"))
+    let text = std::fs::read_to_string(fixture_root().join("golden").join(format!("{name}.txt"))).unwrap_or_else(|_| panic!("missing golden {name}"));
+    text.replace("\r\n", "\n")
 }
 
 fn check(scratch: &Scratch, name: &str, args: &[&str]) {
@@ -198,3 +269,8 @@ fn an_ambiguous_or_unknown_session_prefix_is_refused() {
     assert_eq!(out.stderr, "No single session matches '2026' (see `tokencode sessions`).\n");
     assert_eq!(tokencode(&s, &["sessions", "rm"], &[], "").stderr, "No single session matches None (see `tokencode sessions`).\n");
 }
+
+
+
+
+

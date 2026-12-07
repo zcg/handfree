@@ -5,6 +5,7 @@ use crate::{config, home, pyjson};
 use crate::session;
 use std::fs;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 fn confirm(prompt: &str) -> bool {
     print!("{prompt}");
@@ -67,7 +68,10 @@ pub fn run(args: &[String]) -> i32 {
     }
     let all = parsed.flag("--all");
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-    let rows: Vec<_> = session::all_sessions().into_iter().filter(|r| all || r.cwd() == Some(cwd.as_str())).collect();
+    let rows: Vec<_> = session::all_sessions()
+        .into_iter()
+        .filter(|r| all || r.cwd().is_some_and(|recorded| session::same_path(Path::new(recorded), Path::new(&cwd))))
+        .collect();
     let shown = if limit < 0 { rows.len().saturating_sub(limit.unsigned_abs() as usize) } else { (limit as usize).min(rows.len()) };
     for r in &rows[..shown] {
         let when = home::local_time(r.updated).minutes();
