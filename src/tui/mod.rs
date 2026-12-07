@@ -451,6 +451,11 @@ impl ScreenLog {
         }
     }
 
+    /// How much the last line holds, so a writer still appending to it is noticed before it is finished.
+    pub fn last_len(&self) -> usize {
+        self.lines.last().map_or(0, |l| l.len())
+    }
+
     pub fn plain(&self, n: usize) -> String {
         self.lines.get(n).map(|line| parse_ansi(line).text()).unwrap_or_default()
     }
@@ -1153,30 +1158,50 @@ impl<'a> InputArea<'a> {
         }
         self.log.offset = 0; // back to the newest output
         self.draw();
+        let mut drawn = (self.log.count(), self.log.last_len());
         loop {
             if let Some(done) = self.done.take() {
                 return done;
             }
-            // The input polls for a key; how long it waits before it looks again depends on what is moving on the
-            // screen: the slam's frames while one plays, the activity line's light while the model works, and
-            // nothing much otherwise.
+            // How long to wait for a key. `event::poll` returns the moment a key arrives, so this is only how
+            // often the screen is looked at when nothing is being typed — and a half second there is felt as the
+            // terminal hanging. The animation still needs its frames; everything else wakes on a key instead.
             let every = if self.slam.is_some() {
                 Duration::from_secs_f64(1.0 / meter::REFRESH)
-            } else if self.host.busy() {
+            } else if self.host.busy() || self.finding.is_some() || self.flashing() {
                 Duration::from_millis(33)
-            } else if self.finding.is_some() || self.flashing() {
-                Duration::from_millis(120)
             } else {
-                Duration::from_millis(500)
+                Duration::from_millis(16)
             };
-            if event::poll(every).unwrap_or(false) {
+            // Wait for a key, then drain what else is already waiting rather than one event per pass: a paste or a
+            // fast typist fills the queue faster than a pass at a time could empty it.
+            let mut moved = event::poll(every).unwrap_or(false);
+            if moved {
                 self.step();
+            }
+            while self.done.is_none() && event::poll(Duration::ZERO).unwrap_or(false) {
+                if self.step() {
+                    moved = true;
+                }
+                if self.done.is_some() {
+                    break;
+                }
             }
             if let Some(text) = self.log.take_copied() {
                 self.copy_to_clipboard(&text);
                 self.flash(&format!("Copied {} characters", text.chars().count()), 2.0);
+                moved = true;
             }
-            self.draw();
+            // The turn prints into the log from its own thread, so a pass that saw no key can still have something
+            // new to show; compare what the log holds with what was last drawn rather than assuming it is unchanged.
+            let printed = (self.log.count(), self.log.last_len());
+            let log_moved = printed != drawn;
+            drawn = printed;
+            // While the model works the activity line moves on its own, so the screen is redrawn every pass; when
+            // nothing is moving it is drawn only when something changed, which keeps an idle prompt cheap.
+            if moved || log_moved || self.slam.is_some() || self.host.busy() || self.finding.is_some() || self.flashing() {
+                self.draw();
+            }
         }
     }
 
@@ -2069,7 +2094,14 @@ pub fn picker_body(title: &str, rows: &[(String, String)], shown: &[usize], at: 
 /// Draw a question in place of the input, under the log, and take the keys until it ends.
 fn question(log: &mut ScreenLog, p: &Palette, body: &dyn Fn() -> Vec<Line>, key: &mut dyn FnMut(KeyEvent) -> bool, every: Duration) {
     let mut out = std::io::stdout();
+    // Wait for a key before drawing: drawing first and waiting afterwards left a key that arrived during the wait
+    // untouched for the whole of `every`, which at half a second is felt as the prompt hanging.
+    let mut first = true;
     loop {
+        if !first && !event::poll(every).unwrap_or(false) {
+            continue;
+        }
+        first = false;
         let (width, height) = terminal::size().unwrap_or((80, 24));
         let (width, height) = (width as usize, height as usize);
         let lines = body();
@@ -2091,18 +2123,25 @@ fn question(log: &mut ScreenLog, p: &Palette, body: &dyn Fn() -> Vec<Line>, key:
         }
         let _ = queue!(out, cursor::Show);
         let _ = out.flush();
-        if !event::poll(every).unwrap_or(false) {
-            continue;
-        }
-        let Ok(ev) = event::read() else { return };
-        match ev {
-            Event::Key(k) if k.kind != KeyEventKind::Release => {
-                if key(k) {
-                    return;
+        // Take whatever is waiting without another wait, so a burst of keys is handled at once.
+        let mut taken = false;
+        while event::poll(Duration::ZERO).unwrap_or(false) {
+            let Ok(ev) = event::read() else { return };
+            match ev {
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    taken = true;
+                    if key(k) {
+                        return;
+                    }
                 }
+                Event::Resize(_, _) => {
+                    taken = true;
+                }
+                _ => {}
             }
-            Event::Resize(_, _) => {}
-            _ => {}
+        }
+        if taken {
+            first = true; // something changed: draw it now rather than after the next wait
         }
     }
 }
@@ -2248,7 +2287,7 @@ pub fn select(
         }
         done
     };
-    question(log, p, &body, &mut on_key, Duration::from_millis(200));
+    question(log, p, &body, &mut on_key, Duration::from_millis(16));
     pick
 }
 
@@ -2307,7 +2346,7 @@ pub fn ask(log: &mut ScreenLog, p: &Palette, title: &str, subtitle: &str, defaul
         }
         done
     };
-    question(log, p, &body, &mut on_key, Duration::from_millis(500));
+    question(log, p, &body, &mut on_key, Duration::from_millis(16));
     result
 }
 
@@ -2377,7 +2416,7 @@ pub fn wait<T: Send + 'static>(log: &mut ScreenLog, p: &Palette, label: &str, wo
             finished.lock().unwrap().is_some() || stopped.load(std::sync::atomic::Ordering::SeqCst)
         }
     };
-    question(log, p, &body, &mut on_key, Duration::from_millis(120));
+    question(log, p, &body, &mut on_key, Duration::from_millis(16));
     if stopped.load(std::sync::atomic::Ordering::SeqCst) {
         return (false, None);
     }

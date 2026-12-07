@@ -1373,7 +1373,9 @@ impl Server {
             self.reply(stream, response, request.close);
             return;
         }
-        if let Some(parts) = route(&request.path, 5).filter(|p| p[0] == "api" && p[1] == "sessions" && p[3] == "events") {
+        // `route` yields an empty list for a path it does not split, so the parts are checked before they are
+        // indexed: `/` took p[0] of nothing and took the whole server down with it.
+        if let Some(parts) = route(&request.path, 5).filter(|p| p.len() >= 4 && p[0] == "api" && p[1] == "sessions" && p[3] == "events") {
             match self.hub.controller(parts[2]) {
                 Ok(controller) => {
                     let raw = request.headers.get("last-event-id").cloned().or_else(|| request.query.get("after").cloned());
