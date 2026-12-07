@@ -1,0 +1,67 @@
+id: 1
+data: {"type": "hello", "state": {"id": "20261207-232358-aab3e1", "title": "", "cwd": "\\\\?\\D:\\Projects\\FreeHand\\TokenCode", "busy": true, "project": "\\\\?\\D:\\Projects\\FreeHand\\TokenCode", "stopping": false, "retry": null, "transport_notice": null, "elsewhere": false, "pinned": false, "archived": false, "model": "auto/deepseek-v4.1-flash", "reasoning_effort": "high", "efforts": ["low", "medium", "high", "xhigh", "max"], "compaction": {"enabled": false, "threshold_tokens": null, "reserve_tokens": 16384, "keep_recent_tokens": 20000}, "progress_updates": true, "next_question": true, "suggestion_turn": null, "provider": "openai-responses", "models_scope": "95d536c8ce44f951", "connection": "current", "account": "Using http://127.0.0.1:3425/v1", "service": "127.0.0.1", "context_tokens": 0, "context_window": 1048576, "context_share": null, "cost": "", "model_calls": 0, "since": 1796685838.5437531, "steer": false, "commands": 0, "items": 0, "undo_off": null, "queued": [], "queued_messages": [], "pending": {}}, "resumed": false, "seq": 1}
+
+id: 2
+data: {"type": "model_call", "turn": 1, "seq": 2}
+
+id: 3
+data: {"type": "text", "delta": "你好！我是", "seq": 3}
+
+id: 4
+data: {"type": "text", "delta": " Mar", "seq": 4}
+
+id: 5
+data: {"type": "text", "delta": "vis，很高兴", "seq": 5}
+
+id: 6
+data: {"type": "text", "delta": "为你", "seq": 6}
+
+id: 7
+data: {"type": "text", "delta": "服务。\n\n我看到", "seq": 7}
+
+id: 8
+data: {"type": "text", "delta": "当前工作目录是 `D", "seq": 8}
+
+id: 9
+data: {"type": "text", "delta": ":\\Projects\\FreeHand\\", "seq": 9}
+
+id: 10
+data: {"type": "text", "delta": "TokenCode`。", "seq": 10}
+
+id: 11
+data: {"type": "text", "delta": "有什么需要我", "seq": 11}
+
+id: 12
+data: {"type": "text", "delta": "帮忙的吗？比如查看", "seq": 12}
+
+id: 13
+data: {"type": "text", "delta": "代码、运行", "seq": 13}
+
+id: 14
+data: {"type": "text", "delta": "命令", "seq": 14}
+
+id: 15
+data: {"type": "text", "delta": "、排查问题，", "seq": 15}
+
+id: 16
+data: {"type": "text", "delta": "或者别的", "seq": 16}
+
+id: 17
+data: {"type": "text", "delta": "什么任务", "seq": 17}
+
+id: 18
+data: {"type": "text", "delta": "，尽管", "seq": 18}
+
+id: 19
+data: {"type": "text", "delta": "说。", "seq": 19}
+
+id: 20
+data: {"type": "block_end", "seq": 20}
+
+id: 21
+data: {"type": "block_end", "seq": 21}
+
+: ping
+
+: ping
+

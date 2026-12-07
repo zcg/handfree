@@ -559,8 +559,7 @@ impl Hub {
     }
 
     fn controller(&self, sid: &str) -> Api<Arc<Controller>> {
-        let mut controllers = lock(&self.controllers());
-        if let Some(found) = controllers.get(sid) {
+        if let Some(found) = lock(&self.controllers()).get(sid) {
             return Ok(Arc::clone(found));
         }
         let d = home::sessions_dir().join(sid);
@@ -568,7 +567,13 @@ impl Hub {
             return Err(ApiError::new(404, "No such session."));
         }
         let cwd = session::info(&d).and_then(|s| s.cwd().map(PathBuf::from)).unwrap_or_else(|| self.cwd.clone());
+        // The map is not held while a session is opened: that reads its files and starts its watcher.
         let controller = Controller::open(&d, &cwd)?;
+        let mut controllers = lock(&self.controllers());
+        // Another request may have opened it in the meantime: one controller per session.
+        if let Some(found) = controllers.get(sid) {
+            return Ok(Arc::clone(found));
+        }
         controllers.insert(sid.to_string(), Arc::clone(&controller));
         Ok(controller)
     }
@@ -833,7 +838,7 @@ impl Hub {
     fn remove(&self, sid: &str) -> Api<()> {
         let c = self.controller(sid)?;
         c.idle()?;
-        if c.locked_elsewhere() {
+        if c.locked_elsewhere(c.busy()) {
             return Err(ApiError::new(409, "This session is working in another process. Stop it before deleting it."));
         }
         let owned = self.workbench.owned_terminals(sid);

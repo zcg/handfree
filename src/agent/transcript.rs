@@ -134,9 +134,10 @@ pub fn image_payload(part: &Map<String, Value>) -> String {
 /// {"kb", "w", "h"} of a base64 image (width and height when its header gives them).
 pub fn image_size(payload: &str) -> Value {
     let b64 = if payload.starts_with("data:") { payload.split_once("base64,").map_or(payload, |(_, d)| d) } else { payload };
-    let mut out = json!({"kb": b64.len() * 3 / 4 / 1024});
-    let head_len = b64.len().min(87_384);
-    let mut head_b64 = b64[..head_len].to_string();
+    // Python's `len(b64)` and `b64[:87_384]` both count characters; a byte count here misreports a payload that
+    // is not ASCII and, worse, cuts a multi-byte character in half at the 87_384 mark (a panic).
+    let mut out = json!({"kb": b64.chars().count() * 3 / 4 / 1024});
+    let mut head_b64: String = b64.chars().take(87_384).collect();
     while head_b64.len() % 4 != 0 {
         head_b64.push('=');
     }

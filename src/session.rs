@@ -382,7 +382,10 @@ pub fn clean_title(reply: &str) -> String {
 /// `^(title|标题)\s*[:：]\s*`, case-insensitively.
 fn strip_title_label(line: &str) -> Option<&str> {
     for label in ["title", "\u{6807}\u{9898}"] {
-        if line.len() >= label.len() {
+        // `label.len()` is bytes and `标题` is six of them, so splitting there cut a Chinese title in the middle
+        // of a character: a title like `**你好` or ` 你好` panicked and took the whole TUI down with it. A prefix
+        // that is not a character boundary is simply not the label.
+        if line.len() >= label.len() && line.is_char_boundary(label.len()) {
             let (head, rest) = line.split_at(label.len());
             if head.eq_ignore_ascii_case(label) || head == label {
                 let rest = rest.trim_start();

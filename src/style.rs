@@ -298,36 +298,46 @@ pub fn pad(text: &str, width: usize) -> String {
     out
 }
 
-/// `text` cut to `width` cells, ending with … when cut.
+/// The characters of `text` that fit in `room` cells, starting at cell `from`: at most `room` cells wide, never
+/// more. A wide character that would not fit whole is left out rather than cut in half, so what comes back can
+/// always be printed in the room there is for it.
+fn take_cells(text: &str, from: usize, room: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0;
+    for ch in text.chars() {
+        let w = char_width(ch);
+        if col + w > from + room {
+            break;
+        }
+        if col >= from {
+            out.push(ch);
+        }
+        col += w;
+    }
+    out
+}
+
+/// `text` cut to `width` cells, ending with … when cut: never wider than `width`.
 pub fn fit(text: &str, width: usize) -> String {
     if self::width(text) <= width {
         return text.to_string();
     }
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let w = char_width(ch);
-        if used + w > width.saturating_sub(1) {
-            break;
-        }
-        out.push(ch);
-        used += w;
+    if width == 0 {
+        return String::new();
     }
+    // the ellipsis takes one cell, so what precedes it gets the rest; a wide character that does not fit whole goes
+    let head = take_cells(text, 0, width - 1);
+    let mut out = head;
     out.push('…');
     out
 }
 
-/// The characters of `text` that sit in terminal cells start..end (end not included).
+/// The characters of `text` that sit in terminal cells start..end (end not included): never wider than end - start.
 pub fn cells(text: &str, start: usize, end: usize) -> String {
-    let mut out = String::new();
-    let mut col = 0;
-    for ch in text.chars() {
-        if start <= col && col < end {
-            out.push(ch);
-        }
-        col += char_width(ch);
+    if end <= start {
+        return String::new();
     }
-    out
+    take_cells(text, start, end - start)
 }
 
 /// The byte offset of the character at terminal cell `col`, or the length when there is none.

@@ -14,7 +14,7 @@ use crate::home::{self, FileLock};
 use crate::proc::{self, RunError};
 use crate::pyjson;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -697,9 +697,9 @@ impl Snapshots {
                 match &step.result {
                     Some(Version::Blob(bytes)) => {
                         let old = self.text(current.get(&step.path))?.unwrap_or_default();
-                        let (added, deleted) = counts(&old, bytes);
-                        row["added"] = json!(added);
-                        row["deleted"] = json!(deleted);
+                        let (added, deleted) = counts(&old, bytes).unzip();
+                        row["added"] = added.map_or(Value::Null, |n| json!(n));
+                        row["deleted"] = deleted.map_or(Value::Null, |n| json!(n));
                     }
                     _ => {
                         if let Some(file) = stats.get(&step.path) {
@@ -931,13 +931,52 @@ fn pairs(out: &str) -> Vec<(String, String)> {
     parts.chunks_exact(2).map(|pair| (pair[0].to_string(), pair[1].to_string())).collect()
 }
 
-/// `(added, deleted)` lines between two versions, as `difflib.SequenceMatcher` counts them.
-fn counts(old: &[u8], new: &[u8]) -> (usize, usize) {
-    let (a, b) = (old.split(|b| *b == b'\n').collect::<Vec<_>>(), new.split(|b| *b == b'\n').collect::<Vec<_>>());
+/// `bytes.splitlines()`: the lines of `data`, broken at a line feed, a carriage return, or the two together, with
+/// no empty line for the line ending the data.
+fn splitlines(data: &[u8]) -> Vec<&[u8]> {
+    const LF: u8 = 10;
+    const CR: u8 = 13;
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while at < data.len() {
+        match data[at] {
+            LF => {
+                out.push(&data[start..at]);
+                at += 1;
+                start = at;
+            }
+            CR => {
+                out.push(&data[start..at]);
+                at += 1;
+                if at < data.len() && data[at] == LF {
+                    at += 1;
+                }
+                start = at;
+            }
+            _ => at += 1,
+        }
+    }
+    if start < data.len() {
+        out.push(&data[start..]);
+    }
+    out
+}
+
+/// How much looking the comparison may do before the two versions are given up on as too far apart: one for every
+/// line of `a` it walks and one for every place in `b` that line stands at. A file of a million lines that repeat
+/// is hours of work, and a person waiting on /undo is not.
+const COUNTS_BUDGET: usize = 20_000_000;
+
+/// `(added, deleted)` lines between two versions, as `difflib.SequenceMatcher` counts them. None when the two are
+/// too far apart to compare in the time a person waits for; the report then leaves the two numbers out, as it does
+/// for a binary file.
+fn counts(old: &[u8], new: &[u8]) -> Option<(usize, usize)> {
+    let (a, b) = (splitlines(old), splitlines(new));
     let (mut added, mut deleted) = (0, 0);
-    for block in diff_blocks(&a, &b) {
+    for block in diff_blocks(&a, &b)? {
         match block {
-            Block::Equal => {}
+            Block::Equal(_) => {}
             Block::Delete(n) => deleted += n,
             Block::Insert(n) => added += n,
             Block::Replace(d, i) => {
@@ -946,81 +985,136 @@ fn counts(old: &[u8], new: &[u8]) -> (usize, usize) {
             }
         }
     }
-    (added, deleted)
+    Some((added, deleted))
 }
 
+/// One opcode of `SequenceMatcher.get_opcodes()`, as the lengths it covers on either side.
 enum Block {
-    Equal,
+    Equal(usize),
     Delete(usize),
     Insert(usize),
     Replace(usize, usize),
 }
 
-/// The matching blocks of `difflib.SequenceMatcher(None, a, b, autojunk=False)`, as the opcodes they make.
-fn diff_blocks(a: &[&[u8]], b: &[&[u8]]) -> Vec<Block> {
+/// The runs of lines the two share while `longest_match` walks: for each place in `b`, how long the run ending
+/// there is and which round found it, so that what an earlier round left behind is never taken for this one. This
+/// is difflib's `j2len`, kept in two arrays rather than a dict built afresh for every line of `a`.
+struct Runs {
+    len: Vec<u64>,
+    round: Vec<u64>,
+    round_now: u64,
+}
+
+/// The opcodes of `difflib.SequenceMatcher(None, a, b, autojunk=False)`: the longest run of lines the two share,
+/// then the parts on either side of it, until nothing is left to compare. What it keeps is the lines themselves and
+/// where each one stands in `b`, so a file of any size costs what its lines do; `None` when more than
+/// `COUNTS_BUDGET` would have to be looked at.
+fn diff_blocks(a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<Block>> {
     let (n, m) = (a.len(), b.len());
-    if n == 0 {
-        return if m == 0 { vec![] } else { vec![Block::Insert(m)] };
+    // b2j: every line of `b` to the places it stands at, in order. Nothing is purged: the junk heuristics only
+    // apply with autojunk on, and it is off here.
+    let mut b2j: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    for (j, line) in b.iter().enumerate() {
+        b2j.entry(*line).or_default().push(j);
     }
-    if m == 0 {
-        return vec![Block::Delete(n)];
-    }
-    // Longest common subsequence lengths from the end: the matches are taken from the end backwards, as difflib
-    // does, so equal runs are found from the right first.
-    let mut tail = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            tail[i][j] = if a[i] == b[j] { tail[i + 1][j + 1] + 1 } else { tail[i + 1][j].max(tail[i][j + 1]) };
+    let mut runs = Runs { len: vec![0; m], round: vec![0; m], round_now: 0 };
+    let mut budget = COUNTS_BUDGET;
+    let mut found: Vec<(usize, usize, usize)> = Vec::new();
+    let mut queue = vec![(0usize, n, 0usize, m)];
+    while let Some((alo, ahi, blo, bhi)) = queue.pop() {
+        let (i, j, k) = longest_match(a, b, &b2j, (alo, ahi, blo, bhi), &mut runs, &mut budget)?;
+        if k > 0 {
+            found.push((i, j, k));
+            if alo < i && blo < j {
+                queue.push((alo, i, blo, j));
+            }
+            if i + k < ahi && j + k < bhi {
+                queue.push((i + k, ahi, j + k, bhi));
+            }
         }
     }
-    let mut blocks = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            let mut run = 0;
-            while i < n && j < m && a[i] == b[j] {
-                i += 1;
-                j += 1;
-                run += 1;
-            }
-            blocks.push(Block::Equal);
-            let _ = run;
-        } else if tail[i + 1][j] >= tail[i][j + 1] {
-            let start = i;
-            while i < n && (j >= m || tail[i + 1][j] >= tail[i][j + 1]) && a[i] != b.get(j).copied().unwrap_or(&[][..]) {
-                i += 1;
-            }
-            if i == start {
-                i += 1;
-            }
-            blocks.push(Block::Delete(i - start));
+    found.sort();
+    // Blocks that touch are one block, and one more stands at the end of both sides.
+    let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
+    let (mut i1, mut j1, mut k1) = (0usize, 0usize, 0usize);
+    for (i2, j2, k2) in found {
+        if i1 + k1 == i2 && j1 + k1 == j2 {
+            k1 += k2;
         } else {
-            let start = j;
-            while j < m && (i >= n || tail[i + 1][j] < tail[i][j + 1]) && b[j] != a.get(i).copied().unwrap_or(&[][..]) {
-                j += 1;
+            if k1 > 0 {
+                blocks.push((i1, j1, k1));
             }
-            if j == start {
-                j += 1;
-            }
-            blocks.push(Block::Insert(j - start));
+            (i1, j1, k1) = (i2, j2, k2);
         }
     }
-    if i < n {
-        blocks.push(Block::Delete(n - i));
+    if k1 > 0 {
+        blocks.push((i1, j1, k1));
     }
-    if j < m {
-        blocks.push(Block::Insert(m - j));
-    }
-    // Adjacent deletes and inserts are one replace, as difflib's opcodes are.
-    let mut merged: Vec<Block> = Vec::new();
-    for block in blocks {
-        match (merged.last_mut(), block) {
-            (Some(Block::Delete(d)), Block::Insert(i)) => *merged.last_mut().unwrap() = Block::Replace(*d, i),
-            (Some(Block::Insert(i)), Block::Delete(d)) => *merged.last_mut().unwrap() = Block::Replace(d, *i),
-            (_, block) => merged.push(block),
+    blocks.push((n, m, 0));
+    // What lies between two blocks is what changed.
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    for (ai, bj, size) in blocks {
+        if i < ai && j < bj {
+            out.push(Block::Replace(ai - i, bj - j));
+        } else if i < ai {
+            out.push(Block::Delete(ai - i));
+        } else if j < bj {
+            out.push(Block::Insert(bj - j));
+        }
+        i = ai + size;
+        j = bj + size;
+        if size > 0 {
+            out.push(Block::Equal(size));
         }
     }
-    merged
+    Some(out)
+}
+
+/// `SequenceMatcher.find_longest_match(alo, ahi, blo, bhi)`: the longest run of lines the two share inside the
+/// window, the leftmost one when several are as long, grown over the equal lines beside it. None when the budget
+/// runs out.
+fn longest_match(
+    a: &[&[u8]],
+    b: &[&[u8]],
+    b2j: &HashMap<&[u8], Vec<usize>>,
+    (alo, ahi, blo, bhi): (usize, usize, usize, usize),
+    runs: &mut Runs,
+    budget: &mut usize,
+) -> Option<(usize, usize, usize)> {
+    let (mut besti, mut bestj, mut bestsize) = (alo, blo, 0u64);
+    for i in alo..ahi {
+        *budget = budget.checked_sub(1)?;
+        runs.round_now += 1;
+        let previous = runs.round_now - 1;
+        if let Some(places) = b2j.get(a[i]) {
+            for &j in places {
+                if j < blo {
+                    continue;
+                }
+                if j >= bhi {
+                    break;
+                }
+                *budget = budget.checked_sub(1)?;
+                let before = if j > 0 && runs.round[j - 1] == previous { runs.len[j - 1] } else { 0 };
+                let k = before + 1;
+                runs.len[j] = k;
+                runs.round[j] = runs.round_now;
+                if k > bestsize {
+                    (besti, bestj, bestsize) = (i + 1 - k, j + 1 - k, k);
+                }
+            }
+        }
+    }
+    while besti > alo && bestj > blo && a[besti - 1] == b[bestj - 1] {
+        besti -= 1;
+        bestj -= 1;
+        bestsize += 1;
+    }
+    while besti + bestsize < ahi && bestj + bestsize < bhi && a[besti + bestsize] == b[bestj + bestsize] {
+        bestsize += 1;
+    }
+    Some((besti, bestj, bestsize))
 }
 
 /// A path as a gitignore pattern that matches only itself.
@@ -1076,4 +1170,107 @@ fn session_indexes(root: &Path) -> Vec<(PathBuf, PathBuf)> {
 fn append_text(path: &Path, text: &str) -> Result<(), SnapshotError> {
     let mut file = fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| SnapshotError(e.to_string()))?;
     file.write_all(text.as_bytes()).map_err(|e| SnapshotError(e.to_string()))
+}
+
+#[cfg(test)]
+mod audit_probe {
+    use super::*;
+
+    fn build(lines: &[&str], sep: (u8, Option<u8>), trailing: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.push(sep.0);
+                if let Some(second) = sep.1 {
+                    out.push(second);
+                }
+            }
+            out.extend_from_slice(line.as_bytes());
+        }
+        if trailing && !lines.is_empty() {
+            out.push(sep.0);
+            if let Some(second) = sep.1 {
+                out.push(second);
+            }
+        }
+        out
+    }
+
+    fn report(index: usize, a: &[u8], b: &[u8]) {
+        let (la, lb) = (splitlines(a), splitlines(b));
+        let mut parts: Vec<String> = Vec::new();
+        match diff_blocks(&la, &lb) {
+            None => parts.push("budget".to_string()),
+            Some(blocks) => {
+                for block in blocks {
+                    match block {
+                        Block::Equal(n) => parts.push(format!("equal:{n}:{n}")),
+                        Block::Delete(n) => parts.push(format!("delete:{n}:0")),
+                        Block::Insert(n) => parts.push(format!("insert:0:{n}")),
+                        Block::Replace(d, i) => parts.push(format!("replace:{d}:{i}")),
+                    }
+                }
+            }
+        }
+        let got = match counts(a, b) {
+            Some((added, deleted)) => format!("{added} {deleted}"),
+            None => "none".to_string(),
+        };
+        println!("CASE {index} LINES {} {} OPCODES {} COUNTS {got}", la.len(), lb.len(), parts.join(" "));
+    }
+
+    #[test]
+    fn probe() {
+        let lf: (u8, Option<u8>) = (10, None);
+        let cr: (u8, Option<u8>) = (13, None);
+        let crlf: (u8, Option<u8>) = (13, Some(10));
+        let empty: &[&str] = &[];
+        let cases: Vec<(&[&str], (u8, Option<u8>), bool, &[&str], (u8, Option<u8>), bool)> = vec![
+            (&["a", "b", "c"], lf, true, &["a", "b", "c"], lf, true),
+            (empty, lf, false, &["a"], lf, true),
+            (&["a"], lf, true, empty, lf, false),
+            (empty, lf, false, empty, lf, false),
+            (&["a", "a", "a"], lf, true, &["a", "a", "a", "a"], lf, true),
+            (&["a", "a", "a", "b"], lf, true, &["a", "b", "b", "b"], lf, true),
+            (&["a", "b", "a", "b", "a"], lf, true, &["b", "a", "b", "a", "b"], lf, true),
+            (&["x", "y", "z", "w"], lf, true, &["x", "y", "z", "w"], lf, true),
+            (&["a", "b"], lf, false, &["a", "b"], lf, true),
+            (&["a", "b"], lf, true, &["a", "b"], lf, false),
+            (&["a", "b", "c"], lf, true, &["a", "x", "c"], lf, true),
+            (&["a", "b"], lf, true, &["b", "a"], lf, true),
+            (&["a", "b", "c", "d"], lf, true, &["a", "d"], lf, true),
+            (&["1", "2", "3", "4", "5"], lf, true, &["2", "4", "6"], lf, true),
+            (&["a", "b", "c"], lf, true, &["c", "b", "a"], lf, true),
+            (&["aa", "ab", "ac"], lf, true, &["ab", "ac", "aa"], lf, true),
+            (&["p", "q", "r", "s", "t", "u", "v", "w"], lf, true, &["p", "q", "r", "X", "t", "u", "v", "w"], lf, true),
+            (&["one", "two", "three", "four", "five"], lf, true, &["zero", "one", "three", "four", "five", "six"], lf, true),
+            (&["a", "b", "c"], cr, true, &["a", "b", "c"], cr, true),
+            (&["a", "b", "c"], crlf, true, &["a", "x", "c"], crlf, true),
+            (&["a", "b", "c"], lf, true, &["a", "b", "c"], crlf, true),
+            (&["a"], lf, false, &["a"], lf, false),
+            (&["a", "b", "a", "b"], lf, true, &["a", "b"], lf, true),
+            (&["a", "b", "c", "d", "e", "f"], lf, true, &["f", "e", "d", "c", "b", "a"], lf, true),
+        ];
+        for (index, (al, asep, at, bl, bsep, bt)) in cases.iter().enumerate() {
+            report(index, &build(al, *asep, *at), &build(bl, *bsep, *bt));
+        }
+        // generated: repeats, and one difference in a long run
+        let same: Vec<String> = (0..30).map(|_| "a".to_string()).collect();
+        let other: Vec<String> = (0..30).map(|_| "b".to_string()).collect();
+        let mut mid: Vec<String> = (0..40).map(|_| "a".to_string()).collect();
+        mid[20] = "b".to_string();
+        let same_r: Vec<&str> = same.iter().map(String::as_str).collect();
+        let other_r: Vec<&str> = other.iter().map(String::as_str).collect();
+        let mid_r: Vec<&str> = mid.iter().map(String::as_str).collect();
+        report(100, &build(&same_r, lf, true), &build(&other_r, lf, true));
+        report(101, &build(&same_r, lf, true), &build(&mid_r, lf, true));
+        report(102, &build(&mid_r, lf, true), &build(&same_r, lf, true));
+        // past the budget: 8000 lines that all repeat is 64 million pairs
+        let big_a: Vec<String> = (0..8000).map(|_| "a".to_string()).collect();
+        let mut big_b: Vec<String> = (0..8000).map(|_| "a".to_string()).collect();
+        big_b[4000] = "b".to_string();
+        let big_a_r: Vec<&str> = big_a.iter().map(String::as_str).collect();
+        let big_b_r: Vec<&str> = big_b.iter().map(String::as_str).collect();
+        report(200, &build(&big_a_r, lf, true), &build(&big_b_r, lf, true));
+    }
 }

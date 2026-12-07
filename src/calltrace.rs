@@ -67,8 +67,12 @@ impl Trace {
         let mut seen = HashSet::new();
         if let Ok(f) = fs::File::open(&blobs) {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
-                if line.starts_with("{\"h\":\"") && line.len() >= 70 {
-                    seen.insert(line[6..70].to_string());
+                // The hash is 64 hex characters at a fixed byte offset, but a hand-edited or truncated line can put
+                // a multi-byte character across byte 70, and slicing there panics while the trace is opened.
+                if line.starts_with("{\"h\":\"") {
+                    if let Some(h) = line.get(6..70) {
+                        seen.insert(h.to_string());
+                    }
                 }
             }
         }

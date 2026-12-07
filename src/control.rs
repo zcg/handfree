@@ -527,6 +527,9 @@ struct Inner {
     /// The `turn_end` of a stopped turn, emitted once the files are put back (after `idle` is known).
     interrupted_event: Option<Value>,
     fresh: bool,
+    /// What `state()` reads of the agent, kept here so that a request never waits for the turn: a turn holds
+    /// the agent for as long as it runs, and the page asks for the state many times while it does.
+    view: Option<(Config, Map<String, Value>, usize)>,
 }
 
 /// The session's agent. It is only ever touched while this controller's lock is held, and the observer it carries
@@ -591,6 +594,11 @@ impl Controller {
         }
     }
 
+    /// Records what `state()` shows of the agent; called with the agent held.
+    fn remember_view(&self, agent: &Agent) {
+        lock(&self.inner).view = Some((agent.cfg.clone(), agent.meta.clone(), agent.items.len()));
+    }
+
     pub fn open(session_dir: &Path, cwd: &Path) -> Result<Arc<Controller>> {
         let mut agent = Agent::open(session_dir).map_err(|e| ControlError::detailed("The session could not be opened.", e.to_string()))?;
         agent.log_to_stderr = false;
@@ -625,11 +633,13 @@ impl Controller {
                 turn_tools: 0,
                 interrupted_event: None,
                 fresh,
+                view: None,
             }),
             tail_stop: Mutex::new(None),
             worker: Mutex::new(None),
         });
         lock(&controller.inner).journal_size = controller.journal_size();
+        controller.remember_view(&controller.agent.0.lock().unwrap_or_else(|e| e.into_inner()));
         let watcher = Arc::clone(&controller);
         std::thread::spawn(move || watcher.watch());
         Ok(controller)
@@ -722,7 +732,7 @@ impl Controller {
     }
 
     pub fn agent_meta(&self) -> Value {
-        Value::Object(self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).meta.clone())
+        Value::Object(self.view().1)
     }
 
     pub fn closed(&self) -> bool {
@@ -734,8 +744,7 @@ impl Controller {
     }
 
     pub fn workdir(&self) -> PathBuf {
-        let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
-        agent.cfg.text("workdir").map(PathBuf::from).unwrap_or_else(|| self.cwd.clone())
+        self.view().0.text("workdir").map(PathBuf::from).unwrap_or_else(|| self.cwd.clone())
     }
 
     pub fn project(&self) -> Option<String> {
@@ -747,10 +756,25 @@ impl Controller {
         lock(&self.inner).state.asked_at
     }
 
+    /// What `state()` shows of the agent: what was last recorded (the turn's own thread reads the agent itself).
+    fn view(&self) -> (Config, Map<String, Value>, usize) {
+        let running = RUNNING.with(|r| r.get());
+        if !running.is_null() {
+            // SAFETY: as in `agent_view`.
+            let agent = unsafe { &*running };
+            return (agent.cfg.clone(), agent.meta.clone(), agent.items.len());
+        }
+        let cached = lock(&self.inner).view.clone();
+        match cached {
+            Some(view) => view,
+            None => self.agent_view(),
+        }
+    }
+
     pub fn state(&self) -> Value {
         // Why undo is off, as the store has it now: a checkpoint that failed turns it off for the session.
         let undo_off = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner()).disabled.clone();
-        let (cfg, meta, items) = self.agent_view();
+        let (cfg, meta, items) = self.view();
         let info = session::info(&self.dir);
         let state = lock(&self.inner).state.clone();
         let meta_map = meta.clone();
@@ -810,12 +834,15 @@ impl Controller {
     }
 
     /// Whether another Freehand process runs a turn of this session now: it holds the session's lock.
-    pub fn locked_elsewhere(&self) -> bool {
-        if lock(&self.inner).state.busy {
+    /// *busy* is what the caller knows of this process's own turn, read from the guard it already holds: the
+    /// mutex is not re-entrant, so it is never taken here (the Python reads its own `self.busy`).
+    pub fn locked_elsewhere(&self, busy: bool) -> bool {
+        if busy {
             return false;
         }
         // The lock is held only while a call is in flight and released again at once.
-        match home::FileLock::acquire(&self.dir.join(".state").join("session.lock"), false) {
+        let got = home::FileLock::acquire(&self.dir.join(".state").join("session.lock"), false);
+        match got {
             Ok(Some(lock)) => {
                 drop(lock);
                 false
@@ -851,7 +878,7 @@ impl Controller {
             if size == known && !was {
                 continue;
             }
-            let now = self.locked_elsewhere();
+            let now = self.locked_elsewhere(self.busy());
             if size == known && now == was {
                 continue;
             }
@@ -1060,6 +1087,9 @@ impl Controller {
             text = "(see the image)".into();
         }
         let count = images.len();
+        // Read before `inner` is taken: the turn holds the agent for as long as it runs and its observer
+        // takes `inner`, so a thread holding `inner` and waiting for the agent would wait for the observer.
+        let problem = settings::credentials_problem(&self.view().0);
         let mut images = Some(images);
         let queued = {
             let mut inner = lock(&self.inner);
@@ -1078,11 +1108,10 @@ impl Controller {
                 inner.state.waiting = inner.waiting.clone();
                 true
             } else {
-                if self.locked_elsewhere() {
+                if self.locked_elsewhere(false) {
                     inner.state.elsewhere = true;
                     return Err(ControlError::new("The model is working on this session in another Freehand window or terminal. Your message stays in the input: send it once that turn is done."));
                 }
-                let problem = settings::credentials_problem(&self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg);
                 if let Some(problem) = problem {
                     return Err(ControlError::new(problem));
                 }
@@ -1203,6 +1232,10 @@ impl Controller {
         }
         // The model or effort chosen while the turn ran is set now that it is over (what could not be, said).
         let problem = self.apply_pending();
+        {
+            let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.remember_view(&agent);
+        }
         let state = self.state();
         if let Some(stopped) = stopped {
             let mut event = stopped;
@@ -1685,7 +1718,11 @@ impl Controller {
 
     /// The transcript the model edits, item by item, for looking at: nothing here changes it.
     pub fn context(&self) -> Value {
-        let (items, tokens, window) = {
+        let (items, tokens, window) = if self.busy() {
+            // A turn holds the agent for as long as it runs: the count it was given, as recorded, until it ends.
+            let (cfg, meta, _) = self.view();
+            (vec![], meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0), cfg.get("context_window").clone())
+        } else {
             let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
             (agent.items.clone(), agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0), agent.cfg.get("context_window").clone())
         };
@@ -1703,7 +1740,7 @@ impl Controller {
     pub fn configure(&self, key: &str, value: &Value) -> Result<()> {
         let value = value.clone();
         if key == "reasoning_effort" {
-            let cfg = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.clone();
+            let cfg = self.view().0;
             let model = lock(&self.inner).pending.get("model").cloned().unwrap_or_else(|| cfg.get("model").clone());
             let offered = model_efforts(&cfg, model.as_str());
             if !offered.iter().any(|e| e == value.as_str().unwrap_or_default()) {
@@ -1781,7 +1818,7 @@ impl Controller {
         for (key, value) in pending {
             let mut value = value;
             if key == "reasoning_effort" {
-                let cfg = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.clone();
+            let cfg = self.view().0;
                 value = json!(fit_effort(value.as_str().unwrap_or_default(), &model_efforts(&cfg, None)));
             }
             if let Err(e) = self.configure(&key, &value) {

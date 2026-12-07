@@ -26,8 +26,9 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, UnlockFileEx, WriteFile,
+    CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, GetFullPathNameW,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    UnlockFileEx, WriteFile,
 };
 use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler, SetConsoleMode, CTRL_BREAK_EVENT, CTRL_C_EVENT,
@@ -40,7 +41,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Environment::SetEnvironmentVariableW;
 use windows_sys::Win32::System::SystemInformation::{
-    GetSystemDirectoryW, GetVersionExW, GetWindowsDirectoryW, OSVERSIONINFOEXW,
+    GetSystemDirectoryW, GetWindowsDirectoryW, OSVERSIONINFOW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, WaitForSingleObject,
@@ -54,8 +55,53 @@ fn wide(text: &str) -> Vec<u16> {
     std::ffi::OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// The path as the Win32 calls want it, NUL-terminated.
+///
+/// A path of 260 characters or more is handed over in its verbatim (`\\?\`) form: the security calls below take
+/// a name and not a handle, and a name that long is refused with `ERROR_INVALID_NAME` (123) unless it carries
+/// that prefix. The standard library adds the prefix for its own file calls, which is why creating such a file
+/// works and making it private does not.
 fn wide_path(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    let plain: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // 240 leaves room for a `\\?\` prefix and a temporary suffix under MAX_PATH, so nothing shorter is touched.
+    if plain.len() < 240 || starts_with(&plain, r"\\?\") {
+        return plain.into_iter().chain(std::iter::once(0)).collect();
+    }
+    let Some(full) = full_path(&plain) else {
+        return plain.into_iter().chain(std::iter::once(0)).collect();
+    };
+    let mut out: Vec<u16> = if starts_with(&full, r"\\") {
+        // A UNC share: `\\server\share` becomes `\\?\UNC\server\share`.
+        wide(r"\\?\UNC\").into_iter().chain(full.iter().skip(2).copied()).collect()
+    } else {
+        wide(r"\\?\").into_iter().chain(full.iter().copied()).collect()
+    };
+    out.push(0);
+    out
+}
+
+fn starts_with(text: &[u16], prefix: &str) -> bool {
+    let prefix: Vec<u16> = prefix.encode_utf16().collect();
+    text.len() >= prefix.len() && text[..prefix.len()] == prefix[..]
+}
+
+/// `GetFullPathNameW`: the absolute path with `.`, `..` and `/` resolved, which the verbatim form requires.
+fn full_path(path: &[u16]) -> Option<Vec<u16>> {
+    let mut with_nul = path.to_vec();
+    with_nul.push(0);
+    let needed = unsafe { GetFullPathNameW(with_nul.as_ptr() as PCWSTR, 0, ptr::null_mut(), ptr::null_mut()) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; needed as usize + 1];
+    let written = unsafe {
+        GetFullPathNameW(with_nul.as_ptr() as PCWSTR, buffer.len() as u32, buffer.as_mut_ptr(), ptr::null_mut())
+    } as usize;
+    if written == 0 || written >= buffer.len() {
+        return None;
+    }
+    buffer.truncate(written);
+    Some(buffer)
 }
 
 fn raw_error() -> WIN32_ERROR {
@@ -88,11 +134,40 @@ pub fn random_bytes(buf: &mut [u8]) -> bool {
 /// The handler does nothing itself: it only has to exist, so the console does not terminate the process before the
 /// runtime's own cancellation path runs. Returning `TRUE` says the event was handled.
 pub fn install_console_ctrl_handler() {
-    unsafe extern "system" fn handler(_event: u32) -> i32 {
+    /// When the last Ctrl-C arrived, in milliseconds since the epoch: a second one soon after the first is a
+    /// person who means it, and one much later is a new request to wind down.
+    static LAST_CTRL_C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const FORCE_QUIT_MS: u64 = 5_000;
+
+    unsafe extern "system" fn handler(event: u32) -> i32 {
         // Returning TRUE says the event was handled, which keeps the console from terminating the process before
-        // the runtime's own cancellation runs. The handler deliberately does nothing else: it cannot touch the
-        // runtime's state from here.
-        TRUE
+        // the runtime's own cancellation runs. The handler cannot touch the runtime's state from here, but it can
+        // set the flag every wait polls — without that the event is swallowed and the process never stops: a
+        // Ctrl-C on `tokencode web` did nothing at all and had to be killed from the task manager.
+        //
+        // A second Ctrl-C, or a close, is left to the console's default behaviour: one cancel asks the runtime to
+        // wind down, and a second one is a person who means it.
+        match event {
+            CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+                super::request_cancel();
+                // The first press is handled here, so the runtime gets the chance to wind down. Returning TRUE
+                // keeps the console from terminating the process, which is right once and wrong twice: with the
+                // flag set and a wait that does not poll it, a second press did nothing at all and the process
+                // could only be ended from the task manager. A second press within a few seconds of the first is
+                // therefore left to the console's default handler, which ends the process.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let last = LAST_CTRL_C.swap(now, std::sync::atomic::Ordering::SeqCst);
+                if last != 0 && now.saturating_sub(last) < FORCE_QUIT_MS {
+                    FALSE
+                } else {
+                    TRUE
+                }
+            }
+            _ => FALSE,
+        }
     }
     unsafe {
         SetConsoleCtrlHandler(Some(handler), TRUE);
@@ -219,10 +294,14 @@ pub fn restrict_to_current_user(path: &Path, directory: bool) -> io::Result<()> 
 /// Windows has no mode bits, so this is the closest honest answer: what `restrict_to_current_user` writes reads
 /// back as private, and anything that inherits entries does not.
 pub fn file_mode(path: &Path) -> u32 {
-    if is_private_to_current_user(path) {
-        0o600
+    if !is_private_to_current_user(path) {
+        return 0o666;
+    }
+    // What `stat` reports for a private directory rather than a private file.
+    if path.is_dir() {
+        0o700
     } else {
-        0o666
+        0o600
     }
 }
 
@@ -303,9 +382,15 @@ pub fn unlock_file(file: &fs::File) {
 // -- the OS version -------------------------------------------------------------------------------------------- //
 
 pub fn os_info() -> (String, String, String) {
-    let mut info = OSVERSIONINFOEXW::default();
-    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOEXW>() as u32;
-    unsafe { GetVersionExW(&mut info as *mut _ as *mut _) };
+    // `RtlGetVersion` rather than `GetVersionExW`: the latter answers 6.2.9200 (Windows 8) on Windows 10 and 11
+    // unless the executable carries a compatibility manifest saying otherwise, and this binary has none, so
+    // `doctor` and the environment block reported "Windows 6.2.9200" on a 10.0.26340 machine.
+    let mut info = OSVERSIONINFOW::default();
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status < 0 {
+        return ("Windows".into(), "unknown".into(), "x86_64".into());
+    }
     let release = format!("{}.{}.{}", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber);
     let machine = match std::env::var("PROCESSOR_ARCHITECTURE").as_deref() {
         Ok("ARM64") => "arm64".to_string(),
@@ -322,6 +407,11 @@ pub fn os_info() -> (String, String, String) {
 //
 // Declared by hand rather than through windows-sys, because the shell API is not in the feature set the platform
 // layer enables; it is the one entry point here that comes from outside it.
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
+}
+
 #[link(name = "shell32")]
 extern "system" {
     pub fn ShellExecuteW(
@@ -439,7 +529,12 @@ pub fn pipe_exists(name: &str) -> bool {
 /// `ConnectNamedPipe` is already pending, so a client that arrives between two polls is not refused.
 pub struct PipeListener {
     name: Vec<u16>,
-    pending: Option<(HANDLE, HANDLE)>,
+    /// The instance waiting for a client, the event its `ConnectNamedPipe` signals, and that call's own
+    /// `OVERLAPPED`. The kernel keeps a pointer to that structure until the connection completes, so it cannot
+    /// live on the stack of the function that started the operation: a client that arrived after
+    /// `new_instance` returned would then have the kernel write its completion into a stack frame that has been
+    /// reused. It is boxed so that moving the listener does not move it either.
+    pending: Option<(HANDLE, HANDLE, Box<OVERLAPPED>)>,
 }
 
 impl PipeListener {
@@ -473,9 +568,9 @@ impl PipeListener {
             unsafe { CloseHandle(pipe) };
             return false;
         }
-        let mut overlapped = OVERLAPPED::default();
+        let mut overlapped = Box::new(OVERLAPPED::default());
         overlapped.hEvent = event;
-        if unsafe { ConnectNamedPipe(pipe, &mut overlapped) } == 0 {
+        if unsafe { ConnectNamedPipe(pipe, &mut overlapped as *mut Box<OVERLAPPED> as *mut OVERLAPPED) } == 0 {
             let code = raw_error();
             // ERROR_PIPE_CONNECTED: a client was already there, which is a connection like any other.
             if code != ERROR_IO_PENDING && code != ERROR_PIPE_CONNECTED {
@@ -486,23 +581,22 @@ impl PipeListener {
                 return false;
             }
         }
-        self.pending = Some((pipe, event));
+        self.pending = Some((pipe, event, overlapped));
         true
     }
 
     /// Waits up to `poll` for a client. `None` on timeout; the listener stays bound either way.
     pub fn accept(&mut self, poll: Duration) -> Option<PipeStream> {
-        let (pipe, event) = self.pending.take()?;
+        let (pipe, event, overlapped) = self.pending.take()?;
         // The event belongs to the ConnectNamedPipe that is already pending on this instance, so it must not be
         // reset here: a client that arrived since the last poll has already signalled it, and resetting would
-        // lose that client for good.
-        let mut overlapped = OVERLAPPED::default();
-        overlapped.hEvent = event;
+        // lose that client for good. The operation's own `OVERLAPPED` is the one that has to be handed to
+        // `GetOverlappedResult`, since that is where the kernel wrote the result.
         let waited = unsafe { WaitForSingleObject(event, poll.as_millis().min(u32::MAX as u128) as u32) };
         if waited == WAIT_TIMEOUT {
             // Nobody came: keep this instance pending and say so, rather than dropping the client that may be
             // arriving right now.
-            self.pending = Some((pipe, event));
+            self.pending = Some((pipe, event, overlapped));
             return None;
         }
         if waited != WAIT_OBJECT_0 {
@@ -517,7 +611,7 @@ impl PipeListener {
             return None;
         }
         let mut transferred = 0u32;
-        let completed = unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, FALSE) } != 0;
+        let completed = unsafe { GetOverlappedResult(pipe, &*overlapped, &mut transferred, FALSE) } != 0;
         unsafe { CloseHandle(event) };
         // A client that opened and closed at once is not a failure of the server: drop that instance and go on
         // waiting on the next one.
@@ -542,12 +636,17 @@ impl PipeListener {
 
 impl Drop for PipeListener {
     fn drop(&mut self) {
-        if let Some((pipe, event)) = self.pending.take() {
+        if let Some((pipe, event, overlapped)) = self.pending.take() {
             unsafe {
+                // The pending connection is cancelled and waited for, so the kernel is done with the structure
+                // before the box that holds it is freed.
                 CancelIo(pipe);
+                let mut transferred = 0u32;
+                GetOverlappedResult(pipe, &*overlapped, &mut transferred, TRUE);
                 CloseHandle(pipe);
                 CloseHandle(event);
             }
+            drop(overlapped);
         }
     }
 }
@@ -624,6 +723,12 @@ impl PipeStream {
         out
     }
 
+    /// The same write for a caller that has to know whether it worked: a failed write followed by a read waits
+    /// for an answer that was never asked for.
+    pub fn try_write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write_all(data)
+    }
+
     pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let mut written = 0usize;
         while written < data.len() {
@@ -682,7 +787,12 @@ impl PipeStream {
         let waited = unsafe { WaitForSingleObject(event, timeout.as_millis().min(u32::MAX as u128) as u32) };
         if waited != WAIT_OBJECT_0 {
             unsafe {
+                // Cancelling only asks: the kernel still owns `overlapped` until the operation has actually
+                // finished, and this structure is on the stack of the function that is about to return. Waiting
+                // for the cancelled operation is what makes it safe to leave.
                 CancelIo(handle);
+                let mut cancelled = 0u32;
+                GetOverlappedResult(handle, &overlapped, &mut cancelled, TRUE);
                 CloseHandle(event);
             }
             return Err(io::Error::new(io::ErrorKind::TimedOut, "the pipe did not answer in time"));

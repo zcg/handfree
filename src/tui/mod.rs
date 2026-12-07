@@ -299,6 +299,13 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
             // a word longer than the line is cut where the line ends
             let room = width.saturating_sub(style::width(&line)).saturating_sub(if line.is_empty() { 0 } else { 1 });
             let head = if room > 0 { style::cells(&word, 0, room) } else { String::new() };
+            if head.is_empty() && !line.is_empty() {
+                // nothing of this word fits beside what is already on the line: start a new one with it
+                lines.push(std::mem::take(&mut line));
+                continue;
+            }
+            // a character wider than the whole line is all there is room for: it gets a row of its own
+            let head = if head.is_empty() { word.chars().take(1).collect::<String>() } else { head };
             let mut joined = line.clone();
             if !line.is_empty() && !head.is_empty() {
                 joined.push(' ');
@@ -1611,9 +1618,12 @@ impl<'a> InputArea<'a> {
             let room = width.saturating_sub(first.width()).max(1);
             let mut chunks = Vec::new();
             while style::width(&rest) > room {
-                let cut = style::offset_at(&rest, room).max(1);
-                let (head, tail) = rest.split_at(cut);
-                chunks.push(head.to_string());
+                let head = style::cells(&rest, 0, room);
+                if head.is_empty() {
+                    break; // a wide character wider than the whole row: left to `put` to cut
+                }
+                let tail = &rest[head.len()..];
+                chunks.push(head);
                 rest = tail.to_string();
             }
             chunks.push(rest);
@@ -1963,7 +1973,7 @@ impl<'a> InputArea<'a> {
                 break;
             }
             let shown = if style::width(text) > left { style::cells(text, 0, left) } else { text.clone() };
-            left -= style::width(&shown);
+            left -= style::width(&shown); // `cells` never returns more than it was given
             let _ = queue!(out, ct::Print(st.ansi()), ct::Print(shown), ct::Print("\x1b[0m"));
         }
         let _ = queue!(out, ct::Print("\x1b[0m"), terminal::Clear(terminal::ClearType::UntilNewLine));
@@ -2155,7 +2165,7 @@ fn put_row(out: &mut impl Write, row: usize, line: &Line, width: usize) {
             break;
         }
         let shown = if style::width(text) > left { style::cells(text, 0, left) } else { text.clone() };
-        left -= style::width(&shown);
+        left -= style::width(&shown); // `cells` never returns more than it was given
         let _ = queue!(out, ct::Print(st.ansi()), ct::Print(shown), ct::Print("\x1b[0m"));
     }
     let _ = queue!(out, ct::Print("\x1b[0m"), terminal::Clear(terminal::ClearType::UntilNewLine));

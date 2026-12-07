@@ -511,7 +511,22 @@ impl FileLock {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = fs::OpenOptions::new().create(true).append(true).read(true).open(path)?;
+        let open = || fs::OpenOptions::new().create(true).append(true).read(true).open(path);
+        let file = match open() {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // A lock file inside a directory that was made private without inheritable entries was born with
+                // an empty DACL: nobody, not even its owner, may open it, and every command that takes this lock
+                // fails with "access denied" for as long as it exists. Its owner can still replace the ACL, so
+                // that is tried once before giving up; a file that belongs to somebody else is left alone and the
+                // original error is what the caller sees.
+                if restrict_to_current_user(path, false).is_err() {
+                    return Err(e);
+                }
+                open()?
+            }
+            Err(e) => return Err(e),
+        };
         if lock_file(&file, wait)? {
             Ok(Some(FileLock { file }))
         } else {
@@ -803,6 +818,12 @@ impl Stream {
     pub fn write_all(&mut self, data: &[u8]) {
         self.0.write_all(data);
     }
+
+    /// The same write, reporting why it failed. A caller that goes on to read after a failed write waits for an
+    /// answer that was never asked for, so the daemon uses this one and says so at once.
+    pub fn try_write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.0.try_write_all(data)
+    }
 }
 
 /// Connects to a daemon listening at `addr`.
@@ -872,6 +893,10 @@ mod imp {
         pub fn write_all(&mut self, data: &[u8]) {
             let _ = self.0.write_all(data);
         }
+
+        pub fn try_write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+            self.0.write_all(data)
+        }
     }
 }
 
@@ -912,6 +937,10 @@ mod imp {
 
         pub fn write_all(&mut self, data: &[u8]) {
             let _ = self.0.write_all(data);
+        }
+
+        pub fn try_write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+            self.0.try_write_all(data)
         }
     }
 }
