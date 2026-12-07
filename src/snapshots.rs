@@ -155,6 +155,12 @@ impl Snapshots {
     pub fn left_out(&self) -> usize {
         self.left_out.get()
     }
+
+    /// Forgets what a forced restore overwrote, once the person has put their own changes back (put_back): what
+    /// was overwritten is then no longer waiting to be put back.
+    pub fn forget_overwritten(&self) {
+        *self.overwritten.borrow_mut() = None;
+    }
 }
 
 impl Snapshots {

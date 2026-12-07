@@ -11,9 +11,10 @@ use std::ptr;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, TRUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+    CloseHandle, GetHandleInformation, GetLastError, SetHandleInformation, ERROR_FILE_NOT_FOUND,
+    ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows_sys::Win32::Security::Authorization::{
     SetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -30,7 +31,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler, SetConsoleMode, CTRL_BREAK_EVENT, CTRL_C_EVENT,
-    ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+    ENABLE_ECHO_INPUT, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -406,6 +407,7 @@ pub fn winsock_environment() -> String {
 /// to the daemon has to connect and use the connection (`PipeStream::connect`). This stays for a caller that only
 /// needs the answer, and it reports `true` only when a client can really be served, i.e. when an instance is free
 /// or `WaitNamedPipe` says one will be in a moment.
+#[allow(dead_code)] // part of the layer's API; nothing calls it, and a caller that only probes wastes an instance
 pub fn pipe_exists(name: &str) -> bool {
     let wide_name = wide(name);
     // ERROR_PIPE_BUSY: the daemon is there, every instance is taken. That is "it exists", not "it is missing".
@@ -695,6 +697,7 @@ impl PipeStream {
     }
 
     /// Everything the peer has sent, for a reply that is not newline-framed.
+    #[allow(dead_code)] // part of the layer's API; one request is one line, so nothing needs the whole stream
     pub fn read_to_end(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -726,11 +729,49 @@ impl Write for PipeStream {
 
 impl Drop for PipeStream {
     fn drop(&mut self) {
-        // Disconnect before closing, so the server's instance is free for the next client instead of being left
-        // in a state where only a reconnect can revive it.
-        unsafe {
-            DisconnectNamedPipe(self.handle);
-            CloseHandle(self.handle);
+        // Only close. `DisconnectNamedPipe` discards whatever the peer has not read yet, and the last thing
+        // written here is the reply that peer is waiting for; closing leaves it in the pipe's buffer, and the
+        // peer's next read then reports the end of the stream.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+// -- keeping the caller's pipes out of a child that outlives it ---------------------------------------------------- //
+
+/// Makes this process's own standard handles non-inheritable while the value lives, and puts them back when it
+/// drops.
+///
+/// Rust starts a child with `bInheritHandles = TRUE`, which hands it *every* inheritable handle of this process and
+/// not only the three it is given as stdin, stdout and stderr. When this process was itself started with a pipe, its
+/// own stdout and stderr are such handles, so a daemon that outlives the call keeps the caller's pipe open and
+/// whoever reads that pipe never sees the end of it: `tokencode mcp call` answers, exits, and the caller waits
+/// forever. This value closes that for the one spawn it wraps.
+pub struct SealedStdHandles(Vec<(HANDLE, u32)>);
+
+impl SealedStdHandles {
+    pub fn new() -> SealedStdHandles {
+        let mut sealed = Vec::new();
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle = unsafe { GetStdHandle(id) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut flags = 0u32;
+            if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+                continue;
+            }
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0 {
+                sealed.push((handle, flags));
+            }
+        }
+        SealedStdHandles(sealed)
+    }
+}
+
+impl Drop for SealedStdHandles {
+    fn drop(&mut self) {
+        for (handle, flags) in self.0.drain(..) {
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT) };
         }
     }
 }
@@ -738,6 +779,7 @@ impl Drop for PipeStream {
 // -- the process ----------------------------------------------------------------------------------------------- //
 
 /// The id of this process, for a name that has to be unique to it.
+#[allow(dead_code)] // part of the layer's API; the pipe name uses the user's SID instead
 pub fn process_id() -> u32 {
     unsafe { GetCurrentProcessId() }
 }

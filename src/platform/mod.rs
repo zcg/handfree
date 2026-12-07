@@ -330,6 +330,25 @@ pub fn detach_session(command: &mut Command) {
     }
 }
 
+/// Starts `command` as a process of its own that outlives this one, without handing it the handles this process
+/// inherited from whoever started it. Those handles are the caller's pipes: a child that keeps them open means the
+/// caller never sees the end of its own output.
+pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+    #[cfg(unix)]
+    {
+        detach_session(command);
+        command.spawn()
+    }
+    #[cfg(windows)]
+    {
+        let sealed = win::SealedStdHandles::new();
+        detach_session(command);
+        let spawned = command.spawn();
+        drop(sealed);
+        spawned
+    }
+}
+
 /// Opens a file or URL with the system's default application (`os.startfile` on Windows, `open` / `xdg-open`
 /// elsewhere). It starts the program and returns at once.
 pub fn open_with_default(target: &str) -> io::Result<()> {
@@ -696,6 +715,7 @@ pub enum SocketAddr {
 
 impl SocketAddr {
     /// Whether a daemon started earlier may still be listening here.
+    #[allow(dead_code)] // part of the layer's API; the daemon reaches its own by pinging, not by probing
     pub fn exists(&self) -> bool {
         match self {
             #[cfg(unix)]

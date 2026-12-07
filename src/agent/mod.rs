@@ -1231,6 +1231,12 @@ impl Agent {
 
     /// Adds the person's message and runs one turn (the next message of a resumed session).
     pub fn submit(&mut self, text: &str) -> Result<Outcome, Stop> {
+        self.submit_with_images(text, &[])
+    }
+
+    /// `submit` with the person's images, each already in the transcript's own part format (an `input_image`): the
+    /// text comes first and the images after it, as the APIs take a message.
+    pub fn submit_with_images(&mut self, text: &str, images: &[Value]) -> Result<Outcome, Stop> {
         let _lock = self.session_lock().map_err(|e| Stop::Model(ModelError::new(0, e)))?;
         if cancel::requested() {
             return Err(Stop::Cancelled);
@@ -1238,8 +1244,10 @@ impl Agent {
         self.sync();
         self.load_transcript_if_edited("between turns");
         self.flush_notes();
-        self.items.push(self.provider.user_text(text));
-        self.journal("user", json!({"text": text, "images": 0}));
+        let mut parts = vec![json!({"type": "input_text", "text": text})];
+        parts.extend_from_slice(images);
+        self.items.push(self.provider.user(parts));
+        self.journal("user", json!({"text": text, "images": images.len()}));
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true);
         let outcome = self.run_turn(true)?;
@@ -1254,7 +1262,7 @@ impl Agent {
     }
 
     /// Takes up what another process did with this session since this one last saved it.
-    fn sync(&mut self) -> bool {
+    pub(crate) fn sync(&mut self) -> bool {
         let theirs = read_json(&self.state_dir.join("meta.json")).and_then(|m| m["transcript_sha"].as_str().map(str::to_string));
         let Some(theirs) = theirs.filter(|t| !t.is_empty() && *t != self.transcript_sha) else { return false };
         match fs::read(self.h.join("transcript.json")) {

@@ -347,7 +347,7 @@ pub fn image_part(data: &[u8]) -> Option<Value> {
         return None;
     }
     let url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(data));
-    Some(json!({"type": "input_image", "image_url": url}))
+    Some(json!({"type": "input_image", "image_url": url, "detail": "auto"}))
 }
 
 fn bash_parts(result: &str) -> (String, bool, String) {
@@ -901,7 +901,7 @@ impl Controller {
                 false
             } else {
                 let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
-                agent.load_state();
+                agent.sync();
                 agent.items.is_empty()
             };
             {
@@ -1146,11 +1146,18 @@ impl Controller {
             return Err(ControlError::new("The model has read it already."));
         }
         let text = entry.as_ref().map(|e| e["text"].as_str().unwrap_or_default().to_string()).unwrap_or_else(|| text.to_string());
-        let index = inner.deferred.iter().rposition(|(t, _)| if queue_id.is_empty() { t == &text } else { false });
+        // The newest follow-up with this text, which with an ID is the one the page named.
+        let index = inner.deferred.iter().rposition(|(t, _)| t == &text);
         let Some(index) = index else { return Err(ControlError::new("The model has read it already.")) };
         inner.deferred.remove(index);
-        inner.queued.retain(|q| q != &text);
-        let removed = inner.waiting.iter().rposition(|e| e["text"] == text.as_str()).map(|i| inner.waiting.remove(i));
+        if let Some(at) = inner.queued.iter().position(|q| *q == text) {
+            inner.queued.remove(at);
+        }
+        let removed = if queue_id.is_empty() {
+            inner.waiting.iter().rposition(|e| e["text"] == text.as_str()).map(|i| inner.waiting.remove(i))
+        } else {
+            inner.waiting.iter().position(|e| e["id"].as_str() == Some(queue_id)).map(|i| inner.waiting.remove(i))
+        };
         inner.state.queued = inner.queued.clone();
         inner.state.waiting = inner.waiting.clone();
         let event = json!({"type": "unqueued", "text": text, "queue_id": removed.as_ref().map(|e| e["id"].clone()).unwrap_or(Value::Null), "state": self.state()});
@@ -1247,7 +1254,13 @@ impl Controller {
     /// Runs one turn; returns whether another message may follow it.
     fn turn(self: &Arc<Self>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
         let asked = text.to_string();
-        let at = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).items.len();
+        // Turns run meanwhile by another Freehand on this session come first, and the record counts the items
+        // after them.
+        let at = {
+            let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            agent.sync();
+            agent.items.len()
+        };
         let sent = home::now();
         lock(&self.inner).turn_tools = 0;
         // The snapshot of the files is taken before the model is called: what undo and the changed-files list
@@ -1278,7 +1291,7 @@ impl Controller {
             agent.set_observer(Box::new(move |kind, data| me.observe(kind, data)));
             // The observer runs inside `submit`, on this thread, with the agent's lock held.
             RUNNING.with(|r| r.set(&mut *agent as *mut Agent));
-            let outcome = agent.submit(&text);
+            let outcome = agent.submit_with_images(&text, &parts);
             RUNNING.with(|r| r.set(std::ptr::null_mut()));
             agent.set_observer(Box::new(|_, _| {}));
             outcome
@@ -1493,6 +1506,8 @@ impl Controller {
             return Err(ControlError::new("There are no overwritten changes to put back."));
         };
         let done = snaps.restore_paths(&before, &paths).map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
+        // Put back once: there is nothing left to put back afterwards.
+        snaps.forget_overwritten();
         drop(snaps);
         if !done.is_empty() {
             let files = done.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ");

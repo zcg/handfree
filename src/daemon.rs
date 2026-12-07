@@ -150,8 +150,10 @@ impl PersistentClient {
         let exe = std::env::current_exe().map_err(|e| McpError(format!("cannot find this program ({e})")))?;
         let mut daemon = Command::new(exe);
         daemon.args(["mcp", "_daemon", name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        platform::detach_session(&mut daemon);
-        daemon.spawn().map_err(|e| McpError(format!("could not start the persistent server ({e})")))?;
+        // Detached, and without this process's own pipes: the daemon outlives the call, and a caller reading its
+        // output would wait for the end of a pipe the daemon is still holding open.
+        platform::spawn_detached(&mut daemon)
+            .map_err(|e| McpError(format!("could not start the persistent server ({e})")))?;
         let deadline = Instant::now() + self.timeout.min(Duration::from_secs(15));
         while Instant::now() < deadline {
             if self.running() {

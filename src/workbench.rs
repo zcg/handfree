@@ -515,11 +515,6 @@ fn shlex(text: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn is_env_name(text: &str) -> bool {
-    let mut chars = text.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// An MCP server's name as the page may add one: a letter or digit, then letters, digits, `_`, `.` and `-`.
 pub fn is_server_name(name: &str) -> bool {
     full_match_name(name, |c| c.is_ascii_alphanumeric(), |c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
@@ -537,109 +532,10 @@ const ADVANCED: [&str; 25] = [
     "model_options", "service_tier", "web_theme", "show_thinking", "notify", "progress_updates", "next_question",
 ];
 
-fn is_number(value: &Value) -> bool {
-    value.is_number()
-}
-
+/// What one Advanced setting may hold: `connections::validate_advanced`, the one copy of the rule (a connection
+/// profile and this panel are checked the same way).
 pub fn validate_advanced(values: &Map<String, Value>) -> Result<()> {
-    for (key, value) in values {
-        if value.is_null() {
-            continue;
-        }
-        let bad = |message: &str| Err(WorkbenchError::new(message, 400));
-        match key.as_str() {
-            "compaction" => crate::compaction::validate(value).map_err(|e| WorkbenchError::new(e, 400))?,
-            "api_base" => {
-                endpoint(value)?;
-            }
-            "gateway" => {
-                let Some(gw) = value.as_object() else { return bad("Gateway uses api_base, api_key_env, accounts and optional anthropic_api_base.") };
-                if !gw.keys().all(|k| matches!(k.as_str(), "api_base" | "api_key_env" | "accounts" | "anthropic_api_base")) {
-                    return bad("Gateway uses api_base, api_key_env, accounts and optional anthropic_api_base.");
-                }
-                endpoint(gw.get("api_base").unwrap_or(&Value::Null))?;
-                if let Some(base) = gw.get("anthropic_api_base") {
-                    endpoint(base)?;
-                }
-                let accounts = gw.get("accounts").cloned().unwrap_or(json!({}));
-                if !accounts.as_object().is_some_and(|a| a.len() <= 100 && a.iter().all(|(k, v)| !k.is_empty() && v.is_string())) {
-                    return bad("Gateway accounts must map model prefixes to account names.");
-                }
-                let env = gw.get("api_key_env").and_then(Value::as_str).unwrap_or("OPENAI_API_KEY");
-                if !is_env_name(env) {
-                    return bad("Choose the environment variable containing the gateway key.");
-                }
-            }
-            "provider" => {
-                if !crate::providers::NAMES.contains(&value.as_str().unwrap_or_default()) {
-                    return bad("Unknown provider.");
-                }
-            }
-            "auth" => {
-                if !matches!(value.as_str(), Some("auto" | "chatgpt" | "api_key" | "google" | "none")) {
-                    return bad("Unknown authentication method.");
-                }
-            }
-            "api_key_env" => {
-                if !value.as_str().is_some_and(is_env_name) {
-                    return bad("Choose the environment variable containing the API key.");
-                }
-            }
-            "service_tier" => {
-                if !value.as_str().is_some_and(|v| !v.is_empty() && v.len() <= 100 && !v.chars().any(char::is_whitespace)) {
-                    return bad("Service tier must be a nonempty name, or null to leave it unspecified.");
-                }
-            }
-            "context_window" | "max_output_tokens" => {
-                if !value.as_i64().is_some_and(|n| (1..=100_000_000).contains(&n)) {
-                    return bad(&format!("Invalid {key} token limit."));
-                }
-            }
-            "model_options" => {
-                let Some(options) = value.as_object().filter(|o| o.len() <= 200) else {
-                    return bad("Model options must be an object of model IDs.");
-                };
-                for (model, opts) in options {
-                    let allowed = ["context_window", "max_output_tokens", "reasoning_effort", "request_extra", "service_tier"];
-                    if model.is_empty() || model.len() > 1000 || !opts.is_object() || !opts.as_object().is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str()))) {
-                        return bad("Invalid model options.");
-                    }
-                    validate_advanced(opts.as_object().unwrap_or(&Map::new()))?;
-                }
-            }
-            "request_extra" | "shell_environment_policy" => {
-                if !value.is_object() {
-                    return bad(&format!("{key} must be a JSON object."));
-                }
-            }
-            "bash_timeout_s" | "retry_budget_s" => {
-                if !is_number(value) || !value.as_f64().is_some_and(|n| (1.0..=86400.0).contains(&n)) {
-                    return bad(&format!("{key} must be 1–86400 seconds."));
-                }
-            }
-            "request_max_retries" | "stream_max_retries" => {
-                if !value.as_i64().is_some_and(|n| (0..=100).contains(&n)) || !is_number(value) {
-                    return bad(&format!("{key} must be 0–100 retries."));
-                }
-            }
-            "stream_idle_timeout_ms" => {
-                if !value.as_i64().is_some_and(|n| (1..=86_400_000).contains(&n)) || !is_number(value) {
-                    return bad("stream_idle_timeout_ms must be 1–86400000 milliseconds.");
-                }
-            }
-            "unbounded_connection_retries" => {
-                if !value.is_boolean() {
-                    return bad("unbounded_connection_retries must be true or false.");
-                }
-            }
-            other => {
-                if !value.as_str().is_some_and(|v| v.len() <= 1000) {
-                    return bad(&format!("Invalid {other}."));
-                }
-            }
-        }
-    }
-    Ok(())
+    crate::connections::validate_advanced(values).map_err(|e| WorkbenchError { message: e.message, status: e.status, code: e.code.to_string() })
 }
 
 fn scripts(project: Option<&str>) -> Vec<Value> {

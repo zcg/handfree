@@ -96,8 +96,21 @@ fn pipe_call(pipe: &str, request: &[u8]) -> String {
     use std::fs::OpenOptions;
     let mut file = OpenOptions::new().read(true).write(true).open(pipe).expect("connect to the pipe");
     file.write_all(request).unwrap();
+    // The daemon answers and closes its end at once. On Windows that is not an end of stream but an error on
+    // the read that follows the reply (ERROR_BROKEN_PIPE, or ERROR_PIPE_NOT_CONNECTED when the peer has already
+    // gone), so what was read before it is the reply.
     let mut reply = String::new();
-    file.read_to_string(&mut reply).unwrap();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => reply.push_str(&String::from_utf8_lossy(&chunk[..n])),
+            Err(e) => match e.raw_os_error() {
+                Some(109) | Some(233) => break,
+                _ => panic!("reading the daemon's answer failed: {e}"),
+            },
+        }
+    }
     reply
 }
 
@@ -179,7 +192,13 @@ fn a_server_that_does_not_start_or_dies_says_why() {
     assert_eq!(code(&home.tokencode(&["mcp", "add", "gone", "--", "/no-such-command"])), 0);
     let gone = home.tokencode(&["mcp", "tools", "gone"]);
     assert_eq!(code(&gone), 1);
-    assert!(err(&gone).contains("gone: could not start `/no-such-command` (No such file or directory)"), "{}", err(&gone));
+    // What the OS answers is in the language of the system, so on Windows only FreeHand's own words are
+    // compared; on Unix they are the ones the test has always expected.
+    #[cfg(unix)]
+    let why = "gone: could not start `/no-such-command` (No such file or directory)";
+    #[cfg(windows)]
+    let why = "gone: could not start `/no-such-command` (";
+    assert!(err(&gone).contains(why), "{}", err(&gone));
     let script = home.0.join("dies.py");
     std::fs::write(&script, "import sys\nprint('missing API key', file=sys.stderr)\nsys.exit(3)\n").unwrap();
     assert_eq!(code(&home.tokencode(&["mcp", "add", "dies", "--", "python3", script.to_str().unwrap()])), 0);

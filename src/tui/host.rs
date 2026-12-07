@@ -417,23 +417,17 @@ impl Interactive {
                 let (live, events) = (live.clone(), events.clone());
                 agent.set_observer(Box::new(move |kind, data| Interactive::observe(kind, data, &live, &events)));
             }
+            // The turn goes through `submit` either way, so it takes the session lock, syncs, flushes the harness
+            // notes, journals the message and saves the transcript; with images, the message is the text and then
+            // the pictures, as `agent.py` builds it.
             let mut parts: Vec<Value> = Vec::new();
             for (_, data) in &images {
-                if let Some(part) = inputs::image_part(data) {
+                if let Some(part) = image_part(data) {
                     parts.push(part);
                 }
             }
-            if !parts.is_empty() {
-                parts.push(json!({"type": "input_text", "text": text}));
-                let item = agent.provider.user(parts);
-                agent.items.push(item);
-                agent.save_transcript(true);
-                let outcome = agent.run_turn(true);
-                report(outcome, &events, &stopping, t0);
-            } else {
-                let outcome = agent.submit(&text);
-                report(outcome, &events, &stopping, t0);
-            }
+            let outcome = if parts.is_empty() { agent.submit(&text) } else { agent.submit_with_images(&text, &parts) };
+            report(outcome, &events, &stopping, t0);
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -1162,6 +1156,16 @@ fn is_command_name(cmd: &str) -> bool {
     let mut chars = rest.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// An image as the part a user message carries, in the shape `agent.py:357-362` and `control::image_part` build it:
+/// an `input_image` with `detail: auto`. `None` when the bytes are not a png, jpeg, gif or webp image.
+fn image_part(data: &[u8]) -> Option<Value> {
+    let mut part = inputs::image_part(data)?;
+    if let Some(fields) = part.as_object_mut() {
+        fields.insert("detail".into(), json!("auto"));
+    }
+    Some(part)
 }
 
 /// What a finished turn says in the log.

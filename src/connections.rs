@@ -189,23 +189,34 @@ fn endpoint(value: &Value) -> Result<String, WorkbenchError> {
     let Some((scheme, rest)) = text.split_once("://") else {
         return Err(WorkbenchError::new(ENDPOINT_SHAPE, 400));
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or("");
-    // A port is not part of the host name; an IPv6 literal keeps its brackets.
-    let bare = match host.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => host,
+    let scheme = scheme.to_lowercase(); // urlsplit lower-cases the scheme
+    let netloc = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if netloc.contains('[') != netloc.contains(']') {
+        return Err(WorkbenchError::new("Invalid endpoint URL.", 400));
+    }
+    let (userinfo, hostinfo) = match netloc.rsplit_once('@') {
+        Some((user, host)) => (user, host),
+        None => ("", netloc),
     };
-    let bare = bare.trim_start_matches('[').trim_end_matches(']');
-    let ok = matches!(scheme, "http" | "https")
-        && !bare.is_empty()
-        && !authority.contains('@')
-        && !text.contains('?')
-        && !text.contains('#');
+    // A name or a password is a credential; an empty one (`http://@host`) is not what urlsplit calls one.
+    let credentials = match userinfo.split_once(':') {
+        Some((user, password)) => !user.is_empty() || !password.is_empty(),
+        None => !userinfo.is_empty(),
+    };
+    // urlsplit takes the host between brackets, else up to the first colon: a port is not part of it.
+    let host = match hostinfo.find('[') {
+        Some(open) => hostinfo[open + 1..].split(']').next().unwrap_or(""),
+        None => hostinfo.split(':').next().unwrap_or(""),
+    };
+    let host = host.to_lowercase(); // and it lower-cases the host name
+    // A query or a fragment must be empty, so a trailing `?` is still no query.
+    let (before_fragment, fragment) = text.split_once('#').unwrap_or((text, ""));
+    let query = before_fragment.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let ok = matches!(scheme.as_str(), "http" | "https") && !host.is_empty() && !credentials && query.is_empty() && fragment.is_empty();
     if !ok {
         return Err(WorkbenchError::new(ENDPOINT_SHAPE, 400));
     }
-    if scheme != "https" && !matches!(bare, "127.0.0.1" | "localhost" | "::1") {
+    if scheme != "https" && !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
         return Err(WorkbenchError::new("Remote endpoints must use HTTPS. HTTP is allowed only on loopback.", 400));
     }
     Ok(text.trim_end_matches('/').to_string())
@@ -220,8 +231,9 @@ fn is_env_name(text: &str) -> bool {
 }
 
 /// `workbench.validate_advanced`: what one Advanced setting may hold. A null value is the setting being unset and is
-/// always accepted; every other value is checked by key.
-fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchError> {
+/// always accepted; every other value is checked by key. The one copy: `workbench.rs` calls it for the Advanced
+/// panel, so a setting cannot be accepted by one and refused by the other.
+pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchError> {
     for (key, value) in values {
         if value.is_null() {
             continue;
@@ -245,13 +257,17 @@ fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchError> 
                     endpoint(other)?;
                 }
                 let accounts = gw.get("accounts").cloned().unwrap_or_else(|| json!({}));
-                let accounts_ok = accounts.as_object().is_some_and(|a| a.len() <= 100 && a.iter().all(|(k, v)| !k.is_empty() && v.is_string()));
+                // `all(isinstance(k, str) and isinstance(v, str) ...)`: a key of a JSON object is a string already,
+                // and an empty prefix is not something Freehand refuses.
+                let accounts_ok = accounts.as_object().is_some_and(|a| a.len() <= 100 && a.values().all(Value::is_string));
                 require(accounts_ok, "Gateway accounts must map model prefixes to account names.", 400)?;
                 let key_env = gw.get("api_key_env").and_then(Value::as_str).unwrap_or("OPENAI_API_KEY");
                 require(is_env_name(key_env), "Choose the environment variable containing the gateway key.", 400)?;
             }
             "provider" => {
-                require(ProviderKind::parse(value.as_str()).is_ok(), "Unknown provider.", 400)?;
+                // `value in providers.PROVIDERS`: a name, and one of them. ProviderKind::parse would take a missing
+                // or empty name as the Responses API.
+                require(crate::providers::NAMES.contains(&value.as_str().unwrap_or_default()), "Unknown provider.", 400)?;
             }
             "auth" => {
                 let known = value.as_str().is_some_and(|v| matches!(v, "auto" | "chatgpt" | "api_key" | "google" | "none"));
