@@ -302,52 +302,17 @@ pub fn said_item(provider: ProviderKind, text: &str) -> Option<Value> {
 
 /// The images kept with a session, in the order they were sent.
 pub fn stored_images(dir: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = fs::read_dir(dir.join("images")).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    found.sort();
-    found
+    export::stored_images(dir)
 }
 
 /// Keeps an image with the session, under the next free number (what the page later asks for by name).
 pub fn store_image(dir: &Path, data: &[u8]) -> PathBuf {
-    let folder = dir.join("images");
-    let _ = fs::create_dir_all(&folder);
-    let ext = match export::image_mime(data) {
-        "image/png" => ".png",
-        "image/jpeg" => ".jpg",
-        "image/gif" => ".gif",
-        "image/webp" => ".webp",
-        _ => ".bin",
-    };
-    let number = fs::read_dir(&folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_string_lossy().split('.').next()?.parse::<u64>().ok())
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let mut n = number;
-    loop {
-        let path = folder.join(format!("{n:04}{ext}"));
-        match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
-            Ok(mut file) => {
-                use std::io::Write;
-                let _ = file.write_all(data);
-                return path;
-            }
-            Err(_) => n += 1, // another writer may have chosen this number meanwhile
-        }
-    }
+    export::store_image(dir, data)
 }
 
 /// An image part in the transcript's own format, or None when the bytes are not an image.
 pub fn image_part(data: &[u8]) -> Option<Value> {
-    let mime = export::image_mime(data);
-    if mime.is_empty() {
-        return None;
-    }
-    let url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(data));
-    Some(json!({"type": "input_image", "image_url": url, "detail": "auto"}))
+    crate::inputs::image_part(data)
 }
 
 fn bash_parts(result: &str) -> (String, bool, String) {

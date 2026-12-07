@@ -170,6 +170,7 @@ pub fn image_part(data: &[u8]) -> Option<Value> {
     Some(json!({
         "type": "input_image",
         "image_url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(data)),
+        "detail": "auto",
     }))
 }
 

@@ -86,12 +86,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 
 /// An `input_image` part for `data`, or `None` when it is not a png/jpeg/gif/webp image.
 fn image_part(data: &[u8]) -> Option<Value> {
-    let mime = export::image_mime(data);
-    if mime.is_empty() {
-        return None;
-    }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-    Some(json!({"type": "input_image", "image_url": format!("data:{mime};base64,{b64}"), "detail": "auto"}))
+    crate::inputs::image_part(data)
 }
 
 /// The prompt's content blocks as (text, images): each block is text, a resource link, an embedded resource or an
@@ -342,35 +337,11 @@ fn image_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
     (!mime.is_empty()).then_some((data, mime))
 }
 
-/// An image stored beside a session, as `export.store_image` numbers them.
+/// An image stored beside a session, as `export.store_image` numbers them: its file name, or `None` when the
+/// folder cannot be written.
 fn store_image(dir: &Path, data: &[u8]) -> Option<String> {
-    let folder = dir.join("images");
-    std::fs::create_dir_all(&folder).ok()?;
-    let ext = match export::image_mime(data) {
-        "image/png" => ".png",
-        "image/jpeg" => ".jpg",
-        "image/gif" => ".gif",
-        "image/webp" => ".webp",
-        _ => ".bin",
-    };
-    let highest = std::fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|e| {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let stem = name.split('.').next().unwrap_or("").to_string();
-        (!stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit())).then(|| stem.parse::<u64>().ok()).flatten()
-    });
-    let mut number = highest.max().unwrap_or(0) + 1;
-    loop {
-        let name = format!("{number:04}{ext}");
-        let path = folder.join(&name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                use std::io::Write;
-                return file.write_all(data).ok().map(|_| name);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
-            Err(_) => return None,
-        }
-    }
+    let path = export::store_image(dir, data);
+    path.is_file().then(|| path.file_name().map(|n| n.to_string_lossy().into_owned())).flatten()
 }
 
 // ---- the wire ----------------------------------------------------------------------------------------------- //

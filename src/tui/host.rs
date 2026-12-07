@@ -422,7 +422,10 @@ impl Interactive {
             // the pictures, as `agent.py` builds it.
             let mut parts: Vec<Value> = Vec::new();
             for (_, data) in &images {
-                if let Some(part) = image_part(data) {
+                if let Some(part) = inputs::image_part(data) {
+                    // kept with the session, as the export and the page read them back: one file per part, so the
+                    // folder and the journal's image count stay in step
+                    crate::export::store_image(&dir, data);
                     parts.push(part);
                 }
             }
@@ -1156,16 +1159,6 @@ fn is_command_name(cmd: &str) -> bool {
     let mut chars = rest.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-}
-
-/// An image as the part a user message carries, in the shape `agent.py:357-362` and `control::image_part` build it:
-/// an `input_image` with `detail: auto`. `None` when the bytes are not a png, jpeg, gif or webp image.
-fn image_part(data: &[u8]) -> Option<Value> {
-    let mut part = inputs::image_part(data)?;
-    if let Some(fields) = part.as_object_mut() {
-        fields.insert("detail".into(), json!("auto"));
-    }
-    Some(part)
 }
 
 /// What a finished turn says in the log.
