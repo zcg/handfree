@@ -1425,7 +1425,13 @@ impl Controller {
         };
         match result {
             Ok(outcome) => {
-                self.report_changes(commit.as_deref());
+                // Listing what the turn changed needs a commit of the whole working tree, which on a large
+                // repository takes minutes; the turn is over and the answer is on screen, so it is reported
+                // afterwards rather than holding the turn (and its Stop button) open. The snapshot lock it
+                // takes is its own, and `report_changes` says nothing when it fails.
+                let me = Arc::clone(self);
+                let snap = commit.clone();
+                std::thread::spawn(move || me.report_changes(snap.as_deref()));
                 let elapsed = pyjson::round(home::now() - t0, 1);
                 let status = outcome.status.clone();
                 self.emit(json!({"type": "turn_end", "status": status, "summary": if status == "replied" { String::new() } else { outcome.summary.clone() }, "elapsed_s": elapsed}));
