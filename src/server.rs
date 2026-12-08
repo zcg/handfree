@@ -1938,22 +1938,47 @@ fn read_head_line(reader: &mut impl BufRead, max: usize) -> Result<Option<String
     String::from_utf8(buf).map(Some).map_err(|_| ())
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Request> {
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
+/// What reading a request's head ended in. `TooLarge` is answered with a 431 rather than dropped: a client that
+/// sent one enormous line should learn why, and a cut connection looks like a server that died.
+enum Head {
+    Request(Request),
+    TooLarge,
+    Closed,
+}
+
+/// The answer to a head that does not fit in `HEAD_MAX`.
+const HEAD_TOO_LARGE: &[u8] =
+    b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+fn read_request(stream: &mut TcpStream) -> Head {
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone),
+        Err(_) => return Head::Closed,
+    };
     // LINE_MAX is the smaller of the two, so the request line is already within the total.
-    let line = read_head_line(&mut reader, LINE_MAX).ok()??;
+    let line = match read_head_line(&mut reader, LINE_MAX) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Head::Closed,
+        Err(()) => return Head::TooLarge,
+    };
     let mut used = line.len();
     let mut parts = line.trim_end().split(' ');
-    let method = parts.next()?.to_string();
-    let target = parts.next()?.to_string();
+    let method = parts.next().map(str::to_string);
+    let target = parts.next().map(str::to_string);
     let version = parts.next().unwrap_or("HTTP/1.1").to_string();
+    let (Some(method), Some(target)) = (method, target) else { return Head::Closed };
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut size = 0;
     // A blank line ends the headers; the end of the stream ends them too.
-    while let Some(header) = read_head_line(&mut reader, LINE_MAX).ok()? {
+    loop {
+        let header = match read_head_line(&mut reader, LINE_MAX) {
+            Ok(Some(header)) => header,
+            Ok(None) => break,
+            Err(()) => return Head::TooLarge,
+        };
         used += header.len();
         if used > HEAD_MAX {
-            return None;
+            return Head::TooLarge;
         }
         let header = header.trim_end();
         if header.is_empty() {
@@ -1979,7 +2004,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut close = version == "HTTP/1.0";
     if size > BODY_MAX {
         close = true;
-        return Some(Request { method, path, query: params, headers, body, close });
+        return Head::Request(Request { method, path, query: params, headers, body, close });
     }
     if size > 0 {
         body.resize(size as usize, 0);
@@ -1987,11 +2012,15 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             close = true;
         }
     }
-    Some(Request { method, path, query: params, headers, body, close })
+    Head::Request(Request { method, path, query: params, headers, body, close })
 }
 
 fn preview_request(hub: &Hub, mut stream: TcpStream, port: u16) {
-    let Some(request) = read_request(&mut stream) else { return };
+    let request = match read_request(&mut stream) {
+        Head::Request(request) => request,
+        Head::TooLarge => return drop(stream.write_all(HEAD_TOO_LARGE)),
+        Head::Closed => return,
+    };
     let mut respond = |status: u16, body: &[u8], kind: &str, grant: &str| {
         let source = if grant.is_empty() { "'none'".to_string() } else { format!("http://127.0.0.1:{port}/{grant}/") };
         let head = format!(
@@ -2086,7 +2115,11 @@ impl Running {
                 let server = Server { hub: Arc::clone(&running.hub), workbench: Arc::clone(&running.workbench), assets: Arc::clone(&running.assets), port: running.port };
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-                let Some(request) = read_request(&mut stream) else { return };
+                let request = match read_request(&mut stream) {
+                    Head::Request(request) => request,
+                    Head::TooLarge => return drop(stream.write_all(HEAD_TOO_LARGE)),
+                    Head::Closed => return,
+                };
                 server.handle(&mut stream, request);
             });
         }
