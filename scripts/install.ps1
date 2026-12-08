@@ -43,6 +43,20 @@ $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is an order of ma
 function Say($text)  { Write-Host $text }
 function Note($text) { Write-Host "  $text" }
 
+# SHA-256 and zip extraction through the BCL: `Get-FileHash` and `Expand-Archive` live in modules that a custom
+# PSModulePath can hide or load from the wrong PowerShell, which is a common way for this script to die.
+function Get-Sha256Hex([string] $path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($path)
+    try { return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() }
+    finally { $stream.Dispose(); $sha.Dispose() }
+}
+
+function Expand-Zip([string] $zip, [string] $dest) {
+    try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop } catch { }
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest)
+}
+
 # ---- this machine ------------------------------------------------------------------------------------- #
 
 $archRaw = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
@@ -134,11 +148,11 @@ try {
     } | Select-Object -First 1
     if (-not $want) { throw "$asset is not listed in SHA256SUMS" }
 
-    $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+    $got = Get-Sha256Hex $zip
     if ($got -ne $want.ToLowerInvariant()) { throw "checksum mismatch for $asset`: expected $want, got $got" }
     Note 'sha256 verified'
 
-    Expand-Archive -Path $zip -DestinationPath $tmp -Force
+    Expand-Zip -Zip $zip -Dest $tmp
     $exe = Join-Path $tmp 'handfree.exe'
     if (-not (Test-Path $exe)) { throw 'the archive held no handfree.exe' }
 
