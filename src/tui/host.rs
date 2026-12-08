@@ -965,6 +965,13 @@ impl Interactive {
     /// /login: the ChatGPT browser sign-in, on a thread so the wheel, Esc and Ctrl-C keep working while it waits.
     /// The URL goes into the log as a line like any other, selectable with the mouse.
     fn login(&mut self, area: &mut InputArea) {
+        self.login_with(area, Arc::new(|url: &str| {
+            let _ = platform::open_with_default(url);
+        }));
+    }
+
+    /// The sign-in itself; the opener is a parameter so the caller decides how the URL is opened.
+    fn login_with(&mut self, area: &mut InputArea, open_browser: Arc<dyn Fn(&str) + Send + Sync>) {
         let p = self.palette();
         if self.logging_in.swap(true, Ordering::SeqCst) {
             Self::say(&mut area.log, p, "A ChatGPT sign-in is already waiting for the browser.", "dim");
@@ -987,9 +994,7 @@ impl Interactive {
                 }
                 events.lock().unwrap().push(("login".into(), json!({"text": message, "role": "dim"})));
             };
-            let open = |url: &str| {
-                let _ = platform::open_with_default(url);
-            };
+            let open = |url: &str| open_browser(url);
             let options = crate::auth::LoginOptions {
                 new_account: false,
                 port: crate::auth::DEFAULT_PORT,
@@ -1153,7 +1158,13 @@ impl Interactive {
     /// so the web editor and this session see the same profile.
     fn new_provider(&mut self, area: &mut InputArea) {
         let p = self.palette();
-        let Some(name) = super::ask(&mut area.log, &p, "New provider", "A name for this connection", "", false) else { return };
+        let name = loop {
+            let Some(name) = super::ask(&mut area.log, &p, "New provider", "A name for this connection", "", false) else { return };
+            if name.chars().count() <= 80 {
+                break name;
+            }
+            Self::say(&mut area.log, p, "Name the connection (1–80 characters).", "warn");
+        };
         let protocols: Vec<(String, String)> = crate::providers::NAMES
             .iter()
             .map(|n| {
@@ -1197,18 +1208,28 @@ impl Interactive {
         let login = kind == ProviderKind::Responses && official && crate::auth::Store::new().has_login();
         let local = Self::loopback(&base);
         let env_default = kind.api_key_env();
+        // A custom service gets a variable of its own from `connections::mutate`; borrowing OPENAI_API_KEY here
+        // would send an OpenAI key to a server that is not OpenAI.
+        let fallback = if official { env_default } else { "" };
         let env = if login || local {
-            env_default.to_string()
+            fallback.to_string()
         } else {
-            match super::ask(&mut area.log, &p, "Key environment variable", &format!("The variable the key is read from; empty uses {env_default}"), env_default, false) {
+            let subtitle = if fallback.is_empty() {
+                "The variable the key is read from; empty gives this connection a variable of its own".to_string()
+            } else {
+                format!("The variable the key is read from; empty uses {fallback}")
+            };
+            match super::ask(&mut area.log, &p, "Key environment variable", &subtitle, fallback, false) {
                 Some(env) if !env.trim().is_empty() => env.trim().to_string(),
-                _ => env_default.to_string(),
+                _ => fallback.to_string(),
             }
         };
         let mut key: Option<String> = None;
         let mut token = if login { crate::auth::Store::new().access_token(false).ok() } else { crate::auth::api_key(&env) };
         if !login && token.is_none() {
-            let subtitle = if local {
+            let subtitle = if env.is_empty() {
+                "Paste it to save it with this connection; Enter skips a key".to_string()
+            } else if local {
                 format!("Optional for a local server: Enter skips (a key would be read from {env})")
             } else {
                 format!("Not found in {env}: paste it to save it, or leave empty to set the variable yourself")
@@ -1242,9 +1263,18 @@ impl Interactive {
                 return;
             }
         };
-        let mut settings = config;
+        let saved_id = saved.id;
+        // `mutate` may give a custom connection its own key variable; the session must carry that name, not the
+        // one this form would have guessed.
+        let mut settings = connections::overview()
+            .ok()
+            .and_then(|overview| {
+                let item = overview["items"].as_array()?.iter().find(|item| item["id"].as_str() == Some(saved_id.as_str()))?;
+                item["config"].as_object().cloned()
+            })
+            .unwrap_or(config);
         settings.remove("model");
-        settings.insert("connection_id".into(), json!(saved.id));
+        settings.insert("connection_id".into(), json!(saved_id));
         if let Err(e) = self.agent.switch_api(&model, &protocol, &settings) {
             Self::say(&mut area.log, p, &format!("Saved, but this session did not switch: {e}"), "err");
             return;
