@@ -24,6 +24,8 @@ const DOT: &str = "●";
 const PIPE: &str = " │";
 const BRANCH: &str = " ├─ ";
 const CLOSE: &str = " ╰─ ";
+/// What a reply's rows carry under the thread, after its first row's branch.
+const REST: &str = " │  ";
 const SCROLLBACK_LINES: usize = 5000;
 
 /// What the input area asks the session.
@@ -86,6 +88,10 @@ pub struct Interactive {
     events: Arc<Mutex<Vec<(String, Value)>>>,
     /// Set by the working thread once the turn is over, cleared by `drain` when it has shown the closing line.
     turn_finished: Arc<AtomicBool>,
+    /// The reply as it streams: a block is held until it is whole, then drawn as Markdown.
+    reply: super::markdown::Stream,
+    /// Whether a block of the reply has been drawn: the next one is separated by a single thread row.
+    in_reply: bool,
     busy: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     turn_t0: f64,
@@ -130,6 +136,8 @@ impl Interactive {
             live: Arc::new(Mutex::new(Live::default())),
             events: Arc::new(Mutex::new(Vec::new())),
             turn_finished: Arc::new(AtomicBool::new(false)),
+            reply: super::markdown::Stream::new(),
+            in_reply: false,
             busy: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             turn_t0: 0.0,
@@ -301,15 +309,12 @@ impl Interactive {
             match kind.as_str() {
                 "text" => {
                     let delta = data.as_str().unwrap_or_default();
-                    if log.lines.last().is_some_and(|l| l.is_empty()) {
-                        log.write(&format!("{PIPE} "));
+                    for rows in self.reply.push(delta, log.width, BRANCH, REST, &p) {
+                        self.reply_block(log, &p, rows);
                     }
-                    let mut line = Line::new();
-                    line.add(delta, Style::default());
-                    let text = line.text();
-                    log.write(&text);
                 }
                 "tool" => {
+                    self.flush_reply(log, &p);
                     let name = data["name"].as_str().unwrap_or_default();
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
@@ -318,6 +323,7 @@ impl Interactive {
                     let _ = name;
                 }
                 "result" => {
+                    self.flush_reply(log, &p);
                     let result = data.as_str().unwrap_or_default();
                     let mut lines = result.trim_end().split('\n');
                     let first = lines.next().unwrap_or_default();
@@ -333,19 +339,25 @@ impl Interactive {
                     }
                 }
                 "retry" => {
+                    self.flush_reply(log, &p);
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
                     line.add(&format!("retrying: {} (in {}s)", data["reason"].as_str().unwrap_or_default(), pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0))), Style::fg(p.warn));
                     Self::print(log, &line);
                 }
-                "note" => Self::say(log, p, data.as_str().unwrap_or_default(), "dim"),
+                "note" => {
+                    self.flush_reply(log, &p);
+                    Self::say(log, p, data.as_str().unwrap_or_default(), "dim");
+                }
                 "compaction" => {
+                    self.flush_reply(log, &p);
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
                     line.add(&format!("context compacted ({} → {} items)", data["old_items"], data["new_items"]), Style::fg(p.dim));
                     Self::print(log, &line);
                 }
                 "turn" => {
+                    self.flush_reply(log, &p);
                     let ok = data["ok"].as_bool().unwrap_or(false);
                     let text = data["text"].as_str().unwrap_or_default().to_string();
                     Self::close_turn(log, p, &text, ok);
@@ -358,7 +370,10 @@ impl Interactive {
                         });
                     }
                 }
-                "transcript_edit" => self.context_edited(log, &data),
+                "transcript_edit" => {
+                    self.flush_reply(log, &p);
+                    self.context_edited(log, &data);
+                }
                 _ => {}
             }
         }
@@ -398,9 +413,36 @@ impl Interactive {
         }
     }
 
+    /// Draw one whole block of the reply. The first block of a reply takes the branch; every later one is separated
+    /// from the last by a single thread row, as FreeHand's `reply` does (ui.py:713-725): one row between blocks, and
+    /// nothing blank inside or around them.
+    fn reply_block(&mut self, log: &mut ScreenLog, p: &style::Palette, rows: Vec<Line>) {
+        if rows.is_empty() {
+            return;
+        }
+        if self.in_reply {
+            let mut gap = Line::new();
+            gap.add(PIPE, Style::fg(p.rule));
+            Self::print(log, &gap);
+        }
+        self.in_reply = true;
+        for row in rows {
+            Self::print(log, &row);
+        }
+    }
+
+    /// Draw the block still held when something else is printed, or the turn ends.
+    fn flush_reply(&mut self, log: &mut ScreenLog, p: &style::Palette) {
+        let rows = self.reply.finish(log.width, BRANCH, REST, p);
+        for block in rows {
+            self.reply_block(log, p, block);
+        }
+    }
+
     /// Start a turn in a thread of its own; the input keeps drawing and taking keys meanwhile.
     fn start_turn(&mut self, text: String, images: Vec<(String, Vec<u8>)>) {
         cancel::clear();
+        self.in_reply = false;
         self.busy.store(true, Ordering::SeqCst);
         self.stopping.store(false, Ordering::SeqCst);
         self.turn_t0 = home::now();
@@ -907,6 +949,11 @@ impl Interactive {
         let mut out = std::io::stdout();
         let _ = terminal::enable_raw_mode();
         let _ = queue!(out, terminal::EnterAlternateScreen, terminal::Clear(terminal::ClearType::All), cursor::Hide);
+        // Without this the terminal keeps the wheel for its own scrollback and we never see it, so the pane above
+        // the input could not be scrolled at all. `/mouse` turns it off again, for the terminal's own selection.
+        if this.mouse {
+            let _ = queue!(out, crossterm::event::EnableMouseCapture);
+        }
         let _ = out.flush();
         let (width, height) = terminal::size().unwrap_or((80, 24));
         area.log.width = width as usize;
@@ -957,7 +1004,7 @@ impl Interactive {
             }
         }
         let mut out = std::io::stdout();
-        let _ = queue!(out, cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = queue!(out, crossterm::event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
         // the conversation stays in the terminal's scrollback, as other coding agents leave it

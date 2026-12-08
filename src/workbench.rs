@@ -76,7 +76,12 @@ fn state_load() -> (Map<String, Value>, Map<String, Value>) {
 }
 
 fn state_save(ui: &Map<String, Value>, revisions: &Map<String, Value>) -> std::io::Result<()> {
-    home::create_private_dir(&home::home())?;
+    // The home directory is made private when it is made (Workbench::new), as the Python's
+    // `root.mkdir(parents=True, exist_ok=True, mode=0o700)` does: rewriting its ACL on every save took a third
+    // of a second here, more while a turn writes in the tree, and a draft is saved on every keystroke.
+    if !home::home().is_dir() {
+        home::create_private_dir(&home::home())?;
+    }
     atomic_write_json(&state_path(), &json!({"ui": ui, "revisions": revisions}))
 }
 

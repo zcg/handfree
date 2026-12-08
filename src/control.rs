@@ -1422,7 +1422,7 @@ impl Controller {
         if first {
             self.emit(json!({"type": "stopping"}));
         }
-        crate::platform::request_cancel();
+        crate::cancel::request_for_page();
     }
 
     pub fn idle(&self) -> Result<()> {

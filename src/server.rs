@@ -1289,7 +1289,7 @@ fn same_secret(given: &str, wanted: &str) -> bool {
 struct Server {
     hub: Arc<Hub>,
     workbench: Arc<Workbench>,
-    assets: Assets,
+    assets: Arc<Assets>,
     port: u16,
 }
 
@@ -1985,6 +1985,8 @@ fn preview_request(hub: &Hub, mut stream: TcpStream, port: u16) {
 
 pub struct Running {
     pub port: u16,
+    /// The page's files, read once when the server starts, as the Python reads them when it imports.
+    assets: Arc<Assets>,
     pub hub: Arc<Hub>,
     listener: TcpListener,
     workbench: Arc<Workbench>,
@@ -1996,7 +1998,6 @@ impl Running {
     }
 
     /// Serves until `hub.stopping` is set (Ctrl-C or /api/shutdown).
-    /// Serves until `hub.stopping` is set (Ctrl-C or /api/shutdown).
     pub fn serve(self: Arc<Self>) {
         for stream in self.listener.incoming().flatten() {
             if self.hub.stopping.load(Ordering::SeqCst) {
@@ -2004,7 +2005,7 @@ impl Running {
             }
             let running = Arc::clone(&self);
             std::thread::spawn(move || {
-                let server = Server { hub: Arc::clone(&running.hub), workbench: Arc::clone(&running.workbench), assets: Assets::load(), port: running.port };
+                let server = Server { hub: Arc::clone(&running.hub), workbench: Arc::clone(&running.workbench), assets: Arc::clone(&running.assets), port: running.port };
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
                 let Some(request) = read_request(&mut stream) else { return };
@@ -2032,7 +2033,8 @@ pub fn make_server(cwd: &Path, port: u16) -> std::io::Result<Arc<Running>> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let port = listener.local_addr()?.port();
     let workbench = Arc::clone(&hub.workbench);
-    Ok(Arc::new(Running { port, hub, listener, workbench }))
+    let assets = Arc::new(Assets::load());
+    Ok(Arc::new(Running { port, assets, hub, listener, workbench }))
 }
 
 /// `tokencode web`: the interface in a browser window, served to this machine only.
@@ -2073,10 +2075,15 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let _ = std::io::stdout().flush();
+    // TokenCode's own handler, not the `ctrlc` crate's: that one returns TRUE for every console event, so the
+    // process would survive a second Ctrl-C, a window close, a logoff and a shutdown. A Ctrl-C asks the turn
+    // to stop and ends the server; the page's Stop button asks the turn to stop and leaves the server up.
     crate::cancel::install_sigint();
     let serving = Arc::clone(&running);
     std::thread::spawn(move || serving.serve());
-    while !crate::cancel::requested() && !running.hub.stopping.load(Ordering::SeqCst) {
+    // Both a Ctrl-C and the page's Stop set the turn flag; only a Ctrl-C ends the server. `page_stop_pending`
+    // says the flag came from the page, and is cleared with the flag when the turn is over.
+    while !(crate::cancel::requested() && !crate::cancel::page_stop_pending()) && !running.hub.stopping.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(50));
     }
     running.close();

@@ -6,6 +6,10 @@ use crate::platform;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Set while the turn flag is down to a page's Stop button rather than to Ctrl-C. A command that ends the
+/// process on Ctrl-C (`tokencode web`) must not end it when someone only stops the turn.
+static PAGE_STOP: AtomicBool = AtomicBool::new(false);
+
 /// Set by a signal that means the process is to end, not only the turn: Ctrl-C and SIGTERM.
 static TERMINATING: AtomicBool = AtomicBool::new(false);
 
@@ -21,6 +25,18 @@ pub fn requested() -> bool {
 /// A session/cancel of the ACP connection uses this; it is not a signal, and nothing is restored afterwards.
 pub fn request() {
     platform::request_cancel();
+}
+
+/// The page's Stop: asks the running turn to stop, as Ctrl-C does, and remembers that this is not the process
+/// ending. `tokencode web` ends on Ctrl-C and on /api/shutdown, never on this.
+pub fn request_for_page() {
+    PAGE_STOP.store(true, Ordering::SeqCst);
+    platform::request_cancel();
+}
+
+/// Whether the turn flag is down to a page's Stop.
+pub fn page_stop_pending() -> bool {
+    PAGE_STOP.load(Ordering::SeqCst)
 }
 
 /// Whether a signal has asked the process to end. `tokencode acp` stops serving when it is set, as FreeHand does
@@ -42,6 +58,7 @@ pub fn install_termination() {
 }
 
 pub fn clear() {
+    PAGE_STOP.store(false, Ordering::SeqCst);
     platform::clear_cancel();
 }
 

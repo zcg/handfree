@@ -19,6 +19,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 pub mod host;
+pub mod markdown;
 
 pub use host::{Host, Interactive};
 
@@ -365,6 +366,18 @@ pub type Pos = (usize, usize);
 
 /// Everything the session prints, for the full screen: the pane above the input shows the newest lines, or earlier
 /// ones while scrolled back (wheel, PgUp/PgDn). Dragging over it selects text, copied when the button is released.
+/// The scrollbar's thumb for a log of `total` rows shown `shown` rows at a time, scrolled back `offset` rows:
+/// (first row of the thumb, how many rows it is). At least one row, never outside the pane; nothing when all fits.
+pub fn thumb(total: usize, shown: usize, offset: usize) -> (usize, usize) {
+    if shown == 0 || total <= shown {
+        return (0, 0);
+    }
+    let len = (shown * shown / total).max(1);
+    let most = total - shown;
+    let at = (most.saturating_sub(offset.min(most)) * (shown - len) / most.max(1)).min(shown - len);
+    (at, len)
+}
+
 pub struct ScreenLog {
     pub lines: Vec<String>,
     /// Lines scrolled back from the newest.
@@ -1216,6 +1229,34 @@ impl<'a> InputArea<'a> {
         }
     }
 
+    /// The wheel over the input block: one notch is one history entry, older for a notch up, as ↑ and ↓ are. With
+    /// the `/` or `@` menu open it moves through the menu instead, which is the other list the input shows.
+    /// One wheel notch at screen row `row`: the log when the pointer is over it, the input's history when it is
+    /// over the input block. The two never move each other.
+    pub fn wheel_at(&mut self, row: usize, _col: usize, up: bool) {
+        if row < self.input_top() {
+            self.log.scroll(if up { 3 } else { -3 });
+        } else {
+            self.wheel_history(if up { 1 } else { -1 });
+        }
+    }
+
+    fn wheel_history(&mut self, older: isize) {
+        if self.menu_visible() {
+            let len = self.menu.len();
+            if len > 0 {
+                self.menu_at = (self.menu_at as isize + older).rem_euclid(len as isize) as usize;
+            }
+            return;
+        }
+        if older > 0 {
+            self.buffer.up();
+        } else {
+            self.buffer.down();
+        }
+        self.text_changed();
+    }
+
     /// Take one terminal event and act on it.
     fn step(&mut self) -> bool {
         let Ok(ev) = event::read() else { return false };
@@ -1245,11 +1286,16 @@ impl<'a> InputArea<'a> {
                 }
                 let (col, row) = (m.column as usize, m.row as usize);
                 let input_top = self.input_top();
+                // Two scrollable things share the screen, so the pointer says which one the wheel is for: over the
+                // log it moves through what has been printed, over the input block it walks the input's history.
+                let over_log = row < input_top;
                 match m.kind {
-                    MouseEventKind::ScrollUp => self.log.scroll(3),
-                    MouseEventKind::ScrollDown => self.log.scroll(-3),
-                    MouseEventKind::Down(MouseButton::Left) if row < input_top => self.log.press(row, col),
-                    MouseEventKind::Drag(MouseButton::Left) if row < input_top => self.log.drag(row, col),
+                    MouseEventKind::ScrollUp if over_log => self.log.scroll(3),
+                    MouseEventKind::ScrollDown if over_log => self.log.scroll(-3),
+                    MouseEventKind::ScrollUp => self.wheel_at(row, col, true),
+                    MouseEventKind::ScrollDown => self.wheel_at(row, col, false),
+                    MouseEventKind::Down(MouseButton::Left) if over_log => self.log.press(row, col),
+                    MouseEventKind::Drag(MouseButton::Left) if over_log => self.log.drag(row, col),
                     MouseEventKind::Up(_) => self.log.release(),
                     _ => return false,
                 }
@@ -1893,6 +1939,18 @@ impl<'a> InputArea<'a> {
             self.put(&mut out, row, line);
             row += 1;
         }
+        // A scrollbar down the right edge of the pane, so it can be seen whether there is more above or below,
+        // and how far back the view is. Nothing is drawn when everything fits.
+        let (total, shown, offset) = (self.log.count(), log.len(), self.log.offset);
+        let (at, len) = thumb(total, shown, offset);
+        if len > 0 {
+            for r in 0..shown {
+                let mut bar = Line::new();
+                let filled = at <= r && r < at + len;
+                bar.add(if filled { "▐" } else { "│" }, Style::fg(if filled { p.accent } else { p.rule }));
+                self.put_at(&mut out, r, self.width.saturating_sub(1), &bar);
+            }
+        }
         let rule = |shell: bool| {
             let mut line = Line::new();
             line.add(&"─".repeat(self.width), Style::fg(if shell { p.shell } else { p.rule }));
@@ -1969,6 +2027,16 @@ impl<'a> InputArea<'a> {
     }
 
     /// One row, cut to the screen's width and cleared to its end.
+    /// One row drawn from `col` on, cleared to the end of the line: the scrollbar goes over the pane's last
+    /// column without disturbing what is already on the row.
+    fn put_at(&self, out: &mut impl Write, row: usize, col: usize, line: &Line) {
+        let _ = queue!(out, cursor::MoveTo(col as u16, row as u16));
+        for (st, text) in &line.parts {
+            let _ = queue!(out, ct::Print(st.ansi()), ct::Print(text), ct::Print("[0m"));
+        }
+        let _ = queue!(out, ct::Print("[0m"), terminal::Clear(terminal::ClearType::UntilNewLine));
+    }
+
     fn put(&self, out: &mut impl Write, row: usize, line: &Line) {
         let _ = queue!(out, cursor::MoveTo(0, row as u16), ct::ResetColor);
         let mut left = self.width;
