@@ -17,8 +17,13 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// A lock that survives a panicked holder: one panic must not turn every later request into a panic of its own.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MARKER: &str = ".state/acp-mcp.json";
@@ -386,7 +391,7 @@ impl Slot {
 
     /// Stops the worker and everything it started: killing the whole group also closes any browser/MCP descendants.
     fn stop(&self) {
-        let worker = self.inner.lock().unwrap().take();
+        let worker = lock(&self.inner).take();
         if let Some(mut worker) = worker {
             platform::kill_tree(&worker.child);
             let _ = worker.child.wait();
@@ -415,7 +420,7 @@ impl Slot {
             Some(value) => number(value).ok_or_else(failed)?,
         };
         let replies = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock(&self.inner);
             if !allowed() {
                 return Err(McpError("Session MCP request cancelled.".into()));
             }
@@ -433,7 +438,7 @@ impl Slot {
             worker.replies.clone()
         };
         // The worker is not held while the answer is waited for: cancel() takes it and kills the process.
-        let raw = match replies.lock().unwrap().recv_timeout(Duration::from_secs_f64(timeout.clamp(0.1, 120.0))) {
+        let raw = match lock(&replies).recv_timeout(Duration::from_secs_f64(timeout.clamp(0.1, 120.0))) {
             Ok(Some(raw)) => raw,
             Ok(None) | Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return Err(failed()),
         };
@@ -628,7 +633,7 @@ fn serve_loop(mut listener: SendListener, shared: Shared) {
     while !shared.closed.load(Ordering::SeqCst) {
         let Some(conn) = listener.0.accept(Duration::from_millis(100)) else { continue };
         {
-            let mut free = shared.capacity.lock().unwrap();
+            let mut free = lock(&shared.capacity);
             if *free == 0 {
                 continue;
             }
@@ -642,7 +647,7 @@ fn serve_loop(mut listener: SendListener, shared: Shared) {
         let conn = SendStream(conn);
         let _ = std::thread::Builder::new().spawn(move || {
             handle(conn, &slots, &closed, &current, epoch);
-            *capacity.lock().unwrap() += 1;
+            *lock(&capacity) += 1;
         });
     }
 }

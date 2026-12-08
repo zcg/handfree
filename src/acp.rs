@@ -26,8 +26,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// A lock that survives a panicked holder: one panic must not turn every later request into a panic of its own.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Characters of a command's output sent to an interface; the whole is in the session.
@@ -407,7 +412,7 @@ impl Wire {
     /// Lets the writer finish what is queued, then waits for it (a client that never reads must not keep us).
     fn finish(&self) {
         self.done.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.lock().unwrap().take() {
+        if let Some(thread) = lock(&self.thread).take() {
             // Nothing more can be delivered once the queue overflowed, so a writer stuck on a full pipe is not waited for.
             let limit = if self.stopped() { 0.5 } else { 6.0 };
             let deadline = Instant::now() + Duration::from_secs_f64(limit);
@@ -509,7 +514,7 @@ impl Conversation {
     fn prompt(&self, rid: &Value, blocks: &Value) -> Rpc<()> {
         let (text, images) = content(blocks)?;
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock(&self.state);
             if state.active {
                 return Err(RpcError::new(-32000, "A prompt is already running in this session."));
             }
@@ -524,7 +529,7 @@ impl Conversation {
             state.partial = String::new();
         }
         let handle = self.spawn_turn(rid.clone(), text, images);
-        *self.finished.lock().unwrap() = handle;
+        *lock(&self.finished) = handle;
         Ok(())
     }
 
@@ -540,7 +545,7 @@ impl Conversation {
             .name("handfree-acp-prompt".into())
             .spawn(move || {
                 let (status, summary) = turn(&dir, &cwd, &id, &state, &write, text, images);
-                let mut s = state.lock().unwrap();
+                let mut s = lock(&state);
                 let cancelled = s.cancelled;
                 s.status = status.clone();
                 s.active = false;
@@ -568,7 +573,7 @@ impl Conversation {
 
     fn cancel(&self) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock(&self.state);
             if !state.active {
                 return;
             }
@@ -577,7 +582,7 @@ impl Conversation {
         self.cancelling.store(true, Ordering::SeqCst);
         // Every wait in the runtime checks this flag: a command it started is killed, a model call is given up.
         cancel::request();
-        self.broker.lock().unwrap().cancel();
+        lock(&self.broker).cancel();
         self.cancelling.store(false, Ordering::SeqCst);
     }
 
@@ -609,13 +614,13 @@ impl Conversation {
 
     fn close(&self) {
         self.cancel();
-        if let Some(handle) = self.finished.lock().unwrap().take() {
+        if let Some(handle) = lock(&self.finished).take() {
             let deadline = Instant::now() + Duration::from_secs_f64(TURN_JOIN_S);
             while !handle.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        self.broker.lock().unwrap().close();
+        lock(&self.broker).close();
     }
 }
 
@@ -653,7 +658,7 @@ fn turn(
 
     // The context block goes with the session's first message, and the MCP note with the first one after a load.
     let (fresh, refresh, names) = {
-        let mut s = state.lock().unwrap();
+        let mut s = lock(state);
         let fresh = s.fresh;
         s.fresh = false;
         (fresh, s.refresh.take(), s.names.clone())
@@ -676,8 +681,8 @@ fn turn(
     }
 
     // As `Agent::submit` does, with the prompt's images in the message it starts from.
-    let lock = match FileLock::acquire(&dir.join(".state").join("session.lock"), false) {
-        Ok(Some(lock)) => lock,
+    let session_lock = match FileLock::acquire(&dir.join(".state").join("session.lock"), false) {
+        Ok(Some(session_lock)) => session_lock,
         Ok(None) => return ("error".to_string(), "The model is working on this session in another Freehand process.".into()),
         Err(e) => return failed(format!("cannot lock the session ({e})")),
     };
@@ -689,13 +694,13 @@ fn turn(
     agent.journal("user", json!({"text": text, "images": images.len()}));
     agent.meta.insert("status".into(), json!("running"));
     agent.save_transcript(true);
-    state.lock().unwrap().said_at = agent.items.len();
-    state.lock().unwrap().partial.clear();
+    lock(state).said_at = agent.items.len();
+    lock(state).partial.clear();
 
     let outcome = agent.run_turn(true);
-    drop(lock);
+    drop(session_lock);
     // A command still being followed when the turn ended has nothing more to show.
-    if let Some(stop) = state.lock().unwrap().tail.take() {
+    if let Some(stop) = lock(state).tail.take() {
         stop.store(true, Ordering::SeqCst);
     }
     let (status, summary) = match outcome {
@@ -704,7 +709,7 @@ fn turn(
             // The part of a reply on screen when it was stopped stays in the conversation, for the model too: what
             // the person read and answers is what the model goes on from.
             let (partial, said_at) = {
-                let s = state.lock().unwrap();
+                let s = lock(state);
                 (s.partial.trim().to_string(), s.said_at)
             };
             if !partial.is_empty() && agent.items.len() == said_at {
@@ -834,7 +839,7 @@ fn follow_output(dir: &Path, session: &str, state: &Arc<Mutex<TurnState>>, write
                 };
                 if !text.is_empty() && !done {
                     sent += text.chars().count();
-                    let mut s = state.lock().unwrap();
+                    let mut s = lock(state);
                     let Some(id) = s.tool.clone() else { return };
                     let mut output = std::mem::take(&mut s.output);
                     output.push_str(&text);
@@ -873,7 +878,7 @@ impl Mirror {
     }
 
     fn event(&self, kind: &str, data: &Value) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         if !state.active {
             return;
         }
@@ -985,7 +990,7 @@ pub struct Replies {
 
 impl Replies {
     fn finish(&self, rid: &Value, reply: Value) {
-        let mut pending = self.pending.lock().unwrap();
+        let mut pending = lock(&self.pending);
         let mut answer = json!({"jsonrpc": "2.0", "id": rid});
         if let Value::Object(fields) = reply {
             answer.as_object_mut().unwrap().extend(fields);
@@ -1035,7 +1040,7 @@ impl Server {
             return;
         }
         if !notification {
-            let mut pending = self.replies.pending.lock().unwrap();
+            let mut pending = lock(&self.replies.pending);
             if pending.contains(&rid) {
                 // Do not send a second response bearing the id of the still-running request.
                 drop(pending);
@@ -1141,7 +1146,7 @@ impl Server {
                 return invalid_params("cwd does not match the saved session directory.");
             }
             if let Some(old) = self.sessions.remove(&sid) {
-                if old.state.lock().unwrap().active {
+                if lock(&old.state).active {
                     self.sessions.insert(sid, old);
                     return Err(RpcError::new(-32000, "Cannot load a session while a prompt is running."));
                 }

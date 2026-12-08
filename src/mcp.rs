@@ -16,8 +16,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio as ProcStdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// A lock that survives a panicked holder: one panic must not turn every later request into a panic of its own.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const PROTOCOL: &str = "2025-06-18";
 pub const TIMEOUT_S: f64 = 120.0;
@@ -176,7 +181,7 @@ impl Stdio {
     }
 
     fn said(&self) -> String {
-        let lines: Vec<String> = self.errors.lock().unwrap().iter().cloned().collect();
+        let lines: Vec<String> = lock(&self.errors).iter().cloned().collect();
         let all = lines.join("\n");
         let tail = all.trim();
         if tail.is_empty() { String::new() } else { format!("; it said:\n{}", tail_chars(tail, 2000)) }
@@ -239,7 +244,7 @@ impl Stdio {
 }
 
 fn push_error(errors: &Mutex<VecDeque<String>>, line: String) {
-    let mut lines = errors.lock().unwrap();
+    let mut lines = lock(errors);
     if lines.len() == STDERR_LINES {
         lines.pop_front();
     }
