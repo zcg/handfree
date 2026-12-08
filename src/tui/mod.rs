@@ -25,7 +25,7 @@ pub mod markdown;
 fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
     // DisableMouseCapture, cursor::Show, LeaveAlternateScreen: their sequences, written directly so this can be
     // checked without a console. The order is the part that matters: no mouse, a cursor, then the shell's screen.
-    out.write_all(b"[?1000l[?1006l[?25h[?1049l")?;
+    out.write_all(b"[?2004l[?1000l[?1006l[?25h[?1049l")?;
     out.flush()
 }
 
@@ -35,6 +35,7 @@ fn quit_now() -> ! {
     let mut out = std::io::stdout();
     let _ = restore_terminal(&mut out);
     let _ = terminal::disable_raw_mode();
+    crate::platform::restore_console();
     std::process::exit(0)
 }
 
@@ -1349,6 +1350,16 @@ impl<'a> InputArea<'a> {
                 if self.finding.is_some() {
                     self.find.push_str(&data.replace('\n', " "));
                     self.find_changed();
+                } else if data.is_empty() {
+                    // Windows Terminal can consume Ctrl-V and paste nothing when the clipboard holds an image.
+                    match self.host.paste_image(&mut self.log) {
+                        Some(token) if !token.is_empty() => {
+                            self.buffer.insert(&token);
+                            self.text_changed();
+                        }
+                        Some(_) => {}
+                        None => self.flash("No image on the clipboard", 2.0),
+                    }
                 } else {
                     let text = self.host.on_paste(&mut self.log, &data);
                     self.buffer.insert(&text);

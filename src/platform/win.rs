@@ -44,6 +44,7 @@ use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler, SetConsoleMode, CTRL_BREAK_EVENT, CTRL_C_EVENT,
     ENABLE_ECHO_INPUT, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
+use windows_sys::Win32::System::Console::{GetConsoleCP, GetConsoleOutputCP, SetConsoleCP, SetConsoleOutputCP};
 use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -182,6 +183,36 @@ pub fn install_console_ctrl_handler() {
     }
     unsafe {
         SetConsoleCtrlHandler(Some(handler), TRUE);
+    }
+}
+
+/// Makes this console read and write UTF-8, returning the code pages to put back. `None` when there is no console.
+/// A page that is already 65001 is left alone.
+pub fn console_utf8() -> Option<(u32, u32)> {
+    unsafe {
+        let input = GetConsoleCP();
+        let output = GetConsoleOutputCP();
+        if input == 0 && output == 0 {
+            return None;
+        }
+        if input != 0 && input != 65001 {
+            SetConsoleCP(65001);
+        }
+        if output != 0 && output != 65001 {
+            SetConsoleOutputCP(65001);
+        }
+        Some((input, output))
+    }
+}
+
+pub fn restore_console(input: u32, output: u32) {
+    unsafe {
+        if input != 0 {
+            SetConsoleCP(input);
+        }
+        if output != 0 {
+            SetConsoleOutputCP(output);
+        }
     }
 }
 

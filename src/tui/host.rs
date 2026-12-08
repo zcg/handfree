@@ -16,6 +16,7 @@ use crate::session;
 use crate::providers::ProviderKind;
 use crate::settings;
 use crate::{cancel, home, platform, pyjson, usercommands};
+use base64::Engine;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1656,9 +1657,10 @@ impl Interactive {
 
     /// The session: the alternate screen, the welcome, then the input until Ctrl-D.
     pub fn run_with(this: &mut Interactive, mut area: InputArea) -> i32 {
+        platform::console_utf8();
         let mut out = std::io::stdout();
         let _ = terminal::enable_raw_mode();
-        let _ = queue!(out, terminal::EnterAlternateScreen, terminal::Clear(terminal::ClearType::All), cursor::Hide);
+        let _ = queue!(out, crossterm::event::EnableBracketedPaste, terminal::EnterAlternateScreen, terminal::Clear(terminal::ClearType::All), cursor::Hide);
         // Without this the terminal keeps the wheel for its own scrollback and we never see it, so the pane above
         // the input could not be scrolled at all. `/mouse` turns it off again, for the terminal's own selection.
         if this.mouse {
@@ -1715,7 +1717,7 @@ impl Interactive {
             }
         }
         let mut out = std::io::stdout();
-        let _ = queue!(out, crossterm::event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = queue!(out, crossterm::event::DisableBracketedPaste, crossterm::event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
         // the conversation stays in the terminal's scrollback, as other coding agents leave it
@@ -1727,6 +1729,7 @@ impl Interactive {
         let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
         let used = if get("input_tokens") > 0 { format!("{} in · {} out", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64)) } else { String::new() };
         println!("{}", ["Session saved".to_string(), used, format!("tokencode -c resumes it here (or --resume {})", this.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
+        platform::restore_console();
         0
     }
 }
@@ -1835,6 +1838,22 @@ impl Host for Interactive {
     }
 
     fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String {
+        // An image copied as a data URL arrives as text; it is an attachment, not a paragraph.
+        if let Some(rest) = data.strip_prefix("data:image/") {
+            if let Some((_meta, payload)) = rest.split_once(";base64,") {
+                let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+                match base64::engine::general_purpose::STANDARD.decode(clean) {
+                    Ok(bytes) => {
+                        let token = self.add_image(log, bytes, "clipboard");
+                        return if token.is_empty() { String::new() } else { format!("{token} ") };
+                    }
+                    Err(_) => {
+                        Self::flash(log, self.palette(), "That image data could not be decoded");
+                        return String::new();
+                    }
+                }
+            }
+        }
         if let Some(path) = inputs::image_path(data, &self.cwd) {
             if let Ok(bytes) = std::fs::read(&path) {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1844,6 +1863,13 @@ impl Host for Interactive {
                     return format!("{token} ");
                 }
             }
+        }
+        // A bare run of base64 is a wall of letters nobody can read, and guessing an image out of it is worse.
+        let compact: String = data.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        if compact.len() > 4096 && compact.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) {
+            self.pastes.push((self.pastes.len() + 1, data.to_string()));
+            Self::flash(log, self.palette(), &format!("Pasted base64 text ({} KB) — not inserted", data.len().div_ceil(1024)));
+            return String::new();
         }
         let lines = data.split('\n').count();
         if data.chars().count() > 1500 || lines > 20 {

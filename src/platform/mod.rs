@@ -469,6 +469,36 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
 
 /// Turns the terminal's echo on or off, so a key can be read without showing it. Returns false when there is no
 /// terminal to change (a pipe, or a console that does not support it), which is not an error: the line is still read.
+#[cfg(windows)]
+static SAVED_CODEPAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The console reads and writes UTF-8 from here on, so a paste of Chinese or an emoji is not mangled by the
+/// console's input code page. Does nothing when stdin/stdout is not a console. Put back by `restore_console`.
+pub fn console_utf8() {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        if SAVED_CODEPAGE.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        if let Some((input, output)) = win::console_utf8() {
+            SAVED_CODEPAGE.store(((input as u64) << 32) | output as u64, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The code pages the console had before `console_utf8`; harmless if it was never called.
+pub fn restore_console() {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering;
+        let packed = SAVED_CODEPAGE.swap(0, Ordering::SeqCst);
+        if packed != 0 {
+            win::restore_console((packed >> 32) as u32, packed as u32);
+        }
+    }
+}
+
 pub fn set_echo(on: bool) -> bool {
     #[cfg(unix)]
     {
