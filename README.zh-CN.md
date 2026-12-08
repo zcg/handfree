@@ -47,16 +47,20 @@ curl -fsSL https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.s
 irm https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.ps1 | iex
 ```
 
-之后**开一个新终端**，`handfree` 就在 PATH 上了。脚本会挑对应机器的压缩包，用发布的 `SHA256SUMS` 校验
-SHA-256，装到用户目录下（Linux/macOS 是 `~/.local/bin`，Windows 是 `%LOCALAPPDATA%` 下的 `handfree` 目录），
-并在 shell 配置或用户 PATH 里用一个带标记的区块把它加上 —— 重复运行不会写重复。
+之后**开一个新终端**，`handfree` 就在 PATH 上了。脚本自己识别系统与架构（x64 或 arm64），挑对应压缩包，
+用发布的 `SHA256SUMS` 校验 SHA-256，然后**优先装进一个已经在 PATH 里、且可写的目录**：
+Linux/macOS 上依次看 `~/.local/bin`、`~/bin`、`/usr/local/bin`、`/opt/homebrew/bin`；
+Windows 上依次看 `~/.local/bin`、`~/bin`、`~/.cargo/bin`。都不满足时才装到用户目录 ——
+`~/.local/bin`，或 `%LOCALAPPDATA%\handfree\bin` —— 并在 shell 配置或用户 PATH 里用一个带标记的区块加进去，
+重复运行不会写重复。
 
 | 变量 | 作用 |
 |---|---|
 | `HANDFREE_VERSION=v0.1.0` | 装指定版本，而不是最新版 |
 | `HANDFREE_PREFIX=…` | 装到别处，二进制落在 `<prefix>/bin` |
 | `HANDFREE_REPO=…` | 从自己的 fork 装 |
-| `HANDFREE_NO_PATH=1` | 不动你的 shell 配置 |
+| `HANDFREE_NO_PATH=1` | 不动你的 shell 配置或用户 PATH |
+| `HANDFREE_DRY_RUN=1` | 只打印选中的平台、目录与资产，然后退出 |
 
 预编译包，每个平台一个：
 

@@ -52,17 +52,21 @@ curl -fsSL https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.s
 irm https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.ps1 | iex
 ```
 
-Open a new terminal afterwards and `handfree` is on your PATH. The scripts pick the archive for your machine,
-check its SHA-256 against the published `SHA256SUMS`, install under your user profile — `~/.local/bin` on Linux
-and macOS, a `handfree` folder under `%LOCALAPPDATA%` on Windows — and add that directory to your shell profile
-or user PATH inside one marked block, so running them again cannot duplicate it.
+Open a new terminal afterwards and `handfree` is on your PATH. Each script reads the OS and the machine's
+architecture (x64 or arm64), picks the matching archive, verifies its SHA-256 against the published
+`SHA256SUMS`, and installs it into a directory that is **already on your PATH** when a writable one exists:
+`~/.local/bin`, `~/bin`, `/usr/local/bin` or `/opt/homebrew/bin` on Linux and macOS; `~/.local/bin`,
+`~/bin` or `~/.cargo/bin` on Windows. When none of them qualifies it installs under your profile —
+`~/.local/bin`, or `%LOCALAPPDATA%\handfree\bin` — and adds that directory to your shell profile or user PATH inside
+one marked block, so running the script again cannot duplicate it.
 
 | | |
 |---|---|
 | `HANDFREE_VERSION=v0.1.0` | install a specific release instead of the latest |
 | `HANDFREE_PREFIX=…` | install somewhere else; the binary goes in `<prefix>/bin` |
 | `HANDFREE_REPO=…` | install from a fork |
-| `HANDFREE_NO_PATH=1` | leave your shell profile alone |
+| `HANDFREE_NO_PATH=1` | leave your shell profile or user PATH alone |
+| `HANDFREE_DRY_RUN=1` | print the chosen platform, directory and asset, then stop |
 
 Prebuilt archives, one per platform:
 
