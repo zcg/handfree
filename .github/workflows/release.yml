@@ -53,16 +53,15 @@ jobs:
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          # Unversioned on purpose: `releases/latest/download/<name>` is a stable URL the installers use,
-          # and each release already has its own set of assets.
-          out="$BIN-${{ matrix.name }}.zip"
-          cp "target/${{ matrix.target }}/release/handfree.exe" handfree.exe
-          tar -a -c -f "$out" handfree.exe
-          rm handfree.exe
-          echo "ASSET=$out" >> "$GITHUB_ENV"
+          # `tar -a` on a Windows runner is GNU tar from Git for Windows, which ignores -a and writes a plain
+          # tar with a .zip name; Compress-Archive writes a real zip.
+          $out = "$env:BIN-${{ matrix.name }}.zip"
+          Copy-Item "target/${{ matrix.target }}/release/handfree.exe" handfree.exe
+          Compress-Archive -Path handfree.exe -DestinationPath $out -Force
+          Remove-Item handfree.exe
+          "ASSET=$out" >> $env:GITHUB_ENV
 
       - name: Package (macOS and Linux)
         if: runner.os != 'Windows'
