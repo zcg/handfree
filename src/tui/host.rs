@@ -110,7 +110,7 @@ pub struct Interactive {
     sent_as: Vec<(String, String)>,
     /// Messages typed while a turn runs, shared with the turn thread's agent, which takes them at its next model
     /// step. `take_back` removes from it until the model has; what it never takes comes back to the input.
-    inbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
+    inbox: Arc<Mutex<crate::agent::Inbox>>,
     images: Vec<(String, Vec<u8>)>,
     image_paths: Vec<(usize, String)>,
     pastes: Vec<(usize, String)>,
@@ -165,7 +165,7 @@ impl Interactive {
             turn_t0: 0.0,
             queued: Vec::new(),
             sent_as: Vec::new(),
-            inbox: Arc::new(Mutex::new(Vec::new())),
+            inbox: Arc::new(Mutex::new(crate::agent::Inbox::new())),
             images: Vec::new(),
             image_paths: Vec::new(),
             pastes: Vec::new(),
@@ -549,6 +549,7 @@ impl Interactive {
             };
             agent.log_to_stderr = false;
             agent.set_inbox(inbox.clone());
+            agent.steerable = true;
             if agent.start().is_err() {
                 if current.load(Ordering::SeqCst) == generation {
                     events.lock().unwrap().push(("note".into(), json!("the session could not be loaded")));
@@ -585,7 +586,7 @@ impl Interactive {
             // waiting invisibly for the next one.
             let unsent: Vec<String> = {
                 let mut inbox = inbox.lock().unwrap();
-                std::mem::take(&mut *inbox).into_iter().map(|(text, _)| text).collect()
+                inbox.take().into_iter().map(|(text, _)| text).collect()
             };
             if !unsent.is_empty() && current.load(Ordering::SeqCst) == generation {
                 events.lock().unwrap().push(("unsent".into(), json!(unsent)));
@@ -610,7 +611,7 @@ impl Interactive {
 
     /// What is waiting for the model's next step: the typed text for the display, the model's text for the agent.
     fn queue(&mut self, typed: String, model: String) {
-        self.inbox.lock().unwrap().push((model.clone(), Vec::new()));
+        self.inbox.lock().unwrap().push(model.clone(), Vec::new());
         self.sent_as.push((typed.clone(), model));
         self.queued.push(typed);
     }
@@ -791,7 +792,7 @@ impl Interactive {
         let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
         if self.busy() {
             // the model sees the output at its next step, but it is not one of the person's queued messages
-            self.inbox.lock().unwrap().push((shared.clone(), Vec::new()));
+            self.inbox.lock().unwrap().push(shared.clone(), Vec::new());
         } else {
             self.agent.append_note(&shared);
         }
@@ -1827,7 +1828,7 @@ impl Host for Interactive {
         self.in_reply = false;
         // Messages typed during the stopped turn belong to the person, not to the next turn's inbox. What the
         // model had not taken goes back to the input; what it had taken is already in the old turn's transcript.
-        let pending: Vec<(String, Vec<Value>)> = std::mem::take(&mut *self.inbox.lock().unwrap());
+        let pending: Vec<(String, Vec<Value>)> = self.inbox.lock().unwrap().take();
         let mut back: Vec<String> = Vec::new();
         for (model, _) in pending {
             if let Some(at) = self.sent_as.iter().position(|(_, sent)| sent == &model) {
@@ -1917,8 +1918,9 @@ impl Host for Interactive {
         let model = self.sent_as.last()?.1.clone();
         {
             let mut inbox = self.inbox.lock().unwrap();
-            let at = inbox.iter().rposition(|(text, images)| text == &model && images.is_empty())?;
-            inbox.remove(at);
+            if !inbox.take_back(&model) {
+                return None;
+            }
         }
         self.sent_as.pop();
         self.queued.pop()

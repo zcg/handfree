@@ -11,6 +11,7 @@ pub mod convert;
 pub mod http;
 pub mod responses;
 pub mod sse;
+pub mod ws;
 
 use crate::config::Config;
 use serde_json::{json, Value};
@@ -222,6 +223,8 @@ pub enum SendError {
     Unparseable(String),
     /// A failure retrying cannot fix (bad URL, certificate rejected).
     Fatal(String),
+    /// The WebSocket mode could not be used (a firewall, a service that refused the upgrade): send over HTTP instead.
+    WsFallback(String),
     Cancelled,
 }
 
@@ -250,6 +253,10 @@ pub struct Request<'a> {
     /// Signed in with ChatGPT rather than an API key.
     pub chatgpt: bool,
 }
+
+/// Where a running call leaves its steer function, so the interface can push a message into the response it is
+/// already streaming. Empty except while a steerable WebSocket call runs.
+pub type SteerSlot = std::sync::Arc<std::sync::Mutex<Option<ws::SteerFn>>>;
 
 /// The agent's side of a request in flight.
 pub trait Exchange {
@@ -376,3 +383,6 @@ mod tests {
         }
     }
 }
+
+
+

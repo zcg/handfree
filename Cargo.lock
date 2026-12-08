@@ -914,6 +914,8 @@ dependencies = [
  "libc",
  "pulldown-cmark",
  "regex-lite",
+ "rustls",
+ "rustls-native-certs",
  "serde_json",
  "sha2",
  "ureq",

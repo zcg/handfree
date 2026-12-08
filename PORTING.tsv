@@ -1,11 +1,11 @@
 python	lines	rust	wave	status
 runtime/agent.py	1725	src/agent/, src/config.rs, src/pricing.rs	core	done: loop, stop conditions, retries, 400 repairs, notes, journal, trace, lock, Ctrl-C, container mode (`tokencode runtime`); not ported: /model's switch_api (to a model another API serves)
-runtime/providers.py	1591	src/providers/	core	partial: Responses, Messages (direct HTTP, no SDK) and Chat Completions over HTTP+SSE; ChatGPT tokens refresh through src/auth.rs (before a call when due, and once after a 401); not ported: the Copilot provider (copilot.py) and steering (wsclient.py)
+runtime/providers.py	1591	src/providers/	core	partial: Responses, Messages (direct HTTP, no SDK) and Chat Completions over HTTP+SSE; ChatGPT tokens refresh through src/auth.rs (before a call when due, and once after a 401); not ported: the Copilot provider (copilot.py); steering is implemented in src/providers/ws.rs and called from src/providers/responses.rs
 runtime/compaction.py	224	src/compaction.rs	core	done
 runtime/calltrace.py	152	src/calltrace.rs	core	done: writer and Reader; `tokencode trace` (src/tracecmd.rs) reads with it; FreeHand's Reader verifies tokencode's traces
 runtime/progress.py	45	src/progress.rs	core	done
 runtime/shellenv.py	37	src/shellenv.rs	core	done
-runtime/wsclient.py	190	-	core	not ported: pushing a message into the response already streaming; the terminal delivers it before the model's next step, the browser page runs it as the next turn
+runtime/wsclient.py	190	src/providers/ws.rs	core	done: the client (handshake, TLS, proxy CONNECT, frames) and the steerable call (response.steer) with its continuation chain; a service that takes response.create but refuses steering falls back to HTTPS for the session and the message waits for the next step
 runtime/auth.py	431	src/auth.rs	account	done: ChatGPT sign-in (PKCE, loopback callback), refresh, revoke, saved API keys; the runtime signs with it
 runtime/copilot.py	177	-	core	not ported: the Copilot provider's one-turn SDK session bridge
 runtime/copilot_bridge.py	271	-	core	not ported: see copilot.py
@@ -20,7 +20,7 @@ usercommands.py	92	src/usercommands.rs	tools	done: the library, and both interfa
 export.py	337	src/export.rs, src/markdown.rs, src/export.css	account	done: Markdown and HTML export; goldens from FreeHand (scripts/regen_golden.sh)
 stats.py	130	src/stats.rs	account	done: FreeHand, Codex and Claude Code usage; cost from src/pricing.rs at standard rates
 cli.py	1246	src/cli/, src/account.rs, src/sessions.rs, src/tracecmd.rs, src/cliargs.rs	all	done: -p, --json, -c, --resume, --fork, --model, --effort, --provider, --api-base, --api-key-env, the settings check, the interactive session, and login, logout, status, models, sessions, trace, stats, mcp, skills, web, acp, doctor, gc, update, check, runtime, each with --help
-control.py	1066	src/control.rs	web	partial: one session driven by a program, its turns in a thread, history from the journal, images, file snapshots with undo and rewind; not ported: the next question to offer (suggestions.py is a library no interface calls yet), the `!command` shell, and steering (a message waits for the next turn)
+control.py	1066	src/control.rs	web	partial: one session driven by a program, its turns in a thread, history from the journal, images, file snapshots with undo and rewind; the `!command` shell, and steering (a message goes into the running response where the service supports it, else it waits for the next turn); not ported: model icons (server.py)
 server.py	1165	src/server.rs	web	done: HTTP/1.1 on loopback behind a token and a SameSite cookie, Host and Origin checks, one event stream per session, the page's files, images, file previews and the separate preview origin (html_preview.py), the workbench API; not ported: model icons (modelicons.py; /api/model-icons answers none)
 ui.py	3006	src/web/	web	done: the page, split into app.js, workbench.js, panels.js, md.js, i18n.js (with the Chinese text), timeline.js, terminal.js, state.js and the rest
 workbench.py	722	src/workbench.rs	web	done: files, Git, terminals, settings, connections, skills, limits, model metadata and app management, with FreeHand's checks and confirmations
@@ -30,7 +30,7 @@ gitflow.py	198	src/gitflow.rs	web	done: the header's one-click commit, push and 
 terminals.py	100	src/terminals.rs	web	done: Unix runs the shell on a PTY; Windows has no PTY in the standard library, so there the terminal is a pipe and interactive programs (pagers, editors) do not work
 terminal_child.py	12	src/terminals.rs	web	done: folded in; nothing to run in a fresh interpreter where the shell keeps the PTY
 tui.py	1511	src/tui/	tui	done: the thread, the activity line, the input between two rules, pickers, the footer, scrollback, search and the mouse; Esc Esc puts the last message back (file undo is the browser page's)
-suggestions.py	138	src/suggestions.rs	tui	partial: the library is ported and tested; no interface asks it for the next question yet
+suggestions.py	138	src/suggestions.rs	tui	done: one paid request per completed turn, cached in .state/suggestion.json; the page asks for it
 style.py	142	src/style.rs	tui	done: palettes, the mark and the brand
 terminal_theme.py	104	src/style.rs	tui	done: light, dark or the terminal's own colours
 brand.py	55	src/style.rs	tui	done: the name and the mark

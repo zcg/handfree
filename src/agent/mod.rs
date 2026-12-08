@@ -12,6 +12,7 @@
 //! The call trace (calltrace.rs) is kept outside this tree, where the model does not look for what it removed.
 
 pub mod failures;
+pub mod inbox;
 pub mod transcript;
 
 use crate::auth::{self, AuthError};
@@ -28,6 +29,7 @@ use crate::platform;
 use crate::pyjson;
 use crate::shellenv;
 use failures::{error_detail, failure_text, image_input_error, ModelError, USAGE_LIMIT_CODE};
+pub use inbox::Inbox;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -138,6 +140,8 @@ struct SummaryRequest {
     cfg: Config,
     items: Vec<Value>,
     request_ends: Vec<usize>,
+    /// The instructions this request carries: compaction's, or a suggestion's own.
+    prompt: String,
 }
 
 pub struct Agent {
@@ -157,9 +161,15 @@ pub struct Agent {
     context_est: Option<i64>,
     /// Harness notes queued for the next turn.
     notes: Vec<String>,
-    /// Messages the person typed while the turn runs, for the next model step: (text, image parts). Shared
-    /// with the interface, which writes them and can take one back until the model has.
-    inbox: Option<Arc<Mutex<Vec<(String, Vec<Value>)>>>>,
+    /// Messages the person typed while the turn runs, shared with the interface, which writes them and can take one
+    /// back until the model has. A text-only message may go into a running steerable response at once.
+    inbox: Option<Arc<Mutex<Inbox>>>,
+    /// Where a steerable call leaves the function that pushes a message into the response it is streaming.
+    steer_slot: providers::SteerSlot,
+    /// Set by an interface someone types into: only then is the WebSocket mode worth its cost.
+    pub steerable: bool,
+    /// The service refused WebSocket mode: HTTP for the rest of the session.
+    ws_off: bool,
     pub meta: Map<String, Value>,
     wire: Wire,
     summary_request: Option<SummaryRequest>,
@@ -231,6 +241,9 @@ impl Agent {
             context_est: None,
             notes: Vec::new(),
             inbox: None,
+            steer_slot: providers::SteerSlot::default(),
+            steerable: false,
+            ws_off: false,
             meta: meta.as_object().cloned().unwrap_or_default(),
             wire: Wire {
                 trace: Trace::open(&trace_dir(root)),
@@ -296,13 +309,37 @@ impl Agent {
     }
 
     /// The interface's inbox, written while a turn runs and shared with the thread that owns this agent.
-    pub fn set_inbox(&mut self, inbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>) {
+    pub fn set_inbox(&mut self, inbox: Arc<Mutex<Inbox>>) {
         self.inbox = Some(inbox);
     }
 
     /// What the person queued while this turn ran, in delivery order; taken once.
     fn take_pending(&mut self) -> Vec<(String, Vec<Value>)> {
-        self.inbox.as_ref().map_or_else(Vec::new, |inbox| std::mem::take(&mut *inbox.lock().unwrap()))
+        self.inbox
+            .as_ref()
+            .map_or_else(Vec::new, |inbox| inbox.lock().unwrap_or_else(|e| e.into_inner()).take())
+    }
+
+    /// Interactive, between turns: something the person shares without asking for a turn (`!command`'s output).
+    pub fn add_user_context(&mut self, text: &str) {
+        self.load_transcript_if_edited("between turns");
+        self.items.push(self.provider.user(vec![json!({"type": "input_text", "text": text})]));
+        self.journal("user", json!({"text": text, "context_only": true}));
+        self.save_transcript(true);
+    }
+
+    /// Messages a running response took in mid-turn: out of the inbox, into the journal where they went in.
+    fn steered(&mut self, texts: &[String]) {
+        if let Some(inbox) = &self.inbox {
+            let mut inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
+            for text in texts {
+                inbox.steered(text);
+            }
+        }
+        for text in texts {
+            self.journal("user", json!({"text": text, "queued": true, "steered": true}));
+            self.observe("delivered", json!({"text": text, "steered": true}));
+        }
     }
 
     /// Put what the person queued while this turn ran into the transcript before the next model step, as
@@ -639,7 +676,7 @@ impl Agent {
             Some(s) => {
                 let req = Request {
                     cfg: &s.cfg,
-                    prompt: compaction::SYSTEM,
+                    prompt: &s.prompt,
                     items: &s.items,
                     tools: &json!([]),
                     session_id: &session_id,
@@ -650,20 +687,7 @@ impl Agent {
                 };
                 providers::send(self.provider, req, &mut self.wire)
             }
-            None => {
-                let req = Request {
-                    cfg: &self.cfg,
-                    prompt: &self.prompt,
-                    items: &self.items,
-                    tools: &tools,
-                    session_id: &session_id,
-                    request_ends: &mut self.request_ends,
-                    no_stream_options: &mut self.no_stream_options,
-                    token,
-                    chatgpt,
-                };
-                providers::send(self.provider, req, &mut self.wire)
-            }
+            None => self.send_main(token, chatgpt, &tools, &session_id),
         };
         let latency = pyjson::round(now() - t1, 3);
         match result {
@@ -675,6 +699,7 @@ impl Agent {
                     SendError::Network(net) => ("URLError", Value::Null, Value::Null, net.detail.clone()),
                     SendError::Unparseable(m) => ("JSONDecodeError", Value::Null, Value::Null, m.clone()),
                     SendError::Fatal(m) => ("URLError", Value::Null, Value::Null, m.clone()),
+                    SendError::WsFallback(m) => ("URLError", Value::Null, Value::Null, m.clone()),
                     SendError::Cancelled => ("Cancelled", Value::Null, Value::Null, String::new()),
                 };
                 let mut fields = Map::new();
@@ -706,6 +731,64 @@ impl Agent {
                 Ok(out)
             }
         }
+    }
+
+    /// One call of the conversation: over the WebSocket mode when it is worth it, else (or after it is refused) over
+    /// HTTP with server-sent events.
+    fn send_main(&mut self, token: Option<&str>, chatgpt: bool, tools: &Value, session_id: &str) -> Result<Value, SendError> {
+        if self.can_steer() {
+            let (url, headers, body) = {
+                let req = Request {
+                    cfg: &self.cfg,
+                    prompt: &self.prompt,
+                    items: &self.items,
+                    tools,
+                    session_id,
+                    request_ends: &mut self.request_ends,
+                    no_stream_options: &mut self.no_stream_options,
+                    token,
+                    chatgpt,
+                };
+                providers::responses::request_parts(&req, chatgpt)
+            };
+            self.wire.sending(&body, "input", None);
+            match providers::responses::send_ws(&self.cfg, &url, &headers, &body, &mut self.wire, &self.steer_slot) {
+                Err(SendError::WsFallback(detail)) => self.fallback_http(&detail),
+                other => return other,
+            }
+        }
+        let req = Request {
+            cfg: &self.cfg,
+            prompt: &self.prompt,
+            items: &self.items,
+            tools,
+            session_id,
+            request_ends: &mut self.request_ends,
+            no_stream_options: &mut self.no_stream_options,
+            token,
+            chatgpt,
+        };
+        providers::send(self.provider, req, &mut self.wire)
+    }
+
+    /// Whether this call goes over the WebSocket mode, where a message typed while the model works steers the
+    /// running response instead of waiting for the next call.
+    ///
+    /// Only for an interface someone types into, and by default only where it exists: the GPT-6 family at OpenAI
+    /// itself. `mid_turn_steering`: "auto", "on" or "off".
+    fn can_steer(&self) -> bool {
+        // A compaction request never steers: it has its own prompt and no one is typing into it.
+        self.summary_request.is_none() && self.cfg.steer_available(self.steerable, self.ws_off)
+    }
+    /// The service refused the WebSocket mode (a firewall, an upgrade it will not do): HTTP for the session.
+    fn fallback_http(&mut self, detail: &str) {
+        self.ws_off = true;
+        let message = "Falling back from WebSockets to HTTPS transport.";
+        self.log(&format!("{message} {detail}"));
+        self.observe(
+            "transport_fallback",
+            json!({"message": message, "detail": detail.chars().take(2000).collect::<String>()}),
+        );
     }
 
     fn api_base(&self) -> String {
@@ -748,6 +831,7 @@ impl Agent {
                         return Err(self.gave_up(Failure::Net(net), false).into());
                     }
                 }
+                Err(SendError::WsFallback(m)) => return Err(ModelError::new(0, m).into()),
                 Err(SendError::Cancelled) => return Err(Stop::Cancelled),
                 other => return Ok(other),
             }
@@ -877,6 +961,7 @@ impl Agent {
                     last = Failure::Net(net);
                 }
                 Err(SendError::Fatal(m)) => return Err(ModelError::new(0, m).into()),
+                Err(SendError::WsFallback(m)) => return Err(ModelError::new(0, m).into()),
                 Err(SendError::Cancelled) => return Err(Stop::Cancelled),
             }
             if cancel::requested() {
@@ -1079,7 +1164,7 @@ impl Agent {
             cfg.set("mid_turn_steering", json!("off"));
             cfg.set("parallel_tool_calls", json!(true));
             cfg.set("request_extra", Value::Object(extra));
-            self.summary_request = Some(SummaryRequest { cfg, items, request_ends: Vec::new() });
+            self.summary_request = Some(SummaryRequest { cfg, items, request_ends: Vec::new(), prompt: compaction::SYSTEM.into() });
             let resp = self.call_model().map_err(SummaryFailure::Stop)?;
             self.account(&resp);
             self.meta.insert("last_context_tokens".into(), last_context.clone());
@@ -1096,6 +1181,36 @@ impl Agent {
             parts.push(format!("{}{}", if split { "## Current Task (Early Messages)\n" } else { "" }, digest.text.trim()));
         }
         Ok(parts.join("\n\n"))
+    }
+
+    /// One call outside the turn: this prompt and one user message, no tools, nothing of the session's transcript
+    /// touched. Used for the next-question suggestion, which must never be billed twice or leak into the history.
+    pub fn one_shot(&mut self, prompt: &str, text: &str) -> Result<String, String> {
+        let items = vec![self.provider.user_text(text)];
+        let mut cfg = self.cfg.clone();
+        cfg.set("max_output_tokens", json!(512));
+        cfg.set("mid_turn_steering", json!("off"));
+        cfg.set("parallel_tool_calls", json!(true));
+        cfg.set("reasoning_effort", json!("low"));
+        cfg.set("status_line", json!(false));
+        cfg.set("progress_updates", json!(false));
+        let mut extra = cfg.get("request_extra").as_object().cloned().unwrap_or_default();
+        for key in [
+            "tools", "tool_choice", "parallel_tool_calls", "messages", "input", "system", "instructions", "max_tokens",
+            "max_completion_tokens", "max_output_tokens", "response_format", "text",
+        ] {
+            extra.shift_remove(key);
+        }
+        cfg.set("request_extra", Value::Object(extra));
+        self.summary_request = Some(SummaryRequest { cfg, items, request_ends: Vec::new(), prompt: prompt.to_string() });
+        let answer = self.call_model();
+        self.summary_request = None;
+        let resp = answer.map_err(|e| format!("{e:?}"))?;
+        let digest = self.provider.digest(&resp, false);
+        if resp["status"] != "completed" || !digest.calls.is_empty() {
+            return Err("the model did not answer with text".into());
+        }
+        Ok(digest.text)
     }
 
     // ---- tools ---------------------------------------------------------------------------------------------- //
@@ -1519,6 +1634,14 @@ impl Agent {
             };
             self.edited_pending = false;
             self.account(&resp);
+            // A chain of steered responses counts each earlier response's use too.
+            for earlier in resp["_earlier"].as_array().cloned().unwrap_or_default() {
+                self.account(&earlier);
+            }
+            if let Some(steered) = resp["_steered"].as_array() {
+                let texts: Vec<String> = steered.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                self.steered(&texts);
+            }
             overflow_compacted = false;
             if let Some(mut checkpoint) = checkpoint {
                 checkpoint["tokens"] = self.meta.get("last_context_tokens").cloned().unwrap_or(json!(0));

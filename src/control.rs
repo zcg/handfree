@@ -503,6 +503,10 @@ struct State {
     pending: Map<String, Value>,
     asked_at: f64,
     elsewhere_since: Option<f64>,
+    /// The service refused WebSocket mode: messages queue for the next turn.
+    steer_off: bool,
+    /// The completed turn a suggestion may be asked for; changes with every finished turn.
+    suggestion_turn: Option<String>,
 }
 
 /// The parts of a turn shared with the thread that runs it.
@@ -551,6 +555,10 @@ pub struct Controller {
     pub dir: PathBuf,
     pub cwd: PathBuf,
     agent: AgentCell,
+    /// Messages typed while a turn runs, shared with the agent (which may steer the running response).
+    inbox: std::sync::Arc<Mutex<crate::agent::Inbox>>,
+    /// The next-question suggestion: one paid request per completed turn, cached.
+    suggestions: crate::suggestions::Suggestions,
     inner: Mutex<Inner>,
     tail_stop: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -612,10 +620,13 @@ impl Controller {
             cwd: cwd.to_path_buf(),
             snaps: SnapCell(Mutex::new(crate::snapshots::Snapshots::new(session_dir, &workdir))),
             agent: AgentCell(Mutex::new(agent)),
+            inbox: std::sync::Arc::new(Mutex::new(crate::agent::Inbox::new())),
+            suggestions: crate::suggestions::Suggestions::new(session_dir.join(".state").join("suggestion.json")),
             inner: Mutex::new(Inner {
                 state: State {
                     busy: false, stopping: false, retry: None, transport_notice: None, elsewhere: false, queued: vec![],
-                    waiting: vec![], pending: Map::new(), asked_at: 0.0, elsewhere_since: None,
+                    waiting: vec![], pending: Map::new(), asked_at: 0.0, elsewhere_since: None, steer_off: false,
+                    suggestion_turn: None,
                 },
                 buffer: VecDeque::with_capacity(BUFFER_MAX),
                 seq: 0,
@@ -652,6 +663,9 @@ impl Controller {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
         if kind == "turn_end" {
             let status = event.get("status").cloned().unwrap_or(Value::Null);
+            // A finished answer is the only point a suggestion is worth paying for.
+            let finished = matches!(status.as_str(), Some("replied" | "done"));
+            inner.state.suggestion_turn = finished.then(home::uuid4_hex);
             let marker = json!({"outcome": status, "time": home::now(),
                                 "summary": event.get("summary").map(export::pystr).unwrap_or_default().chars().take(300).collect::<String>()});
             // An optional inbox marker must not make an otherwise completed turn fail.
@@ -799,7 +813,7 @@ impl Controller {
             "compaction": cfg.get("compaction"),
             "progress_updates": cfg.get("progress_updates") == &Value::Bool(true),
             "next_question": cfg.get("next_question") == &Value::Bool(true),
-            "suggestion_turn": Value::Null,
+            "suggestion_turn": state.suggestion_turn.clone().map(Value::String).unwrap_or(Value::Null),
             "provider": cfg.text_or("provider", "openai-responses"),
             "models_scope": models_scope(&cfg),
             "connection": cfg.text_or("connection_id", "current"),
@@ -811,7 +825,7 @@ impl Controller {
             "cost": cost_text(&meta_map, false),
             "model_calls": meta["model_calls"].clone(),
             "since": if state.busy { json!(state.asked_at) } else if state.elsewhere { state.elsewhere_since.map(|s| json!(s)).unwrap_or(Value::Null) } else { Value::Null },
-            "steer": false,
+            "steer": cfg.steer_available(true, state.steer_off),
             "commands": meta["bash_calls"].clone(),
             "items": items,
             "undo_off": undo_off,
@@ -921,6 +935,10 @@ impl Controller {
 
     fn observe(self: &Arc<Self>, kind: &str, data: &Value) {
         match kind {
+            "transport_fallback" => {
+                lock(&self.inner).state.steer_off = true;
+                self.emit(json!({"type": "transport_fallback", "detail": data["detail"]}));
+            }
             "model_call" => {
                 {
                     let mut inner = lock(&self.inner);
@@ -1102,8 +1120,11 @@ impl Controller {
                     .collect();
                 inner.queued.push(text.clone());
                 inner.waiting.push(json!({"id": home::uuid4_hex(), "text": text, "mode": mode, "images": attachments}));
-                // Without mid-turn steering every message typed while a turn runs becomes the next turn.
-                inner.deferred.push((text.clone(), images.take().unwrap_or_default()));
+                // A steer goes into the running response when one can take it; whatever cannot waits for the next
+                // step, as does everything queued outright.
+                if mode == "queue" {
+                    inner.deferred.push((text.clone(), images.take().unwrap_or_default()));
+                }
                 inner.state.queued = inner.queued.clone();
                 inner.state.waiting = inner.waiting.clone();
                 true
@@ -1123,6 +1144,15 @@ impl Controller {
             }
         };
         if queued {
+            if mode == "steer" {
+                let parts: Vec<Value> = images
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|(_, data)| image_part(data))
+                    .collect();
+                self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push(text.clone(), parts);
+            }
             self.emit(json!({"type": "queue_changed", "state": self.state()}));
             return Ok("queued");
         }
@@ -1140,10 +1170,20 @@ impl Controller {
             return Err(ControlError::new("The model has read it already."));
         }
         let text = entry.as_ref().map(|e| e["text"].as_str().unwrap_or_default().to_string()).unwrap_or_else(|| text.to_string());
-        // The newest follow-up with this text, which with an ID is the one the page named.
-        let index = inner.deferred.iter().rposition(|(t, _)| t == &text);
-        let Some(index) = index else { return Err(ControlError::new("The model has read it already.")) };
-        inner.deferred.remove(index);
+        let mode = entry.as_ref().and_then(|e| e["mode"].as_str()).unwrap_or("queue").to_string();
+        if mode == "steer" {
+            // The running response may already have it; the inbox knows whether it can still be taken back.
+            drop(inner);
+            if !self.inbox.lock().unwrap_or_else(|e| e.into_inner()).unqueue(&text) {
+                return Err(ControlError::new("The model has read it already."));
+            }
+            inner = lock(&self.inner);
+        } else {
+            // The newest follow-up with this text, which with an ID is the one the page named.
+            let index = inner.deferred.iter().rposition(|(t, _)| t == &text);
+            let Some(index) = index else { return Err(ControlError::new("The model has read it already.")) };
+            inner.deferred.remove(index);
+        }
         if let Some(at) = inner.queued.iter().position(|q| *q == text) {
             inner.queued.remove(at);
         }
@@ -1171,6 +1211,90 @@ impl Controller {
             .collect()
     }
 
+    /// The next-question suggestion for a completed turn: one request at most, cached per turn.
+    pub fn suggest(&self, turn: &str, cancel: bool) -> Result<Value> {
+        if cancel {
+            self.suggestions.cancel(if turn.is_empty() { None } else { Some(turn) });
+            return Ok(json!({"turn": turn, "status": "cancelled", "text": ""}));
+        }
+        let (cfg, _, _) = self.view();
+        if !cfg.flag("next_question", false) {
+            return Ok(json!({"turn": turn, "status": "disabled", "text": ""}));
+        }
+        let current = lock(&self.inner).state.suggestion_turn.clone().unwrap_or_default();
+        if turn.is_empty() || turn != current {
+            // A late request for a turn the conversation has left: nothing to predict from.
+            return Ok(json!({"turn": turn, "status": "cancelled", "text": ""}));
+        }
+        let entries = crate::export::timeline(&self.dir);
+        Ok(self.suggestions.request(turn, &cfg, &entries))
+    }
+
+    /// `!command`: run in the person's shell, in the working directory; the model gets the output with the next
+    /// message unless `share` is off. The page's stop (Esc) ends it and everything it started.
+    pub fn shell(self: &Arc<Self>, command: &str, share: bool) -> Result<Value> {
+        let command = command.trim().to_string();
+        if command.is_empty() {
+            return Err(ControlError::new("There is no command."));
+        }
+        // The cached view, not the agent: a running turn holds the agent for as long as it runs.
+        let (cfg, _, _) = self.view();
+        let shell = crate::platform::shell(cfg.text("shell")).map_err(ControlError::new)?;
+        self.emit(json!({"type": "shell_start", "command": command}));
+        let outfile = self.dir.join(".state").join("shell.out");
+        if let Some(parent) = outfile.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let out = std::fs::File::create(&outfile)
+            .map_err(|e| ControlError::new(format!("the command could not run: {e}")))?;
+        let mut runner = std::process::Command::new(&shell.program);
+        runner
+            .args(&shell.args)
+            .arg(&command)
+            .current_dir(&self.cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone().map_err(|e| ControlError::new(e.to_string()))?)
+            .stderr(out);
+        // Its own process group: stopping it stops what it started too.
+        crate::platform::detach_process_group(&mut runner);
+        let mut child = runner.spawn().map_err(|e| ControlError::new(format!("the command could not run: {e}")))?;
+        let mut stopped = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => return Err(ControlError::new(format!("the command could not be watched: {e}"))),
+            }
+            if crate::cancel::requested() {
+                crate::platform::kill_tree(&child);
+                stopped = true;
+                break child.wait().map_err(|e| ControlError::new(e.to_string()))?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let rc = crate::platform::exit_code(status);
+        let mut text = std::fs::read(&outfile).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        if stopped {
+            text.push_str("\n[stopped]");
+        }
+        let max = cfg.number("tool_output_max_chars").map_or(40000, |n| n as i64).max(0) as usize;
+        let output = crate::agent::transcript::truncate_middle(&text, max, None).trim_end_matches('\n').to_string();
+        if share {
+            let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
+            if lock(&self.inner).state.busy {
+                // It waits for the next step: a command's output is never steered into a running answer.
+                self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push_quiet(shared);
+            } else {
+                let mut agent = lock(&self.agent.0);
+                agent.add_user_context(&shared);
+                drop(agent);
+                self.mine();
+            }
+        }
+        let event = json!({"type": "shell", "command": command, "rc": rc, "output": output, "shared": share});
+        self.emit(event.clone());
+        Ok(event)
+    }
     fn work(self: Arc<Self>, text: String, images: Vec<(String, Vec<u8>)>) {
         let mut message = Some(text);
         let mut images = images;
@@ -1286,6 +1410,9 @@ impl Controller {
             let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
             // The controller answers for the turn's stop, and every agent call checks it.
             let me = Arc::clone(self);
+            agent.set_inbox(self.inbox.clone());
+            // Someone types into this page: a message can steer a running response.
+            agent.steerable = true;
             agent.set_observer(Box::new(move |kind, data| me.observe(kind, data)));
             // The observer runs inside `submit`, on this thread, with the agent's lock held.
             RUNNING.with(|r| r.set(&mut *agent as *mut Agent));
@@ -2012,3 +2139,29 @@ pub fn ready(settings: &Map<String, Value>) -> bool {
 
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_command_runs_and_returns_its_output() {
+        let root = std::env::temp_dir().join(format!("tokencode-shell-{}-{}", std::process::id(), crate::home::uuid4_hex()));
+        std::fs::create_dir_all(&root).expect("a temp session");
+        let controller = Controller::open(&root, &root).expect("a controller");
+        let out = controller.shell("echo hello-shell", false).expect("a command");
+        assert_eq!(out["rc"], 0, "{out}");
+        assert!(out["output"].as_str().unwrap_or_default().contains("hello-shell"), "{out}");
+        assert_eq!(out["shared"], false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_command_is_refused() {
+        let root = std::env::temp_dir().join(format!("tokencode-shell-empty-{}-{}", std::process::id(), crate::home::uuid4_hex()));
+        std::fs::create_dir_all(&root).expect("a temp session");
+        let controller = Controller::open(&root, &root).expect("a controller");
+        assert!(controller.shell("   ", false).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

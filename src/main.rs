@@ -38,6 +38,7 @@ mod settings;
 mod shellenv;
 mod skills;
 mod stats;
+mod suggestions;
 mod tracecmd;
 mod usercommands;
 mod inputs;

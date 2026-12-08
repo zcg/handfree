@@ -1796,7 +1796,11 @@ impl Server {
                         let text = hub.expand(&c, &crate::export::pystr(data.get("text").unwrap_or(&Value::Null)));
                         Ok(json!({"result": c.send(&text, images, mode)?}))
                     }
-                    "shell" => Err(ApiError::coded(501, "The person's own shell command is not part of tokencode.", "unsupported")),
+                    "shell" => {
+                        let command = crate::export::pystr(data.get("command").unwrap_or(&Value::Null));
+                        let share = data.get("share").map(|v| truthy(v)).unwrap_or(true);
+                        Ok(c.shell(&command, share)?)
+                    }
                     "revert-files" => {
                         let paths = data.get("paths").cloned().unwrap_or(Value::Null);
                         let Some(paths) = paths.as_array().filter(|p| !p.is_empty() && p.iter().all(Value::is_string)) else {
@@ -1856,7 +1860,10 @@ impl Server {
                         c.unqueue(&crate::export::pystr(data.get("text").unwrap_or(&Value::Null)), &crate::export::pystr(data.get("queue_id").unwrap_or(&Value::Null)))?;
                         Ok(json!({"state": c.state()}))
                     }
-                    "suggestion" => Ok(json!({"turn": data.get("turn").cloned().unwrap_or(Value::Null), "status": "disabled", "text": ""})),
+                    "suggestion" => {
+                        let turn = data.get("turn").and_then(Value::as_str).unwrap_or_default();
+                        Ok(c.suggest(turn, data.get("cancel") == Some(&Value::Bool(true)))?)
+                    }
                     "config" => {
                         c.configure(&crate::export::pystr(data.get("key").unwrap_or(&Value::Null)), data.get("value").unwrap_or(&Value::Null))?;
                         Ok(json!({"state": c.state()}))

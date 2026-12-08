@@ -159,6 +159,32 @@ impl Config {
     }
 
     /// `bool(cfg.get(key, default))`: a missing key takes the default, a present null is false.
+    /// Whether a model call can be steered while it streams: the Responses API's WebSocket mode, where a message typed
+    /// while the model works goes into the running response instead of waiting for the next call.
+    ///
+    /// Only for an interface someone types into, and by default only where it exists: the GPT-6 family at OpenAI
+    /// itself. `mid_turn_steering`: "auto", "on" or "off".
+    pub fn steer_available(&self, typed_into: bool, ws_off: bool) -> bool {
+        if !typed_into || ws_off {
+            return false;
+        }
+        if crate::providers::ProviderKind::of(self) != Ok(crate::providers::ProviderKind::Responses) {
+            return false;
+        }
+        let setting = self.get("mid_turn_steering");
+        if setting == &Value::Bool(false) || setting.as_str() == Some("off") {
+            return false;
+        }
+        if setting == &Value::Bool(true) || setting.as_str() == Some("on") {
+            return true;
+        }
+        let base = self.text_or("api_base", "");
+        let host = base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").to_ascii_lowercase();
+        let slug = self.model().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        let gpt6 = regex_lite::Regex::new(r"gpt-(?:[6-9]|\d{2,})(?:[.\-]|$)").expect("a literal pattern").is_match(&slug);
+        host == "api.openai.com" && gpt6
+    }
+
     pub fn flag(&self, key: &str, default: bool) -> bool {
         match self.0.get(key) {
             None => default,

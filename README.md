@@ -6,9 +6,9 @@ makes, and appends the results. It is the Rust implementation of Microsoft's
 
 TokenCode runs headless (`tokencode -p`), as an interactive session in the terminal (`tokencode`), as a page in a
 browser (`tokencode web`), and as an agent for editors over ACP (`tokencode acp`). Not ported yet: the Copilot
-provider, pushing a message into a response that is already streaming (a message typed meanwhile waits: the terminal
-delivers it before the model's next step, the browser page runs it as the next turn), model brand icons in the page,
-and the Electron desktop app. `PORTING.tsv` has the status of every FreeHand module.
+provider, model brand icons in the page, and the Electron desktop app. A message typed while a response streams steers
+it over the Responses API's WebSocket mode where the service supports `response.steer`; elsewhere it waits for the
+model's next step. `PORTING.tsv` has the status of every FreeHand module.
 
 ```
 tokencode                           # a new interactive session, on the whole screen
@@ -73,6 +73,10 @@ the two finds it due). Messages that point at a command name `tokencode` (`token
   a stream of events per session, images and files, file previews and a separate preview origin for documents, the
   workbench (files, Git, terminals, settings, connections, skills, limits), and per-turn file snapshots with undo and
   rewind.
+- Mid-turn steering over the Responses API's WebSocket mode (`runtime/wsclient.py`), where the service implements
+  `response.steer`; a service that takes `response.create` on the socket but refuses steering falls back to HTTPS for
+  the session, and the message waits for the model's next step. The page's `!command` shell and the next-question
+  suggestion (`suggestions.py`, one paid request per completed turn, cached) are ported too.
 - ACP v1 (`tokencode acp`): sessions created and loaded, prompts run in a thread of their own and mirrored to the
   client, images, cancellation, and the MCP servers a client hands the session.
 - The MCP client over stdio and streamable HTTP, with persistent stdio servers kept by a background daemon on a
@@ -83,11 +87,6 @@ the two finds it due). Messages that point at a command name `tokencode` (`token
 
 ## What is not ported
 
-- Pushing a message into a response that is already streaming (`runtime/wsclient.py`): a message typed during a
-  turn becomes a user message before the model's next step in the terminal (handed back to the input if the turn
-  ends first), and a turn of its own in the browser page.
-- The next question to offer you: FreeHand's `suggestions.py` is ported as a library (`src/suggestions.rs`) but no
-  interface asks it yet; the browser page also has no `!command` shell.
 - Model brand icons in the browser page: `/api/model-icons` answers none.
 - File undo and rewind are the browser page's; the terminal's `/undo` and Esc Esc put the last message back.
 - The Electron desktop app (`desktop/`), and FreeHand's `integrations/harbor.py`, a benchmark adapter that is not
