@@ -34,6 +34,7 @@ commands (each takes --help):
   status                 who is signed in and what new sessions use
   models                 the models the provider offers (--sync updates prices and context windows)
   sessions               list, export or remove sessions
+  resume [SESSION]       continue a session by ID, or pick one from a list (--fork: go on in a copy)
   trace [SESSION]        rebuild and verify a session's call trace
   stats                  tokens used and their cost at API prices
   mcp                    list, add, remove and call MCP servers
@@ -62,7 +63,34 @@ pub struct RunArgs {
     pub api_key_env: Option<String>,
 }
 
-fn parse_run(argv: &[String]) -> Result<RunArgs, String> {
+/// Why `parse_run` stopped: a command line that is wrong (the usage helps), or a bare word that is not a task
+/// (only the one line matters).
+#[derive(Debug)]
+struct Refusal {
+    message: String,
+    show_usage: bool,
+}
+
+impl Refusal {
+    fn usage(message: String) -> Self {
+        Self { message, show_usage: true }
+    }
+
+    fn report(&self) {
+        if self.show_usage {
+            eprintln!("{USAGE}\ntokencode: error: {}", self.message);
+        } else {
+            eprintln!("{}", self.message);
+        }
+    }
+
+    /// A word that reads as a command: the usage would bury the line that names the real thing.
+    fn not_a_task(message: String) -> Self {
+        Self { message, show_usage: false }
+    }
+}
+
+fn parse_run(argv: &[String]) -> Result<RunArgs, Refusal> {
     let mut args = RunArgs::default();
     let mut i = 0;
     while i < argv.len() {
@@ -71,12 +99,12 @@ fn parse_run(argv: &[String]) -> Result<RunArgs, String> {
             Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
             _ => (flag, None),
         };
-        let value = |i: &mut usize| -> Result<String, String> {
+        let value = |i: &mut usize| -> Result<String, Refusal> {
             if let Some(v) = inline.clone() {
                 return Ok(v);
             }
             *i += 1;
-            argv.get(*i).cloned().ok_or_else(|| format!("argument {name}: expected one argument"))
+            argv.get(*i).cloned().ok_or_else(|| Refusal::usage(format!("argument {name}: expected one argument")))
         };
         match name {
             "-p" | "--print" => args.task = Some(value(&mut i)?),
@@ -97,23 +125,26 @@ fn parse_run(argv: &[String]) -> Result<RunArgs, String> {
             "--effort" => {
                 let v = value(&mut i)?;
                 if !EFFORTS.contains(&v.as_str()) {
-                    return Err(format!("argument --effort: invalid choice: '{v}' (choose from {})", EFFORTS.join(", ")));
+                    return Err(Refusal::usage(format!("argument --effort: invalid choice: '{v}' (choose from {})", EFFORTS.join(", "))));
                 }
                 args.effort = Some(v);
             }
             "--provider" => {
                 let v = value(&mut i)?;
                 if !PROVIDERS.contains(&v.as_str()) {
-                    return Err(format!("argument --provider: invalid choice: '{v}' (choose from {})", PROVIDERS.join(", ")));
+                    return Err(Refusal::usage(format!("argument --provider: invalid choice: '{v}' (choose from {})", PROVIDERS.join(", "))));
                 }
                 args.provider = Some(v);
             }
             "--api-base" => args.api_base = Some(value(&mut i)?),
             "--api-key-env" => args.api_key_env = Some(value(&mut i)?),
-            other if other.starts_with('-') => return Err(format!("unrecognized arguments: {other}")),
+            other if other.starts_with('-') => return Err(Refusal::usage(format!("unrecognized arguments: {other}"))),
             other => {
                 if args.task.is_some() {
-                    return Err(format!("give the task once: after -p, or as '{other}' without -p"));
+                    return Err(Refusal::usage(format!("give the task once: after -p, or as '{other}' without -p")));
+                }
+                if let Some(message) = crate::cliargs::command_word_refusal(other) {
+                    return Err(Refusal::not_a_task(message));
                 }
                 // `tokencode "task"`: the interactive session starts with the task as its first message
                 args.task = Some(other.to_string());
@@ -158,8 +189,8 @@ pub fn main(argv: Vec<String>) -> i32 {
     }
     let args = match parse_run(&argv) {
         Ok(args) => args,
-        Err(problem) => {
-            eprintln!("{USAGE}\nmini: error: {problem}");
+        Err(refusal) => {
+            refusal.report();
             return 2;
         }
     };
@@ -194,6 +225,7 @@ fn subcommand(name: &str) -> Option<(fn(&[String]) -> i32, String)> {
             crate::sessions::run,
             "usage: tokencode sessions [--all] [--limit LIMIT] [-o OUTPUT] [--html] [-y] [{list,export,rm}] [id]".into(),
         ),
+        "resume" => (interactive::resume, "usage: tokencode resume [SESSION] [--all] [--fork]".into()),
         "trace" => (crate::tracecmd::run, "usage: tokencode trace [--request REQUEST] [--verify] [-o OUTPUT] [id]".into()),
         "stats" => (crate::stats::run, "usage: tokencode stats [--days DAYS] [--by-model]".into()),
         "mcp" => (crate::mcp::run, String::new()),
@@ -255,7 +287,7 @@ fn runtime() -> i32 {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<RunArgs, String> {
+    fn parse(args: &[&str]) -> Result<RunArgs, Refusal> {
         parse_run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
     }
 
@@ -271,5 +303,29 @@ mod tests {
         assert!(parse(&["--effort", "huge"]).is_err());
         assert!(parse(&["--provider", "x"]).is_err());
         assert_eq!(parse(&["--provider", "anthropic", "-p", "t"]).unwrap().provider.as_deref(), Some("anthropic"));
+    }
+
+    #[test]
+    fn a_reserved_word_is_not_a_task() {
+        for word in ["fork", "export", "undo", "copy", "context", "diff", "new", "list", "help"] {
+            let refused = parse(&[word]).unwrap_err();
+            assert!(!refused.show_usage, "{word}");
+            assert!(refused.message.starts_with(&format!("`{word}` is not a command.")), "{word}: {}", refused.message);
+            assert!(refused.message.contains("tokencode -p "), "{word}: {}", refused.message);
+        }
+        assert!(crate::cliargs::command_word_refusal("resume").is_none());
+    }
+
+    #[test]
+    fn print_takes_a_reserved_word_as_the_task() {
+        assert_eq!(parse(&["-p", "resume"]).unwrap().task.as_deref(), Some("resume"));
+        assert_eq!(parse(&["--print", "fork"]).unwrap().task.as_deref(), Some("fork"));
+        assert_eq!(parse(&["--print=diff"]).unwrap().task.as_deref(), Some("diff"));
+    }
+
+    #[test]
+    fn a_sentence_that_starts_with_a_reserved_word_is_a_task() {
+        assert_eq!(parse(&["fork the download"]).unwrap().task.as_deref(), Some("fork the download"));
+        assert_eq!(parse(&["fix the login bug"]).unwrap().task.as_deref(), Some("fix the login bug"));
     }
 }

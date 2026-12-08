@@ -22,6 +22,23 @@ pub fn usage_error(prog: &str, message: &str) -> i32 {
     2
 }
 
+/// A bare word that reads as a command, and what to say about it: `tokencode fork` must not start a session with
+/// the task "fork". Only the whole argument is matched, and `-p fork` is explicit, so it stays a task there.
+pub fn command_word_refusal(word: &str) -> Option<String> {
+    let hint = match word {
+        "fork" => "`--fork` goes with `--resume` or `-c`.",
+        "export" => "`tokencode sessions export <id>`.",
+        "undo" => "It is not part of tokencode; the TUI has `/undo`.",
+        "copy" => "It is not part of tokencode; the TUI has `/copy`.",
+        "context" | "diff" => "It is not part of tokencode.",
+        "new" => "`tokencode` alone starts a new session.",
+        "list" => "`tokencode sessions list` lists sessions.",
+        "help" => "`tokencode --help` prints the commands.",
+        _ => return None,
+    };
+    Some(format!("`{word}` is not a command. {hint}\nTo give it to the agent as the task, pass it to -p: tokencode -p {word}"))
+}
+
 /// `valued` and `switches` list long options, each optionally with a short alias as `"--output|-o"`. Returns the exit
 /// code to use on a usage error.
 pub fn parse(prog: &str, args: &[String], valued: &[&str], switches: &[&str]) -> Result<Parsed, i32> {

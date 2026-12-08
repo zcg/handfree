@@ -52,39 +52,107 @@ fn emit(event: &Value) {
     let _ = out.flush();
 }
 
-/// What a person watching stderr sees: the reply as it streams, each command, retries.
-fn render(kind: &str, data: &Value) {
-    let mut err = std::io::stderr().lock();
-    match kind {
-        "stream" if data["event"] == "response.output_text.delta" => {
-            let _ = write!(err, "{}", data["data"]["delta"].as_str().unwrap_or_default());
+/// What a person watching stderr sees: the reply as it streams, each command, retries. `at_line_start` is what
+/// lets a command start at the left margin without a blank line when a reply did not end with one.
+struct Progress {
+    at_line_start: bool,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self { at_line_start: true }
+    }
+
+    fn write(&mut self, out: &mut impl Write, text: &str) {
+        let _ = out.write_all(text.as_bytes());
+        self.at_line_start = text.ends_with('\n');
+    }
+
+    /// Ends a reply line that is still open, so the next item starts at the left margin.
+    fn next_line(&mut self, out: &mut impl Write) {
+        if !self.at_line_start {
+            self.write(out, "\n");
         }
-        "stream" if data["event"] == "response.output_item.done" => {
-            let _ = writeln!(err);
+    }
+
+    fn line(&mut self, out: &mut impl Write, text: &str) {
+        let _ = writeln!(out, "{text}");
+        self.at_line_start = true;
+    }
+
+    fn render(&mut self, out: &mut impl Write, kind: &str, data: &Value) {
+        match kind {
+            "stream" if data["event"] == "response.output_text.delta" => {
+                self.write(out, data["data"]["delta"].as_str().unwrap_or_default());
+            }
+            "stream" if data["event"] == "response.output_item.done" => {
+                self.next_line(out);
+            }
+            "tool_start" => {
+                let args = &data["args"];
+                let shown = args["description"].as_str().or_else(|| args["command"].as_str()).unwrap_or_default();
+                self.next_line(out);
+                self.line(out, &format!("● {shown}"));
+            }
+            "tool_end" => {
+                let result = data["result"].as_str().unwrap_or_default();
+                for line in result_lines(result) {
+                    self.line(out, &format!("  {line}"));
+                }
+            }
+            "retry" => {
+                let text = format!("  retrying: {} (in {}s)", data["reason"].as_str().unwrap_or_default(), pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0)));
+                self.next_line(out);
+                self.line(out, &text);
+            }
+            "transcript_edit" => {
+                let text = format!("  ↺ context edited ({} -> {} items)", data["before"], data["after"]);
+                self.next_line(out);
+                self.line(out, &text);
+            }
+            "compaction" => {
+                let text = format!("  context compacted ({} -> {} items)", data["old_items"], data["new_items"]);
+                self.next_line(out);
+                self.line(out, &text);
+            }
+            "compaction_failed" => {
+                let text = format!("  compaction failed: {}", data["error"].as_str().unwrap_or_default());
+                self.next_line(out);
+                self.line(out, &text);
+            }
+            _ => {}
         }
-        "tool_start" => {
-            let args = &data["args"];
-            let shown = args["description"].as_str().or_else(|| args["command"].as_str()).unwrap_or_default();
-            let _ = writeln!(err, "\n● {shown}");
+    }
+}
+
+/// Whether a result's last line is the `[exit N, Xs]` (or `[killed after ...]`) the bash tool appends.
+fn is_status_line(line: &str) -> bool {
+    line.starts_with("[exit ") || line.starts_with("[killed after ")
+}
+
+/// The few lines of a tool result worth watching: its first lines, with the exit code and duration joined to the
+/// last one. A command then takes its command line and at most two more, never a blank line between.
+fn result_lines(result: &str) -> Vec<String> {
+    const BODY: usize = 2;
+    let lines: Vec<&str> = result.trim_end().lines().collect();
+    let (body, tail) = match lines.split_last() {
+        Some((last, body)) if is_status_line(last) => (body, Some(*last)),
+        Some(_) => (&lines[..], None),
+        None => (&[][..], None),
+    };
+    let mut shown: Vec<String> = body.iter().take(BODY).map(|line| line.to_string()).collect();
+    if body.len() > BODY {
+        if let Some(last) = shown.last_mut() {
+            last.push_str(" …");
         }
-        "tool_end" => {
-            let result = data["result"].as_str().unwrap_or_default();
-            let last = result.lines().last().unwrap_or_default();
-            let _ = writeln!(err, "  {last}");
+    }
+    match (shown.is_empty(), tail) {
+        (true, Some(tail)) => vec![tail.to_string()],
+        (false, Some(tail)) => {
+            shown.last_mut().unwrap().push_str(&format!("  {tail}"));
+            shown
         }
-        "retry" => {
-            let _ = writeln!(err, "  retrying: {} (in {}s)", data["reason"].as_str().unwrap_or_default(), pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0)));
-        }
-        "transcript_edit" => {
-            let _ = writeln!(err, "  ↺ context edited ({} -> {} items)", data["before"], data["after"]);
-        }
-        "compaction" => {
-            let _ = writeln!(err, "  context compacted ({} -> {} items)", data["old_items"], data["new_items"]);
-        }
-        "compaction_failed" => {
-            let _ = writeln!(err, "  compaction failed: {}", data["error"].as_str().unwrap_or_default());
-        }
-        _ => {}
+        _ => shown,
     }
 }
 
@@ -149,7 +217,11 @@ fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &Map<
         emit(&json!({"type": "session", "schema": JSON_SCHEMA, "id": id, "path": d.display().to_string(),
                      "version": super::VERSION, "resumed": message.is_some()}));
     } else {
-        agent.set_observer(Box::new(render));
+        let mut progress = Progress::new();
+        agent.set_observer(Box::new(move |kind, data| {
+            let mut err = std::io::stderr().lock();
+            progress.render(&mut err, kind, data);
+        }));
     }
     let result: Result<(i32, String, Value), Stop> = match message {
         None => agent.run().map(|rc| {
@@ -325,5 +397,51 @@ mod tests {
         let edit = json_event("transcript_edit", &json!({"before": 3, "after": 2})).unwrap();
         assert_eq!(edit, json!({"type": "context_edit", "before": 3, "after": 2}));
         assert!(json_event("log", &json!({"message": "x"})).is_none());
+    }
+
+    fn rendered(events: &[(&str, Value)]) -> String {
+        let mut out = Vec::new();
+        let mut progress = Progress::new();
+        for (kind, data) in events {
+            progress.render(&mut out, kind, data);
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    fn three_tools() -> Vec<(&'static str, Value)> {
+        vec![
+            ("stream", json!({"event": "response.output_text.delta", "data": {"delta": "I'll look at the files."}})),
+            ("stream", json!({"event": "response.output_item.done", "data": {}})),
+            ("tool_start", json!({"name": "bash", "args": {"command": "ls"}})),
+            ("tool_end", json!({"name": "bash", "result": "Cargo.toml\nsrc\n[exit 0, 0.1s]"})),
+            ("tool_start", json!({"name": "bash", "args": {"command": "cargo test --quiet"}})),
+            ("tool_end", json!({"name": "bash", "result": "test result: ok. 12 passed; 0 failed\n[exit 0, 0.8s]"})),
+            ("tool_start", json!({"name": "bash", "args": {"command": "git status --short"}})),
+            ("tool_end", json!({"name": "bash", "result": " M src/cli/print.rs\n[exit 0, 0.2s]"})),
+        ]
+    }
+
+    #[test]
+    fn three_tool_calls_render_densely() {
+        let text = rendered(&three_tools());
+        println!("--- begin ---\n{text}--- end ---");
+        let expected = "I'll look at the files.\n\
+                        ● ls\n\
+                        \x20 Cargo.toml\n\
+                        \x20 src  [exit 0, 0.1s]\n\
+                        ● cargo test --quiet\n\
+                        \x20 test result: ok. 12 passed; 0 failed  [exit 0, 0.8s]\n\
+                        ● git status --short\n\
+                        \x20  M src/cli/print.rs  [exit 0, 0.2s]\n";
+        assert_eq!(text, expected);
+        assert!(!text.contains("\n\n"), "a tool call left a blank line: {text:?}");
+    }
+
+    #[test]
+    fn a_result_keeps_its_first_lines_and_joins_the_exit_line() {
+        assert_eq!(result_lines("a\nb\nc\n[exit 1, 2.0s]"), vec!["a", "b …  [exit 1, 2.0s]"]);
+        assert_eq!(result_lines("a\nb\nc"), vec!["a", "b …"]);
+        assert_eq!(result_lines("[exit 0, 0.1s]"), vec!["[exit 0, 0.1s]"]);
+        assert!(result_lines("").is_empty());
     }
 }
