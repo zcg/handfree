@@ -174,7 +174,8 @@ pub fn same_path(recorded: &Path, here: &Path) -> bool {
     fn key(path: &Path) -> String {
         // Canonicalize when both sides exist (this also resolves a short 8.3 name), else compare the spellings.
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let text = path.to_string_lossy().replace('\\', "/");
+        // A Unix path may itself contain a backslash, so only Windows folds the separator onto `/`.
+        let text = if cfg!(windows) { path.to_string_lossy().replace('\\', "/") } else { path.to_string_lossy().into_owned() };
         let text = text.strip_prefix("//?/").unwrap_or(&text).to_string();
         if cfg!(windows) {
             text.to_lowercase()
@@ -286,7 +287,9 @@ pub fn environment(cwd: &Path, configured_shell: Option<&str>) -> String {
     let mut lines = vec![
         format!("cwd: {}", cwd.display()),
         format!("os: {os_name} ({machine})"),
-        format!("shell: {shell} (commands run in {shell})"),
+        // Naming the shell rather than repeating the invocation keeps FreeHand's line (`shell: bash (commands run
+        // in bash -lc)`) for every POSIX shell: `shell_label` is the invocation, not a name.
+        format!("shell: {} (commands run in {shell})", platform::shell_name(configured_shell)),
         format!("date: {}", local_time(now()).date()),
     ];
     if let Some(root) = git_root(cwd) {
@@ -560,9 +563,13 @@ mod tests {
     fn the_environment_block_names_the_configured_shell() {
         let cwd = std::env::current_dir().unwrap();
         let ps = environment(&cwd, Some("pwsh"));
-        assert!(ps.contains("shell: pwsh -NoProfile -Command (commands run in pwsh -NoProfile -Command)"), "{ps}");
-        assert!(environment(&cwd, Some("bash")).contains("shell: bash -lc"));
-        assert!(environment(&cwd, Some("cmd")).contains("shell: cmd /c"));
+        if cfg!(windows) {
+            assert!(ps.contains("shell: PowerShell (commands run in pwsh -NoProfile -Command)"), "{ps}");
+        }
+        assert!(environment(&cwd, Some("bash")).contains("shell: bash (commands run in bash -lc)"));
+        if cfg!(windows) {
+            assert!(environment(&cwd, Some("cmd")).contains("shell: cmd (commands run in cmd /c)"));
+        }
     }
 
     #[test]

@@ -290,17 +290,23 @@ mod tests {
     #[test]
     fn the_description_follows_the_configured_shell() {
         let ps = tool_specs("me", Some("pwsh"))[0]["description"].as_str().unwrap().to_string();
-        assert!(ps.contains("pwsh -NoProfile -Command"), "{ps}");
-        assert!(ps.contains("Start-Process"), "{ps}");
-        assert!(!ps.contains("nohup"), "{ps}");
+        // `pwsh` and `cmd` are found through the PATH, so on a system without them the description names the shell
+        // the command really runs in, which is the POSIX one. The PowerShell and cmd wording is Windows-only.
+        if cfg!(windows) {
+            assert!(ps.contains("pwsh -NoProfile -Command"), "{ps}");
+            assert!(ps.contains("Start-Process"), "{ps}");
+            assert!(!ps.contains("nohup"), "{ps}");
+        }
 
         let bash = tool_specs("me", Some("bash"))[0]["description"].as_str().unwrap().to_string();
         assert!(bash.contains("bash -lc"), "{bash}");
         assert!(bash.contains("nohup CMD > LOG 2>&1 &"), "{bash}");
 
-        let cmd = tool_specs("me", Some("cmd"))[0]["description"].as_str().unwrap().to_string();
-        assert!(cmd.contains("cmd /c"), "{cmd}");
-        assert!(cmd.contains("start /b"), "{cmd}");
+        if cfg!(windows) {
+            let cmd = tool_specs("me", Some("cmd"))[0]["description"].as_str().unwrap().to_string();
+            assert!(cmd.contains("cmd /c"), "{cmd}");
+            assert!(cmd.contains("start /b"), "{cmd}");
+        }
 
         // The tool keeps its name, and the rest of the wording is FreeHand's.
         for spec in [tool_specs("me", Some("pwsh")), tool_specs("me", Some("bash"))] {

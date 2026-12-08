@@ -255,8 +255,20 @@ pub fn file_mode(path: &Path) -> u32 {
 
 /// Creates `path` and its parents as a private directory.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    restrict_to_current_user(path, true)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // Created with 0700 rather than chmod'ed afterwards, as FreeHand does (`DirBuilder.mode(0o700)`): a
+        // directory born with the umask's mode is one another user can walk `~/.freehand/mcp` through until the
+        // chmod lands. The chmod still runs, for a directory that already existed with a wider mode.
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        restrict_to_current_user(path, true)
+    }
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(path)?;
+        restrict_to_current_user(path, true)
+    }
 }
 
 /// Puts the child in a process group of its own on Unix, so a timeout can reach everything it started. Windows
@@ -676,9 +688,9 @@ impl LocalTime {
         format!("{:04}{:02}{:02}-{:02}{:02}{:02}", self.year, self.month, self.day, self.hour, self.minute, self.second)
     }
 
-    /// `%H:%M`
+    /// `%H:%M:%S`, as FreeHand stamps a harness log line; `iso` needs the seconds.
     pub fn clock(&self) -> String {
-        format!("{:02}:{:02}", self.hour, self.minute)
+        format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second)
     }
 
     /// `%Y-%m-%d`
@@ -891,8 +903,15 @@ mod imp {
             Some(Listener(listener))
         }
 
-        pub fn accept(&mut self, _poll: Duration) -> Option<super::Stream> {
-            let (conn, _) = self.0.accept().ok()?;
+        pub fn accept(&mut self, poll: Duration) -> Option<super::Stream> {
+            let accepted = self.0.accept();
+            // The listener is non-blocking, so an empty poll is `WouldBlock` at once. Wait `poll` here, as the
+            // Windows listener does: both callers `continue` on `None` without sleeping, so returning immediately
+            // would spin a core for as long as the daemon or the ACP broker lives.
+            if accepted.as_ref().err().is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) {
+                std::thread::sleep(poll);
+            }
+            let (conn, _) = accepted.ok()?;
             let _ = conn.set_nonblocking(false);
             Some(super::Stream(Stream(conn)))
         }
@@ -987,16 +1006,23 @@ mod tests {
             (Some("cmd"), Family::Cmd, "start /b"),
             (Some("bash"), Family::Posix, "nohup"),
             (Some("sh"), Family::Posix, "nohup"),
-        ] {
+        ]
+        // `pwsh`, `powershell` and `cmd` are only found through the PATH, so those cases say nothing on a system
+        // that has none of them: a missing shell is reported, not silently replaced. Windows-only.
+        .into_iter()
+        .filter(|(c, ..)| cfg!(windows) || matches!(c, Some("bash") | Some("sh")))
+        {
             assert_eq!(shell_family(configured), family, "{configured:?}");
             assert!(background_hint(configured).contains(background), "{configured:?}");
         }
         assert_eq!(shell_label(Some("bash")), "bash -lc");
-        assert_eq!(shell_label(Some("cmd")), "cmd /c");
-        assert!(shell_label(Some("pwsh")).starts_with("pwsh -NoProfile"));
-        assert_eq!(shell_name(Some("pwsh")), "PowerShell");
-        assert_eq!(shell_name(Some("cmd")), "cmd");
         assert_eq!(shell_name(Some("bash")), "bash");
+        if cfg!(windows) {
+            assert_eq!(shell_label(Some("cmd")), "cmd /c");
+            assert!(shell_label(Some("pwsh")).starts_with("pwsh -NoProfile"));
+            assert_eq!(shell_name(Some("pwsh")), "PowerShell");
+            assert_eq!(shell_name(Some("cmd")), "cmd");
+        }
     }
 
     /// With no `shell` setting the platform default applies, and the wording follows it rather than assuming bash.
@@ -1010,6 +1036,16 @@ mod tests {
         };
         assert!(background_hint(None).contains(expected), "{family:?}");
         assert_eq!(shell_family(None), shell_family(Some(default_shells()[0])));
+    }
+
+    /// FreeHand's `time.strftime("%Y-%m-%dT%H:%M:%S%z")` for a session's `created` and `%H:%M:%S` for a harness log
+    /// line: the seconds are part of both, and `iso` is built from `clock`. They were dropped once.
+    #[test]
+    fn a_timestamp_keeps_its_seconds() {
+        let t = LocalTime { year: 2026, month: 12, day: 8, hour: 9, minute: 5, second: 7, gmtoff: 3600 };
+        assert_eq!(t.clock(), "09:05:07");
+        assert_eq!(t.iso(), "2026-12-08T09:05:07+0100");
+        assert_eq!(t.minutes(), "2026-12-08 09:05");
     }
 
     /// A shell that is not on the PATH is reported, not silently replaced by another one.

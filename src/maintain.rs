@@ -198,7 +198,8 @@ pub fn run_doctor(args: &[String]) -> i32 {
         if !safe {
             ok = false;
         }
-        let shown = if safe { format!("mode {mode:o}") } else { format!("mode {mode:o} (too open; run `chmod 600 {}`)", fp.display()) };
+        // Python prints `oct(mode)`, which carries the `0o` prefix: `mode 0o600`, not `mode 600`.
+        let shown = if safe { format!("mode 0o{mode:o}") } else { format!("mode 0o{mode:o} (too open; run `chmod 600 {}`)", fp.display()) };
         lines.push(row(if safe { "✓" } else { "✗" }, fname, &shown));
     }
     // 4. Proxy & tools
