@@ -60,6 +60,86 @@ pub fn read_clipboard_image() -> Option<Vec<u8>> {
     None
 }
 
+/// The clipboard's text, or `None` when there is none or it cannot be read in time.
+///
+/// A terminal can hand a program its own clipboard protocol packets instead of the text; the caller checks what
+/// comes back for that. PowerShell writes UTF-8 directly so Chinese survives the pipe.
+#[cfg(windows)]
+pub fn read_clipboard_text() -> Option<String> {
+    use std::process::{Command, Stdio};
+    let script = r#"$ErrorActionPreference='Stop'
+$t = Get-Clipboard -Raw
+if ($null -ne $t) {
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$t)
+  $out = [Console]::OpenStandardOutput()
+  $out.Write($bytes, 0, $bytes.Length)
+  $out.Flush()
+}"#;
+    let mut command = Command::new("powershell");
+    command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]).stdin(Stdio::null());
+    let bytes = run_bounded(command, std::time::Duration::from_secs(4))?;
+    let text = String::from_utf8(bytes).ok()?;
+    Some(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// The clipboard's text on Wayland or X11, with the same bounded wait.
+#[cfg(unix)]
+pub fn read_clipboard_text() -> Option<String> {
+    use std::process::{Command, Stdio};
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+    ];
+    for (program, args) in candidates {
+        let mut command = Command::new(program);
+        command.args(*args).stdin(Stdio::null());
+        if let Some(bytes) = run_bounded(command, std::time::Duration::from_secs(2)) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                return Some(text.replace("\r\n", "\n").replace('\r', "\n"));
+            }
+        }
+    }
+    None
+}
+
+/// Runs a clipboard tool with a reader thread (so a large answer cannot fill the pipe and block the child), and
+/// kills it if it does not finish in time.
+#[cfg(any(windows, unix))]
+fn run_bounded(mut command: std::process::Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().ok()?;
+                return status.success().then_some(out);
+            }
+            Ok(None) if started.elapsed() < timeout => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;

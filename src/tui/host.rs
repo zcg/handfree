@@ -1838,6 +1838,21 @@ impl Host for Interactive {
     }
 
     fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String {
+        // Some terminals hand the program their own clipboard protocol instead of the text. Trust the system
+        // clipboard over the packet, and never insert the packet itself.
+        let mut replacing: Option<String> = None;
+        if packet_like(data) {
+            match platform::read_clipboard_text() {
+                Some(text) if !text.trim().is_empty() && !packet_like(&text) => replacing = Some(text),
+                _ => {
+                    Self::flash(log, self.palette(), "Ignored a terminal clipboard packet");
+                    return String::new();
+                }
+            }
+        }
+        let source = replacing.as_deref().unwrap_or(data);
+        let cleaned = strip_terminal_sequences(source);
+        let data = cleaned.as_str();
         // An image copied as a data URL arrives as text; it is an attachment, not a paragraph.
         if let Some(rest) = data.strip_prefix("data:image/") {
             if let Some((_meta, payload)) = rest.split_once(";base64,") {
@@ -2011,6 +2026,77 @@ fn is_command_name(cmd: &str) -> bool {
 }
 
 /// The text a transcript message carries, in any of the three API shapes.
+/// Whether text is a terminal's clipboard-protocol packet rather than what the person copied.
+fn packet_like(text: &str) -> bool {
+    let visible = text.trim_start_matches('\u{1b}');
+    if let Some(rest) = visible.strip_prefix(']').or_else(|| visible.strip_prefix('】')) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let tail = &rest[digits.len()..];
+            if tail.starts_with(';') || tail.starts_with('；') {
+                return true;
+            }
+        }
+    }
+    ["type=read", "status=OK", "status=DATA", "status=DONE", "pw=", "mime="].iter().any(|needle| text.contains(needle))
+}
+
+/// Removes terminal escape runs (OSC, CSI, DCS/SOS/PM/APC and their introducers) from a paste. Ordinary text,
+/// including Chinese and Windows paths, is returned byte for byte.
+fn strip_terminal_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some('[') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some('P') | Some('Q') | Some('X') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c != '\u{7}' {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn message_text(item: &Value) -> String {
     match &item["content"] {
         Value::String(text) => text.clone(),
