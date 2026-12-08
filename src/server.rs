@@ -25,7 +25,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -119,6 +119,10 @@ fn cookie_name(port: u16) -> String {
 }
 
 const PING: Duration = Duration::from_secs(15);
+/// Connections handled at once. A page keeps an event stream open for as long as it is open, so the ceiling is far
+/// above what a person's windows need and well below what a local process can ask for: every connection is a
+/// thread, and nothing about asking for one says the token is right.
+const CONNECTIONS_MAX: usize = 256;
 const BODY_MAX: u64 = 64_000_000;
 /// The request line and every header line together may not exceed this. `read_line` grows its string until a
 /// newline arrives, so without a bound a client that never sends one buys the process unbounded memory — and
@@ -1906,6 +1910,15 @@ impl Server {
     }
 }
 
+/// One connection's slot in `CONNECTIONS_MAX`, returned however the handler ends.
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn route(path: &str, max: usize) -> Option<Vec<&str>> {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     (parts.len() <= max).then_some(parts)
@@ -2054,12 +2067,22 @@ impl Running {
 
     /// Serves until `hub.stopping` is set (Ctrl-C or /api/shutdown).
     pub fn serve(self: Arc<Self>) {
+        let live = Arc::new(AtomicUsize::new(0));
         for stream in self.listener.incoming().flatten() {
             if self.hub.stopping.load(Ordering::SeqCst) {
                 break;
             }
+            if live.fetch_add(1, Ordering::SeqCst) >= CONNECTIONS_MAX {
+                live.fetch_sub(1, Ordering::SeqCst);
+                // Over the ceiling the connection is closed rather than queued; a page that is refused retries.
+                drop(stream);
+                continue;
+            }
             let running = Arc::clone(&self);
+            let slot = Live(Arc::clone(&live));
             std::thread::spawn(move || {
+                // Held for the life of the connection, so every way out of this closure gives the slot back.
+                let _slot = slot;
                 let server = Server { hub: Arc::clone(&running.hub), workbench: Arc::clone(&running.workbench), assets: Arc::clone(&running.assets), port: running.port };
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
