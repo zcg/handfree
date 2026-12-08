@@ -120,6 +120,12 @@ fn cookie_name(port: u16) -> String {
 
 const PING: Duration = Duration::from_secs(15);
 const BODY_MAX: u64 = 64_000_000;
+/// The request line and every header line together may not exceed this. `read_line` grows its string until a
+/// newline arrives, so without a bound a client that never sends one buys the process unbounded memory — and
+/// `read_request` runs before the token is checked, so a local process without the token can reach it.
+const HEAD_MAX: usize = 64 * 1024;
+/// One request line, or one header line.
+const LINE_MAX: usize = 8 * 1024;
 const IMAGE_MAX: usize = 4_000_000;
 const FILES_MAX: usize = 20000;
 const MAX_LISTED: usize = 60;
@@ -1895,22 +1901,36 @@ fn route(path: &str, max: usize) -> Option<Vec<&str>> {
     (parts.len() <= max).then_some(parts)
 }
 
+/// One `\n`-terminated line, refused rather than buffered when it does not end within `max` bytes.
+/// `Ok(None)` is the end of the stream.
+fn read_head_line(reader: &mut impl BufRead, max: usize) -> Result<Option<String>, ()> {
+    let mut buf = Vec::new();
+    let read = reader.take(max as u64 + 1).read_until(b'\n', &mut buf).map_err(|_| ())?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if read > max {
+        return Err(());
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| ())
+}
+
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
-    let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 {
-        return None;
-    }
+    // LINE_MAX is the smaller of the two, so the request line is already within the total.
+    let line = read_head_line(&mut reader, LINE_MAX).ok()??;
+    let mut used = line.len();
     let mut parts = line.trim_end().split(' ');
     let method = parts.next()?.to_string();
     let target = parts.next()?.to_string();
     let version = parts.next().unwrap_or("HTTP/1.1").to_string();
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut size = 0;
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header).ok()? == 0 {
-            break;
+    // A blank line ends the headers; the end of the stream ends them too.
+    while let Some(header) = read_head_line(&mut reader, LINE_MAX).ok()? {
+        used += header.len();
+        if used > HEAD_MAX {
+            return None;
         }
         let header = header.trim_end();
         if header.is_empty() {
