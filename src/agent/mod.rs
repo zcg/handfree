@@ -260,7 +260,7 @@ impl Agent {
             retry_waited: 0.0,
             hooks: None,
             log_to_stderr: true,
-            login_hint: "`tokencode login`".into(),
+            login_hint: "`handfree login`".into(),
             user: user_name(),
             provider: ProviderKind::Responses,
         })
@@ -1389,7 +1389,7 @@ impl Agent {
         self.load_config();
         self.provider = ProviderKind::of(&self.cfg)?;
         self.load_prompt();
-        self.meta.insert("src_hash".into(), json!(format!("tokencode-{}", env!("CARGO_PKG_VERSION"))));
+        self.meta.insert("src_hash".into(), json!(format!("handfree-{}", env!("CARGO_PKG_VERSION"))));
         if resumed {
             self.repair_tool_pairs();
         }

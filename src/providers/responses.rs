@@ -1,7 +1,7 @@
 //! OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list.
 //!
 //! The WebSocket mode (steering a running response with a message typed meanwhile) is not ported: it only serves an
-//! interface someone types into, and `tokencode` runs headless. Every call goes over HTTP with server-sent events.
+//! interface someone types into, and `handfree` runs headless. Every call goes over HTTP with server-sent events.
 
 use crate::config::Config;
 use super::{check_json_reply, deployment, http, response_timeout, sse, text_of, ws, Digest, Exchange, Request, SendError, ToolCall};
@@ -628,13 +628,13 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
         assert_eq!(out["_earlier"].as_array().map(Vec::len), Some(1));
         server.join().unwrap();
     }
-    /// A real call over the WebSocket mode against the service in `TOKENCODE_WS_URL`, steering once mid-response.
-    /// Not run by default: it costs one small request. `TOKENCODE_WS_MODEL` names the model.
+    /// A real call over the WebSocket mode against the service in `HANDFREE_WS_URL`, steering once mid-response.
+    /// Not run by default: it costs one small request. `HANDFREE_WS_MODEL` names the model.
     #[test]
     #[ignore]
     fn live_steer() {
-        let Ok(url) = std::env::var("TOKENCODE_WS_URL") else { return };
-        let model = std::env::var("TOKENCODE_WS_MODEL").unwrap_or_else(|_| "gpt-6".into());
+        let Ok(url) = std::env::var("HANDFREE_WS_URL") else { return };
+        let model = std::env::var("HANDFREE_WS_MODEL").unwrap_or_else(|_| "gpt-6".into());
         let mut cfg = crate::config::Config::defaults();
         cfg.set("api_base", json!(url));
         cfg.set("model", json!(model));

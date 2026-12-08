@@ -1,4 +1,4 @@
-//! The command line. `tokencode [options] -p TASK` runs the agent headless; the first word picks a subcommand.
+//! The command line. `handfree [options] -p TASK` runs the agent headless; the first word picks a subcommand.
 //!
 //! Subcommands are dispatched in `main` below.
 
@@ -10,7 +10,7 @@ use crate::providers::NAMES as PROVIDERS;
 
 pub const VERSION: &str = crate::agent::VERSION;
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-const USAGE: &str = "usage: tokencode [-p TASK] [--json] [-c | --resume [SESSION]] [--fork] [--model MODEL] [--effort LEVEL]
+const USAGE: &str = "usage: handfree [-p TASK] [--json] [-c | --resume [SESSION]] [--fork] [--model MODEL] [--effort LEVEL]
                  [--provider {openai-responses,anthropic,openai-chat}] [--api-base URL] [--api-key-env NAME]
 
 A Rust port of the FreeHand agent harness. Sessions live in $FREEHAND_HOME (default ~/.freehand), shared with freehand.
@@ -47,7 +47,7 @@ commands (each takes --help):
   web                    the interface in a browser window, served to this machine only
   runtime                run the session in $FREEHAND_SESSION, as FreeHand's task container does";
 
-/// What `tokencode` was asked to do without a subcommand.
+/// What `handfree` was asked to do without a subcommand.
 #[derive(Default, Debug)]
 pub struct RunArgs {
     pub task: Option<String>,
@@ -78,7 +78,7 @@ impl Refusal {
 
     fn report(&self) {
         if self.show_usage {
-            eprintln!("{USAGE}\ntokencode: error: {}", self.message);
+            eprintln!("{USAGE}\nhandfree: error: {}", self.message);
         } else {
             eprintln!("{}", self.message);
         }
@@ -146,7 +146,7 @@ fn parse_run(argv: &[String]) -> Result<RunArgs, Refusal> {
                 if let Some(message) = crate::cliargs::command_word_refusal(other) {
                     return Err(Refusal::not_a_task(message));
                 }
-                // `tokencode "task"`: the interactive session starts with the task as its first message
+                // `handfree "task"`: the interactive session starts with the task as its first message
                 args.task = Some(other.to_string());
             }
         }
@@ -158,7 +158,7 @@ fn parse_run(argv: &[String]) -> Result<RunArgs, Refusal> {
 pub fn main(argv: Vec<String>) -> i32 {
     match argv.first().map(String::as_str) {
         Some("-V" | "--version") => {
-            println!("tokencode {VERSION}");
+            println!("handfree {VERSION}");
             return 0;
         }
         Some("-h" | "--help") => {
@@ -166,7 +166,7 @@ pub fn main(argv: Vec<String>) -> i32 {
             return 0;
         }
         Some("runtime") if argv[1..].iter().any(|a| a == "-h" || a == "--help") => {
-            println!("usage: tokencode runtime   (runs the session in $FREEHAND_SESSION, default /freehand)");
+            println!("usage: handfree runtime   (runs the session in $FREEHAND_SESSION, default /freehand)");
             return 0;
         }
         Some("runtime") => return runtime(),
@@ -213,40 +213,40 @@ fn subcommand(name: &str) -> Option<(fn(&[String]) -> i32, String)> {
     let found: (fn(&[String]) -> i32, String) = match name {
         "login" => (
             account::run_login,
-            format!("usage: tokencode login [--key-env NAME] [--default] [--new-account] [--port PORT] [--no-browser] {}", services()),
+            format!("usage: handfree login [--key-env NAME] [--default] [--new-account] [--port PORT] [--no-browser] {}", services()),
         ),
-        "logout" => (account::run_logout, format!("usage: tokencode logout [--key-env NAME] {}", services())),
-        "status" => (account::run_status, "usage: tokencode status".into()),
+        "logout" => (account::run_logout, format!("usage: handfree logout [--key-env NAME] {}", services())),
+        "status" => (account::run_status, "usage: handfree status".into()),
         "models" => (
             account::run_models,
-            format!("usage: tokencode models [--provider {{{}}}] [--sync] [--catalog-url CATALOG_URL]", PROVIDERS.join(",")),
+            format!("usage: handfree models [--provider {{{}}}] [--sync] [--catalog-url CATALOG_URL]", PROVIDERS.join(",")),
         ),
         "sessions" => (
             crate::sessions::run,
-            "usage: tokencode sessions [--all] [--limit LIMIT] [-o OUTPUT] [--html] [-y] [{list,export,rm}] [id]".into(),
+            "usage: handfree sessions [--all] [--limit LIMIT] [-o OUTPUT] [--html] [-y] [{list,export,rm}] [id]".into(),
         ),
-        "resume" => (interactive::resume, "usage: tokencode resume [SESSION] [--all] [--fork]".into()),
-        "trace" => (crate::tracecmd::run, "usage: tokencode trace [--request REQUEST] [--verify] [-o OUTPUT] [id]".into()),
-        "stats" => (crate::stats::run, "usage: tokencode stats [--days DAYS] [--by-model]".into()),
+        "resume" => (interactive::resume, "usage: handfree resume [SESSION] [--all] [--fork]".into()),
+        "trace" => (crate::tracecmd::run, "usage: handfree trace [--request REQUEST] [--verify] [-o OUTPUT] [id]".into()),
+        "stats" => (crate::stats::run, "usage: handfree stats [--days DAYS] [--by-model]".into()),
         "mcp" => (crate::mcp::run, String::new()),
-        "skills" => (crate::skills::run, "usage: tokencode skills".into()),
+        "skills" => (crate::skills::run, "usage: handfree skills".into()),
         "web" => (
             crate::server::run,
-            "usage: tokencode web [--port PORT] [--no-open] [--json]
+            "usage: handfree web [--port PORT] [--no-open] [--json]
 
 Serves the interface on 127.0.0.1 only, behind the token in the address it prints.".into(),
         ),
         "acp" => (
             crate::acp::run,
-            "usage: tokencode acp [--model MODEL] [--effort LEVEL] [--provider NAME] [--api-base URL] [--api-key-env NAME]".into(),
+            "usage: handfree acp [--model MODEL] [--effort LEVEL] [--provider NAME] [--api-base URL] [--api-key-env NAME]".into(),
         ),
-        "doctor" => (crate::maintain::run_doctor, "usage: tokencode doctor".into()),
-        "gc" => (crate::maintain::run_gc, "usage: tokencode gc [--days DAYS] [--dry-run]".into()),
-        "update" => (crate::maintain::run_update, "usage: tokencode update".into()),
+        "doctor" => (crate::maintain::run_doctor, "usage: handfree doctor".into()),
+        "gc" => (crate::maintain::run_gc, "usage: handfree gc [--days DAYS] [--dry-run]".into()),
+        "update" => (crate::maintain::run_update, "usage: handfree update".into()),
         "check" => (
             crate::checkcmd::run,
             format!(
-                "usage: tokencode check [--provider {{{}}}] [--api-base API_BASE] [--api-key-env API_KEY_ENV] \
+                "usage: handfree check [--provider {{{}}}] [--api-base API_BASE] [--api-key-env API_KEY_ENV] \
                  [--model MODEL] [--effort {{low,medium,high}}] [{}]",
                 PROVIDERS.join(","),
                 services()
@@ -311,7 +311,7 @@ mod tests {
             let refused = parse(&[word]).unwrap_err();
             assert!(!refused.show_usage, "{word}");
             assert!(refused.message.starts_with(&format!("`{word}` is not a command.")), "{word}: {}", refused.message);
-            assert!(refused.message.contains("tokencode -p "), "{word}: {}", refused.message);
+            assert!(refused.message.contains("handfree -p "), "{word}: {}", refused.message);
         }
         assert!(crate::cliargs::command_word_refusal("resume").is_none());
     }

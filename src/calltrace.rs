@@ -258,7 +258,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tokencode-trace-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("handfree-trace-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
     }

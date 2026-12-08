@@ -1,7 +1,7 @@
 //! `sessions`, `trace` and `stats` read the session and trace files the Python tool writes. The fixtures under
 //! tests/fixtures/home were produced by FreeHand itself (against its scripted fake providers, plus hand-written
 //! journals for the older event shapes); tests/golden holds what `freehand` printed for them
-//! (scripts/regen_golden.sh), and `tokencode` must print the same.
+//! (scripts/regen_golden.sh), and `handfree` must print the same.
 mod support;
 use std::path::{Path, PathBuf};
 use support::*;
@@ -120,7 +120,7 @@ fn fixture(label: &str) -> Scratch {
 /// Normalises what legitimately differs from the Python tool: the home path, the program name in messages, and the
 /// export footer's version and time.
 fn normalise(text: &str, home: &Path) -> String {
-    let mut text = text.replace(home.to_str().unwrap(), "@HOME@").replace("`tokencode sessions`", "`freehand sessions`").replace("tokencode trace ID", "freehand trace ID");
+    let mut text = text.replace(home.to_str().unwrap(), "@HOME@").replace("`handfree sessions`", "`freehand sessions`").replace("handfree trace ID", "freehand trace ID");
     // On Windows the home is printed with backslashes and the fixtures record it with forward slashes, so both
     // spellings are folded onto the `@HOME@` the goldens carry. A path inside JSON output carries its backslashes
     // escaped, which is a third and fourth spelling of the same directory.
@@ -148,14 +148,14 @@ fn golden(name: &str) -> String {
 
 fn check(scratch: &Scratch, name: &str, args: &[&str]) {
     let home = scratch.home();
-    let command = tokencode_command(scratch, args, &[("HOME", scratch.0.join("empty-home").to_str().unwrap())]).current_dir(home.join("work")).output().unwrap();
+    let command = handfree_command(scratch, args, &[("HOME", scratch.0.join("empty-home").to_str().unwrap())]).current_dir(home.join("work")).output().unwrap();
     let combined = String::from_utf8_lossy(&command.stdout).into_owned() + &String::from_utf8_lossy(&command.stderr);
     let got = normalise(&combined, &home);
     let want = golden(name);
     if got != want {
         let first = got.lines().zip(want.lines()).position(|(a, b)| a != b).unwrap_or(got.lines().count().min(want.lines().count()));
         panic!(
-            "{name}: output differs from what freehand printed, first at line {}\n  tokencode:     {:?}\n  freehand: {:?}",
+            "{name}: output differs from what freehand printed, first at line {}\n  handfree:     {:?}\n  freehand: {:?}",
             first + 1,
             got.lines().nth(first),
             want.lines().nth(first)
@@ -219,7 +219,7 @@ fn a_tampered_trace_fails_verification() {
     let blobs = s.home().join("trace").join(id).join("blobs.jsonl");
     let text = std::fs::read_to_string(&blobs).unwrap();
     std::fs::write(&blobs, text.replacen("\"role\":\"user\"", "\"role\":\"usex\"", 1)).unwrap();
-    let out = tokencode(&s, &["trace", id, "--verify"], &[], "");
+    let out = handfree(&s, &["trace", id, "--verify"], &[], "");
     assert_eq!(out.code, 1);
     assert!(out.stdout.contains("; these do not: "), "{}", out.stdout);
 }
@@ -229,7 +229,7 @@ fn trace_request_writes_a_file_and_flags_a_hash_mismatch() {
     let s = fixture("tracefile");
     let id = &ids("trace")[0];
     let target = s.0.join("request.json");
-    let out = tokencode(&s, &["trace", id, "--request", "2", "-o", target.to_str().unwrap()], &[], "");
+    let out = handfree(&s, &["trace", id, "--request", "2", "-o", target.to_str().unwrap()], &[], "");
     assert_eq!(out.code, 0);
     assert_eq!(out.stdout, format!("Request 2 written to {}\n", target.display()));
     let body = read_json(&target);
@@ -240,11 +240,11 @@ fn trace_request_writes_a_file_and_flags_a_hash_mismatch() {
 fn exports_go_to_a_file_and_the_extension_picks_the_format() {
     let s = fixture("exportfile");
     let page = s.0.join("out.HTML");
-    let out = tokencode(&s, &["sessions", "export", "20261201", "-o", page.to_str().unwrap()], &[], "");
+    let out = handfree(&s, &["sessions", "export", "20261201", "-o", page.to_str().unwrap()], &[], "");
     assert_eq!(out.stdout, format!("Exported to {}\n", page.display()));
     assert!(std::fs::read_to_string(&page).unwrap().starts_with("<!doctype html>"));
     let notes = s.0.join("out.md");
-    tokencode(&s, &["sessions", "export", "20261201", "-o", notes.to_str().unwrap()], &[], "");
+    handfree(&s, &["sessions", "export", "20261201", "-o", notes.to_str().unwrap()], &[], "");
     assert!(std::fs::read_to_string(&notes).unwrap().starts_with("# Fixture <session> & more\n"));
 }
 
@@ -252,11 +252,11 @@ fn exports_go_to_a_file_and_the_extension_picks_the_format() {
 fn removing_a_session_removes_its_trace_and_asks_first() {
     let s = fixture("rm");
     let id = ids("trace")[0].clone();
-    let declined = tokencode(&s, &["sessions", "rm", &id], &[], "n\n");
+    let declined = handfree(&s, &["sessions", "rm", &id], &[], "n\n");
     assert_eq!(declined.code, 1);
     assert!(declined.stdout.starts_with(&format!("Delete session {id} (")) && declined.stdout.ends_with("? [y/N] "));
     assert!(s.home().join("sessions").join(&id).exists());
-    let done = tokencode(&s, &["sessions", "rm", &id[..15], "-y"], &[], "");
+    let done = handfree(&s, &["sessions", "rm", &id[..15], "-y"], &[], "");
     assert_eq!(done.stdout, format!("Deleted {id}\n"));
     assert!(!s.home().join("sessions").join(&id).exists() && !s.home().join("trace").join(&id).exists());
 }
@@ -264,10 +264,10 @@ fn removing_a_session_removes_its_trace_and_asks_first() {
 #[test]
 fn an_ambiguous_or_unknown_session_prefix_is_refused() {
     let s = fixture("prefix");
-    let out = tokencode(&s, &["sessions", "export", "2026"], &[], "");
+    let out = handfree(&s, &["sessions", "export", "2026"], &[], "");
     assert_eq!(out.code, 1);
-    assert_eq!(out.stderr, "No single session matches '2026' (see `tokencode sessions`).\n");
-    assert_eq!(tokencode(&s, &["sessions", "rm"], &[], "").stderr, "No single session matches None (see `tokencode sessions`).\n");
+    assert_eq!(out.stderr, "No single session matches '2026' (see `handfree sessions`).\n");
+    assert_eq!(handfree(&s, &["sessions", "rm"], &[], "").stderr, "No single session matches None (see `handfree sessions`).\n");
 }
 
 

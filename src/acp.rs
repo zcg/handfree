@@ -1,6 +1,6 @@
 //! ACP v1 over newline-delimited JSON-RPC on stdio; no changes to the agent's tools or loop.
 //!
-//! An editor (or any other ACP client) starts `tokencode acp`, initializes once, then creates or loads sessions and
+//! An editor (or any other ACP client) starts `handfree acp`, initializes once, then creates or loads sessions and
 //! sends prompts. A prompt runs one of the agent's own turns in a thread of its own, so the connection keeps
 //! reading; what the turn does is mirrored to the client as `session/update` notifications, and the prompt's reply
 //! goes out when the turn ends.
@@ -35,9 +35,9 @@ const OUTPUT_MAX: usize = 20000;
 const IMAGES_MAX: usize = 8;
 /// How long a closing connection waits for the turn it cancelled.
 const TURN_JOIN_S: f64 = 10.0;
-const AGENT_NAME: &str = "tokencode";
+const AGENT_NAME: &str = "handfree";
 
-pub const USAGE: &str = "usage: tokencode acp [--model MODEL] [--effort LEVEL] [--provider NAME] [--api-base URL] [--api-key-env NAME]
+pub const USAGE: &str = "usage: handfree acp [--model MODEL] [--effort LEVEL] [--provider NAME] [--api-base URL] [--api-key-env NAME]
 
 ACP v1 agent over stdio for editors and other clients: newline-delimited JSON-RPC on standard input and output.";
 
@@ -387,7 +387,7 @@ impl Wire {
         let thread = {
             let stopped = stopped.clone();
             let done = done.clone();
-            std::thread::Builder::new().name("tokencode-acp-stdout".into()).spawn(move || write_loop(inbox, stopped, done)).ok()
+            std::thread::Builder::new().name("handfree-acp-stdout".into()).spawn(move || write_loop(inbox, stopped, done)).ok()
         };
         Wire { queue, stopped, done, thread: Mutex::new(thread) }
     }
@@ -510,7 +510,7 @@ impl Conversation {
                 return Err(RpcError::new(-32000, "A prompt is already running in this session."));
             }
             if settings::credentials_problem(&session_config(&self.dir)).is_some() {
-                return Err(RpcError::new(-32000, "Authentication required. Run `tokencode login` in a terminal first."));
+                return Err(RpcError::new(-32000, "Authentication required. Run `handfree login` in a terminal first."));
             }
             cancel::clear();
             state.active = true;
@@ -533,7 +533,7 @@ impl Conversation {
         let write = self.write.clone();
         let replies = self.replies.clone();
         std::thread::Builder::new()
-            .name("tokencode-acp-prompt".into())
+            .name("handfree-acp-prompt".into())
             .spawn(move || {
                 let (status, summary) = turn(&dir, &cwd, &id, &state, &write, text, images);
                 let mut s = state.lock().unwrap();
@@ -905,7 +905,7 @@ impl Mirror {
                     let stop = Arc::new(AtomicBool::new(false));
                     state.tail = Some(stop.clone());
                     let (dir, state, write, session) = (self.dir.clone(), self.state.clone(), self.write.clone(), self.id.clone());
-                    let _ = std::thread::Builder::new().name("tokencode-acp-tail".into()).spawn(move || follow_output(&dir, &session, &state, &write, &stop));
+                    let _ = std::thread::Builder::new().name("handfree-acp-tail".into()).spawn(move || follow_output(&dir, &session, &state, &write, &stop));
                 }
                 drop(state);
                 let title = match args.get("description") {
@@ -1208,7 +1208,7 @@ pub fn run(args: &[String]) -> i32 {
     let overrides = match parse_overrides(args) {
         Ok(overrides) => overrides,
         Err(problem) => {
-            eprintln!("{USAGE}\ntokencode acp: error: {problem}");
+            eprintln!("{USAGE}\nhandfree acp: error: {problem}");
             return 2;
         }
     };

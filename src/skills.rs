@@ -110,7 +110,7 @@ pub fn block(cwd: &Path, project: bool) -> Option<String> {
     ))
 }
 
-/// `tokencode skills`: the skills a session started here would be told about, and where they are looked for.
+/// `handfree skills`: the skills a session started here would be told about, and where they are looked for.
 pub fn run(_args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let trusted = trust(&cwd) == Some(true);

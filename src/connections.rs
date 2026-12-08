@@ -1,4 +1,4 @@
-//! Connection profiles (`connections` in config.json) and the services `tokencode login` knows, as FreeHand's
+//! Connection profiles (`connections` in config.json) and the services `handfree login` knows, as FreeHand's
 //! connections.py keeps them: switching the default provider keeps the earlier connection as a profile.
 use crate::config::truthy;
 use crate::home;
@@ -341,9 +341,9 @@ pub fn validate(config: &Value) -> Result<Map<String, Value>, WorkbenchError> {
     let auth = config.get("auth").and_then(Value::as_str).unwrap_or("auto");
     require(!(auth == "none" && kind == ProviderKind::Anthropic), "Anthropic Messages currently requires an API key; use an API-key connection.", 400)?;
     if auth == "google" {
-        // Vertex AI signs requests with the Google Cloud sign-in, which tokencode does not have: a connection that
+        // Vertex AI signs requests with the Google Cloud sign-in, which handfree does not have: a connection that
         // could never sign its requests is refused rather than saved.
-        return Err(WorkbenchError::new("The Google Cloud sign-in is not part of tokencode; use an API key.", 400));
+        return Err(WorkbenchError::new("The Google Cloud sign-in is not part of handfree; use an API key.", 400));
     }
     if auth == "chatgpt" {
         let base = config.get("api_base").and_then(Value::as_str).unwrap_or("https://api.openai.com/v1").trim_end_matches('/');

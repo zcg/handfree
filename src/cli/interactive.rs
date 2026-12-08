@@ -1,4 +1,4 @@
-//! `tokencode` with no subcommand: the interactive session, as FreeHand starts one. The session is found or made
+//! `handfree` with no subcommand: the interactive session, as FreeHand starts one. The session is found or made
 //! the way `-p` finds or makes one, and then read from the terminal on a full screen.
 
 use super::RunArgs;
@@ -18,7 +18,7 @@ pub fn run(args: RunArgs) -> i32 {
         return 2;
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        eprintln!("The interactive session needs a terminal; run the task headless with: tokencode -p \"<task>\" (see tokencode --help).");
+        eprintln!("The interactive session needs a terminal; run the task headless with: handfree -p \"<task>\" (see handfree --help).");
         return 2;
     }
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -34,14 +34,14 @@ pub fn run(args: RunArgs) -> i32 {
             overrides.insert(key.into(), json!(v));
         }
     }
-    // `tokencode "task"`: sent at once, or waiting in the input while the person signs in first.
+    // `handfree "task"`: sent at once, or waiting in the input while the person signs in first.
     let first = args.task.clone().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
     let mut d: Option<PathBuf> = None;
     match args.resume.as_deref() {
         Some(id) if !id.is_empty() => match session::find(id) {
             Some(found) => d = Some(found),
             None => {
-                eprintln!("No single session matches '{id}' (see `tokencode sessions list --all`).");
+                eprintln!("No single session matches '{id}' (see `handfree sessions list --all`).");
                 return 2;
             }
         },
@@ -135,7 +135,7 @@ fn ask_trust(cwd: &Path) -> Option<bool> {
     }
 }
 
-/// `tokencode resume [SESSION] [--all] [--fork]`: the same session `--resume` opens, with a list to choose from
+/// `handfree resume [SESSION] [--all] [--fork]`: the same session `--resume` opens, with a list to choose from
 /// when no ID is given. A thin front door: the flags and the interactive entry keep doing the work.
 pub fn resume(args: &[String]) -> i32 {
     let parsed = match cliargs::parse("resume", args, &[], &["--all", "--fork"]) {
@@ -158,14 +158,14 @@ pub fn resume(args: &[String]) -> i32 {
             if rows.is_empty() {
                 eprintln!(
                     "{}",
-                    if all { "No sessions yet; `tokencode` starts one." } else { "No sessions in this directory; `tokencode` starts one." }
+                    if all { "No sessions yet; `handfree` starts one." } else { "No sessions in this directory; `handfree` starts one." }
                 );
                 return 1;
             }
-            // As `tokencode` itself does: no terminal, no interface. The ids are the way in from a script.
+            // As `handfree` itself does: no terminal, no interface. The ids are the way in from a script.
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() || crossterm::terminal::enable_raw_mode().is_err() {
                 print_rows(&rows);
-                eprintln!("tokencode resume <ID>");
+                eprintln!("handfree resume <ID>");
                 return 2;
             }
             let pick = {
@@ -197,7 +197,7 @@ fn resolve(prefix: &str) -> Result<String, i32> {
     let mut matches: Vec<session::SessionInfo> = session::all_sessions().into_iter().filter(|s| s.id.starts_with(prefix)).collect();
     match matches.len() {
         0 => {
-            eprintln!("No session starts with '{prefix}' (see `tokencode sessions list --all`).");
+            eprintln!("No session starts with '{prefix}' (see `handfree sessions list --all`).");
             Err(2)
         }
         1 => Ok(matches.remove(0).id),
@@ -206,14 +206,14 @@ fn resolve(prefix: &str) -> Result<String, i32> {
             for s in &matches {
                 eprintln!("  {}  {}", s.id, detail(s));
             }
-            eprintln!("Give more of the id: tokencode resume <ID>");
+            eprintln!("Give more of the id: handfree resume <ID>");
             Err(2)
         }
     }
 }
 
 /// What the picker and the non-terminal listing show for a session: the same id, relative time and title that
-/// `tokencode sessions list` prints, in the order it prints them.
+/// `handfree sessions list` prints, in the order it prints them.
 fn listed(cwd: &Path, all: bool) -> Vec<session::SessionInfo> {
     let sessions = session::all_sessions();
     if !all {

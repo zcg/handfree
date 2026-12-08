@@ -136,7 +136,7 @@ pub fn cost(pricing: &Value, input: i64, cached: i64, written: i64, output: i64)
     plain * r("input") + cached as f64 * r("cached_input") + written as f64 * write_rate + output as f64 * r("output")
 }
 
-/// What `tokencode stats` estimates a model's tokens cost, as FreeHand's stats.py does: the table (by the exact name,
+/// What `handfree stats` estimates a model's tokens cost, as FreeHand's stats.py does: the table (by the exact name,
 /// then the base model), else models.json, at the standard rates only.
 pub fn estimate(model: &str, input: i64, cached: i64, written: i64, output: i64) -> Option<f64> {
     let mut pricing = builtin(model).or_else(|| builtin(&base_model(model))).or_else(|| cached_pricing(model))?;

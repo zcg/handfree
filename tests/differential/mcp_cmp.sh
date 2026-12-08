@@ -1,9 +1,9 @@
 #!/bin/bash
-# Runs the same `mcp` and `skills` commands through Python freehand and tokencode, each with its own FREEHAND_HOME, and
-# diffs the output. usage: FREEHAND=/path/to/venv/bin/freehand tests/differential/mcp_cmp.sh [path/to/tokencode]
+# Runs the same `mcp` and `skills` commands through Python freehand and handfree, each with its own FREEHAND_HOME, and
+# diffs the output. usage: FREEHAND=/path/to/venv/bin/freehand tests/differential/mcp_cmp.sh [path/to/handfree]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-TOKENCODE=$(realpath "${1:-$REPO/target/debug/tokencode}")
+HANDFREE=$(realpath "${1:-$REPO/target/debug/handfree}")
 FH=${FREEHAND:?set FREEHAND to the freehand executable of the reference install}
 FIX=$REPO/tests/fixtures/fake_mcp.py
 WORK=$(mktemp -d)
@@ -47,7 +47,7 @@ s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b'{"op":"stop
 PY
   done
 }
-script "$TOKENCODE" "$WORK/home" | sed "s#$WORK/home#HOME#g" > "$WORK/tokencode.txt"
+script "$HANDFREE" "$WORK/home" | sed "s#$WORK/home#HOME#g" > "$WORK/handfree.txt"
 rm -rf "$WORK/home"
-script "$FH" "$WORK/home" | sed "s#$WORK/home#HOME#g" | sed 's#`freehand #`tokencode #g' > "$WORK/freehand.txt"
-diff "$WORK/freehand.txt" "$WORK/tokencode.txt" && echo "IDENTICAL ($(grep -c '^\[exit' "$WORK/tokencode.txt") commands)"
+script "$FH" "$WORK/home" | sed "s#$WORK/home#HOME#g" | sed 's#`freehand #`handfree #g' > "$WORK/freehand.txt"
+diff "$WORK/freehand.txt" "$WORK/handfree.txt" && echo "IDENTICAL ($(grep -c '^\[exit' "$WORK/handfree.txt") commands)"

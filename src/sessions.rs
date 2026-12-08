@@ -1,4 +1,4 @@
-//! `tokencode sessions list|export|rm`.
+//! `handfree sessions list|export|rm`.
 use crate::cliargs;
 use crate::export;
 use crate::{config, home, pyjson};
@@ -34,7 +34,7 @@ pub fn run(args: &[String]) -> i32 {
     if action == "rm" || action == "export" {
         let id = parsed.positional.get(1).filter(|s| !s.is_empty());
         let Some(dir) = id.and_then(|id| session::find(id)) else {
-            eprintln!("No single session matches {} (see `tokencode sessions`).", id.map_or("None".to_string(), |i| pyjson::py_repr(i)));
+            eprintln!("No single session matches {} (see `handfree sessions`).", id.map_or("None".to_string(), |i| pyjson::py_repr(i)));
             return 1;
         };
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

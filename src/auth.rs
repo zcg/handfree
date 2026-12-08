@@ -1,5 +1,5 @@
 //! Sign in with ChatGPT (OpenAI's self-serve flow for locally run apps) and the credential store both FreeHand and
-//! `tokencode` read: `$FREEHAND_HOME/auth.json`, written atomically with mode 0600. Tokens are never logged or printed.
+//! `handfree` read: `$FREEHAND_HOME/auth.json`, written atomically with mode 0600. Tokens are never logged or printed.
 use crate::config::truthy;
 use crate::home::FileLock;
 use crate::{config, home, pyjson};
@@ -163,7 +163,7 @@ fn clear_tokens(record: &mut Record) {
     }
 }
 
-/// The key named `env_name`: from the environment, else the one `tokencode login <service>` saved under that name.
+/// The key named `env_name`: from the environment, else the one `handfree login <service>` saved under that name.
 pub fn api_key(env_name: &str) -> Option<String> {
     if env_name.is_empty() {
         return None;
@@ -264,7 +264,7 @@ impl Store {
 
     /// A valid access token for the active account, refreshed when it is near expiry (or when forced).
     pub fn access_token(&self, force_refresh: bool) -> Result<String, AuthError> {
-        let need = || AuthError::NeedLogin("not signed in with ChatGPT; run `tokencode login`".to_string());
+        let need = || AuthError::NeedLogin("not signed in with ChatGPT; run `handfree login`".to_string());
         let fresh = |acct: &Record| config::number(acct.get("expires_at").unwrap_or(&Value::Null)).unwrap_or(0.0) - REFRESH_MARGIN_S > home::now();
         let acct = self.active().filter(|a| a.get("refresh_token").is_some_and(truthy)).ok_or_else(need)?;
         if !force_refresh && fresh(&acct) {
@@ -294,7 +294,7 @@ impl Store {
                     clear_tokens(active_record_mut(&mut data).expect("active record exists"));
                     self.save(&data).map_err(AuthError::Failed)?;
                     return Err(AuthError::NeedLogin(format!(
-                        "the ChatGPT sign-in is no longer valid ({}); run `tokencode login`",
+                        "the ChatGPT sign-in is no longer valid ({}); run `handfree login`",
                         error.unwrap_or_default()
                     )));
                 }
@@ -608,7 +608,7 @@ pub fn login(store: &Store, opts: &LoginOptions) -> Result<(Record, bool), AuthE
         Ok(token) => token,
         Err(HttpFail::Status { code, body, .. }) => {
             return failed(format!(
-                "code exchange failed (HTTP {code}, {}); run `tokencode login` again",
+                "code exchange failed (HTTP {code}, {}); run `handfree login` again",
                 error_code(&body).unwrap_or_else(|| "no error code".to_string())
             ))
         }
@@ -621,7 +621,7 @@ pub fn login(store: &Store, opts: &LoginOptions) -> Result<(Record, bool), AuthE
     let subject = claims["sub"].as_str().unwrap_or_default().to_string();
     if let Some(known) = existing.as_ref().and_then(|e| text(e, "subject")).filter(|_| reauth) {
         if known != subject {
-            return failed("signed in as a different account; use `tokencode login --new-account` to add it");
+            return failed("signed in as a different account; use `handfree login --new-account` to add it");
         }
     }
     let mut data = store.load().map_err(AuthError::Failed)?;

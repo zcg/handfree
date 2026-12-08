@@ -1,4 +1,4 @@
-//! `tokencode web`: the sessions of this machine in a browser window.
+//! `handfree web`: the sessions of this machine in a browser window.
 //!
 //! A small HTTP/1.1 server on the loopback interface, standard library only. It serves the page in src/web/ and a
 //! JSON API over the same sessions the command line uses (control.rs runs them), with one stream of events per
@@ -6,7 +6,7 @@
 //!
 //! Whoever can call this API can run commands as you, so three things keep it to the person who started it:
 //! - it listens on 127.0.0.1 only;
-//! - every request needs the token made at startup. The address `tokencode web` opens carries it once; the page
+//! - every request needs the token made at startup. The address `handfree web` opens carries it once; the page
 //!   then holds it in a cookie that other sites cannot send (SameSite=Strict) or read (HttpOnly);
 //! - the Host header must be this server's own, so a foreign name that was pointed at 127.0.0.1 (DNS rebinding) is
 //!   refused, and a request that changes something must come from this server's own page (Origin).
@@ -108,7 +108,7 @@ fn themed(page: &[u8]) -> Vec<u8> {
     }
 }
 
-// Browsers keep cookies per host, not per port: each server names its own, or a second `tokencode web` would sign
+// Browsers keep cookies per host, not per port: each server names its own, or a second `handfree web` would sign
 // the first one's pages out.
 fn cookie_name(port: u16) -> String {
     format!("freehand_token_{port}")
@@ -818,7 +818,7 @@ impl Hub {
             }
         }
         if worktree.is_some_and(truthy) {
-            return Err(ApiError::coded(501, "Git worktrees are not part of tokencode.", "unsupported"));
+            return Err(ApiError::coded(501, "Git worktrees are not part of handfree.", "unsupported"));
         }
         let d = session::create(cwd.unwrap_or(&self.cwd), true, &Map::new(), cwd.is_some()).map_err(ApiError::from)?;
         let hidden = settings::load_settings().get("web_projects").and_then(|p| p.get("hidden")).and_then(Value::as_array).is_some_and(|h| h.iter().any(|p| p.as_str() == cwd.map(|c| c.display().to_string()).as_deref()));
@@ -898,7 +898,7 @@ impl Hub {
         crate::connections::services().find(|svc| svc.provider == name && svc.api_base.trim_end_matches('/') == base).map(|svc| json!(svc.name)).unwrap_or(Value::Null)
     }
 
-    /// An API key typed into the page: kept in auth.json like `tokencode login <service>` keeps it.
+    /// An API key typed into the page: kept in auth.json like `handfree login <service>` keeps it.
     fn save_key(&self, service: &str, key: &str, make_default: bool) -> Api<()> {
         let Some(spec) = crate::connections::service(service) else {
             return Err(ApiError::new(400, "No key was given."));
@@ -1051,7 +1051,7 @@ fn setting_keys() -> [&'static str; 5] {
     ["show_thinking", "web_theme", "notify", "progress_updates", "next_question"]
 }
 
-/// Every credential tokencode could use; never the credentials themselves.
+/// Every credential handfree could use; never the credentials themselves.
 fn credentials() -> Vec<Value> {
     let store = crate::auth::Store::new();
     let acct = store.active().unwrap_or_default();
@@ -1334,7 +1334,7 @@ impl Server {
 
     fn reply(&self, stream: &mut TcpStream, response: Response, close: bool) {
         let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason(response.status));
-        head.push_str(&format!("Server: tokencode\r\nContent-Type: {}\r\nContent-Length: {}\r\n", response.kind, response.body.len()));
+        head.push_str(&format!("Server: handfree\r\nContent-Type: {}\r\nContent-Length: {}\r\n", response.kind, response.body.len()));
         head.push_str("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n");
         if close {
             head.push_str("Connection: close\r\n");
@@ -1358,7 +1358,7 @@ impl Server {
 
     fn get(&self, stream: &mut TcpStream, request: Request) {
         if request.path == "/" && request.query.contains_key("token") {
-            // The address `tokencode web` opened: keep the token, drop it.
+            // The address `handfree web` opened: keep the token, drop it.
             let ok = same_secret(request.query.get("token").map(String::as_str).unwrap_or_default(), &self.hub.token);
             let host = request.headers.get("host").map(String::as_str).unwrap_or_default();
             let ok = ok && self.own_origin().iter().any(|o| o == &format!("http://{host}"));
@@ -1372,7 +1372,7 @@ impl Server {
             return;
         }
         if !self.allowed(&request, false) {
-            self.reply(stream, Response::text(403, "Open Freehand with the address `tokencode web` printed; this one carries no sign-in.\n"), request.close);
+            self.reply(stream, Response::text(403, "Open Freehand with the address `handfree web` printed; this one carries no sign-in.\n"), request.close);
             return;
         }
         if let Some((kind, data)) = self.assets.get(&request.path) {
@@ -1617,7 +1617,7 @@ impl Server {
     fn events(&self, stream: &mut TcpStream, c: &Controller, after: Option<i64>) {
         let (inbox, hello_seq) = c.listen();
         let missed = after.and_then(|a| c.replay_after(a));
-        let head = "HTTP/1.1 200 OK\r\nServer: tokencode\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n";
+        let head = "HTTP/1.1 200 OK\r\nServer: handfree\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n";
         if stream.write_all(head.as_bytes()).is_err() {
             return;
         }
@@ -2054,7 +2054,7 @@ pub fn make_server(cwd: &Path, port: u16) -> std::io::Result<Arc<Running>> {
     Ok(Arc::new(Running { port, assets, hub, listener, workbench }))
 }
 
-/// `tokencode web`: the interface in a browser window, served to this machine only.
+/// `handfree web`: the interface in a browser window, served to this machine only.
 pub fn run(args: &[String]) -> i32 {
     let parsed = match crate::cliargs::parse("web", args, &["--port"], &["--no-open", "--json", "--background", "--daemon"]) {
         Ok(p) => p,
@@ -2068,7 +2068,7 @@ pub fn run(args: &[String]) -> i32 {
         None => 0,
     };
     if parsed.flag("--background") || parsed.flag("--daemon") {
-        eprintln!("The background web server is not part of tokencode; run `tokencode web` in the foreground.");
+        eprintln!("The background web server is not part of handfree; run `handfree web` in the foreground.");
         return 2;
     }
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -2084,7 +2084,7 @@ pub fn run(args: &[String]) -> i32 {
         println!("{}", pyjson::unicode(&json!({"url": url, "version": crate::cli::VERSION})));
     } else {
         println!(
-            "Tokencode {} is at {url}\nIt answers this machine only, and only someone with this address. Ctrl-C stops it.",
+            "Handfree {} is at {url}\nIt answers this machine only, and only someone with this address. Ctrl-C stops it.",
             crate::cli::VERSION
         );
         if !parsed.flag("--no-open") {
@@ -2092,7 +2092,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let _ = std::io::stdout().flush();
-    // TokenCode's own handler, not the `ctrlc` crate's: that one returns TRUE for every console event, so the
+    // Handfree's own handler, not the `ctrlc` crate's: that one returns TRUE for every console event, so the
     // process would survive a second Ctrl-C, a window close, a logoff and a shutdown. A Ctrl-C asks the turn
     // to stop and ends the server; the page's Stop button asks the turn to stop and leaves the server up.
     crate::cancel::install_sigint();

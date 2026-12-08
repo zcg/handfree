@@ -5,7 +5,7 @@
 //! journal with `history()`, in the same shapes.
 //!
 //! FreeHand's control.py is wider than this port: its suggestions (suggestions.py: the next question to offer),
-//! its `!command` shell and its mid-turn steering (wsclient.py) are not ported. `tokencode` has one tool and runs
+//! its `!command` shell and its mid-turn steering (wsclient.py) are not ported. `handfree` has one tool and runs
 //! over HTTP, so a message typed while a turn runs is queued and sent as the next turn. The file snapshots
 //! (snapshots.py) are: a checkpoint is taken before every turn, and undo, the rewind of the files and the
 //! changed-files list work as they do there. The checkpoint is taken before the model is called rather than
@@ -351,7 +351,7 @@ pub fn plan_text(cfg: &Config, auth_kind: &str) -> String {
         ProviderKind::Anthropic => {
             let key = key_text(&env);
             if key.is_empty() {
-                format!("Anthropic API{via} · no key: tokencode login anthropic")
+                format!("Anthropic API{via} · no key: handfree login anthropic")
             } else {
                 format!("Anthropic API{via} · {key}")
             }
@@ -838,7 +838,7 @@ impl Controller {
         if settings::credentials_problem(cfg).is_none() && (text.starts_with("Not signed in") || text.ends_with("no API key")) {
             return format!("Using {}", cfg.text_or("api_base", "the configured service"));
         }
-        text.replace("/login, or set", "sign in under Settings, or set").replace("no key: tokencode login anthropic", "no key: add one under Settings")
+        text.replace("/login, or set", "sign in under Settings, or set").replace("no key: handfree login anthropic", "no key: add one under Settings")
     }
 
     // ---- another process at work on this session -------------------------------------------------------------- //
@@ -2139,7 +2139,7 @@ mod tests {
 
     #[test]
     fn a_shell_command_runs_and_returns_its_output() {
-        let root = std::env::temp_dir().join(format!("tokencode-shell-{}-{}", std::process::id(), crate::home::uuid4_hex()));
+        let root = std::env::temp_dir().join(format!("handfree-shell-{}-{}", std::process::id(), crate::home::uuid4_hex()));
         std::fs::create_dir_all(&root).expect("a temp session");
         let controller = Controller::open(&root, &root).expect("a controller");
         let out = controller.shell("echo hello-shell", false).expect("a command");
@@ -2151,7 +2151,7 @@ mod tests {
 
     #[test]
     fn an_empty_command_is_refused() {
-        let root = std::env::temp_dir().join(format!("tokencode-shell-empty-{}-{}", std::process::id(), crate::home::uuid4_hex()));
+        let root = std::env::temp_dir().join(format!("handfree-shell-empty-{}-{}", std::process::id(), crate::home::uuid4_hex()));
         std::fs::create_dir_all(&root).expect("a temp session");
         let controller = Controller::open(&root, &root).expect("a controller");
         assert!(controller.shell("   ", false).is_err());

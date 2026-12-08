@@ -1,12 +1,12 @@
 [package]
-name = "tokencode"
+name = "handfree"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Rust port of the FreeHand agent core: one loop, one bash tool"
 
 [[bin]]
-name = "tokencode"
+name = "handfree"
 path = "src/main.rs"
 
 [dependencies]
@@ -29,7 +29,7 @@ rustls-native-certs = "0.7"
 # The interactive terminal: raw mode, key and mouse events, and ANSI output. Its default features are the
 # windows, events and bracketed-paste ones, which is all the terminal layer needs.
 crossterm = "0.29"
-# SIGINT and SIGTERM (and the console closing on Windows) stop a running turn: `tokencode acp` must not be killed
+# SIGINT and SIGTERM (and the console closing on Windows) stop a running turn: `handfree acp` must not be killed
 # mid-turn by an editor that stops it with SIGTERM. `termination` is what adds SIGTERM to Ctrl-C.
 ctrlc = { version = "3", features = ["termination"] }
 

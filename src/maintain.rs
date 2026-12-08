@@ -1,4 +1,4 @@
-//! `tokencode doctor`, `tokencode gc` and `tokencode update`: what FreeHand's cli.py does under the same names, with
+//! `handfree doctor`, `handfree gc` and `handfree update`: what FreeHand's cli.py does under the same names, with
 //! its words, so both tools can be compared line by line.
 use crate::cliargs;
 use crate::config::Config;
@@ -66,7 +66,7 @@ fn rotated_logs(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// What `tokencode update` runs, judged by what installed it; `None` for a source checkout.
+/// What `handfree update` runs, judged by what installed it; `None` for a source checkout.
 ///
 /// FreeHand asks the interpreter where its own package lives: one under `site-packages` was installed by uv, pipx or
 /// pip, anything else is a checkout. A Rust binary has no `sys.prefix`, so the question is asked of the executable: a

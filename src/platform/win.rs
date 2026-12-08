@@ -155,7 +155,7 @@ pub fn install_console_ctrl_handler() {
         // Returning TRUE says the event was handled, which keeps the console from terminating the process before
         // the runtime's own cancellation runs. The handler cannot touch the runtime's state from here, but it can
         // set the flag every wait polls — without that the event is swallowed and the process never stops: a
-        // Ctrl-C on `tokencode web` did nothing at all and had to be killed from the task manager.
+        // Ctrl-C on `handfree web` did nothing at all and had to be killed from the task manager.
         //
         // A second Ctrl-C, or a close, is left to the console's default behaviour: one cancel asks the runtime to
         // wind down, and a second one is a person who means it.
@@ -845,7 +845,7 @@ impl Drop for PipeStream {
 /// Rust starts a child with `bInheritHandles = TRUE`, which hands it *every* inheritable handle of this process and
 /// not only the three it is given as stdin, stdout and stderr. When this process was itself started with a pipe, its
 /// own stdout and stderr are such handles, so a daemon that outlives the call keeps the caller's pipe open and
-/// whoever reads that pipe never sees the end of it: `tokencode mcp call` answers, exits, and the caller waits
+/// whoever reads that pipe never sees the end of it: `handfree mcp call` answers, exits, and the caller waits
 /// forever. This value closes that for the one spawn it wraps.
 pub struct SealedStdHandles(Vec<(HANDLE, u32)>);
 

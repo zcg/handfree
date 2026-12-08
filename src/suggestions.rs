@@ -75,7 +75,7 @@ impl Suggestions {
 
     fn work(&self, cfg: &Config, text: &str) -> (&'static str, String) {
         let dir = std::env::temp_dir().join(format!(
-            "tokencode-suggestion-{}-{}",
+            "handfree-suggestion-{}-{}",
             std::process::id(),
             crate::home::uuid4_hex()
         ));

@@ -99,7 +99,7 @@ fn login_key(parsed: &Parsed, service: &str, label: &str, provider: Option<&str>
         let provider = provider.unwrap_or_default();
         let base = connections::service(service).map(|s| s.api_base).unwrap_or("");
         let flags = if base.is_empty() { format!("--provider {provider}") } else { format!("--provider {provider} --api-base {base} --api-key-env {name}") };
-        println!("Use it with `tokencode {flags}`, or make it the default: `tokencode login {service} --default`.");
+        println!("Use it with `handfree {flags}`, or make it the default: `handfree login {service} --default`.");
     }
     0
 }
@@ -166,7 +166,7 @@ pub fn run_login(args: &[String]) -> i32 {
     println!("Signed in with ChatGPT as {who}.");
     if !acct.get("plan_usage").is_some_and(truthy) {
         println!(
-            "Plan usage was not granted, so tokencode cannot use your ChatGPT plan with this sign-in. Run `tokencode login` again and allow it, or use your own API key (`tokencode login openai`)."
+            "Plan usage was not granted, so handfree cannot use your ChatGPT plan with this sign-in. Run `handfree login` again and allow it, or use your own API key (`handfree login openai`)."
         );
         return 1;
     }
@@ -224,7 +224,7 @@ pub fn run_logout(args: &[String]) -> i32 {
     0
 }
 
-/// Every credential tokencode could use, without showing any of them.
+/// Every credential handfree could use, without showing any of them.
 pub fn run_status(args: &[String]) -> i32 {
     if let Err(code) = cliargs::parse("status", args, &[], &[]) {
         return code;
@@ -239,13 +239,13 @@ pub fn run_status(args: &[String]) -> i32 {
             if acct.get("plan_usage").is_some_and(truthy) {
                 println!("{}", plan_line());
             } else {
-                println!("Plan usage is not enabled for this sign-in; run `tokencode login` again and allow it.");
+                println!("Plan usage is not enabled for this sign-in; run `handfree login` again and allow it.");
             }
             let left = config::number(acct.get("expires_at").unwrap_or(&Value::Null)).unwrap_or(0.0) - home::now();
             let token = if left > 0.0 { format!("valid for {} min", (left / 60.0).floor() as i64) } else { "expired".to_string() };
             println!("Access token: {token} (refreshed automatically)");
         }
-        None => println!("Not signed in with ChatGPT (`tokencode login`)."),
+        None => println!("Not signed in with ChatGPT (`handfree login`)."),
     }
     let saved = store.api_keys();
     let mut names: Vec<String> = connections::services().map(|s| s.api_key_env.to_string()).chain(saved.iter().map(|(k, _)| k.clone())).collect();
@@ -257,7 +257,7 @@ pub fn run_status(args: &[String]) -> i32 {
         println!("API key {name}: {where_}");
     }
     if found.is_empty() {
-        println!("No API keys (`tokencode login openai`, `tokencode login anthropic`, or the environment).");
+        println!("No API keys (`handfree login openai`, `handfree login anthropic`, or the environment).");
     }
     let config = settings::load_settings();
     let provider = config.get("provider").filter(|v| truthy(v)).and_then(Value::as_str).unwrap_or(ProviderKind::Responses.name());

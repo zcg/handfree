@@ -1,4 +1,4 @@
-//! `tokencode check`: a live check of a provider or the ChatGPT sign-in, as FreeHand's `cmd_check` runs it. It lists
+//! `handfree check`: a live check of a provider or the ChatGPT sign-in, as FreeHand's `cmd_check` runs it. It lists
 //! the models, then runs a tiny agent in a throwaway session that streams, calls bash, carries reasoning and harness
 //! status messages across requests, and finishes.
 use crate::agent::{Agent, Stop};

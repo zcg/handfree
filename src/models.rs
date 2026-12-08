@@ -1,5 +1,5 @@
 //! `$FREEHAND_HOME/models.json`: the model list a service reports and the context windows and prices of an
-//! external catalog, merged into the cache that new sessions and `tokencode models` read.
+//! external catalog, merged into the cache that new sessions and `handfree models` read.
 use crate::auth::{self, HttpFail};
 use crate::config::truthy;
 use crate::providers::ProviderKind;

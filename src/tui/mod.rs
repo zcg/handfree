@@ -23,7 +23,7 @@ pub mod markdown;
 
 /// Enters the alternate screen. `?5522` is a terminal *mode* (Kitty paste events), not just an OSC number: a
 /// program that dies without clearing it leaves the terminal handing the next program protocol packets instead
-/// of text. TokenCode never wants paste events, so it turns the mode off whatever it inherited, then enables
+/// of text. Handfree never wants paste events, so it turns the mode off whatever it inherited, then enables
 /// the normal bracketed paste it does understand.
 fn enter_terminal(out: &mut impl Write) -> std::io::Result<()> {
     out.write_all(b"[?5522l")?;
@@ -1845,7 +1845,7 @@ impl<'a> InputArea<'a> {
     /// saved comes back into the input to read over and send.
     fn edit_in_editor(&mut self) {
         let text = self.host.expand_pastes(&self.buffer.text);
-        let path = std::env::temp_dir().join(format!("tokencode-{}.md", crate::home::random_hex(6)));
+        let path = std::env::temp_dir().join(format!("handfree-{}.md", crate::home::random_hex(6)));
         if std::fs::write(&path, &text).is_err() {
             self.flash("Cannot write the file the editor opens", 4.0);
             return;

@@ -1,4 +1,4 @@
-//! `tokencode -p TASK`: one task headless, activity on stderr, the model's final reply on stdout. With -c or --resume
+//! `handfree -p TASK`: one task headless, activity on stderr, the model's final reply on stdout. With -c or --resume
 //! the task is the next message of an earlier session.
 
 use super::RunArgs;
@@ -302,7 +302,7 @@ pub fn run(task: String, args: RunArgs) -> i32 {
         Some(id) if !id.is_empty() => match session::find(id) {
             Some(found) => d = Some(found),
             None => {
-                eprintln!("No single session matches '{id}' (see `tokencode sessions list --all`).");
+                eprintln!("No single session matches '{id}' (see `handfree sessions list --all`).");
                 return 2;
             }
         },
@@ -376,7 +376,7 @@ pub fn run(task: String, args: RunArgs) -> i32 {
         }
     };
     if !summary.is_empty() {
-        // The answer is what stdout is for: `x=$(tokencode -p ...)` must not take an error for one.
+        // The answer is what stdout is for: `x=$(handfree -p ...)` must not take an error for one.
         if rc == 0 {
             println!("{summary}");
         } else {

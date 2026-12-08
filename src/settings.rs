@@ -135,7 +135,7 @@ pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Map<String, Value>
     let mut route = Map::new();
     let null = Value::Null;
     // Saying which protocol to speak beats inferring it from the model's name, which only works for the vendors
-    // whose model names TokenCode happens to recognise.
+    // whose model names Handfree happens to recognise.
     let explicit = gw.get("provider").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
     let (provider, api_base) = if let Some(explicit) = explicit {
         (explicit, json!(base))
@@ -316,14 +316,14 @@ pub fn credentials_problem(cfg: &Config) -> Option<String> {
     }
     if kind == ProviderKind::Anthropic {
         return Some(format!(
-            "No Anthropic API key. Save one with `tokencode login anthropic`, or set {env}.\n(Claude subscriptions cannot be used; Claude models need an API key.)"
+            "No Anthropic API key. Save one with `handfree login anthropic`, or set {env}.\n(Claude subscriptions cannot be used; Claude models need an API key.)"
         ));
     }
     if mode == "chatgpt" {
-        return Some("Not signed in with ChatGPT. Run `tokencode login`.".into());
+        return Some("Not signed in with ChatGPT. Run `handfree login`.".into());
     }
     Some(format!(
-        "Not signed in. One of these sets tokencode up:\n  tokencode login             sign in with ChatGPT (uses your Plus or Pro plan)\n  tokencode login openai      save an OpenAI API key (or set {env})\n  tokencode login anthropic   save an Anthropic API key and use Claude models"
+        "Not signed in. One of these sets handfree up:\n  handfree login             sign in with ChatGPT (uses your Plus or Pro plan)\n  handfree login openai      save an OpenAI API key (or set {env})\n  handfree login anthropic   save an Anthropic API key and use Claude models"
     ))
 }
 
@@ -380,7 +380,7 @@ pub mod test_home {
 
     pub fn scratch_home(name: &str) -> ScratchHome {
         let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("tokencode-unit-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("handfree-unit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home")).unwrap();
         std::env::set_var("FREEHAND_HOME", dir.join("home"));

@@ -1,4 +1,4 @@
-//! Sessions on disk, laid out as FreeHand lays them out so `freehand` and `tokencode` can open each other's:
+//! Sessions on disk, laid out as FreeHand lays them out so `freehand` and `handfree` can open each other's:
 //! $FREEHAND_HOME/sessions/<id>/ holds prompt.md, config.json, session.json (cwd, created, mode), transcript.json,
 //! log/ and .state/; the call trace sits beside it in $FREEHAND_HOME/trace/<id>/.
 //! Also the context a session's first message carries: environment, AGENTS.md files, skills and MCP servers.
@@ -428,7 +428,7 @@ pub fn auto_title(d: &Path) -> Option<String> {
     }
     let mut cfg = read_json(&d.join("config.json"))?.as_object()?.clone();
     // A scratch session in the system temporary directory: its own journal, its own trace, its own cost.
-    let base = std::env::temp_dir().join(format!("tokencode-title-{}-{}", std::process::id(), &home::uuid4_hex()[..6]));
+    let base = std::env::temp_dir().join(format!("handfree-title-{}-{}", std::process::id(), &home::uuid4_hex()[..6]));
     let h = base.join("title");
     fs::create_dir_all(&h).ok()?;
     let outcome = title_call(&h, &mut cfg, asked, said);
@@ -529,7 +529,7 @@ pub fn ask_trust(cwd: &Path, answer: TrustAnswer) -> Result<Option<bool>, String
 /// The question and its two choices, as the interactive interface shows them.
 pub fn trust_question(cwd: &Path) -> String {
     format!(
-        "Do you trust the files in this folder?\n{}\n Either way, commands run with your permissions: tokencode has no sandbox. Use a container for code you do not trust.\n  1) Yes, I trust this folder - its AGENTS.md and project skills are loaded\n  2) No - its AGENTS.md and project skills are left out",
+        "Do you trust the files in this folder?\n{}\n Either way, commands run with your permissions: handfree has no sandbox. Use a container for code you do not trust.\n  1) Yes, I trust this folder - its AGENTS.md and project skills are loaded\n  2) No - its AGENTS.md and project skills are left out",
         settings::project_key(cwd)
     )
 }

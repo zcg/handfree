@@ -259,6 +259,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "handfree"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "crossterm",
+ "ctrlc",
+ "jiff",
+ "libc",
+ "pulldown-cmark",
+ "regex-lite",
+ "rustls",
+ "rustls-native-certs",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -901,25 +920,6 @@ checksum = "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a"
 dependencies = [
  "displaydoc",
  "zerovec",
-]
-
-[[package]]
-name = "tokencode"
-version = "0.1.0"
-dependencies = [
- "base64",
- "crossterm",
- "ctrlc",
- "jiff",
- "libc",
- "pulldown-cmark",
- "regex-lite",
- "rustls",
- "rustls-native-certs",
- "serde_json",
- "sha2",
- "ureq",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

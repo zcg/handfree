@@ -24,7 +24,7 @@ pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MARKER: &str = ".state/acp-mcp.json";
 /// How many requests a broker answers at once; more are refused so a flood cannot exhaust the session.
 const CAPACITY: usize = 32;
-/// The private worker is this program, started as `tokencode acp-mcp-worker`.
+/// The private worker is this program, started as `handfree acp-mcp-worker`.
 pub const WORKER: &str = "acp-mcp-worker";
 
 fn invalid<T>(message: impl Into<String>) -> std::result::Result<T, String> {
@@ -494,7 +494,7 @@ pub struct Broker {
     epoch: Arc<AtomicU64>,
     capacity: Arc<Mutex<usize>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// What the marker records: the address `tokencode mcp` connects back to.
+    /// What the marker records: the address `handfree mcp` connects back to.
     pub path: String,
 }
 
@@ -566,7 +566,7 @@ impl Broker {
         let listener = SendListener(listener);
         self.thread = Some(
             std::thread::Builder::new()
-                .name("tokencode-acp-mcp".into())
+                .name("handfree-acp-mcp".into())
                 .spawn(move || serve_loop(listener, shared))
                 .map_err(|e| e.to_string())?,
         );
@@ -674,7 +674,7 @@ fn handle(mut conn: SendStream, slots: &[Arc<Slot>], closed: &AtomicBool, curren
 
 // ---- the worker --------------------------------------------------------------------------------------------- //
 
-/// `tokencode acp-mcp-worker`: one server, one JSON request per line on stdin, one JSON reply per line on stdout.
+/// `handfree acp-mcp-worker`: one server, one JSON request per line on stdin, one JSON reply per line on stdout.
 /// The connection details arrive on stdin, so they are never in a command line or a config file.
 pub fn run_worker(_args: &[String]) -> i32 {
     use std::io::{BufRead, BufReader, Read, Write};

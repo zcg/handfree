@@ -230,16 +230,16 @@ mod tests {
         let first = term.read(0);
         assert_eq!(first["reset"], json!(false));
         assert!(first["cursor"].as_u64().is_some());
-        let _ = term.write("echo tokencode-terminal\r");
+        let _ = term.write("echo handfree-terminal\r");
         let mut seen = String::new();
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(50));
             seen = term.read(0)["output"].as_str().unwrap_or_default().to_string();
-            if seen.contains("tokencode-terminal") {
+            if seen.contains("handfree-terminal") {
                 break;
             }
         }
-        assert!(seen.contains("tokencode-terminal"), "{seen:?}");
+        assert!(seen.contains("handfree-terminal"), "{seen:?}");
         assert!(term.write(&"x".repeat(INPUT_MAX + 1)).is_err());
         term.close();
         assert!(!term.running());

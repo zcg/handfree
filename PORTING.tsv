@@ -1,20 +1,20 @@
 python	lines	rust	wave	status
-runtime/agent.py	1725	src/agent/, src/config.rs, src/pricing.rs	core	done: loop, stop conditions, retries, 400 repairs, notes, journal, trace, lock, Ctrl-C, container mode (`tokencode runtime`); not ported: /model's switch_api (to a model another API serves)
-runtime/providers.py	1591	src/providers/	core	partial: Responses, Messages (direct HTTP, no SDK) and Chat Completions over HTTP+SSE; ChatGPT tokens refresh through src/auth.rs (before a call when due, and once after a 401); not ported: the Copilot provider (copilot.py); steering is implemented in src/providers/ws.rs and called from src/providers/responses.rs
+runtime/agent.py	1725	src/agent/, src/config.rs, src/pricing.rs	core	done: loop, stop conditions, retries, 400 repairs, notes, journal, trace, lock, Ctrl-C, container mode (`handfree runtime`), and `/model`'s switch_api (src/providers/convert.rs rewrites the transcript when the protocol changes)
+runtime/providers.py	1591	src/providers/	core	partial: Responses, Messages (direct HTTP, no SDK) and Chat Completions over HTTP+SSE; ChatGPT tokens refresh through src/auth.rs (before a call when due, and once after a 401); steering is implemented in src/providers/ws.rs and called from src/providers/responses.rs; not planned: the Copilot provider (a vendor bridge around a private SDK)
 runtime/compaction.py	224	src/compaction.rs	core	done
-runtime/calltrace.py	152	src/calltrace.rs	core	done: writer and Reader; `tokencode trace` (src/tracecmd.rs) reads with it; FreeHand's Reader verifies tokencode's traces
+runtime/calltrace.py	152	src/calltrace.rs	core	done: writer and Reader; `handfree trace` (src/tracecmd.rs) reads with it; FreeHand's Reader verifies handfree's traces
 runtime/progress.py	45	src/progress.rs	core	done
 runtime/shellenv.py	37	src/shellenv.rs	core	done
 runtime/wsclient.py	190	src/providers/ws.rs	core	done: the client (handshake, TLS, proxy CONNECT, frames) and the steerable call (response.steer) with its continuation chain; a service that takes response.create but refuses steering falls back to HTTPS for the session and the message waits for the next step
 runtime/auth.py	431	src/auth.rs	account	done: ChatGPT sign-in (PKCE, loopback callback), refresh, revoke, saved API keys; the runtime signs with it
-runtime/copilot.py	177	-	core	not ported: the Copilot provider's one-turn SDK session bridge
-runtime/copilot_bridge.py	271	-	core	not ported: see copilot.py
+runtime/copilot.py	177	-	core	not planned: the Copilot provider's one-turn SDK session bridge; it wraps a private SDK, and the three protocols handfree speaks cover the services this is pointed at
+runtime/copilot_bridge.py	271	-	core	not planned: see copilot.py
 meter.py	283	src/meter.rs	tui	done: the terminal's context-meter animation; pricing and cost accounting live in agent.py and are ported in src/pricing.rs (scripts/gen_pricing.py --check compares the table with FreeHand's)
 inputs.py	256	src/inputs.rs	tui	done: input completion, history, clipboard and image paths
 hooks.py	96	src/hooks.rs	core	done: on_session_start, pre_bash, post_bash, post_turn
 session.py	956	src/session.rs, src/settings.rs, src/models.rs, src/export.rs	core, account	done: on-disk layout, create, info, find, for_cwd, all_sessions, fork, set_title, context block (AGENTS.md; skills from src/skills.rs, MCP note from src/mcp.rs), trust, new_config, credentials_problem, save_setting, save_session_setting, auto_title, trash, export_markdown, models refresh and catalog sync; `sessions rm` deletes outright, as freehand's does
 connections.py	347	src/connections.rs	account, web	done: profiles, materialize, activate, switch_provider, validate, mutate and overview; the browser page edits connections and lists a connection's models (`/api/models`)
-mcp.py	405	src/mcp.rs	tools	done: `tokencode mcp list|add|remove|tools|call` and the first message's MCP note; tests/differential/mcp_cmp.sh matches freehand
+mcp.py	405	src/mcp.rs	tools	done: `handfree mcp list|add|remove|tools|call` and the first message's MCP note; tests/differential/mcp_cmp.sh matches freehand
 daemon.py	151	src/daemon.rs	tools	done: the persistent MCP server daemon; the browser interface is served by its own process (src/server.rs), not through this
 usercommands.py	92	src/usercommands.rs	tools	done: the library, and both interfaces expand /commands (the terminal and the browser page)
 export.py	337	src/export.rs, src/markdown.rs, src/export.css	account	done: Markdown and HTML export; goldens from FreeHand (scripts/regen_golden.sh)

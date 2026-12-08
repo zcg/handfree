@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 fn scratch(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tokencode-win-{label}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("handfree-win-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -91,7 +91,7 @@ fn a_private_directory_keeps_only_the_current_user() {
 /// exist.
 #[test]
 fn a_named_pipe_carries_bytes_both_ways() {
-    let name = format!(r"\\.\pipe\tokencode-test-{}-{}", std::process::id(), "both");
+    let name = format!(r"\\.\pipe\handfree-test-{}-{}", std::process::id(), "both");
     let addr = SocketAddr::Pipe(name.clone());
 
     let mut listener = Listener::bind(&addr).expect("bind");
@@ -125,7 +125,7 @@ fn a_daemon_address_is_stable_per_spec() {
     assert_eq!(a, again);
     assert_ne!(a, other);
     let SocketAddr::Pipe(name) = &a;
-    assert!(name.starts_with(r"\\.\pipe\tokencode-mcp-"), "{name}");
+    assert!(name.starts_with(r"\\.\pipe\handfree-mcp-"), "{name}");
     // The owner's SID is in the name, so two users never reach each other's daemon.
     let owner: String = current_user_sid().unwrap().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     assert!(name.contains(&owner), "{name} should contain {owner}");

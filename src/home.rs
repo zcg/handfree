@@ -13,10 +13,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use crate::platform::{FileLock, LocalTime};
 
 pub fn home() -> PathBuf {
-    match std::env::var("FREEHAND_HOME") {
-        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => user_home().join(".freehand"),
-    }
+    resolved_home(|name| std::env::var(name).ok()).unwrap_or_else(|| user_home().join(".freehand"))
+}
+
+/// `FREEHAND_HOME` is FreeHand's own variable; `HANDFREE_HOME` is the same home under this program's name. The
+/// first one set (and not empty) wins, and it is the one this program writes to. This is the only place either is
+/// read, so the alias means the same home everywhere.
+fn resolved_home(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    ["FREEHAND_HOME", "HANDFREE_HOME"]
+        .iter()
+        .find_map(|name| lookup(name).filter(|dir| !dir.is_empty()).map(PathBuf::from))
 }
 
 pub fn user_home() -> PathBuf {
@@ -181,6 +187,19 @@ mod tests {
     fn utc_dates_format() {
         assert_eq!(iso_utc(0.0), "1970-01-01T00:00:00Z");
         assert_eq!(iso_utc(1_796_356_069.9), "2026-12-04T03:47:49Z");
+    }
+
+    fn picked(pairs: &[(&str, &str)]) -> Option<PathBuf> {
+        let pairs: Vec<(String, String)> = pairs.iter().map(|(n, v)| ((*n).to_string(), (*v).to_string())).collect();
+        resolved_home(|name| pairs.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()))
+    }
+
+    #[test]
+    fn freehand_home_wins_and_handfree_home_is_the_fallback() {
+        assert_eq!(picked(&[("FREEHAND_HOME", "/a"), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/a")));
+        assert_eq!(picked(&[("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
+        assert_eq!(picked(&[("FREEHAND_HOME", ""), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
+        assert_eq!(picked(&[]), None);
     }
 
     #[test]

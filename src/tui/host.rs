@@ -880,7 +880,7 @@ impl Interactive {
                 Self::say(&mut area.log, self.palette(), if self.mouse { "Mouse capture on: the wheel scrolls, a drag copies." } else { "Mouse capture off: the terminal's own selection works." }, "dim");
             }
             "/new" => {
-                Self::say(&mut area.log, self.palette(), "Starting a new session is done from the command line: quit (Ctrl-D) and run `tokencode` again.", "dim");
+                Self::say(&mut area.log, self.palette(), "Starting a new session is done from the command line: quit (Ctrl-D) and run `handfree` again.", "dim");
             }
             "/rename" => {
                 if rest.is_empty() {
@@ -898,8 +898,8 @@ impl Interactive {
             "/export" => self.export(area, rest),
             "/copy" => self.copy_reply(area),
             "/context" => self.context(area),
-            "/mcp" => Self::say(&mut area.log, self.palette(), "MCP servers and tools: run `tokencode mcp` in a terminal.", "dim"),
-            "/skills" => Self::say(&mut area.log, self.palette(), "Skills: run `tokencode skills` in a terminal.", "dim"),
+            "/mcp" => Self::say(&mut area.log, self.palette(), "MCP servers and tools: run `handfree mcp` in a terminal.", "dim"),
+            "/skills" => Self::say(&mut area.log, self.palette(), "Skills: run `handfree skills` in a terminal.", "dim"),
             "/diff" | "/undo" => Self::say(&mut area.log, self.palette(), "File checkpoints (diff and undo) are not part of the interactive session yet; no files were touched.", "dim"),
             _ => {}
         }
@@ -1045,7 +1045,7 @@ impl Interactive {
         }
     }
 
-    /// /export [md|html|PATH]: the same text `tokencode sessions export` writes, saved to a file.
+    /// /export [md|html|PATH]: the same text `handfree sessions export` writes, saved to a file.
     fn export(&mut self, area: &mut InputArea, rest: &str) {
         let p = self.palette();
         let id = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1280,7 +1280,7 @@ impl Interactive {
         });
     }
 
-    /// /logout: what `tokencode logout` does with no service named: revoke and forget the ChatGPT sign-in.
+    /// /logout: what `handfree logout` does with no service named: revoke and forget the ChatGPT sign-in.
     fn logout(&mut self, area: &mut InputArea) {
         let p = self.palette();
         if self.logging_in.load(Ordering::SeqCst) {
@@ -1600,7 +1600,7 @@ impl Interactive {
         }
         match last {
             Some(text) if !text.trim().is_empty() => {
-                Self::say(&mut area.log, self.palette(), "Rewinding the conversation and the files is not part of tokencode; the message is back in the input to send again.", "dim");
+                Self::say(&mut area.log, self.palette(), "Rewinding the conversation and the files is not part of handfree; the message is back in the input to send again.", "dim");
                 self.prefill = text;
                 let _ = area;
             }
@@ -1740,7 +1740,7 @@ impl Interactive {
         let m = &this.agent.meta;
         let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
         let used = if get("input_tokens") > 0 { format!("{} in · {} out", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64)) } else { String::new() };
-        println!("{}", ["Session saved".to_string(), used, format!("tokencode -c resumes it here (or --resume {})", this.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
+        println!("{}", ["Session saved".to_string(), used, format!("handfree -c resumes it here (or --resume {})", this.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
         platform::restore_console();
         0
     }
@@ -2022,8 +2022,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/context", "transcript size, tokens and the context window"),
     ("/login", "ChatGPT sign-in in your browser; Claude and Gemini need API keys, see /provider"),
     ("/logout", "sign out of ChatGPT"),
-    ("/mcp", "your MCP servers and their tools (run `tokencode mcp`)"),
-    ("/skills", "the skills a new session here is told about (run `tokencode skills`)"),
+    ("/mcp", "your MCP servers and their tools (run `handfree mcp`)"),
+    ("/skills", "the skills a new session here is told about (run `handfree skills`)"),
 ];
 
 /// Commands that are answered while the model works.

@@ -1,4 +1,4 @@
-//! `tokencode trace`: what each model call of a session was sent and got back, rebuilt from its call trace.
+//! `handfree trace`: what each model call of a session was sent and got back, rebuilt from its call trace.
 //!
 //! The trace lives beside the session (`$FREEHAND_HOME/trace/<id>/`): `blobs.jsonl` holds every distinct JSON value
 //! once, keyed by the sha256 of its JSON; `requests.jsonl` records, per model call, the frame (everything but the item
@@ -33,7 +33,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     let Some(dir) = dir else {
         match id {
-            Some(id) => eprintln!("No single session matches {} (see `tokencode sessions`).", pyjson::py_repr(id)),
+            Some(id) => eprintln!("No single session matches {} (see `handfree sessions`).", pyjson::py_repr(id)),
             None => eprintln!("No session here yet (pass a session ID)."),
         }
         return 1;
@@ -116,7 +116,7 @@ pub fn run(args: &[String]) -> i32 {
         };
         println!("{:>4}  {:>4}  {:>5}  {:>4}  {what}", rec.n, rec.turn, rec.items, rec.added);
     }
-    println!("tokencode trace ID --request N prints a request exactly as sent; --verify checks them all.");
+    println!("handfree trace ID --request N prints a request exactly as sent; --verify checks them all.");
     0
 }
 

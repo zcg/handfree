@@ -1,4 +1,4 @@
-//! `tokencode stats`: token use over a period, from FreeHand sessions and (for comparison) Codex and Claude Code logs.
+//! `handfree stats`: token use over a period, from FreeHand sessions and (for comparison) Codex and Claude Code logs.
 use crate::config::{int_of, truthy};
 use crate::{config, home};
 use crate::pricing;

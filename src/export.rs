@@ -1,4 +1,4 @@
-//! A session's history from its journal (`log/journal.jsonl`): the Markdown and HTML exports of `tokencode sessions export`.
+//! A session's history from its journal (`log/journal.jsonl`): the Markdown and HTML exports of `handfree sessions export`.
 //!
 //! The journal records everything that happened, including what the model later cut from its own context. Attached
 //! images are stored in the session's `images/` directory in the order they were sent.
@@ -533,7 +533,7 @@ pub fn export_html(dir: &Path) -> String {
         esc(&started)
     );
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · Freehand</title><style>{CSS}</style></head><body><main>{head}{}<footer>Exported from tokencode {} on {} · session {}</footer></main></body></html>\n",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · Freehand</title><style>{CSS}</style></head><body><main>{head}{}<footer>Exported from handfree {} on {} · session {}</footer></main></body></html>\n",
         esc(&title),
         out.join("\n"),
         env!("CARGO_PKG_VERSION"),

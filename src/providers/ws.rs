@@ -357,7 +357,7 @@ impl Ws {
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
         std::thread::Builder::new()
-            .name("tokencode-ws".into())
+            .name("handfree-ws".into())
             .spawn(move || run_io(stream, out_rx, in_tx, flag))
             .map_err(|e| WsError::Io(format!("could not start the WebSocket thread: {e}")))?;
         Ok(Ws { tx: out_tx, rx: std::sync::Mutex::new(in_rx), done })

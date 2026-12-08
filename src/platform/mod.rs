@@ -848,7 +848,7 @@ pub fn daemon_addr(short: &str, sig: &str) -> SocketAddr {
         let _ = create_private_dir(&root);
         let path = root.join(format!("{short}-{sig}.sock"));
         if path.as_os_str().len() > SOCKET_PATH_LIMIT {
-            return SocketAddr::Unix(std::env::temp_dir().join(format!("tokencode-mcp-{}-{sig}.sock", user_id())));
+            return SocketAddr::Unix(std::env::temp_dir().join(format!("handfree-mcp-{}-{sig}.sock", user_id())));
         }
         SocketAddr::Unix(path)
     }
@@ -861,7 +861,7 @@ pub fn daemon_addr(short: &str, sig: &str) -> SocketAddr {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        SocketAddr::Pipe(format!(r"\\.\pipe\tokencode-mcp-{owner}-{sig}-{short}"))
+        SocketAddr::Pipe(format!(r"\\.\pipe\handfree-mcp-{owner}-{sig}-{short}"))
     }
 }
 
