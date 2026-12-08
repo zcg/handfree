@@ -550,6 +550,18 @@ impl Agent {
         );
     }
 
+    /// Re-read the counters another `Agent` on this session wrote (the turn runs one of its own), leaving the
+    /// transcript alone: the footer's context and cost come from here, so they must not freeze at session open.
+    pub fn reload_meta(&mut self) -> bool {
+        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(|m| truthy(m)) else {
+            return false;
+        };
+        for (k, v) in meta {
+            self.meta.insert(k, v);
+        }
+        true
+    }
+
     pub fn save_meta(&mut self) {
         let t0 = self.meta.get("t0").and_then(number).unwrap_or_else(now);
         self.meta.insert("elapsed_s".into(), json!(pyjson::round(now() - t0, 1)));

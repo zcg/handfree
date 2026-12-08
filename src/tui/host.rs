@@ -424,6 +424,10 @@ impl Interactive {
                     }
                 }
                 "turn" => {
+                    // The turn ran its own Agent, so this one's counters are as old as the session open:
+                    // re-read them, or the context bar and the cost sit at 0 for the whole session.
+                    self.agent.reload_meta();
+                    self.context_estimate = None;
                     self.flush_reply(log, &p);
                     let ok = data["ok"].as_bool().unwrap_or(false);
                     let text = data["text"].as_str().unwrap_or_default().to_string();
