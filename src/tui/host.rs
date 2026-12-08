@@ -459,11 +459,10 @@ impl Interactive {
     fn context_level(&self) -> Option<f64> {
         let window = self.agent.cfg.number("context_window").filter(|w| *w > 0.0)?;
         let used = self.agent.meta.get("last_context_tokens").and_then(Value::as_f64).unwrap_or(0.0);
-        if let Some((share, at)) = self.context_estimate {
-            if Some(at) == self.agent.meta.get("last_context_tokens").and_then(Value::as_i64) {
+        if let Some((share, at)) = self.context_estimate
+            && Some(at) == self.agent.meta.get("last_context_tokens").and_then(Value::as_i64) {
                 return Some(share.clamp(0.0, 1.0));
             }
-        }
         if used > 0.0 {
             return Some((used / window).clamp(0.0, 1.0));
         }
@@ -726,15 +725,14 @@ impl Interactive {
             self.prefill = stripped;
             return None;
         }
-        if !self.busy() {
-            if let Some(problem) = settings::credentials_problem(&self.agent.cfg) {
+        if !self.busy()
+            && let Some(problem) = settings::credentials_problem(&self.agent.cfg) {
                 // the message waits in the input while the person signs in
                 self.prefill = text.to_string();
                 Self::say(&mut area.log, self.palette(), &problem, "warn");
                 Self::say(&mut area.log, self.palette(), "Run /login here to sign in with ChatGPT, or /provider to add an API key; then press Enter to send your message.", "dim");
                 return None;
             }
-        }
         let (model_text, images, labels, problems) = self.compose(model_text.as_deref().unwrap_or(text));
         if self.busy() {
             if !images.is_empty() {
@@ -1678,6 +1676,7 @@ impl Interactive {
     /// The session: the alternate screen, the welcome, then the input until Ctrl-D.
     pub fn run_with(this: &mut Interactive, mut area: InputArea) -> i32 {
         platform::console_utf8();
+        super::install_panic_hook();
         let mut out = std::io::stdout();
         let _ = terminal::enable_raw_mode();
         let _ = super::enter_terminal(&mut out);
@@ -1783,26 +1782,26 @@ impl Host for Interactive {
         parts.push("esc to interrupt".into());
         let doing = live.doing.clone();
         let width = log.width;
-        while parts.len() > 1 && style::width(&doing) + format!("  {}", parts.join(" · ")).chars().count() + 5 > width {
+        while parts.len() > 1 && style::width(&doing) + style::width(&format!("  {}", parts.join(" · "))) + 5 > width {
             parts.pop(); // what is being done comes before the key and the count
         }
         let tail = format!("  {}", parts.join(" · "));
-        let shown = style::fit(&doing, width.saturating_sub(tail.chars().count() + 6).max(12));
+        let shown = style::fit(&doing, width.saturating_sub(style::width(&tail) + 6).max(12));
         let text = if shown.ends_with('…') { shown } else { format!("{shown}…") };
+        // one colour per character: this count is not a column count
         for (ch, colour) in text.chars().zip(meter::shimmer(text.chars().count(), now, p)) {
             line.push(ch, Style::fg(&colour));
         }
         line.add(&tail, Style::fg(p.dim));
         let mut out = vec![line];
-        if let Some((name, shown)) = &live.tool {
-            if name == "bash" {
+        if let Some((name, shown)) = &live.tool
+            && name == "bash" {
                 let mut row = Line::new();
                 row.add(&format!("{PIPE}  "), Style::fg(p.rule));
                 row.add("$ ", Style::fg(p.shell));
                 row.add(&style::fit(shown, width.saturating_sub(8).max(12)), Style::default());
                 out.push(row);
             }
-        }
         for text in &self.queued {
             let mut row = Line::new();
             row.add(&format!("{PIPE}  "), Style::fg(p.rule));
@@ -1875,8 +1874,8 @@ impl Host for Interactive {
         let cleaned = strip_terminal_sequences(source);
         let data = cleaned.as_str();
         // An image copied as a data URL arrives as text; it is an attachment, not a paragraph.
-        if let Some(rest) = data.strip_prefix("data:image/") {
-            if let Some((_meta, payload)) = rest.split_once(";base64,") {
+        if let Some(rest) = data.strip_prefix("data:image/")
+            && let Some((_meta, payload)) = rest.split_once(";base64,") {
                 let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
                 match base64::engine::general_purpose::STANDARD.decode(clean) {
                     Ok(bytes) => {
@@ -1889,9 +1888,8 @@ impl Host for Interactive {
                     }
                 }
             }
-        }
-        if let Some(path) = inputs::image_path(data, &self.cwd) {
-            if let Ok(bytes) = std::fs::read(&path) {
+        if let Some(path) = inputs::image_path(data, &self.cwd)
+            && let Ok(bytes) = std::fs::read(&path) {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let token = self.add_image(log, bytes, &name);
                 if !token.is_empty() {
@@ -1899,7 +1897,6 @@ impl Host for Interactive {
                     return format!("{token} ");
                 }
             }
-        }
         // A bare run of base64 is a wall of letters nobody can read, and guessing an image out of it is worse.
         let compact: String = data.chars().filter(|c| *c != '\n' && *c != '\r').collect();
         if compact.len() > 4096 && compact.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) {

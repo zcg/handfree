@@ -39,9 +39,42 @@ fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
     out.flush()
 }
 
+/// The normal way out; a panic hook skips its message when this has been set.
+static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A panic must not leave the terminal raw and on the alternate screen. `panic = "abort"` in the release profile
+/// means no destructor runs, so the hook itself writes the restore sequence, turns raw mode off and prints the
+/// message and location. Every operation is ignored on failure: a panicking hook would lose the original panic.
+pub(crate) fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut out = std::io::stdout();
+        let _ = restore_terminal(&mut out);
+        let _ = terminal::disable_raw_mode();
+        crate::platform::restore_console();
+        let _ = out.write_all(b"
+");
+        if let Some(text) = info.payload().downcast_ref::<&str>() {
+            let _ = writeln!(out, "panic: {text}");
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            let _ = writeln!(out, "panic: {text}");
+        } else {
+            let _ = out.write_all(b"panic: (no message)
+");
+        }
+        if let Some(location) = info.location() {
+            let _ = writeln!(out, "at {}:{}:{}", location.file(), location.line(), location.column());
+        }
+        let _ = out.flush();
+    }));
+}
+
 /// Ctrl-C twice: put the terminal back, then leave at once. A blocked turn thread must not be able to hold the
 /// process, so this does not join it or run destructors.
 fn quit_now() -> ! {
+    EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut out = std::io::stdout();
     let _ = restore_terminal(&mut out);
     let _ = terminal::disable_raw_mode();
@@ -160,6 +193,42 @@ impl Line {
 
     pub fn width(&self) -> usize {
         self.parts.iter().map(|(_, t)| style::width(t)).sum()
+    }
+
+    /// The ANSI string these styled runs would print: used when a log row has to be split for a new width.
+    pub fn ansi(&self) -> String {
+        let mut out = String::new();
+        for (st, text) in &self.parts {
+            out.push_str(&st.ansi());
+            out.push_str(text);
+            out.push_str("[0m");
+        }
+        out
+    }
+
+    /// This row split into rows of at most `width` cells, with each run's style kept.
+    pub fn wrap_cells(&self, width: usize) -> Vec<Line> {
+        if width == 0 {
+            return vec![self.clone()];
+        }
+        let mut rows = Vec::new();
+        let mut row = Line::new();
+        let mut used = 0;
+        for (st, text) in &self.parts {
+            for ch in text.chars() {
+                let w = style::char_width(ch);
+                if used > 0 && used + w > width {
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                }
+                row.push(ch, st.clone());
+                used += w;
+            }
+        }
+        if !row.parts.is_empty() {
+            rows.push(row);
+        }
+        rows
     }
 
     /// The row with cells start..end shown reversed (a selection), or in `mark` (a match).
@@ -433,13 +502,41 @@ impl ScreenLog {
         self.copied.take()
     }
 
-    pub fn write(&mut self, text: &str) {
-        let parts: Vec<&str> = text.split('\n').collect();
-        if let Some(first) = parts.first() {
-            if let Some(last) = self.lines.last_mut() {
-                last.push_str(first);
+    /// Re-wrap rows longer than a new pane width. Widening leaves rows alone: their unwrapped text is not stored,
+    /// and joining arbitrary neighbouring rows would put unrelated output together.
+    pub fn rewrap(&mut self, width: usize) {
+        let width = width.max(1);
+        if width == self.width {
+            return;
+        }
+        let old_marks = self.marks.clone();
+        let mut marks = Vec::new();
+        let mut out = Vec::with_capacity(self.lines.len());
+        for (n, raw) in self.lines.drain(..).enumerate() {
+            if old_marks.contains(&n) {
+                marks.push(out.len());
+            }
+            let line = parse_ansi(&raw);
+            if line.width() <= width {
+                out.push(raw);
+            } else {
+                out.extend(line.wrap_cells(width).into_iter().map(|row| row.ansi()));
             }
         }
+        self.lines = out;
+        self.marks = marks;
+        self.width = width;
+        self.total = self.total.max(self.count());
+        self.sel = None;
+        self.found = None;
+    }
+
+    pub fn write(&mut self, text: &str) {
+        let parts: Vec<&str> = text.split('\n').collect();
+        if let Some(first) = parts.first()
+            && let Some(last) = self.lines.last_mut() {
+                last.push_str(first);
+            }
         for part in &parts[1..] {
             self.lines.push(part.to_string());
         }
@@ -530,22 +627,20 @@ impl ScreenLog {
                     at = text[start + query.len()..].find(&query).map(|i| i + start + query.len());
                 }
             }
-            if let Some(sel) = sel {
-                if sel.0 .0 <= n && n <= sel.1 .0 {
+            if let Some(sel) = sel
+                && sel.0 .0 <= n && n <= sel.1 .0 {
                     let from = if n == sel.0 .0 { sel.0 .1 } else { 0 };
                     let to = if n == sel.1 .0 { sel.1 .1 } else { usize::MAX };
                     frags = frags.highlight(from, to, &Style { reverse: true, ..Style::default() });
                 }
-            }
             out.push(frags);
         }
-        if self.offset > 0 {
-            if let Some(last) = out.last_mut() {
+        if self.offset > 0
+            && let Some(last) = out.last_mut() {
                 let mut line = Line::new();
                 line.add(&format!("  \u{2193} {} newer lines \u{b7} scroll down, PgDn or End", self.offset), Style::fg(p.dim));
                 *last = line;
             }
-        }
         out
     }
 
@@ -1481,7 +1576,7 @@ impl<'a> InputArea<'a> {
             Event::Resize(w, h) => {
                 self.width = w as usize;
                 self.height = h as usize;
-                self.log.width = self.width;
+                self.log.rewrap(self.width);
                 self.host.reflow(self.width);
                 true
             }
@@ -1881,7 +1976,7 @@ impl<'a> InputArea<'a> {
     /// The terminal's own clipboard first; otherwise OSC 52, which asks the terminal itself (also over ssh).
     fn copy_to_clipboard(&self, text: &str) {
         let mut out = std::io::stdout();
-        let _ = queue!(out, ct::Print(format!("\x1b]52;c;{}\x07", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text))));
+        let _ = queue!(out, crossterm::clipboard::CopyToClipboard::to_clipboard_from(text));
         let _ = out.flush();
     }
 }
@@ -1896,7 +1991,7 @@ pub fn editor_command(path: &std::path::Path, text: &str) -> Vec<String> {
         argv.push("vi".into());
     }
     let lines: Vec<&str> = text.split('\n').collect();
-    let (line, col) = (lines.len(), lines.last().map_or(0, |l| l.chars().count()) + 1);
+    let (line, col) = (lines.len(), lines.last().map_or(0, |l| style::width(l)) + 1);
     let name = std::path::Path::new(&argv[0]).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let name = name.split('.').next().unwrap_or(&name).to_string(); // vim.basic is vim
     match name.as_str() {
@@ -2218,6 +2313,16 @@ impl<'a> InputArea<'a> {
 
     /// The whole screen: the log above, then the block the input lives in, with the cursor where the text is.
     pub fn draw(&mut self) {
+        // A resize consumed by a picker never reaches `step`; ask the terminal here as well, so the footer and the
+        // input cursor are laid out for the size that is actually there.
+        if let Ok((w, h)) = terminal::size() {
+            let (w, h) = (w as usize, h as usize);
+            if w > 0 && h > 0 && (w != self.width || h != self.height) {
+                self.width = w;
+                self.height = h;
+                self.log.rewrap(w);
+            }
+        }
         if self.slam.as_ref().is_some_and(|s| s.done()) {
             self.slam = None;
         }
@@ -2226,7 +2331,7 @@ impl<'a> InputArea<'a> {
         let log_height = self.height.saturating_sub(bottom);
         let log = self.log.view(log_height, p);
         let mut out = std::io::stdout();
-        let _ = queue!(out, cursor::Hide, cursor::MoveTo(0, 0));
+        let _ = queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide, cursor::MoveTo(0, 0));
         // The scrollbar's geometry, from the line count that only grows: a tail still being written cannot move
         // the thumb. While a bar is drawn its last column belongs to it, so the rows stop one cell short and no
         // row's clear reaches the bar.
@@ -2323,6 +2428,7 @@ impl<'a> InputArea<'a> {
         }
         let col = if finding { 9 + style::width(&self.find) } else { self.cursor_place().0 };
         let _ = queue!(out, cursor::MoveTo(col as u16, cursor_row as u16), cursor::Show);
+        let _ = queue!(out, terminal::EndSynchronizedUpdate);
         let _ = out.flush();
     }
 
@@ -2539,7 +2645,8 @@ fn question(log: &mut ScreenLog, p: &Palette, body: &dyn Fn() -> Vec<Line>, key:
                         return;
                     }
                 }
-                Event::Resize(_, _) => {
+                Event::Resize(w, _) => {
+                    log.rewrap(w as usize);
                     taken = true;
                 }
                 _ => {}
@@ -2677,9 +2784,9 @@ pub fn select(log: &mut ScreenLog, p: &Palette, q: &Question, initial: usize, fi
                 filter.borrow_mut().pop();
             }
             code => {
-                if filterable {
-                    if let KeyCode::Char(c) = code {
-                        if !ctrl && !c.is_control() {
+                if filterable
+                    && let KeyCode::Char(c) = code
+                        && !ctrl && !c.is_control() {
                             let mut live = filter.borrow_mut();
                             live.push(c);
                             let idx = shown_of(rows, &live, typed);
@@ -2687,8 +2794,6 @@ pub fn select(log: &mut ScreenLog, p: &Palette, q: &Question, initial: usize, fi
                                 at.set(idx[0]);
                             }
                         }
-                    }
-                }
             }
         }
         done
