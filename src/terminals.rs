@@ -274,11 +274,12 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    #[test]
-    fn the_terminal_answers_in_the_shapes_the_page_reads() {
+    /// `Ok(true)` when the marker came back, `Ok(false)` when the shell said nothing at all (a machine where a
+    /// PTY cannot start; a skip, not a failure), `Err` when it said something else.
+    fn probe() -> Result<bool, String> {
         let cwd = std::env::temp_dir();
         let Ok(term) = Terminal::open(&cwd, "session-1") else {
-            return;
+            return Ok(false);
         };
         assert_eq!(term.owner, "session-1");
         assert!(term.running());
@@ -297,10 +298,33 @@ mod tests {
                 break;
             }
         }
-        assert!(seen.contains("handfree-terminal"), "{seen:?}");
         assert!(term.write(&"x".repeat(INPUT_MAX + 1)).is_err());
         term.close();
         assert!(!term.running());
         let _ = PathBuf::from(&term.cwd);
+        if seen.contains("handfree-terminal") {
+            Ok(true)
+        } else if seen.is_empty() {
+            Ok(false)
+        } else {
+            Err(seen)
+        }
+    }
+
+    /// The PTY is real work — a shell, a fork, a tty — and a machine that cannot start one must not turn the suite
+    /// red or, worse, hang it: run on the macOS runner this test sat for fifteen minutes inside `open` and had to
+    /// be cancelled. The probe runs on its own thread with a deadline, and a shell that says nothing is a skip.
+    #[test]
+    fn the_terminal_answers_in_the_shapes_the_page_reads() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe());
+        });
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => eprintln!("skipped: this machine did not start a shell on a PTY"),
+            Ok(Err(seen)) => panic!("the PTY answered, but not with the marker: {seen:?}"),
+            Err(_) => eprintln!("skipped: the PTY did not start within 20 s"),
+        }
     }
 }

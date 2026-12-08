@@ -125,10 +125,10 @@ pub fn read_clipboard_text() -> Option<String> {
     for (program, args) in candidates {
         let mut command = Command::new(program);
         command.args(*args).stdin(Stdio::null());
-        if let Some(bytes) = run_bounded(command, std::time::Duration::from_secs(2)) {
-            if let Ok(text) = String::from_utf8(bytes) {
-                return Some(text.replace("\r\n", "\n").replace('\r', "\n"));
-            }
+        if let Some(bytes) = run_bounded(command, std::time::Duration::from_secs(2))
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            return Some(text.replace("\r\n", "\n").replace('\r', "\n"));
         }
     }
     None

@@ -516,10 +516,10 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
     #[cfg(unix)]
     {
         use std::io::Read;
-        if let Ok(mut source) = fs::File::open("/dev/urandom") {
-            if source.read_exact(&mut buf).is_ok() {
-                return buf;
-            }
+        if let Ok(mut source) = fs::File::open("/dev/urandom")
+            && source.read_exact(&mut buf).is_ok()
+        {
+            return buf;
         }
     }
     #[cfg(windows)]
