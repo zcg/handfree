@@ -202,7 +202,9 @@ home *is* the compatibility.
 - the same `config.json` keys, connection profiles, trusted folders, hooks, skills and MCP server list;
 - the same `auth.json`, so a ChatGPT sign-in is refreshed by whichever of the two finds it due;
 - ACP v1 on both sides, so either can be the agent an editor runs;
-- the same prompt (`src/prompt.md` is FreeHand's system prompt, unchanged).
+- FreeHand's system prompt with one sentence added: the tool is called `bash` on every platform, and the
+  prompt says which shell the command really runs in, so the model writes PowerShell, bash or `cmd` syntax
+  to match.
 
 `FREEHAND_HOME` wins when it is set; `HANDFREE_HOME` is an alias for a machine that wants the two apart. With
 neither set, both programs use `~/.freehand`.

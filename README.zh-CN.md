@@ -187,7 +187,8 @@ handfree 把会话放在 FreeHand 放的地方 —— `$FREEHAND_HOME/sessions/`
 - 同一套 `config.json` 键、连接配置、可信目录、hooks、skills 与 MCP 服务器列表；
 - 同一个 `auth.json`，ChatGPT 登录由先发现到期的那一个刷新；
 - 两边都说 ACP v1，谁都可以作为编辑器运行的代理；
-- 同一份提示词（`src/prompt.md` 就是 FreeHand 的系统提示词，一字未改）。
+- FreeHand 的系统提示词，只加了一句：工具在各平台都叫 `bash`，提示词写明命令实际跑在哪个 shell 里，
+  模型据此写 PowerShell、bash 或 `cmd` 的语法。
 
 `FREEHAND_HOME` 设置时优先；`HANDFREE_HOME` 是给「想把两者分开」的机器的别名。两个都没设时，两边都用
 `~/.freehand`。
