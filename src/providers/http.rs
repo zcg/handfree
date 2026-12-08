@@ -209,6 +209,7 @@ pub fn post(url: &str, headers: &[(String, String)], body: &[u8], timeout_s: f64
     }
     let timeout = Duration::from_secs_f64(timeout_s);
     let mut builder = ureq::AgentBuilder::new()
+        .user_agent(crate::agent::USER_AGENT)
         .timeout_connect(timeout)
         .timeout_read(timeout)
         .timeout_write(timeout)

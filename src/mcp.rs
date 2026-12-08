@@ -282,7 +282,7 @@ impl Http {
             .post(&self.url)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream")
-            .set("User-Agent", concat!("tokencode/", env!("CARGO_PKG_VERSION")));
+            .set("User-Agent", crate::agent::USER_AGENT);
         for (key, value) in &self.headers {
             request = request.set(key, value);
         }

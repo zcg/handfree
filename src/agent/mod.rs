@@ -35,7 +35,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.1.1";
+/// The one version of the program. It is Cargo's, so `--version`, `doctor`, the session metadata, the ACP
+/// handshake and the `User-Agent` cannot drift apart: there used to be a second hand-written string here that
+/// said 0.1.1 while the binary said 0.1.0.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What every outgoing request carries in `User-Agent`: `freehand/<version>`, the same product string
+/// FreeHand's `Agent.user_agent` sends. Without it ureq announces itself as `ureq/<version>` and a gateway
+/// watching the traffic sees a bare HTTP library instead of the program.
+pub const USER_AGENT: &str = concat!("freehand/", env!("CARGO_PKG_VERSION"));
 const RETRY_DELAY_S: f64 = 0.2;
 const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
 const LOCAL_REFUSED_TRIES: u32 = 3;

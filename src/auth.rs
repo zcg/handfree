@@ -82,7 +82,11 @@ impl std::fmt::Display for HttpFail {
 }
 
 pub fn http_agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new().try_proxy_from_env(true).timeout(timeout).build()
+    ureq::AgentBuilder::new()
+        .user_agent(crate::agent::USER_AGENT)
+        .try_proxy_from_env(true)
+        .timeout(timeout)
+        .build()
 }
 
 fn read_reply(result: Result<ureq::Response, ureq::Error>) -> Result<Value, HttpFail> {

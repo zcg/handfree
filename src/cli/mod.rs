@@ -8,7 +8,7 @@ mod print;
 use crate::account;
 use crate::providers::NAMES as PROVIDERS;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = crate::agent::VERSION;
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const USAGE: &str = "usage: tokencode [-p TASK] [--json] [-c | --resume [SESSION]] [--fork] [--model MODEL] [--effort LEVEL]
                  [--provider {openai-responses,anthropic,openai-chat}] [--api-base URL] [--api-key-env NAME]

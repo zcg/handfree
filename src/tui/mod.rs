@@ -382,6 +382,9 @@ pub struct ScreenLog {
     pub lines: Vec<String>,
     /// Lines scrolled back from the newest.
     pub offset: usize,
+    /// The most lines `count()` has held: the scrollbar is measured from this, so a line still being written
+    /// cannot move the thumb.
+    pub total: usize,
     pub page: usize,
     /// The log line at the pane's first row, as last drawn.
     pub top: usize,
@@ -405,6 +408,7 @@ impl ScreenLog {
         ScreenLog {
             lines: vec![String::new()],
             offset: 0,
+            total: 0,
             page: 10,
             top: 0,
             height: 0,
@@ -435,6 +439,7 @@ impl ScreenLog {
             // reading earlier output: keep it where it is
             self.offset += parts.len() - 1;
         }
+        self.total = self.total.max(self.count());
     }
 
     /// The line the next print starts on.
@@ -456,6 +461,7 @@ impl ScreenLog {
         } else if self.offset > 0 {
             self.offset = (self.offset + self.lines.len()).saturating_sub(before);
         }
+        self.total = self.count();
     }
 
     pub fn scroll(&mut self, lines: isize) {
@@ -998,6 +1004,9 @@ pub struct InputArea<'a> {
     pub bar_kind: Kind,
     pub width: usize,
     pub height: usize,
+    /// The scrollbar as last drawn: (width, first row, rows long, pane rows, palette). An unchanged bar is
+    /// not written again, so a still bar cannot flicker.
+    bar_drawn: Option<(usize, usize, usize, usize, usize)>,
     /// Where the scrollbar is being dragged, if it is: the row inside the thumb the pointer took hold of.
     bar_grab: Option<usize>,
     /// What the key that ended the read returned.
@@ -1036,6 +1045,7 @@ impl<'a> InputArea<'a> {
             width: 80,
             height: 24,
             bar_grab: None,
+            bar_drawn: None,
             done: None,
         }
     }
@@ -1234,10 +1244,21 @@ impl<'a> InputArea<'a> {
 
     /// The scrollbar's thumb as drawn: (first row of the thumb, how many rows it is, rows of the pane).
     fn bar_thumb(&self) -> (usize, usize, usize) {
-        let total = self.log.count();
+        let total = self.log.total;
         let shown = self.log.height.min(total);
         let (at, len) = thumb(total, shown, self.log.offset);
         (at, len, shown)
+    }
+
+    /// Whether the scrollbar must be drawn: it is new, or its geometry, the pane's width or the colours changed.
+    /// A bar whose geometry is unchanged is left alone, so a still bar is not rewritten every frame.
+    fn bar_changed(&mut self, at: usize, len: usize, shown: usize, p: &'static style::Palette) -> bool {
+        let key = (self.width, at, len, shown, p as *const style::Palette as usize);
+        if self.bar_drawn == Some(key) {
+            return false;
+        }
+        self.bar_drawn = Some(key);
+        true
     }
 
     /// Whether (row, col) is the scrollbar: its two rightmost columns while the log is long enough to have one.
@@ -1250,7 +1271,7 @@ impl<'a> InputArea<'a> {
     /// The offset that puts the thumb's first row at `at`.
     fn bar_offset(&self, at: usize) -> usize {
         let (_, len, shown) = self.bar_thumb();
-        let most = self.log.count().saturating_sub(shown);
+        let most = self.log.total.saturating_sub(shown);
         let track = shown.saturating_sub(len);
         if track == 0 || most == 0 {
             return 0;
@@ -1452,7 +1473,10 @@ impl<'a> InputArea<'a> {
                     return true;
                 }
             }
-            KeyCode::Char('l') if ctrl => return true, // whatever drew over the screen: drawn again
+            KeyCode::Char('l') if ctrl => {
+                self.bar_drawn = None; // whatever drew over the screen is drawn again, the bar too
+                return true;
+            }
             KeyCode::Char('o') if ctrl => {
                 self.host.expand_last();
             }
@@ -2013,16 +2037,23 @@ impl<'a> InputArea<'a> {
         let log = self.log.view(log_height, &p);
         let mut out = std::io::stdout();
         let _ = queue!(out, cursor::Hide, cursor::MoveTo(0, 0));
+        // The scrollbar's geometry, from the line count that only grows: a tail still being written cannot move
+        // the thumb. While a bar is drawn its last column belongs to it, so the rows stop one cell short and no
+        // row's clear reaches the bar.
+        let shown = log.len();
+        let (at, len) = thumb(self.log.total, shown, self.log.offset);
+        let text_width = if len > 0 { self.width.saturating_sub(1).max(1) } else { self.width };
         let mut row = 0;
         for line in &log {
-            self.put(&mut out, row, line);
+            self.put_width(&mut out, row, line, text_width);
             row += 1;
         }
         // A scrollbar down the right edge of the pane, so it can be seen whether there is more above or below,
-        // and how far back the view is. Nothing is drawn when everything fits.
-        let (total, shown, offset) = (self.log.count(), log.len(), self.log.offset);
-        let (at, len) = thumb(total, shown, offset);
-        if len > 0 {
+        // and how far back the view is. Nothing is drawn when everything fits, and a bar that has not moved is
+        // not written again: a still bar must not flicker.
+        if len == 0 {
+            self.bar_drawn = None;
+        } else if self.bar_changed(at, len, shown, p) {
             for r in 0..shown {
                 let mut bar = Line::new();
                 let filled = at <= r && r < at + len;
@@ -2105,20 +2136,21 @@ impl<'a> InputArea<'a> {
         let _ = out.flush();
     }
 
-    /// One row, cut to the screen's width and cleared to its end.
-    /// One row drawn from `col` on, cleared to the end of the line: the scrollbar goes over the pane's last
-    /// column without disturbing what is already on the row.
+    /// One cell at (row, col): the scrollbar writes without clearing to its right, so the cell it has just
+    /// written is not erased again.
     fn put_at(&self, out: &mut impl Write, row: usize, col: usize, line: &Line) {
         let _ = queue!(out, cursor::MoveTo(col as u16, row as u16));
         for (st, text) in &line.parts {
-            let _ = queue!(out, ct::Print(st.ansi()), ct::Print(text), ct::Print("[0m"));
+            let _ = queue!(out, ct::Print(st.ansi()), ct::Print(text), ct::Print("\x1b[0m"));
         }
-        let _ = queue!(out, ct::Print("[0m"), terminal::Clear(terminal::ClearType::UntilNewLine));
+        let _ = queue!(out, ct::Print("\x1b[0m"));
     }
 
-    fn put(&self, out: &mut impl Write, row: usize, line: &Line) {
+    /// One row, cut to `width` cells. At the screen's width the rest of the line is cleared; short of it the row
+    /// is padded with spaces instead, so the column to its right (the scrollbar's) is never touched.
+    fn put_width(&self, out: &mut impl Write, row: usize, line: &Line, width: usize) {
         let _ = queue!(out, cursor::MoveTo(0, row as u16), ct::ResetColor);
-        let mut left = self.width;
+        let mut left = width;
         for (st, text) in &line.parts {
             if left == 0 {
                 break;
@@ -2127,7 +2159,16 @@ impl<'a> InputArea<'a> {
             left -= style::width(&shown); // `cells` never returns more than it was given
             let _ = queue!(out, ct::Print(st.ansi()), ct::Print(shown), ct::Print("\x1b[0m"));
         }
-        let _ = queue!(out, ct::Print("\x1b[0m"), terminal::Clear(terminal::ClearType::UntilNewLine));
+        let _ = queue!(out, ct::Print("\x1b[0m"));
+        if width >= self.width {
+            let _ = queue!(out, terminal::Clear(terminal::ClearType::UntilNewLine));
+        } else if left > 0 {
+            let _ = queue!(out, ct::Print(" ".repeat(left)));
+        }
+    }
+
+    fn put(&self, out: &mut impl Write, row: usize, line: &Line) {
+        self.put_width(out, row, line, self.width);
     }
 }
 
