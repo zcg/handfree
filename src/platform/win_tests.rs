@@ -87,6 +87,24 @@ fn a_private_directory_keeps_only_the_current_user() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// What `file_mode` reports has to agree with what was written: a file this crate made private reads back as
+/// private, and a file carrying the ACL a new file inherits does not.
+#[test]
+fn a_private_file_reads_back_as_private() {
+    let dir = scratch("mode");
+    let path = dir.join("secret.json");
+    fs::write(&path, b"{}").unwrap();
+    restrict_to_current_user(&path, false).unwrap();
+    assert!(super::win::is_private_to_current_user(&path));
+    assert_eq!(file_mode(&path), 0o600);
+
+    let inherited = dir.join("loose.json");
+    fs::write(&inherited, b"{}").unwrap();
+    assert!(!super::win::is_private_to_current_user(&inherited));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The daemon transport carries a request and its reply over a named pipe, and a pipe nobody serves does not
 /// exist.
 #[test]

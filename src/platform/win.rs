@@ -25,7 +25,7 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     AddAccessAllowedAceEx, EqualSid, GetAce, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount,
     GetTokenInformation, InitializeAcl, IsValidSid, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PSID,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE, PSID,
     PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -293,6 +293,10 @@ pub fn current_user_sid() -> Option<String> {
     text
 }
 
+/// `ACCESS_ALLOWED_ACE_TYPE`, the `AceType` of an entry that grants rather than denies. `windows-sys` 0.101 does
+/// not bind it; the Win32 value is 0.
+const ACE_TYPE_ALLOW: u8 = 0;
+
 // -- a file private to the current user ------------------------------------------------------------------------ //
 
 /// Replaces the ACL of `path` with one entry: the current user, full control. Inherited entries are dropped
@@ -391,8 +395,12 @@ pub fn is_private_to_current_user(path: &Path) -> bool {
                 false
             } else {
                 let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
-                let owner = std::ptr::addr_of!(allowed.SidStart) as PSID;
-                EqualSid(owner, me) != 0
+                // `SidStart` is a SID only in an allow ACE, and an inherit-only entry says nothing about this
+                // object. A deny entry, or one that only applies to what is created inside a folder, is not the
+                // owner's own access, so the DACL is not the private one this asks about.
+                let allow = allowed.Header.AceType == ACE_TYPE_ALLOW;
+                let inherited_only = allowed.Header.AceFlags & INHERIT_ONLY_ACE as u8 != 0;
+                allow && !inherited_only && EqualSid(std::ptr::addr_of!(allowed.SidStart) as PSID, me) != 0
             }
         };
     }
