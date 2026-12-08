@@ -56,7 +56,8 @@ Open a new terminal afterwards and `handfree` is on your PATH. Each script reads
 architecture (x64 or arm64), picks the matching archive, verifies its SHA-256 against the published
 `SHA256SUMS`, and installs it into a directory that is **already on your PATH** when a writable one exists:
 `~/.local/bin`, `~/bin`, `/usr/local/bin` or `/opt/homebrew/bin` on Linux and macOS; `~/.local/bin`,
-`~/bin` or `~/.cargo/bin` on Windows. When none of them qualifies it installs under your profile —
+`~/bin` or Rust's own `$CARGO_HOME/bin` (default `~/.cargo/bin`) on Windows. Rust's directory is tried
+last on both, and only when the toolchain is actually installed. When none of them qualifies it installs under your profile —
 `~/.local/bin`, or `%LOCALAPPDATA%\handfree\bin` — and adds that directory to your shell profile or user PATH inside
 one marked block, so running the script again cannot duplicate it.
 

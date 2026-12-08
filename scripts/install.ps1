@@ -92,10 +92,12 @@ if ($Prefix) {
     if (-not (Test-Writable $bin)) { throw "$bin is not writable; pick another -Prefix" }
 } else {
     # A directory already on PATH is the best home: nothing has to be edited afterwards.
+    # Rust's own bin last: located through CARGO_HOME, which moves it off %USERPROFILE%\.cargo.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     $candidates = @(
         (Join-Path $env:USERPROFILE '.local\bin'),
         (Join-Path $env:USERPROFILE 'bin'),
-        (Join-Path $env:USERPROFILE '.cargo\bin')
+        (Join-Path $cargoHome 'bin')
     )
     foreach ($candidate in $candidates) {
         if ((Test-Path $candidate) -and (Test-OnPath $candidate) -and (Test-Writable $candidate)) { $bin = $candidate; break }

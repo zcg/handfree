@@ -50,7 +50,8 @@ irm https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.ps1 | ie
 之后**开一个新终端**，`handfree` 就在 PATH 上了。脚本自己识别系统与架构（x64 或 arm64），挑对应压缩包，
 用发布的 `SHA256SUMS` 校验 SHA-256，然后**优先装进一个已经在 PATH 里、且可写的目录**：
 Linux/macOS 上依次看 `~/.local/bin`、`~/bin`、`/usr/local/bin`、`/opt/homebrew/bin`；
-Windows 上依次看 `~/.local/bin`、`~/bin`、`~/.cargo/bin`。都不满足时才装到用户目录 ——
+Windows 上依次看 `~/.local/bin`、`~/bin`、Rust 自己的 `$CARGO_HOME/bin`（未设置时是 `~/.cargo/bin`）。
+两边都把 Rust 的目录放在最后，而且只在真的装了工具链时才用。都不满足时才装到用户目录 ——
 `~/.local/bin`，或 `%LOCALAPPDATA%\handfree\bin` —— 并在 shell 配置或用户 PATH 里用一个带标记的区块加进去，
 重复运行不会写重复。
 

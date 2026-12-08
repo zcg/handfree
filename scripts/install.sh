@@ -55,7 +55,14 @@ else
   case ":$PATH:" in
     *":$HOME/.local/bin:"*) [ -d "$HOME/.local/bin" ] || mkdir -p "$HOME/.local/bin" 2>/dev/null || true ;;
   esac
-  for candidate in "$HOME/.local/bin" "$HOME/bin" "/usr/local/bin" "/opt/homebrew/bin"; do
+  # Rust's own bin last: it is on PATH on most machines that have a toolchain, and CARGO_HOME moves it.
+  cargo_bin=""
+  if [ -n "${CARGO_HOME:-}" ] && [ -d "$CARGO_HOME/bin" ]; then
+    cargo_bin="$CARGO_HOME/bin"
+  elif [ -d "$HOME/.cargo/bin" ]; then
+    cargo_bin="$HOME/.cargo/bin"
+  fi
+  for candidate in "$HOME/.local/bin" "$HOME/bin" "/usr/local/bin" "/opt/homebrew/bin" ${cargo_bin:+"$cargo_bin"}; do
     if writable "$candidate" && printf '%s' ":$PATH:" | grep -q ":$candidate:"; then
       bin_dir="$candidate"
       break
