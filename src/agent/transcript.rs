@@ -23,11 +23,15 @@ pub fn truncate_middle(text: &str, limit: usize, full_path: Option<&str>) -> Str
 }
 
 /// The one tool, bash; its description names the account commands run as.
-pub fn tool_specs(user: &str) -> Value {
+pub fn tool_specs(user: &str, configured_shell: Option<&str>) -> Value {
+    // The tool is called `bash` for every shell, because that is the name the transcript, the journal and the
+    // goldens use; what the description promises is the shell the command really runs in.
+    let shell = crate::platform::shell_label(configured_shell);
+    let background = crate::platform::background_hint(configured_shell);
     json!([{
         "type": "function",
         "name": "bash",
-        "description": format!("Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."),
+        "description": format!("Run a shell command ({shell}) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: {background}  then read LOG later."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -130,9 +134,10 @@ pub fn image_payload(part: &Map<String, Value>) -> String {
 /// {"kb", "w", "h"} of a base64 image (width and height when its header gives them).
 pub fn image_size(payload: &str) -> Value {
     let b64 = if payload.starts_with("data:") { payload.split_once("base64,").map_or(payload, |(_, d)| d) } else { payload };
-    let mut out = json!({"kb": b64.len() * 3 / 4 / 1024});
-    let head_len = b64.len().min(87_384);
-    let mut head_b64 = b64[..head_len].to_string();
+    // Python's `len(b64)` and `b64[:87_384]` both count characters; a byte count here misreports a payload that
+    // is not ASCII and, worse, cuts a multi-byte character in half at the 87_384 mark (a panic).
+    let mut out = json!({"kb": b64.chars().count() * 3 / 4 / 1024});
+    let mut head_b64: String = b64.chars().take(87_384).collect();
     while head_b64.len() % 4 != 0 {
         head_b64.push('=');
     }
@@ -279,5 +284,36 @@ mod tests {
         let after = vec![json!({"text": "x".repeat(50)})];
         let (est, _, _) = estimate_tokens(1000, &before, &after);
         assert!(est.unwrap() < 1000);
+    }
+
+    /// The description promises the shell the command really runs in, and the background-job idiom of that shell.
+    #[test]
+    fn the_description_follows_the_configured_shell() {
+        let ps = tool_specs("me", Some("pwsh"))[0]["description"].as_str().unwrap().to_string();
+        // `pwsh` and `cmd` are found through the PATH, so on a system without them the description names the shell
+        // the command really runs in, which is the POSIX one. The PowerShell and cmd wording is Windows-only.
+        if cfg!(windows) {
+            assert!(ps.contains("pwsh -NoProfile -Command"), "{ps}");
+            assert!(ps.contains("Start-Process"), "{ps}");
+            assert!(!ps.contains("nohup"), "{ps}");
+        }
+
+        let bash = tool_specs("me", Some("bash"))[0]["description"].as_str().unwrap().to_string();
+        assert!(bash.contains("bash -lc"), "{bash}");
+        assert!(bash.contains("nohup CMD > LOG 2>&1 &"), "{bash}");
+
+        if cfg!(windows) {
+            let cmd = tool_specs("me", Some("cmd"))[0]["description"].as_str().unwrap().to_string();
+            assert!(cmd.contains("cmd /c"), "{cmd}");
+            assert!(cmd.contains("start /b"), "{cmd}");
+        }
+
+        // The tool keeps its name, and the rest of the wording is FreeHand's.
+        for spec in [tool_specs("me", Some("pwsh")), tool_specs("me", Some("bash"))] {
+            assert_eq!(spec[0]["name"], "bash");
+            let d = spec[0]["description"].as_str().unwrap();
+            assert!(d.contains("as me in the workdir from config.json"), "{d}");
+            assert!(d.contains("combined stdout+stderr and the exit code"), "{d}");
+        }
     }
 }

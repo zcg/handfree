@@ -115,6 +115,16 @@ pub struct Config(pub Map<String, Value>);
 
 static NULL: Value = Value::Null;
 
+/// Whether a model slug names the GPT-6 family or later (`gpt-6`, `gpt-6.1`, `gpt-6-mini`, `gpt-10`): the models
+/// whose Responses endpoint takes a `response.steer` frame.
+fn is_gpt6_family(slug: &str) -> bool {
+    let Some(rest) = slug.strip_prefix("gpt-") else { return false };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let Ok(major) = digits.parse::<u32>() else { return false };
+    let tail = &rest[digits.len()..];
+    major >= 6 && (tail.is_empty() || tail.starts_with('.') || tail.starts_with('-'))
+}
+
 impl Config {
     pub fn defaults() -> Config {
         Config(default_config())
@@ -159,6 +169,31 @@ impl Config {
     }
 
     /// `bool(cfg.get(key, default))`: a missing key takes the default, a present null is false.
+    /// Whether a model call can be steered while it streams: the Responses API's WebSocket mode, where a message typed
+    /// while the model works goes into the running response instead of waiting for the next call.
+    ///
+    /// Only for an interface someone types into, and by default only where it exists: the GPT-6 family at OpenAI
+    /// itself. `mid_turn_steering`: "auto", "on" or "off".
+    pub fn steer_available(&self, typed_into: bool, ws_off: bool) -> bool {
+        if !typed_into || ws_off {
+            return false;
+        }
+        if crate::providers::ProviderKind::of(self) != Ok(crate::providers::ProviderKind::Responses) {
+            return false;
+        }
+        let setting = self.get("mid_turn_steering");
+        if setting == &Value::Bool(false) || setting.as_str() == Some("off") {
+            return false;
+        }
+        if setting == &Value::Bool(true) || setting.as_str() == Some("on") {
+            return true;
+        }
+        let base = self.text_or("api_base", "");
+        let host = base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").to_ascii_lowercase();
+        let slug = self.model().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        host == "api.openai.com" && is_gpt6_family(&slug)
+    }
+
     pub fn flag(&self, key: &str, default: bool) -> bool {
         match self.0.get(key) {
             None => default,

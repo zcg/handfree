@@ -1,0 +1,2160 @@
+//! A session driven by a program instead of the terminal interface: the web interface (server.rs).
+//!
+//! A Controller owns one session's Agent. It runs each turn in a thread, as the terminal interface does, and
+//! reports what happens as plain JSON objects to whoever listens. What has happened before is read back from the
+//! journal with `history()`, in the same shapes.
+//!
+//! FreeHand's control.py is wider than this port: its suggestions (suggestions.py: the next question to offer),
+//! its `!command` shell and its mid-turn steering (wsclient.py) are not ported. `handfree` has one tool and runs
+//! over HTTP, so a message typed while a turn runs is queued and sent as the next turn. The file snapshots
+//! (snapshots.py) are: a checkpoint is taken before every turn, and undo, the rewind of the files and the
+//! changed-files list work as they do there. The checkpoint is taken before the model is called rather than
+//! while it is, so nothing has to wait for it.
+
+use crate::agent::{Agent, Stop};
+use crate::config::{number, truthy, Config};
+use crate::export;
+use crate::home::{self, atomic_write_json, read_json};
+use crate::hooks::SessionHooks;
+use crate::providers::ProviderKind;
+use crate::pyjson;
+use crate::session;
+use crate::settings;
+use base64::Engine;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// Characters of a command's output sent to an interface; the whole is in the session.
+pub const OUTPUT_MAX: usize = 20000;
+/// How often a running command's output file is read for the interface.
+const TAIL_EVERY: Duration = Duration::from_millis(200);
+/// How often the journal is looked at for what another Freehand process does.
+const WATCH_EVERY: Duration = Duration::from_millis(500);
+pub const IMAGES_MAX: usize = 8;
+const IMAGE_FILE_MAX: u64 = 20_000_000;
+const BUFFER_MAX: usize = 500;
+/// Characters of a diff the page is sent; the whole of it is in the folder's snapshot repository.
+const PATCH_MAX: usize = 400_000;
+
+/// What a turn is at after *event*: thinking, writing, running a command (its first line) or another tool,
+/// retrying, compacting; None once it ended. Events that say nothing new keep *was*.
+///
+/// *label* is the description of the turn's latest step, kept while the model thinks between steps.
+pub fn doing(event: &Value, was: Option<&Value>) -> Option<Value> {
+    let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
+    let label = was.and_then(|w| w.get("label")).filter(|l| truthy(l)).map(|l| json!({"label": l})).unwrap_or_else(|| json!({}));
+    let mut out = match kind {
+        "model_call" | "reasoning" | "tool_end" | "retry_end" => {
+            if kind == "reasoning" && was.and_then(|w| w.get("kind")).and_then(Value::as_str) == Some("thinking") {
+                return was.cloned();
+            }
+            json!({"kind": "thinking"})
+        }
+        "text" => {
+            if was.and_then(|w| w.get("kind")).and_then(Value::as_str) == Some("writing") {
+                return was.cloned();
+            }
+            json!({"kind": "writing"})
+        }
+        "tool_start" => {
+            let args = event.get("args").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
+            let description = args.get("description").and_then(Value::as_str).map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "));
+            let description = description.map(|d| d.chars().take(120).collect::<String>());
+            let line = description.clone().filter(|d| !d.is_empty()).or_else(|| {
+                let command = match args.get("command") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) if !truthy(v) => String::new(),
+                    Some(v) => pyjson::default(v),
+                    None => String::new(),
+                };
+                export::splitlines(&command).into_iter().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
+            });
+            let label = description.filter(|d| !d.is_empty()).map(|d| json!({"label": d})).unwrap_or_else(|| json!({}));
+            let text: String = line.unwrap_or_default().chars().take(160).collect();
+            return Some(if event.get("name").and_then(Value::as_str) == Some("bash") {
+                json!({"kind": "command", "text": text, "label": label["label"]})
+            } else {
+                json!({"kind": "tool", "text": event.get("name").map(export::pystr).unwrap_or_default(), "label": label["label"]})
+            });
+        }
+        "retry" => json!({"kind": "retrying"}),
+        "compaction_start" => json!({"kind": "compacting"}),
+        "turn_end" | "idle" | "interrupt" => return None,
+        _ => return was.cloned(),
+    };
+    if let Some(map) = out.as_object_mut() {
+        if let Some(l) = label.get("label") {
+            map.insert("label".into(), l.clone());
+        }
+    }
+    Some(out)
+}
+
+/// Something the person has to know about before a turn can start; the message is for them, *detail* (what a tool
+/// said) for a bug report.
+#[derive(Debug, Clone)]
+pub struct ControlError {
+    pub message: String,
+    pub detail: String,
+}
+
+impl ControlError {
+    pub fn new(message: impl Into<String>) -> ControlError {
+        ControlError { message: message.into(), detail: String::new() }
+    }
+
+    pub fn detailed(message: impl Into<String>, detail: impl Into<String>) -> ControlError {
+        ControlError { message: message.into(), detail: detail.into() }
+    }
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, ControlError>;
+
+/// The middle of a long text, with how much was left out.
+pub fn clip(text: &str, limit: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return text.to_string();
+    }
+    let head: String = chars[..limit / 2].iter().collect();
+    let tail: String = chars[chars.len() - limit / 2..].iter().collect();
+    format!("{head}\n… {} characters …\n{tail}", pyjson::commas((chars.len() - limit) as i64))
+}
+
+fn edit_event(data: &Value, you: bool) -> Value {
+    if truthy(&data["viewed"]) {
+        return json!({"type": "context_edit", "viewed": true, "note": export::viewed_note(data["viewed"].as_array().map(Vec::as_slice).unwrap_or_default())});
+    }
+    json!({"type": "context_edit", "you": you, "note": export::edit_note(data),
+           "tokens_before": data["tokens_before"], "tokens_after": data["tokens_after_est"]})
+}
+
+/// The full output of a bash tool entry, from its output file (without the `$ command` line).
+fn bash_output(_dir: &Path, args: &Map<String, Value>, result: &Value) -> String {
+    let path = result.get("output").map(export::pystr).unwrap_or_default();
+    if path.is_empty() {
+        return String::new();
+    }
+    let text = fs::read(Path::new(&path)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    match args.get("command").and_then(Value::as_str).map(|c| format!("$ {c}\n")) {
+        Some(prefix) if text.starts_with(&prefix) => text[prefix.len()..].to_string(),
+        _ => text.split_once('\n').map_or(text.clone(), |(_, rest)| rest.to_string()),
+    }
+}
+
+/// The session so far as the events an interface shows, from its journal. "at" is when each happened.
+pub fn history(d: &Path) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    let mut asked = 0i64;
+    // The images sent with each message, stored in order: matched to the messages by when they were sent (a
+    // rewound message keeps its images in the folder, so counting the messages shown would go wrong after a rewind).
+    let mut stored = stored_images(d).into_iter();
+    let mut pictures: HashMap<String, Vec<String>> = HashMap::new();
+    for ev in export::journal(d) {
+        let images = crate::config::int_of(&ev["images"]).max(0) as usize;
+        if ev["kind"] == "user" && images > 0 {
+            let names: Vec<String> = (0..images).filter_map(|_| stored.next()).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+            pictures.insert(ev["ts"].to_string(), names);
+        }
+    }
+    for e in timeline(d) {
+        match e {
+            Entry::User { text, queued, images, at } => {
+                let mut entry = json!({"type": "user", "text": text, "queued": queued, "images": images, "at": at,
+                                       "pictures": pictures.get(&at.to_string()).cloned().unwrap_or_default()});
+                if !queued {
+                    entry["n"] = json!(asked);
+                    asked += 1;
+                }
+                out.push(entry);
+            }
+            Entry::Shared(text) => out.push(json!({"type": "shared", "text": clip(&text, OUTPUT_MAX)})),
+            Entry::Assistant { text, at } => out.push(json!({"type": "assistant", "text": text, "at": at})),
+            Entry::Reasoning { text, at } => out.push(json!({"type": "thought", "text": text, "at": at})),
+            Entry::Finish { summary, at } => out.push(json!({"type": "finish", "summary": summary, "at": at})),
+            Entry::Edit(data) => out.push(edit_event(&data, data["you"].as_bool().unwrap_or(false))),
+            Entry::Compaction(data) => out.push(json!({"type": "compaction", "note": export::compaction_note(&data)})),
+            Entry::Interrupt { at } => {
+                if let Some(last) = out.last_mut() {
+                    if last["type"] == "assistant" {
+                        last["cut"] = json!(true); // what the model was writing when it was stopped
+                    }
+                }
+                out.push(json!({"type": "interrupt", "at": at}));
+            }
+            Entry::Refusal => out.push(json!({"type": "turn_end", "status": "stopped_refusal", "summary": ""})),
+            Entry::TurnEnd { status, summary, at } => out.push(json!({"type": "turn_end", "status": status, "summary": summary, "at": at})),
+            Entry::Changes { files, commit, to } => out.push(json!({"type": "changes", "files": files, "commit": commit, "to": to})),
+            Entry::Tool { kind, args, result, stopped } => {
+                let args_map = args.clone();
+                let args = if args.contains_key("_truncated") { json!({"command": args["_truncated"]}) } else { Value::Object(args) };
+                let mut entry = json!({"type": "tool", "name": kind, "args": args, "done": result.is_some(), "ok": true,
+                                       "status": "", "at": result.as_ref().map(|r| r["ts"].clone()).unwrap_or(Value::Null)});
+                if kind == "bash" && result.is_some() {
+                    let r = result.clone().unwrap_or(Value::Null);
+                    let took = format!("{:.1}s", number(&r["duration_s"]).unwrap_or(0.0));
+                    let killed = truthy(&r["killed"]);
+                    let ok = number(&r["exit_code"]) == Some(0.0) && !killed;
+                    let status = if killed {
+                        format!("killed after {took}")
+                    } else if ok {
+                        took.clone()
+                    } else {
+                        format!("exit {} · {took}", r["exit_code"].as_i64().map(|n| n.to_string()).unwrap_or_else(|| export::pystr(&r["exit_code"])))
+                    };
+                    let output = bash_output(d, &args_map, &r);
+                    entry["output"] = json!(clip(output.trim_end_matches('\n'), OUTPUT_MAX));
+                    entry["ok"] = json!(ok);
+                    entry["status"] = json!(status);
+                } else if result.is_none() {
+                    entry["ok"] = json!(false);
+                    entry["status"] = json!(if stopped { "stopped" } else { "no result" });
+                }
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+/// One item of the transcript for the context view: what it is, how big, and how it starts. The three APIs keep
+/// different shapes; this reads all of them.
+pub fn item_summary(item: &Value) -> Value {
+    let dumped = pyjson::unicode(item);
+    let size = dumped.chars().count();
+    let mut kind = "note";
+    let mut texts: Vec<String> = vec![];
+    if let Some(obj) = item.as_object() {
+        let role = obj.get("role").and_then(Value::as_str).unwrap_or_default();
+        let typ = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+        let content = obj.get("content");
+        let blocks: Vec<&Value> = content.and_then(Value::as_array).map(|a| a.iter().filter(|b| b.is_object()).collect()).unwrap_or_default();
+        let types: Vec<&str> = blocks.iter().filter_map(|b| b.get("type").and_then(Value::as_str)).collect();
+        let has = |name: &str| types.contains(&name);
+        if typ == "reasoning" || (has("thinking") || has("redacted_thinking")) && !has("text") && !has("tool_use") {
+            kind = "reasoning";
+        } else if typ == "function_call" || role == "assistant" && (truthy(obj.get("tool_calls").unwrap_or(&Value::Null)) || has("tool_use")) {
+            kind = "call";
+        } else if typ == "function_call_output" || role == "tool" || has("tool_result") {
+            kind = "result";
+        } else if role == "user" {
+            kind = "user";
+        } else if role == "assistant" {
+            kind = "assistant";
+        }
+        if let Some(Value::String(s)) = content {
+            texts.push(s.clone());
+        }
+        for b in &blocks {
+            let input = b.get("input").cloned().unwrap_or(json!({}));
+            texts.push(export::pystr(&b["text"]).to_string());
+            let other = if truthy(&b["content"]) { export::pystr(&b["content"]) } else { export::pystr(&input["command"]) };
+            let picked = if truthy(&b["text"]) { export::pystr(&b["text"]) } else { other };
+            texts.push(picked);
+        }
+        if truthy(obj.get("output").unwrap_or(&Value::Null)) {
+            texts.push(export::pystr(&obj["output"]));
+        }
+        for part in obj.get("summary").and_then(Value::as_array).into_iter().flatten().filter(|p| p.is_object()) {
+            texts.push(export::pystr(&part["text"]));
+        }
+        if typ == "function_call" {
+            let arguments = obj.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+            match serde_json::from_str::<Value>(arguments) {
+                Ok(parsed) => {
+                    let command = export::pystr(&parsed["command"]);
+                    texts.push(if truthy(&parsed["command"]) { command } else { arguments.to_string() });
+                }
+                Err(_) => texts.push(arguments.to_string()),
+            }
+        }
+        for call in obj.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+            texts.push(export::pystr(&call["function"]["arguments"]));
+        }
+    }
+    let images = if size < 5_000_000 { dumped.matches("\"input_image\"").count() + dumped.matches("\"image\"").count() } else { 0 };
+    let preview: String = texts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+    if kind == "user" && preview.starts_with("[harness]") {
+        kind = "note";
+    }
+    json!({"kind": kind, "chars": size, "preview": preview, "images": images})
+}
+
+/// What the model had written of a reply when it was stopped, as an item of its transcript in this provider's
+/// format: the model reads on from there, as the person saw it.
+pub fn said_item(provider: ProviderKind, text: &str) -> Option<Value> {
+    match provider {
+        ProviderKind::Responses => Some(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})),
+        ProviderKind::Chat => Some(json!({"role": "assistant", "content": text})),
+        ProviderKind::Anthropic => Some(json!({"role": "assistant", "content": [{"type": "text", "text": text}]})),
+    }
+}
+
+/// The images kept with a session, in the order they were sent.
+pub fn stored_images(dir: &Path) -> Vec<PathBuf> {
+    export::stored_images(dir)
+}
+
+/// Keeps an image with the session, under the next free number (what the page later asks for by name).
+pub fn store_image(dir: &Path, data: &[u8]) -> PathBuf {
+    export::store_image(dir, data)
+}
+
+/// An image part in the transcript's own format, or None when the bytes are not an image.
+pub fn image_part(data: &[u8]) -> Option<Value> {
+    crate::inputs::image_part(data)
+}
+
+fn bash_parts(result: &str) -> (String, bool, String) {
+    let (body, tail) = match result.rsplit_once('\n') {
+        Some((body, tail)) if tail.starts_with('[') => (body.to_string(), tail.to_string()),
+        _ => (result.to_string(), String::new()),
+    };
+    let ok = tail.starts_with("[exit 0");
+    let parts: Vec<&str> = if tail.is_empty() { vec!["not run"] } else { tail.trim_matches(['[', ']']).split(", ").collect() };
+    let chosen = if ok { &parts[1..] } else { &parts[..] };
+    (body, ok, chosen.join(" · "))
+}
+
+fn key_text(env: &str) -> String {
+    if env.is_empty() {
+        return String::new();
+    }
+    if std::env::var(env).is_ok_and(|v| !v.is_empty()) {
+        return format!("{env} in the environment");
+    }
+    if crate::auth::api_key(env).is_some() {
+        return format!("{env} saved");
+    }
+    String::new()
+}
+
+/// How this session signs its requests, in the page's words.
+pub fn plan_text(cfg: &Config, auth_kind: &str) -> String {
+    let provider = cfg.text_or("provider", "openai-responses");
+    let env = cfg.text_or("api_key_env", "");
+    let base = cfg.text_or("api_base", "").trim_end_matches('/').to_string();
+    let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
+    let own = kind.api_base().trim_end_matches('/');
+    let via = if !base.is_empty() && !own.is_empty() && base != own { format!(" via {}", host_of(&base)) } else { String::new() };
+    match kind {
+        ProviderKind::Anthropic => {
+            let key = key_text(&env);
+            if key.is_empty() {
+                format!("Anthropic API{via} · no key: handfree login anthropic")
+            } else {
+                format!("Anthropic API{via} · {key}")
+            }
+        }
+        ProviderKind::Chat => format!("{} · {}", cfg.text_or("api_base", "set api_base"), if key_text(&env).is_empty() { "no API key".into() } else { key_text(&env) }),
+        ProviderKind::Responses => {
+            if auth_kind == "chatgpt" {
+                return "Using ChatGPT plan · Manage usage: https://chatgpt.com/codex/settings/usage".into();
+            }
+            if !key_text(&env).is_empty() {
+                return format!("Using {}{via}", key_text(&env));
+            }
+            if auth_kind == "api_key" {
+                return format!("Using an API key{via}");
+            }
+            "Not signed in: /login, or set OPENAI_API_KEY".into()
+        }
+    }
+}
+
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split(['/', '?', '#']).next().unwrap_or("").split('@').next_back().unwrap_or("").split(':').next().unwrap_or("").to_string()
+}
+
+/// The service a session's requests go to, in a few words for the sidebar.
+pub fn service_text(cfg: &Map<String, Value>, auth_kind: &str) -> String {
+    let provider = cfg.get("provider").and_then(Value::as_str).unwrap_or("openai-responses");
+    let base = cfg.get("api_base").and_then(Value::as_str).unwrap_or("").trim_end_matches('/');
+    let kind = ProviderKind::parse(Some(provider)).unwrap_or(ProviderKind::Responses);
+    let own = kind.api_base().trim_end_matches('/');
+    if !base.is_empty() && !own.is_empty() && base != own {
+        return host_of(base);
+    }
+    match kind {
+        ProviderKind::Anthropic => "Anthropic API".into(),
+        ProviderKind::Chat => crate::connections::services().find(|s| s.provider == provider && s.api_base.trim_end_matches('/') == base).map(|s| format!("{} API", s.label)).unwrap_or_else(|| if base.is_empty() { "No service set".into() } else { host_of(base) }),
+        ProviderKind::Responses => {
+            if auth_kind == "chatgpt" {
+                "ChatGPT plan".into()
+            } else {
+                "OpenAI API".into()
+            }
+        }
+    }
+}
+
+fn cost_text(meta: &Map<String, Value>, long: bool) -> String {
+    if !meta.get("cost_known").map_or(true, truthy) || !truthy(meta.get("input_tokens").unwrap_or(&Value::Null)) {
+        return String::new();
+    }
+    let cost = number(meta.get("cost_usd").unwrap_or(&Value::Null)).unwrap_or(0.0);
+    if meta.get("auth").and_then(Value::as_str) == Some("chatgpt") {
+        return format!("≈${cost:.2}{}", if long { " at API prices" } else { "" });
+    }
+    format!("${cost:.2}")
+}
+
+fn context_share(cfg: &Config, meta: &Map<String, Value>) -> Value {
+    let window = cfg.number("context_window");
+    let used = number(meta.get("last_context_tokens").unwrap_or(&Value::Null)).unwrap_or(0.0);
+    match window {
+        Some(w) if w != 0.0 && used != 0.0 => json!((used / w).min(1.0)),
+        _ => Value::Null,
+    }
+}
+
+pub fn model_efforts(cfg: &Config, model: Option<&str>) -> Vec<String> {
+    let name = model.map(str::to_string).unwrap_or_else(|| cfg.model());
+    let cache = settings::models_cache();
+    let tables = [crate::modelmetadata::clean_efforts(cache.get("efforts").unwrap_or(&Value::Null)), crate::modelmetadata::bundled_efforts().clone()];
+    match crate::modelmetadata::efforts(&tables, cfg.get("api_base"), &name) {
+        Some(found) => found,
+        None => crate::modelmetadata::DEFAULT_EFFORTS.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// What a model switch changes besides the model: only explicitly configured per-model options override the
+/// connection defaults, and an effort the new model does not take becomes the nearest one it does.
+fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value> {
+    let options = config.get("model_options").filter(|o| truthy(o)).cloned().unwrap_or_else(|| json!({}));
+    let defaults = config.get("model_defaults").filter(|d| truthy(d)).cloned().unwrap_or_else(|| json!({}));
+    let mut changed = Map::new();
+    if options.as_object().map_or(true, Map::is_empty) {
+        let window = defaults["context_window"].clone();
+        changed.insert("context_window".into(), if truthy(&window) { window } else { json!(settings::context_window(model)) });
+    } else {
+        for key in ["context_window", "max_output_tokens", "request_extra"] {
+            changed.insert(key.into(), defaults.get(key).cloned().unwrap_or(Value::Null));
+        }
+        changed.insert("reasoning_effort".into(), defaults.get("reasoning_effort").cloned().unwrap_or_else(|| json!("high")));
+        if let Some(mine) = options.get(model).and_then(Value::as_object) {
+            for (key, value) in mine {
+                if !value.is_null() {
+                    changed.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        if !changed.get("context_window").is_some_and(truthy) {
+            changed.insert("context_window".into(), json!(settings::context_window(model)));
+        }
+    }
+    let cfg = Config(config.clone());
+    let effort = changed.get("reasoning_effort").cloned().or_else(|| config.get("reasoning_effort").cloned()).unwrap_or_else(|| json!("high"));
+    let fitted = fit_effort(effort.as_str().unwrap_or("high"), &model_efforts(&cfg, Some(model)));
+    if fitted != effort.as_str().unwrap_or("high") {
+        changed.insert("reasoning_effort".into(), json!(fitted));
+    }
+    changed
+}
+
+fn fit_effort(effort: &str, efforts: &[String]) -> String {
+    const LEVELS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+    if efforts.is_empty() || efforts.iter().any(|e| e == effort) {
+        return effort.to_string();
+    }
+    let at = LEVELS.iter().position(|l| *l == effort).unwrap_or(3);
+    let choices: Vec<&String> = efforts.iter().filter(|e| e.as_str() != "none").collect();
+    let choices = if choices.is_empty() { efforts.iter().collect::<Vec<_>>() } else { choices };
+    let rank = |e: &str| LEVELS.iter().position(|l| *l == e).unwrap_or(0);
+    choices.into_iter().min_by_key(|e| ((rank(e) as i64 - at as i64).abs(), -(rank(e) as i64))).map(|e| e.clone()).unwrap_or_else(|| effort.to_string())
+}
+
+fn efforts_text(offered: &[String]) -> String {
+    let names: Vec<String> = offered.iter().map(|e| if e == "none" { "off".into() } else if offered.len() == 2 && offered[0] == "none" && e == "high" { "on".into() } else { e.clone() }).collect();
+    match names.len() {
+        0 => String::new(),
+        1 => names[0].clone(),
+        n => format!("{} or {}", names[..n - 1].join(", "), names[n - 1]),
+    }
+}
+
+/// An opaque picker identity: connection edits invalidate lists without exposing connection details.
+fn models_scope(cfg: &Config) -> String {
+    let identity = json!([cfg.get("connection_id").as_str().unwrap_or("current"), cfg.text_or("api_key_env", ""), cfg.text_or("auth", "auto")]);
+    home::sha256_hex(pyjson::compact(&identity).as_bytes())[..16].to_string()
+}
+
+/// What the page shows around the conversation: the model, the context, the cost.
+#[derive(Clone)]
+struct State {
+    busy: bool,
+    stopping: bool,
+    retry: Option<Value>,
+    transport_notice: Option<Value>,
+    elsewhere: bool,
+    queued: Vec<String>,
+    waiting: Vec<Value>,
+    pending: Map<String, Value>,
+    asked_at: f64,
+    elsewhere_since: Option<f64>,
+    /// The service refused WebSocket mode: messages queue for the next turn.
+    steer_off: bool,
+    /// The completed turn a suggestion may be asked for; changes with every finished turn.
+    suggestion_turn: Option<String>,
+}
+
+/// The parts of a turn shared with the thread that runs it.
+struct Inner {
+    state: State,
+    /// Recent events for SSE Last-Event-ID replay.
+    buffer: VecDeque<Value>,
+    seq: i64,
+    doing: Option<Value>,
+    listeners: Vec<std::sync::mpsc::Sender<Value>>,
+    queued: Vec<String>,
+    waiting: Vec<Value>,
+    /// Follow-ups that become their own turn once the running one is over.
+    deferred: Vec<(String, Vec<(String, Vec<u8>)>)>,
+    pending: Map<String, Value>,
+    journal_size: u64,
+    closed: bool,
+    titling: bool,
+    said: String,
+    said_at: usize,
+    turn_tools: i64,
+    /// The `turn_end` of a stopped turn, emitted once the files are put back (after `idle` is known).
+    interrupted_event: Option<Value>,
+    fresh: bool,
+    /// What `state()` reads of the agent, kept here so that a request never waits for the turn: a turn holds
+    /// the agent for as long as it runs, and the page asks for the state many times while it does.
+    view: Option<(Config, Map<String, Value>, usize)>,
+}
+
+/// The session's agent. It is only ever touched while this controller's lock is held, and the observer it carries
+/// is installed by the turn thread and calls back into the same controller; the runtime's observer type is not
+/// `Send`, so this states what the locking already guarantees.
+struct AgentCell(Mutex<Agent>);
+
+/// The folder's file snapshots. `Snapshots` keeps its bookkeeping in cells, so it is not `Send`; it is only
+/// ever touched while this controller's lock is held.
+struct SnapCell(Mutex<crate::snapshots::Snapshots>);
+
+unsafe impl Send for SnapCell {}
+unsafe impl Sync for SnapCell {}
+
+unsafe impl Send for AgentCell {}
+unsafe impl Sync for AgentCell {}
+
+pub struct Controller {
+    pub dir: PathBuf,
+    pub cwd: PathBuf,
+    agent: AgentCell,
+    /// Messages typed while a turn runs, shared with the agent (which may steer the running response).
+    inbox: std::sync::Arc<Mutex<crate::agent::Inbox>>,
+    /// The next-question suggestion: one paid request per completed turn, cached.
+    suggestions: crate::suggestions::Suggestions,
+    inner: Mutex<Inner>,
+    tail_stop: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    snaps: SnapCell,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+thread_local! {
+    /// The agent this thread is running a turn with, for as long as it holds it. The observer a turn installs is
+    /// called by the agent itself, on this thread, with the agent's lock held, and a mutex is not re-entrant: what
+    /// the observer reads of the agent goes through this rather than waiting for a lock it already holds.
+    static RUNNING: std::cell::Cell<*mut Agent> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+impl Controller {
+    /// What `state()` reads of the agent: this thread's running agent when it holds one, else the locked one.
+    fn agent_view(&self) -> (Config, Map<String, Value>, usize) {
+        let running = RUNNING.with(|r| r.get());
+        if !running.is_null() {
+            // SAFETY: the pointer was taken from the guard this thread holds around `submit` and is cleared before
+            // that guard is dropped, so it is valid, unaliased and unreachable from any other thread.
+            let agent = unsafe { &*running };
+            (agent.cfg.clone(), agent.meta.clone(), agent.items.len())
+        } else {
+            let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            (agent.cfg.clone(), agent.meta.clone(), agent.items.len())
+        }
+    }
+
+    /// How many items the transcript has, read the way `agent_view` reads the rest.
+    fn agent_items(&self) -> usize {
+        let running = RUNNING.with(|r| r.get());
+        if !running.is_null() {
+            // SAFETY: as in `agent_view`.
+            unsafe { (*running).items.len() }
+        } else {
+            self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).items.len()
+        }
+    }
+
+    /// Records what `state()` shows of the agent; called with the agent held.
+    fn remember_view(&self, agent: &Agent) {
+        lock(&self.inner).view = Some((agent.cfg.clone(), agent.meta.clone(), agent.items.len()));
+    }
+
+    pub fn open(session_dir: &Path, cwd: &Path) -> Result<Arc<Controller>> {
+        let mut agent = Agent::open(session_dir).map_err(|e| ControlError::detailed("The session could not be opened.", e.to_string()))?;
+        agent.log_to_stderr = false;
+        let resumed = agent.start().map_err(ControlError::new)?;
+        let fresh = !resumed || agent.items.is_empty();
+        agent.hooks = Some(SessionHooks::attach(session_dir, cwd));
+        // The folder the commands run in, which is what the snapshots are of.
+        let workdir = agent.cfg.text("workdir").map(PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
+        let controller = Arc::new(Controller {
+            dir: session_dir.to_path_buf(),
+            cwd: cwd.to_path_buf(),
+            snaps: SnapCell(Mutex::new(crate::snapshots::Snapshots::new(session_dir, &workdir))),
+            agent: AgentCell(Mutex::new(agent)),
+            inbox: std::sync::Arc::new(Mutex::new(crate::agent::Inbox::new())),
+            suggestions: crate::suggestions::Suggestions::new(session_dir.join(".state").join("suggestion.json")),
+            inner: Mutex::new(Inner {
+                state: State {
+                    busy: false, stopping: false, retry: None, transport_notice: None, elsewhere: false, queued: vec![],
+                    waiting: vec![], pending: Map::new(), asked_at: 0.0, elsewhere_since: None, steer_off: false,
+                    suggestion_turn: None,
+                },
+                buffer: VecDeque::with_capacity(BUFFER_MAX),
+                seq: 0,
+                doing: None,
+                listeners: vec![],
+                queued: vec![],
+                waiting: vec![],
+                deferred: vec![],
+                pending: Map::new(),
+                journal_size: 0,
+                closed: false,
+                titling: false,
+                said: String::new(),
+                said_at: 0,
+                turn_tools: 0,
+                interrupted_event: None,
+                fresh,
+                view: None,
+            }),
+            tail_stop: Mutex::new(None),
+            worker: Mutex::new(None),
+        });
+        lock(&controller.inner).journal_size = controller.journal_size();
+        controller.remember_view(&controller.agent.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let watcher = Arc::clone(&controller);
+        std::thread::spawn(move || watcher.watch());
+        Ok(controller)
+    }
+
+    // ---- what listeners get ----------------------------------------------------------------------------------- //
+
+    pub fn emit(&self, event: Value) {
+        let mut inner = lock(&self.inner);
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
+        if kind == "turn_end" {
+            let status = event.get("status").cloned().unwrap_or(Value::Null);
+            // A finished answer is the only point a suggestion is worth paying for.
+            let finished = matches!(status.as_str(), Some("replied" | "done"));
+            inner.state.suggestion_turn = finished.then(home::uuid4_hex);
+            let marker = json!({"outcome": status, "time": home::now(),
+                                "summary": event.get("summary").map(export::pystr).unwrap_or_default().chars().take(300).collect::<String>()});
+            // An optional inbox marker must not make an otherwise completed turn fail.
+            let _ = atomic_write_json(&self.dir.join(".state").join("workbench.json"), &marker);
+        }
+        if kind == "retry" {
+            inner.state.retry = Some(event.clone());
+        } else if matches!(kind.as_str(), "model_call" | "text" | "reasoning" | "tool_start" | "retry_end" | "turn_end" | "transport_fallback") {
+            inner.state.retry = None;
+        }
+        inner.doing = doing(&event, inner.doing.as_ref());
+        if kind == "transport_fallback" {
+            inner.state.transport_notice = Some(event.clone());
+        } else if matches!(kind.as_str(), "model_call" | "turn_end") {
+            inner.state.transport_notice = None;
+        }
+        inner.seq += 1;
+        let mut event = event;
+        if let Some(map) = event.as_object_mut() {
+            map.insert("seq".into(), json!(inner.seq));
+        }
+        if inner.buffer.len() == BUFFER_MAX {
+            inner.buffer.pop_front();
+        }
+        inner.buffer.push_back(event.clone());
+        inner.state.queued = inner.queued.clone();
+        inner.state.waiting = inner.waiting.clone();
+        inner.state.pending = inner.pending.clone();
+        // An interface that went away must not stop the turn, and its listener goes with it.
+        inner.listeners.retain(|l| l.send(event.clone()).is_ok());
+    }
+
+    /// Events emitted after *last_seq* when still in the ring buffer, or None if the gap is too old.
+    pub fn replay_after(&self, last_seq: i64) -> Option<Vec<Value>> {
+        let inner = lock(&self.inner);
+        if last_seq < 0 || last_seq > inner.seq {
+            return None;
+        }
+        if last_seq == inner.seq {
+            return Some(vec![]);
+        }
+        if inner.buffer.is_empty() || inner.buffer[0]["seq"].as_i64().unwrap_or(0) > last_seq + 1 {
+            return None;
+        }
+        Some(inner.buffer.iter().filter(|ev| ev["seq"].as_i64().unwrap_or(0) > last_seq).cloned().collect())
+    }
+
+    /// Registers a listener for the events emitted from now on; returns its channel and the current sequence.
+    pub fn listen(&self) -> (std::sync::mpsc::Receiver<Value>, i64) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut inner = lock(&self.inner);
+        inner.listeners.push(tx);
+        (rx, inner.seq)
+    }
+
+
+    pub fn busy(&self) -> bool {
+        lock(&self.inner).state.busy
+    }
+
+    pub fn elsewhere(&self) -> bool {
+        lock(&self.inner).state.elsewhere
+    }
+
+    pub fn since(&self) -> Option<f64> {
+        let inner = lock(&self.inner);
+        if inner.state.busy {
+            Some(inner.state.asked_at)
+        } else if inner.state.elsewhere {
+            inner.state.elsewhere_since
+        } else {
+            None
+        }
+    }
+
+    pub fn doing(&self) -> Option<Value> {
+        lock(&self.inner).doing.clone()
+    }
+
+    pub fn agent_meta(&self) -> Value {
+        Value::Object(self.view().1)
+    }
+
+    pub fn closed(&self) -> bool {
+        lock(&self.inner).closed
+    }
+
+    pub fn close(&self) {
+        lock(&self.inner).closed = true;
+    }
+
+    pub fn workdir(&self) -> PathBuf {
+        self.view().0.text("workdir").map(PathBuf::from).unwrap_or_else(|| self.cwd.clone())
+    }
+
+    pub fn project(&self) -> Option<String> {
+        let info = session::info(&self.dir)?;
+        info.data.get("project").or_else(|| info.data.get("cwd")).and_then(Value::as_str).map(str::to_string)
+    }
+
+    pub fn asked_at(&self) -> f64 {
+        lock(&self.inner).state.asked_at
+    }
+
+    /// What `state()` shows of the agent: what was last recorded (the turn's own thread reads the agent itself).
+    fn view(&self) -> (Config, Map<String, Value>, usize) {
+        let running = RUNNING.with(|r| r.get());
+        if !running.is_null() {
+            // SAFETY: as in `agent_view`.
+            let agent = unsafe { &*running };
+            return (agent.cfg.clone(), agent.meta.clone(), agent.items.len());
+        }
+        let cached = lock(&self.inner).view.clone();
+        match cached {
+            Some(view) => view,
+            None => self.agent_view(),
+        }
+    }
+
+    pub fn state(&self) -> Value {
+        // Why undo is off, as the store has it now: a checkpoint that failed turns it off for the session.
+        let undo_off = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner()).disabled.clone();
+        let (cfg, meta, items) = self.view();
+        let info = session::info(&self.dir);
+        let state = lock(&self.inner).state.clone();
+        let meta_map = meta.clone();
+        let meta = Value::Object(meta);
+        let auth_kind = meta["auth"].as_str().unwrap_or_default().to_string();
+        let model = cfg.get("model").clone();
+        let pending_model = state.pending.get("model").cloned().unwrap_or(model.clone());
+        json!({
+            "id": self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "title": info.as_ref().map(|s| s.title.clone()).unwrap_or_default(),
+            "cwd": self.cwd.display().to_string(),
+            "busy": state.busy,
+            "project": info.as_ref().and_then(|s| s.data.get("project").or_else(|| s.data.get("cwd")).cloned()).unwrap_or(Value::Null),
+            "stopping": state.stopping,
+            "retry": state.retry, "transport_notice": state.transport_notice,
+            "elsewhere": state.elsewhere && !state.busy,
+            "pinned": info.as_ref().is_some_and(|s| truthy(s.data.get("pinned").unwrap_or(&Value::Null))),
+            "archived": info.as_ref().is_some_and(|s| truthy(s.data.get("archived").unwrap_or(&Value::Null))),
+            "model": model,
+            "reasoning_effort": cfg.get("reasoning_effort"),
+            "efforts": model_efforts(&cfg, pending_model.as_str()),
+            "compaction": cfg.get("compaction"),
+            "progress_updates": cfg.get("progress_updates") == &Value::Bool(true),
+            "next_question": cfg.get("next_question") == &Value::Bool(true),
+            "suggestion_turn": state.suggestion_turn.clone().map(Value::String).unwrap_or(Value::Null),
+            "provider": cfg.text_or("provider", "openai-responses"),
+            "models_scope": models_scope(&cfg),
+            "connection": cfg.text_or("connection_id", "current"),
+            "account": self.account(&cfg, &auth_kind),
+            "service": service_text(&cfg.0, &auth_kind),
+            "context_tokens": meta["last_context_tokens"].as_i64().unwrap_or(0),
+            "context_window": cfg.get("context_window"),
+            "context_share": context_share(&cfg, &meta_map),
+            "cost": cost_text(&meta_map, false),
+            "model_calls": meta["model_calls"].clone(),
+            "since": if state.busy { json!(state.asked_at) } else if state.elsewhere { state.elsewhere_since.map(|s| json!(s)).unwrap_or(Value::Null) } else { Value::Null },
+            "steer": cfg.steer_available(true, state.steer_off),
+            "commands": meta["bash_calls"].clone(),
+            "items": items,
+            "undo_off": undo_off,
+            "queued": state.queued, "queued_messages": state.waiting, "pending": state.pending,
+        })
+    }
+
+    fn account(&self, cfg: &Config, auth_kind: &str) -> String {
+        let text = plan_text(cfg, auth_kind);
+        if settings::credentials_problem(cfg).is_none() && (text.starts_with("Not signed in") || text.ends_with("no API key")) {
+            return format!("Using {}", cfg.text_or("api_base", "the configured service"));
+        }
+        text.replace("/login, or set", "sign in under Settings, or set").replace("no key: handfree login anthropic", "no key: add one under Settings")
+    }
+
+    // ---- another process at work on this session -------------------------------------------------------------- //
+
+    fn journal_size(&self) -> u64 {
+        fs::metadata(self.dir.join("log").join("journal.jsonl")).map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Whether another Freehand process runs a turn of this session now: it holds the session's lock.
+    /// *busy* is what the caller knows of this process's own turn, read from the guard it already holds: the
+    /// mutex is not re-entrant, so it is never taken here (the Python reads its own `self.busy`).
+    pub fn locked_elsewhere(&self, busy: bool) -> bool {
+        if busy {
+            return false;
+        }
+        // The lock is held only while a call is in flight and released again at once.
+        let got = home::FileLock::acquire(&self.dir.join(".state").join("session.lock"), false);
+        match got {
+            Ok(Some(lock)) => {
+                drop(lock);
+                false
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// What this process wrote to the journal is not another's work.
+    fn mine(&self) {
+        let size = self.journal_size();
+        lock(&self.inner).journal_size = size;
+    }
+
+    /// Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
+    /// again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
+    /// transcript, so the next message here goes on from it.
+    fn watch(self: Arc<Self>) {
+        loop {
+            std::thread::sleep(WATCH_EVERY);
+            if self.closed() {
+                return;
+            }
+            if self.busy() {
+                continue;
+            }
+            let size = self.journal_size();
+            let (known, was) = {
+                let inner = lock(&self.inner);
+                (inner.journal_size, inner.state.elsewhere)
+            };
+            if size == known && !was {
+                continue;
+            }
+            let now = self.locked_elsewhere(self.busy());
+            if size == known && now == was {
+                continue;
+            }
+            if self.busy() || self.closed() {
+                continue;
+            }
+            // A line half written as it was read is looked at again next time.
+            let shown = history(&self.dir);
+            // Another process's turn is taken up before this controller's lock, never under it: a turn holds the
+            // agent for as long as it runs and its observer asks for this lock.
+            let empty = if now {
+                false
+            } else {
+                let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+                agent.sync();
+                agent.items.is_empty()
+            };
+            {
+                let mut inner = lock(&self.inner);
+                if inner.state.busy || inner.closed {
+                    continue;
+                }
+                inner.journal_size = size;
+                inner.state.elsewhere = now;
+                if !now {
+                    inner.fresh = inner.fresh && empty;
+                }
+                let asks: Vec<&Value> = shown.iter().filter(|e| e["type"] == "user" && !truthy(&e["queued"])).collect();
+                inner.state.elsewhere_since = if now {
+                    Some(asks.last().and_then(|e| e["at"].as_f64()).unwrap_or_else(home::now))
+                } else {
+                    None
+                };
+            }
+            self.emit(json!({"type": "external", "state": self.state(), "history": shown, "done": was && !now}));
+        }
+    }
+
+    // ---- the agent's events ----------------------------------------------------------------------------------- //
+
+    fn observe(self: &Arc<Self>, kind: &str, data: &Value) {
+        match kind {
+            "transport_fallback" => {
+                lock(&self.inner).state.steer_off = true;
+                lock(&self.inner).said.clear(); // the fallback streams the whole reply again
+                self.emit(json!({"type": "transport_fallback", "detail": data["detail"]}));
+            }
+            "model_call" => {
+                {
+                    let mut inner = lock(&self.inner);
+                    inner.said.clear();
+                    inner.said_at = self.agent_items();
+                }
+                self.emit(json!({"type": "model_call", "turn": data["turn"]}));
+            }
+            "stream" => {
+                if lock(&self.inner).state.retry.is_some() {
+                    self.emit(json!({"type": "retry_end"}));
+                }
+                match data["event"].as_str().unwrap_or_default() {
+                    "response.output_text.delta" => {
+                        let delta = data["data"]["delta"].as_str().unwrap_or_default();
+                        lock(&self.inner).said.push_str(delta);
+                        self.emit(json!({"type": "text", "delta": delta}));
+                    }
+                    "response.reasoning_summary_text.delta" => self.emit(json!({"type": "reasoning", "delta": data["data"]["delta"]})),
+                    "response.output_item.done" | "response.completed" | "response.reasoning_summary_part.done" => self.emit(json!({"type": "block_end"})),
+                    _ => {}
+                }
+            }
+            "tool_start" => {
+                lock(&self.inner).turn_tools += 1;
+                self.emit(json!({"type": "tool_start", "name": data["name"], "args": data["args"]}));
+                if data["name"] == "bash" {
+                    self.follow_output();
+                }
+            }
+            "tool_end" => {
+                if let Some(stop) = lock(&self.tail_stop).take() {
+                    *lock(&stop.0) = true;
+                    stop.1.notify_all();
+                }
+                let result = data["result"].as_str().map(str::to_string).unwrap_or_else(|| export::pystr(&data["result"]));
+                let (output, ok, status) = if data["name"] == "bash" { bash_parts(&result) } else { (result, true, String::new()) };
+                self.emit(json!({"type": "tool_end", "name": data["name"], "output": clip(&output, OUTPUT_MAX), "ok": ok, "status": status}));
+            }
+            "compaction_start" => self.emit(json!({"type": kind})),
+            "compaction" | "compaction_failed" => self.emit(json!({"type": "compaction", "note": export::compaction_note(data), "state": self.state()})),
+            "transcript_edit" => self.emit({
+                let mut event = edit_event(data, data["when"] == "between turns");
+                event["state"] = self.state();
+                event
+            }),
+            "retry" => {
+                lock(&self.inner).said.clear(); // the call streams the whole reply again
+                let mut event = data.clone();
+                if let Some(map) = event.as_object_mut() {
+                    map.insert("type".into(), json!("retry"));
+                }
+                self.emit(event);
+            }
+            _ => {}
+        }
+    }
+
+    /// While a command runs, pass on what it prints. The runtime writes a command's output to a file of its own
+    /// as it comes; that file is read here, so the runtime does not have to know anybody is watching.
+    fn follow_output(self: &Arc<Self>) {
+        let out_dir = self.dir.join("log").join("outputs");
+        let before: std::collections::HashSet<String> = fs::read_dir(&out_dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        *lock(&self.tail_stop) = Some(Arc::clone(&stop));
+        let me = Arc::clone(self);
+        std::thread::spawn(move || {
+            let mut path: Option<PathBuf> = None;
+            let mut sent = 0usize;
+            let mut skipped = false;
+            let mut pos = 0u64;
+            let mut raw_left: Vec<u8> = vec![];
+            loop {
+                let done = {
+                    let (flag, cond) = &*stop;
+                    let guard = lock(flag);
+                    let (guard, _) = cond.wait_timeout(guard, TAIL_EVERY).unwrap_or_else(|e| e.into_inner());
+                    *guard
+                };
+                if path.is_none() {
+                    let mut new: Vec<String> = fs::read_dir(&out_dir)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| !before.contains(n))
+                        .collect();
+                    new.sort();
+                    path = new.last().map(|n| out_dir.join(n));
+                }
+                if let Some(file) = &path {
+                    let mut raw = vec![];
+                    if let Ok(mut f) = fs::File::open(file) {
+                        use std::io::{Read, Seek, SeekFrom};
+                        if f.seek(SeekFrom::Start(pos)).is_ok() {
+                            let mut buf = vec![0u8; OUTPUT_MAX * 4];
+                            if let Ok(n) = f.read(&mut buf) {
+                                raw = buf[..n].to_vec();
+                                pos += n as u64;
+                            }
+                        }
+                    }
+                    raw_left.extend_from_slice(&raw);
+                    let text = match std::str::from_utf8(&raw_left) {
+                        Ok(t) => {
+                            let t = t.to_string();
+                            raw_left.clear();
+                            t
+                        }
+                        Err(e) if e.error_len().is_none() => {
+                            let t = String::from_utf8_lossy(&raw_left[..e.valid_up_to()]).into_owned();
+                            raw_left.drain(..e.valid_up_to());
+                            t
+                        }
+                        Err(_) => {
+                            let t = String::from_utf8_lossy(&raw_left).into_owned();
+                            raw_left.clear();
+                            t
+                        }
+                    };
+                    let text = if !skipped {
+                        match text.split_once('\n') {
+                            Some((_, rest)) => {
+                                skipped = true; // the file's first line is the command itself
+                                rest.to_string()
+                            }
+                            None => String::new(),
+                        }
+                    } else {
+                        text
+                    };
+                    if !text.is_empty() && !done {
+                        sent += text.chars().count();
+                        me.emit(json!({"type": "tool_output", "delta": text}));
+                    }
+                }
+                if done || sent >= OUTPUT_MAX {
+                    return;
+                }
+            }
+        });
+    }
+
+    // ---- turns ------------------------------------------------------------------------------------------------ //
+
+    /// Start a turn, or defer a separate turn until the running one finishes ("started" or "queued").
+    pub fn send(self: &Arc<Self>, text: &str, images: Vec<(String, Vec<u8>)>, mode: &str) -> Result<&'static str> {
+        if !matches!(mode, "steer" | "queue") {
+            return Err(ControlError::new("Message mode must be steer or queue."));
+        }
+        let mut text = text.trim().to_string();
+        if text.is_empty() && images.is_empty() {
+            return Err(ControlError::new("The message is empty."));
+        }
+        if text.is_empty() {
+            text = "(see the image)".into();
+        }
+        let count = images.len();
+        // Read before `inner` is taken: the turn holds the agent for as long as it runs and its observer
+        // takes `inner`, so a thread holding `inner` and waiting for the agent would wait for the observer.
+        let problem = settings::credentials_problem(&self.view().0);
+        let mut images = Some(images);
+        let queued = {
+            let mut inner = lock(&self.inner);
+            if inner.state.busy {
+                let attachments: Vec<Value> = images
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|(name, data)| json!({"name": name, "picture": store_image(&self.dir.join(".state").join("queue"), data).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()}))
+                    .collect();
+                inner.queued.push(text.clone());
+                inner.waiting.push(json!({"id": home::uuid4_hex(), "text": text, "mode": mode, "images": attachments}));
+                // A steer goes into the running response when one can take it; whatever cannot waits for the next
+                // step, as does everything queued outright.
+                if mode == "queue" {
+                    inner.deferred.push((text.clone(), images.take().unwrap_or_default()));
+                }
+                inner.state.queued = inner.queued.clone();
+                inner.state.waiting = inner.waiting.clone();
+                true
+            } else {
+                if self.locked_elsewhere(false) {
+                    inner.state.elsewhere = true;
+                    return Err(ControlError::new("The model is working on this session in another Freehand window or terminal. Your message stays in the input: send it once that turn is done."));
+                }
+                if let Some(problem) = problem {
+                    return Err(ControlError::new(problem));
+                }
+                crate::cancel::clear();
+                inner.state.stopping = false;
+                inner.state.busy = true;
+                inner.state.asked_at = home::now();
+                false
+            }
+        };
+        if queued {
+            if mode == "steer" {
+                let parts: Vec<Value> = images
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|(_, data)| image_part(data))
+                    .collect();
+                self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push(text.clone(), parts);
+            }
+            self.emit(json!({"type": "queue_changed", "state": self.state()}));
+            return Ok("queued");
+        }
+        self.emit(json!({"type": "user", "text": text, "images": count, "n": self.asked().len()}));
+        let me = Arc::clone(self);
+        let handle = std::thread::spawn(move || me.work(text, images.unwrap_or_default()));
+        *lock(&self.worker) = Some(handle);
+        Ok("started")
+    }
+
+    pub fn unqueue(&self, text: &str, queue_id: &str) -> Result<()> {
+        let mut inner = lock(&self.inner);
+        let entry = if queue_id.is_empty() { None } else { inner.waiting.iter().find(|e| e["id"] == queue_id).cloned() };
+        if !queue_id.is_empty() && entry.is_none() {
+            return Err(ControlError::new("The model has read it already."));
+        }
+        let text = entry.as_ref().map(|e| e["text"].as_str().unwrap_or_default().to_string()).unwrap_or_else(|| text.to_string());
+        let mode = entry.as_ref().and_then(|e| e["mode"].as_str()).unwrap_or("queue").to_string();
+        if mode == "steer" {
+            // The running response may already have it; the inbox knows whether it can still be taken back.
+            drop(inner);
+            if !self.inbox.lock().unwrap_or_else(|e| e.into_inner()).unqueue(&text) {
+                return Err(ControlError::new("The model has read it already."));
+            }
+            inner = lock(&self.inner);
+        } else {
+            // The newest follow-up with this text, which with an ID is the one the page named.
+            let index = inner.deferred.iter().rposition(|(t, _)| t == &text);
+            let Some(index) = index else { return Err(ControlError::new("The model has read it already.")) };
+            inner.deferred.remove(index);
+        }
+        if let Some(at) = inner.queued.iter().position(|q| *q == text) {
+            inner.queued.remove(at);
+        }
+        let removed = if queue_id.is_empty() {
+            inner.waiting.iter().rposition(|e| e["text"] == text.as_str()).map(|i| inner.waiting.remove(i))
+        } else {
+            inner.waiting.iter().position(|e| e["id"].as_str() == Some(queue_id)).map(|i| inner.waiting.remove(i))
+        };
+        inner.state.queued = inner.queued.clone();
+        inner.state.waiting = inner.waiting.clone();
+        let event = json!({"type": "unqueued", "text": text, "queue_id": removed.as_ref().map(|e| e["id"].clone()).unwrap_or(Value::Null), "state": self.state()});
+        drop(inner);
+        self.emit(event);
+        Ok(())
+    }
+
+    /// The messages the person sent as turns (not the ones delivered mid-turn), oldest first.
+    pub fn asked(&self) -> Vec<Value> {
+        timeline(&self.dir)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::User { text, queued: false, images, at } => Some(json!({"text": text, "images": images, "ts": at})),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The next-question suggestion for a completed turn: one request at most, cached per turn.
+    pub fn suggest(&self, turn: &str, cancel: bool) -> Result<Value> {
+        if cancel {
+            self.suggestions.cancel(if turn.is_empty() { None } else { Some(turn) });
+            return Ok(json!({"turn": turn, "status": "cancelled", "text": ""}));
+        }
+        let (cfg, _, _) = self.view();
+        if !cfg.flag("next_question", false) {
+            return Ok(json!({"turn": turn, "status": "disabled", "text": ""}));
+        }
+        let current = lock(&self.inner).state.suggestion_turn.clone().unwrap_or_default();
+        if turn.is_empty() || turn != current {
+            // A late request for a turn the conversation has left: nothing to predict from.
+            return Ok(json!({"turn": turn, "status": "cancelled", "text": ""}));
+        }
+        let entries = crate::export::timeline(&self.dir);
+        Ok(self.suggestions.request(turn, &cfg, &entries))
+    }
+
+    /// `!command`: run in the person's shell, in the working directory; the model gets the output with the next
+    /// message unless `share` is off. The page's stop (Esc) ends it and everything it started.
+    pub fn shell(self: &Arc<Self>, command: &str, share: bool) -> Result<Value> {
+        let command = command.trim().to_string();
+        if command.is_empty() {
+            return Err(ControlError::new("There is no command."));
+        }
+        // The cached view, not the agent: a running turn holds the agent for as long as it runs.
+        let (cfg, _, _) = self.view();
+        let shell = crate::platform::shell(cfg.text("shell")).map_err(ControlError::new)?;
+        self.emit(json!({"type": "shell_start", "command": command}));
+        let outfile = self.dir.join(".state").join("shell.out");
+        if let Some(parent) = outfile.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let out = std::fs::File::create(&outfile)
+            .map_err(|e| ControlError::new(format!("the command could not run: {e}")))?;
+        let mut runner = std::process::Command::new(&shell.program);
+        runner
+            .args(&shell.args)
+            .arg(&command)
+            .current_dir(&self.cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone().map_err(|e| ControlError::new(e.to_string()))?)
+            .stderr(out);
+        // Its own process group: stopping it stops what it started too.
+        crate::platform::detach_process_group(&mut runner);
+        let mut child = runner.spawn().map_err(|e| ControlError::new(format!("the command could not run: {e}")))?;
+        let mut stopped = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => return Err(ControlError::new(format!("the command could not be watched: {e}"))),
+            }
+            if crate::cancel::requested() {
+                crate::platform::kill_tree(&child);
+                stopped = true;
+                break child.wait().map_err(|e| ControlError::new(e.to_string()))?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let rc = crate::platform::exit_code(status);
+        let mut text = std::fs::read(&outfile).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        if stopped {
+            text.push_str("\n[stopped]");
+        }
+        let max = cfg.number("tool_output_max_chars").map_or(40000, |n| n as i64).max(0) as usize;
+        let output = crate::agent::transcript::truncate_middle(&text, max, None).trim_end_matches('\n').to_string();
+        if share {
+            let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
+            if lock(&self.inner).state.busy {
+                // It waits for the next step: a command's output is never steered into a running answer.
+                self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push_quiet(shared);
+            } else {
+                let mut agent = lock(&self.agent.0);
+                agent.add_user_context(&shared);
+                drop(agent);
+                self.mine();
+            }
+        }
+        let event = json!({"type": "shell", "command": command, "rc": rc, "output": output, "shared": share});
+        self.emit(event.clone());
+        Ok(event)
+    }
+    fn work(self: Arc<Self>, text: String, images: Vec<(String, Vec<u8>)>) {
+        let mut message = Some(text);
+        let mut images = images;
+        while let Some(text) = message.take() {
+            if !self.turn(&text, &images) {
+                break;
+            }
+            let mut inner = lock(&self.inner);
+            let next = inner.deferred.first().cloned();
+            if let Some((next_text, next_images)) = next {
+                inner.deferred.remove(0);
+                let entry = inner.waiting.iter().position(|e| e["text"] == next_text.as_str()).map(|i| inner.waiting.remove(i));
+                // forget_waiting takes one copy of the text out of what the page shows, not every copy.
+                if let Some(at) = inner.queued.iter().position(|q| *q == next_text) {
+                    inner.queued.remove(at);
+                }
+                inner.state.queued = inner.queued.clone();
+                inner.state.waiting = inner.waiting.clone();
+                let pics: Vec<Value> = next_images.iter().filter_map(|(_, data)| image_part(data)).map(|p| p["image_url"].clone()).collect();
+                let event = json!({"type": "user", "text": next_text, "images": next_images.len(),
+                                   "queue_id": entry.as_ref().map(|e| e["id"].clone()).unwrap_or(Value::Null),
+                                   "pics": pics, "n": self.asked().len()});
+                drop(inner);
+                self.emit(event);
+                images = next_images;
+                message = Some(next_text);
+            } else {
+                break;
+            }
+        }
+        if let Some(stop) = lock(&self.tail_stop).take() {
+            *lock(&stop.0) = true;
+            stop.1.notify_all();
+        }
+        let (stopped, returned) = {
+            let mut inner = lock(&self.inner);
+            let size = self.journal_size();
+            inner.journal_size = size;
+            inner.state.busy = false;
+            inner.state.stopping = false;
+            let returned: Vec<Value> = inner.deferred.iter().map(|(t, imgs)| json!({"text": t, "images": imgs.len()})).collect();
+            let returned_images: Vec<Value> = inner
+                .deferred
+                .iter()
+                .flat_map(|(_, imgs)| imgs.iter())
+                .map(|(name, data)| json!({"name": name, "data": base64::engine::general_purpose::STANDARD.encode(data), "url": image_part(data).map(|p| p["image_url"].clone()).unwrap_or(Value::Null)}))
+                .collect();
+            inner.queued.clear();
+            inner.waiting.clear();
+            inner.deferred.clear();
+            inner.state.queued.clear();
+            inner.state.waiting.clear();
+            let stopped = inner.interrupted_event.take();
+            (stopped, (returned, returned_images))
+        };
+        if !returned.0.is_empty() {
+            // A failed turn must not silently discard the follow-ups it never started.
+            self.emit(json!({"type": "returned", "texts": returned.0.iter().map(|r| r["text"].clone()).collect::<Vec<_>>(), "images": returned.1}));
+        }
+        // The model or effort chosen while the turn ran is set now that it is over (what could not be, said).
+        let problem = self.apply_pending();
+        {
+            let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.remember_view(&agent);
+        }
+        let state = self.state();
+        if let Some(stopped) = stopped {
+            let mut event = stopped;
+            event["state"] = state.clone();
+            self.emit(event);
+        }
+        let mut idle = json!({"type": "idle", "state": state});
+        if let Some(problem) = problem {
+            idle["problem"] = json!(problem);
+        }
+        self.emit(idle);
+    }
+
+    /// Runs one turn; returns whether another message may follow it.
+    fn turn(self: &Arc<Self>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
+        let asked = text.to_string();
+        // Turns run meanwhile by another Freehand on this session come first, and the record counts the items
+        // after them.
+        let at = {
+            let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            agent.sync();
+            agent.items.len()
+        };
+        let sent = home::now();
+        lock(&self.inner).turn_tools = 0;
+        // The snapshot of the files is taken before the model is called: what undo and the changed-files list
+        // compare against.
+        let label: String = export::splitlines(&asked).first().copied().unwrap_or("").chars().take(80).collect();
+        let commit = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner()).checkpoint(&label);
+        let mut record = self.messages();
+        record.push(json!({"items": at, "commit": commit, "text": asked.chars().take(4000).collect::<String>(), "time": sent}));
+        self.save_messages(&record);
+        let mut parts = vec![];
+        for (_, data) in images {
+            store_image(&self.dir, data);
+            parts.extend(image_part(data));
+        }
+        let mut text = text.to_string();
+        let fresh = lock(&self.inner).fresh;
+        if fresh {
+            let trusted = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.get("project_instructions") != &Value::Bool(false);
+            let configured = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.text("shell").map(str::to_string);
+            text = session::context_block(&self.cwd, trusted, configured.as_deref()) + &text;
+            lock(&self.inner).fresh = false;
+        }
+        let t0 = home::now();
+        let result = {
+            let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            // The controller answers for the turn's stop, and every agent call checks it.
+            let me = Arc::clone(self);
+            agent.set_inbox(self.inbox.clone());
+            // Someone types into this page: a message can steer a running response.
+            agent.steerable = true;
+            agent.set_observer(Box::new(move |kind, data| me.observe(kind, data)));
+            // The observer runs inside `submit`, on this thread, with the agent's lock held.
+            RUNNING.with(|r| r.set(&mut *agent as *mut Agent));
+            let outcome = agent.submit_with_images(&text, &parts);
+            RUNNING.with(|r| r.set(std::ptr::null_mut()));
+            agent.set_observer(Box::new(|_, _| {}));
+            outcome
+        };
+        match result {
+            Ok(outcome) => {
+                self.report_changes(commit.as_deref());
+                let elapsed = pyjson::round(home::now() - t0, 1);
+                let status = outcome.status.clone();
+                self.emit(json!({"type": "turn_end", "status": status, "summary": if status == "replied" { String::new() } else { outcome.summary.clone() }, "elapsed_s": elapsed}));
+                crate::hooks::run_event(
+                    "post_turn",
+                    [("session".to_string(), json!(self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+                     ("cwd".to_string(), json!(self.cwd.display().to_string())),
+                     ("status".to_string(), json!(status)),
+                     ("elapsed_s".to_string(), json!(elapsed))].into_iter().collect(),
+                    Some(&self.cwd),
+                    false,
+                );
+                let done = matches!(status.as_str(), "replied" | "done");
+                if done && !lock(&self.inner).titling && session::auto_titles() {
+                    // One try per session opened: a failed one is not repeated.
+                    lock(&self.inner).titling = true;
+                    let me = Arc::clone(self);
+                    std::thread::spawn(move || {
+                        if let Some(title) = auto_title(&me.dir) {
+                            me.emit(json!({"type": "title", "title": title}));
+                        }
+                    });
+                }
+                done
+            }
+            Err(Stop::Cancelled) => {
+                // The part of a reply on screen when it was stopped stays in the conversation, for the model too.
+                let (said, said_at) = {
+                    let inner = lock(&self.inner);
+                    (inner.said.trim().to_string(), inner.said_at)
+                };
+                let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+                let cut = if agent.items.len() == said_at { said } else { String::new() };
+                let kept = said_item(agent.provider, &cut).filter(|_| !cut.is_empty());
+                if kept.is_some() {
+                    agent.journal("assistant", json!({"text": cut}));
+                }
+                agent.interrupted();
+                if let Some(item) = &kept {
+                    agent.items.push(item.clone());
+                    agent.save_transcript(true);
+                    agent.save_meta();
+                }
+                drop(agent);
+                lock(&self.inner).said.clear();
+                {
+                    let mut inner = lock(&self.inner);
+                    let pending: Vec<String> = inner.deferred.iter().map(|(t, _)| t.clone()).collect();
+                    let returned_images: Vec<Value> = inner
+                        .deferred
+                        .iter()
+                        .flat_map(|(_, imgs)| imgs.iter())
+                        .filter_map(|(_, data)| image_part(data))
+                        .map(|p| json!({"name": "image", "data": p["image_url"].as_str().and_then(|u| u.split_once(',').map(|(_, d)| d.to_string())).unwrap_or_default(), "url": p["image_url"]}))
+                        .collect();
+                    let give_back = inner.queued.clone();
+                    inner.deferred.clear();
+                    inner.queued.clear();
+                    inner.waiting.clear();
+                    inner.state.queued.clear();
+                    inner.state.waiting.clear();
+                    inner.interrupted_event = Some(json!({"type": "turn_end", "status": "interrupted", "summary": "",
+                        "not_sent": pending, "give_back": give_back, "returned_images": returned_images, "kept": kept.is_some()}));
+                }
+                // Never block stop on an unfinished snapshot, and skip diffing when no tool ran in this turn.
+                if lock(&self.inner).turn_tools > 0 {
+                    self.report_changes(commit.as_deref());
+                }
+                false
+            }
+            Err(Stop::Model(err)) => {
+                self.report_changes(commit.as_deref());
+                self.emit(json!({"type": "turn_end", "status": "error", "summary": format!("{err}")}));
+                false
+            }
+            Err(Stop::NeedLogin(message)) => {
+                self.report_changes(commit.as_deref());
+                self.emit(json!({"type": "turn_end", "status": "error", "summary": message}));
+                false
+            }
+        }
+    }
+
+    /// After a turn: which files it changed, kept in the journal so the conversation shows it again later.
+    fn report_changes(&self, commit: Option<&str>) {
+        let Some(commit) = commit else { return };
+        let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
+        if snaps.disabled.is_some() {
+            return;
+        }
+        let Ok(found) = snaps.diff(commit, None, 0, "", None) else { return };
+        let to = found["to"].as_str().unwrap_or_default().to_string();
+        if snaps.finish(commit, &to).is_err() {
+            return;
+        }
+        let files: Vec<Value> = found["files"].as_array().cloned().unwrap_or_default().into_iter().take(200).collect();
+        if files.is_empty() {
+            return;
+        }
+        drop(snaps);
+        self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).journal("changes", json!({"files": files, "commit": commit, "to": to}));
+        self.emit(json!({"type": "changes", "files": files, "commit": commit, "to": to}));
+    }
+
+    pub fn messages(&self) -> Vec<Value> {
+        read_json(&self.dir.join("messages.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default()
+    }
+
+    pub fn save_messages(&self, records: &[Value]) {
+        let _ = atomic_write_json(&self.dir.join("messages.json"), &Value::Array(records.to_vec()));
+    }
+
+    pub fn interrupt(&self) {
+        let first = {
+            let mut inner = lock(&self.inner);
+            if !inner.state.busy {
+                return;
+            }
+            let first = !inner.state.stopping;
+            inner.state.stopping = true;
+            first
+        };
+        if first {
+            self.emit(json!({"type": "stopping"}));
+        }
+        crate::cancel::request_for_page();
+    }
+
+    pub fn idle(&self) -> Result<()> {
+        if self.busy() {
+            return Err(ControlError::new("This waits until the model is done."));
+        }
+        Ok(())
+    }
+
+    // ---- what the page asks about a turn ---------------------------------------------------------------------- //
+
+    /// A diff of the working directory: between two checkpoints of a turn, or (with neither) since the person's
+    /// last message, which is what undo() would put back.
+    pub fn changes(&self, commit: Option<&str>, to: Option<&str>) -> Result<Value> {
+        let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(off) = &snaps.disabled {
+            return Ok(json!({"off": off, "files": [], "patch": "", "label": ""}));
+        }
+        let mut label = String::new();
+        let mut commit = commit.map(str::to_string);
+        if commit.is_none() {
+            let entries = snaps.entries();
+            let Some(last) = entries.last() else { return Ok(json!({"files": [], "patch": "", "label": ""})) };
+            commit = Some(last.commit.clone());
+            label = last.label.clone();
+        }
+        let commit = commit.unwrap_or_default();
+        let mut found = snaps
+            .diff(&commit, to, PATCH_MAX, "", None)
+            .map_err(|e| ControlError::detailed("The saved checkpoint for these changes could not be read, so they cannot be shown here. The Git panel still shows the folder's uncommitted changes.", e.to_string()))?;
+        found["label"] = json!(label);
+        Ok(found)
+    }
+
+    /// Put the files back as they were before the person's last message; the model is told with the next one.
+    pub fn undo(&self) -> Result<Value> {
+        self.idle()?;
+        let mut snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(off) = &snaps.disabled {
+            return Err(ControlError::new(off.clone()));
+        }
+        let entries = snaps.entries();
+        if entries.is_empty() {
+            return Err(ControlError::new("Nothing to undo in this session."));
+        }
+        let (last, done) = snaps
+            .undo(true, false)
+            .map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?
+            .unwrap_or_else(|| (entries[entries.len() - 1].clone(), vec![]));
+        drop(snaps);
+        self.note_files(&done, &format!("the user undid the file changes made since their message “{}”", last.label));
+        Ok(json!({"label": last.label, "files": done.iter().map(|(s, p)| json!({"status": s, "path": p})).collect::<Vec<_>>()}))
+    }
+
+    /// Put some of the files back as they were before the person's last message (a part of undo()); the model is
+    /// told with the next message, in the words undo uses.
+    pub fn revert_files(&self, paths: &[String]) -> Result<Value> {
+        self.idle()?;
+        let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(off) = &snaps.disabled {
+            return Err(ControlError::new(off.clone()));
+        }
+        let entries = snaps.entries();
+        let Some(last) = entries.last() else {
+            return Err(ControlError::new("There is no checkpoint to put these files back to."));
+        };
+        let done = snaps.restore_paths(&last.commit, paths).map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
+        let label = last.label.clone();
+        drop(snaps);
+        self.note_files(&done, &format!("the user undid the file changes made since their message “{label}”"));
+        Ok(json!({"label": label, "files": done.iter().map(|(s, p)| json!({"status": s, "path": p})).collect::<Vec<_>>()}))
+    }
+
+    /// Put back the person's own changes that a forced rewind overwrote; the model is told with the next message.
+    pub fn put_back(&self) -> Result<Value> {
+        self.idle()?;
+        let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((before, paths)) = snaps.overwritten() else {
+            return Err(ControlError::new("There are no overwritten changes to put back."));
+        };
+        let done = snaps.restore_paths(&before, &paths).map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
+        // Put back once: there is nothing left to put back afterwards.
+        snaps.forget_overwritten();
+        drop(snaps);
+        if !done.is_empty() {
+            let files = done.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ");
+            let more = if done.len() > 20 { format!(" and {} more", done.len() - 20) } else { String::new() };
+            self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).append_note(&format!("[harness] the user put back their own changes to these files: {files}{more}."));
+        }
+        Ok(json!({"files": done.iter().map(|(s, p)| json!({"status": s, "path": p})).collect::<Vec<_>>()}))
+    }
+
+    /// The note to the model about files that were put back, in the words undo and rewind use.
+    fn note_files(&self, done: &[(String, String)], what: &str) {
+        if done.is_empty() {
+            return;
+        }
+        let files = done.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ");
+        let more = if done.len() > 20 { format!(" and {} more", done.len() - 20) } else { String::new() };
+        let note = format!("[harness] {what}; these files are back to their earlier state: {files}{more}.");
+        self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).append_note(&note);
+    }
+
+    pub fn rewind_preview(&self, n: i64) -> Result<Value> {
+        self.idle()?;
+        let shown = self.asked();
+        if n < 0 || n as usize >= shown.len() {
+            return Err(ControlError::new("There is no such message to go back to."));
+        }
+        let records = self.messages();
+        let at = n - (shown.len() as i64 - records.len() as i64);
+        let record = (at >= 0).then(|| records.get(at as usize).cloned()).flatten();
+        let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(off) = &snaps.disabled {
+            return Ok(json!({"files": [], "off": off}));
+        }
+        let Some(commit) = record.as_ref().map(|r| r["commit"].as_str().unwrap_or_default().to_string()).filter(|c| !c.is_empty()) else {
+            return Ok(json!({"files": [], "off": "No saved file checkpoint for this message."}));
+        };
+        match snaps.preview_restore_to(&commit) {
+            Ok(files) => Ok(json!({"files": files})),
+            Err(e) => Ok(json!({"files": [], "off": e.to_string()})),
+        }
+    }
+
+    /// Back to before the person's message number *n*: the "conversation", the "code", or "both". Returns the
+    /// message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
+    /// restores them). The notes to the model are the terminal interface's.
+    pub fn rewind(&self, n: i64, what: &str, force: bool) -> Result<Value> {
+        self.idle()?;
+        let shown = self.asked();
+        if n < 0 || n as usize >= shown.len() || !matches!(what, "conversation" | "code" | "both") {
+            return Err(ControlError::new("There is no such message to go back to."));
+        }
+        let records = self.messages();
+        let offset = shown.len() as i64 - records.len() as i64; // records line up with the newest messages
+        let record = (n - offset >= 0).then(|| records.get((n - offset) as usize).cloned()).flatten();
+        let firsts: Vec<String> = shown.iter().map(|e| export::splitlines(e["text"].as_str().unwrap_or_default().trim()).first().copied().unwrap_or_default().to_string()).collect();
+        let text = shown[n as usize]["text"].as_str().unwrap_or_default().to_string();
+        let cut = {
+            let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            cut_point(&agent.items, record.as_ref(), &text, firsts[..n as usize].iter().filter(|f| **f == firsts[n as usize]).count())
+        };
+        // The files go back without the agent's lock: git can take its time, and a reader must not wait for it.
+        let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changes: Vec<(String, String)> = vec![];
+        let commit = record.as_ref().map(|r| r["commit"].as_str().unwrap_or_default().to_string()).filter(|c| !c.is_empty());
+        if let Some(commit) = &commit {
+            if snaps.disabled.is_none() {
+                changes = snaps.changes_since(commit).unwrap_or_default();
+            }
+        }
+        let code = matches!(what, "code" | "both");
+        let talk = matches!(what, "conversation" | "both");
+        if talk && cut.is_none() {
+            return Err(ControlError::new("A context edit took this message out of the transcript; only the files can go back."));
+        }
+        if code && !talk && changes.is_empty() {
+            return Err(ControlError::new("The files have not changed since this message."));
+        }
+        let listing = |changes: &[(String, String)]| {
+            let more = if changes.len() > 20 { format!(" and {} more", changes.len() - 20) } else { String::new() };
+            changes.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ") + &more
+        };
+        let mut overwritten: Vec<String> = vec![];
+        if code {
+            if let (Some(commit), false) = (&commit, changes.is_empty()) {
+                changes = snaps
+                    .restore_to(commit, true, force)
+                    .map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
+                overwritten = snaps.overwritten().map(|(_, paths)| paths).unwrap_or_default();
+            }
+        }
+        drop(snaps);
+        if talk {
+            if let Some(cut) = cut {
+                {
+                    let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+                    agent.items.truncate(cut);
+                    agent.save_transcript(true);
+                    agent.journal("rewind", json!({"users": n}));
+                    agent.save_meta();
+                }
+                self.mine();
+                self.save_messages(&records[..(n - offset).max(0) as usize]);
+                {
+                    let mut inner = lock(&self.inner);
+                    inner.fresh = inner.fresh || cut == 0;
+                }
+                if !code && !changes.is_empty() {
+                    self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).append_note(&format!(
+                        "[harness] the user rewound the conversation to before one of their messages; the files kept the changes made after it: {}.",
+                        listing(&changes)
+                    ));
+                }
+            }
+        } else if code && !changes.is_empty() {
+            self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).append_note(&format!("[harness] the user put the files back as they were before their message “{}”: {}.", firsts[n as usize].chars().take(80).collect::<String>(), listing(&changes)));
+        }
+        Ok(json!({"text": if talk { text } else { String::new() }, "files": if code { changes.len() } else { 0 },
+                  "conversation": talk, "overwritten": overwritten}))
+    }
+
+
+    /// A new session holding this one up to the end of the turn the person's message number *n* started.
+    pub fn branch(&self, n: i64) -> Result<PathBuf> {
+        if self.busy() {
+            return Err(ControlError::new("This waits until the model is done."));
+        }
+        let shown = self.asked();
+        if n < 0 || n as usize >= shown.len() {
+            return Err(ControlError::new("There is no such reply to branch from."));
+        }
+        let records = self.messages();
+        let offset = shown.len() as i64 - records.len() as i64; // records line up with the newest messages
+        let mut items = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).items.clone();
+        let kept: Vec<Value> = records.iter().take((n + 1 - offset).max(0) as usize).cloned().collect();
+        if (n + 1) < shown.len() as i64 {
+            // A reply before the last: cut before the next message.
+            let nxt = n + 1;
+            let record = (nxt - offset >= 0).then(|| records.get((nxt - offset) as usize).cloned()).flatten();
+            let firsts: Vec<String> = shown.iter().map(|e| export::splitlines(e["text"].as_str().unwrap_or_default().trim()).first().copied().unwrap_or_default().to_string()).collect();
+            let nth = firsts[..nxt as usize].iter().filter(|f| **f == firsts[nxt as usize]).count();
+            let Some(cut) = cut_point(&items, record.as_ref(), shown[nxt as usize]["text"].as_str().unwrap_or_default(), nth) else {
+                return Err(ControlError::new("A context edit took the next message out of the transcript, so the conversation cannot be cut after this reply."));
+            };
+            items.truncate(cut);
+        }
+        let project = self.project().is_some();
+        let new = session::create(&self.cwd, true, &Map::new(), project).map_err(ControlError::new)?;
+        for name in ["config.json", "prompt.md", "snapshots.json"] {
+            if self.dir.join(name).exists() {
+                let _ = fs::copy(self.dir.join(name), new.join(name));
+            }
+        }
+        for name in ["images", "snapshots.git"] {
+            if self.dir.join(name).is_dir() {
+                let _ = copy_tree(&self.dir.join(name), &new.join(name));
+            }
+        }
+        let _ = fs::create_dir_all(new.join("log"));
+        let journal = self.dir.join("log").join("journal.jsonl");
+        if journal.exists() {
+            let _ = fs::copy(&journal, new.join("log").join("journal.jsonl"));
+        }
+        if (n + 1) < shown.len() as i64 {
+            // What came after, taken back as a rewind takes it back.
+            let turn = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).meta.get("turn").cloned().unwrap_or(json!(0));
+            let _ = home::append_line(&new.join("log").join("journal.jsonl"), &pyjson::unicode(&json!({"ts": pyjson::round(home::now(), 3), "turn": turn, "kind": "rewind", "users": n + 1})));
+        }
+        let _ = atomic_write_json(&new.join("messages.json"), &Value::Array(kept));
+        let _ = fs::create_dir_all(new.join(".state"));
+        let mut meta = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).meta.clone();
+        meta.insert("status".into(), json!("idle"));
+        meta.insert("finish_summary".into(), Value::Null);
+        let _ = atomic_write_json(&new.join(".state").join("meta.json"), &Value::Object(meta));
+        let mut copy = Agent::open(&new).map_err(|e| ControlError::new(e.to_string()))?;
+        copy.log_to_stderr = false;
+        copy.start().map_err(ControlError::new)?;
+        copy.items = items;
+        copy.save_transcript(true);
+        copy.save_meta();
+        let title = session::info(&self.dir).map(|s| s.title).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
+        let _ = session::set_title(&new, &if title.ends_with("(branch)") { title } else { format!("{title} (branch)") });
+        Ok(new)
+    }
+
+    /// An image the model shows in a reply (`![...](path)`): read for the page, but only an image (by its bytes),
+    /// and only from the working directory, its Git worktrees, the session or the temp directories, so a reply
+    /// cannot put an unrelated file of the machine on the page.
+    pub fn image_file(&self, raw: &str) -> std::result::Result<(Vec<u8>, &'static str), (u16, String)> {
+        let workdir = self.workdir();
+        let workdir = workdir.canonicalize().unwrap_or(workdir);
+        let cleaned = raw.strip_prefix("file://").unwrap_or(raw);
+        let path = crate::workbench::expand_user(cleaned);
+        let path = if path.is_absolute() { path } else { workdir.join(path) };
+        let path = path.canonicalize().unwrap_or(path);
+        let roots = [workdir.clone(), self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone()), std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir()), PathBuf::from("/tmp")];
+        let allowed = roots.iter().any(|r| path == *r || path.starts_with(r)) || crate::workbench::in_related_worktree(&workdir, &path);
+        if !path.is_file() || !allowed {
+            return Err((404, "No such image here.".into()));
+        }
+        if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > IMAGE_FILE_MAX {
+            return Err((413, "The image is too large to show.".into()));
+        }
+        let data = fs::read(&path).map_err(|_| (404u16, "No such image here.".to_string()))?;
+        let kind = export::image_mime(&data);
+        if kind.is_empty() {
+            return Err((404, "That is not an image.".into()));
+        }
+        Ok((data, kind))
+    }
+
+    /// The transcript the model edits, item by item, for looking at: nothing here changes it.
+    pub fn context(&self) -> Value {
+        let (items, tokens, window) = if self.busy() {
+            // A turn holds the agent for as long as it runs: the count it was given, as recorded, until it ends.
+            let (cfg, meta, _) = self.view();
+            (vec![], meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0), cfg.get("context_window").clone())
+        } else {
+            let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            (agent.items.clone(), agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0), agent.cfg.get("context_window").clone())
+        };
+        let mut rows: Vec<Value> = items.iter().map(item_summary).collect();
+        let total: i64 = rows.iter().map(|r| r["chars"].as_i64().unwrap_or(0)).sum::<i64>().max(1);
+        for r in rows.iter_mut() {
+            let chars = r["chars"].as_i64().unwrap_or(0);
+            r["tokens"] = json!(if tokens != 0 { ((tokens as f64) * chars as f64 / total as f64).round() as i64 } else { (chars as f64 / 4.0).round() as i64 });
+        }
+        json!({"items": rows, "tokens": tokens, "window": window, "path": self.dir.join("transcript.json").display().to_string()})
+    }
+
+    /// The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
+    /// works, it is set when the turn is over: a turn does not change model halfway.
+    pub fn configure(&self, key: &str, value: &Value) -> Result<()> {
+        let value = value.clone();
+        if key == "reasoning_effort" {
+            let cfg = self.view().0;
+            let model = lock(&self.inner).pending.get("model").cloned().unwrap_or_else(|| cfg.get("model").clone());
+            let offered = model_efforts(&cfg, model.as_str());
+            if !offered.iter().any(|e| e == value.as_str().unwrap_or_default()) {
+                return Err(ControlError::new(if offered.is_empty() {
+                    format!("The reasoning effort of {} cannot be set.", export::pystr(&model))
+                } else {
+                    format!("{} takes the effort {}.", export::pystr(&model), efforts_text(&offered))
+                }));
+            }
+        }
+        if matches!(key, "progress_updates" | "next_question") {
+            if !value.is_boolean() {
+                return Err(ControlError::new(format!("{key} must be true or false.")));
+            }
+        } else if key == "compaction" {
+            crate::compaction::validate(&value).map_err(ControlError::new)?;
+        } else if !matches!(key, "model" | "reasoning_effort") || !value.is_string() || value.as_str().is_some_and(str::is_empty) {
+            return Err(ControlError::new(format!("{key} cannot be set here.")));
+        }
+        {
+            let mut inner = lock(&self.inner);
+            if inner.state.busy {
+                inner.pending.insert(key.to_string(), value);
+                inner.state.pending = inner.pending.clone();
+                return Ok(());
+            }
+        }
+        let mut changes = Map::new();
+        changes.insert(key.to_string(), value.clone());
+        if key == "model" {
+            let cfg = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.clone();
+            if let Some(gw) = settings::gateway(&settings::load_settings()) {
+                let route = settings::gateway_route(value.as_str().unwrap_or_default(), gw);
+                if route.get("provider").and_then(Value::as_str) != Some(self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).provider.name()) {
+                    return Err(ControlError::new("This port cannot switch the API of a session; start a new conversation for that model."));
+                }
+                changes.extend(route);
+            }
+            changes.extend(model_changes(&cfg.0, value.as_str().unwrap_or_default()));
+        }
+        let path = self.dir.join("config.json");
+        let mut cfg = read_json(&path).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        cfg.extend(changes.clone());
+        let _ = atomic_write_json(&path, &Value::Object(cfg));
+        {
+            let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            agent.cfg.update(&changes);
+            if key == "progress_updates" {
+                agent.load_prompt();
+            }
+        }
+        self.mine(); // a switch of API is journaled
+        if matches!(key, "model" | "reasoning_effort") {
+            self.save_session_setting(key, &value);
+        } else {
+            let _ = settings::save_setting(key, value);
+        }
+        Ok(())
+    }
+
+    /// A model selected in an older connection must not overwrite a different new-session default: the rule
+    /// `session::save_session_setting` applies for the terminal.
+    fn save_session_setting(&self, key: &str, value: &Value) {
+        let cfg = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.0.clone();
+        if let Err(problem) = session::save_session_setting(&cfg, key, value.clone()) {
+            self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).log(&format!("{key} was not saved as the default: {problem}"));
+        }
+    }
+
+    /// The model or effort chosen while the turn ran, set now that it is over; what could not be, said.
+    pub fn apply_pending(&self) -> Option<String> {
+        let pending = std::mem::take(&mut lock(&self.inner).pending);
+        let mut pending: Vec<(String, Value)> = pending.into_iter().collect();
+        pending.sort_by_key(|(k, _)| k != "model"); // the effort is the model's
+        for (key, value) in pending {
+            let mut value = value;
+            if key == "reasoning_effort" {
+            let cfg = self.view().0;
+                value = json!(fit_effort(value.as_str().unwrap_or_default(), &model_efforts(&cfg, None)));
+            }
+            if let Err(e) = self.configure(&key, &value) {
+                return Some(e.message);
+            }
+        }
+        None
+    }
+}
+
+/// Where the transcript goes back to: before the message's item. None when a context edit took it out.
+fn cut_point(items: &[Value], record: Option<&Value>, text: &str, nth: usize) -> Option<usize> {
+    let snippet: String = text.trim().chars().take(200).collect();
+    let found: Vec<usize> = items.iter().enumerate().filter(|(_, item)| !snippet.is_empty() && user_item_text(item).contains(&snippet)).map(|(i, _)| i).collect();
+    if let Some(record) = record {
+        let at = crate::config::int_of(&record["items"]).max(0) as usize;
+        if found.iter().any(|i| at <= *i && *i <= at + 2) {
+            return Some(at);
+        }
+    }
+    found.get(nth.min(found.len().saturating_sub(1))).copied()
+}
+
+/// The text of a message the person sent (any provider's format); "" for other items.
+fn user_item_text(item: &Value) -> String {
+    if item.get("role").and_then(Value::as_str) != Some("user") {
+        return String::new();
+    }
+    match item.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts.iter().filter(|b| b.is_object()).map(|b| export::pystr(&b["text"])).collect::<Vec<_>>().join(" "),
+        _ => String::new(),
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+// ---- the journal as the page reads it ---------------------------------------------------------------------------- //
+
+enum Entry {
+    User { text: String, queued: bool, images: usize, at: Value },
+    Shared(String),
+    Assistant { text: String, at: Value },
+    Reasoning { text: String, at: Value },
+    Finish { summary: String, at: Value },
+    Edit(Value),
+    Compaction(Value),
+    Interrupt { at: Value },
+    Refusal,
+    TurnEnd { status: Value, summary: Value, at: Value },
+    Changes { files: Value, commit: Value, to: Value },
+    Tool { kind: String, args: Map<String, Value>, result: Option<Value>, stopped: bool },
+}
+
+/// The journal read as the page's timeline: a rewind takes back everything from the message it went back before.
+fn timeline(d: &Path) -> Vec<Entry> {
+    enum Raw {
+        Entry(Entry),
+        Rewind(usize),
+    }
+    let known = known_calls(d);
+    let mut raw: Vec<Raw> = vec![];
+    let mut pending: Option<(String, Map<String, Value>)> = None;
+    for ev in export::journal(d) {
+        let kind = ev["kind"].as_str().unwrap_or_default();
+        if matches!(kind, "user" | "interrupt" | "assistant" | "rewind") {
+            if let Some((tool, args)) = pending.take() {
+                raw.push(Raw::Entry(Entry::Tool { kind: tool, args, result: None, stopped: kind == "interrupt" }));
+            }
+        }
+        match kind {
+            "user" => {
+                let text = export::pystr(&ev["text"]);
+                if truthy(&ev["context_only"]) {
+                    raw.push(Raw::Entry(Entry::Shared(text)));
+                } else {
+                    raw.push(Raw::Entry(Entry::User { text: export::user_text(&text), queued: truthy(&ev["queued"]), images: crate::config::int_of(&ev["images"]).max(0) as usize, at: ev["ts"].clone() }));
+                }
+            }
+            "assistant" => {
+                let text = export::pystr(&ev["text"]);
+                let whole = (text.chars().count() == 4000).then(|| known.get(&format!("text:{text}")).and_then(Value::as_str).map(str::to_string)).flatten();
+                raw.push(Raw::Entry(Entry::Assistant { text: whole.unwrap_or(text), at: ev["ts"].clone() }));
+            }
+            "reasoning" => raw.push(Raw::Entry(Entry::Reasoning { text: export::pystr(&ev["text"]), at: ev["ts"].clone() })),
+            "tool_call" => {
+                if let Some((tool, args)) = pending.take() {
+                    raw.push(Raw::Entry(Entry::Tool { kind: tool, args, result: None, stopped: false }));
+                }
+                let args = export::call_args(ev["args"].as_str().unwrap_or_default(), &known);
+                if ev["tool"] == "finish" {
+                    raw.push(Raw::Entry(Entry::Finish { summary: args.get("summary").map(export::pystr).unwrap_or_default(), at: ev["ts"].clone() }));
+                } else {
+                    pending = Some((export::pystr(&ev["tool"]), args));
+                }
+            }
+            "tool_result" => {
+                let matches_tool = pending.as_ref().is_some_and(|(tool, _)| *tool == export::pystr(&ev["tool"]));
+                if matches_tool {
+                    let (tool, args) = pending.take().unwrap_or_default();
+                    raw.push(Raw::Entry(Entry::Tool { kind: tool, args, result: Some(ev.clone()), stopped: false }));
+                }
+            }
+            "transcript_edit" => raw.push(Raw::Entry(Entry::Edit(json!({
+                "you": ev["when"] == "between turns", "before": ev["items_before"], "after": ev["items_after"],
+                "tokens_before": ev["tokens_before"], "tokens_after_est": ev["tokens_after_est"],
+                "images_before": ev["images_before"], "images_after": ev["images_after"], "viewed": ev["viewed"],
+            })))),
+            "compaction" | "compaction_failed" => raw.push(Raw::Entry(Entry::Compaction(json!({
+                "tokens_before": ev["tokens_before"], "estimated_tokens_after": ev["estimated_tokens_after"], "error": ev["error"],
+            })))),
+            "interrupt" => raw.push(Raw::Entry(Entry::Interrupt { at: ev["ts"].clone() })),
+            "rewind" => raw.push(Raw::Rewind(crate::config::int_of(&ev["users"]).max(0) as usize)),
+            "refusal" => raw.push(Raw::Entry(Entry::Refusal)),
+            "turn_end" => raw.push(Raw::Entry(Entry::TurnEnd { status: ev["status"].clone(), summary: if ev["summary"].is_null() { json!("") } else { ev["summary"].clone() }, at: ev["ts"].clone() })),
+            "changes" => raw.push(Raw::Entry(Entry::Changes { files: if truthy(&ev["files"]) { ev["files"].clone() } else { json!([]) }, commit: ev["commit"].clone(), to: ev["to"].clone() })),
+            _ => {}
+        }
+    }
+    if let Some((tool, args)) = pending.take() {
+        raw.push(Raw::Entry(Entry::Tool { kind: tool, args, result: None, stopped: false }));
+    }
+    let mut out: Vec<Entry> = vec![];
+    for item in raw {
+        match item {
+            Raw::Entry(e) => out.push(e),
+            Raw::Rewind(n) => {
+                let starts: Vec<usize> = out.iter().enumerate().filter(|(_, e)| matches!(e, Entry::User { queued: false, .. })).map(|(i, _)| i).collect();
+                out.truncate(starts.get(n).copied().unwrap_or(out.len()));
+            }
+        }
+    }
+    out
+}
+
+/// Tool calls and replies still in transcript.json, keyed the way the old journal cut them, to restore them.
+fn known_calls(dir: &Path) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    let Some(data) = read_json(&dir.join("transcript.json")) else { return out };
+    let items = if data.is_object() { &data["items"] } else { &data };
+    for item in items.as_array().into_iter().flatten() {
+        if item["role"] == "assistant" {
+            if let Some(content) = item["content"].as_array() {
+                let text: String = content.iter().filter(|c| c.is_object()).map(|c| export::pystr(&c["text"])).collect();
+                if text.chars().count() > 4000 {
+                    out.insert(format!("text:{}", text.chars().take(4000).collect::<String>()), json!(text));
+                }
+            }
+        }
+        if let Some(Ok(args)) = item["arguments"].as_str().map(serde_json::from_str::<Value>) {
+            if args.is_object() {
+                out.insert(pyjson::default(&args).chars().take(3000).collect::<String>(), args);
+            }
+        }
+    }
+    out
+}
+
+/// The name of a session's first exchange, once it has one: what `session::auto_title` makes of it, so the
+/// browser and the terminal name a session the same way.
+pub fn auto_title(dir: &Path) -> Option<String> {
+    session::auto_title(dir)
+}
+
+/// Whether a new session here would have something to sign its requests with.
+pub fn ready(settings: &Map<String, Value>) -> bool {
+    if truthy(settings.get("gateway").unwrap_or(&Value::Null)) || truthy(settings.get("active_connection").unwrap_or(&Value::Null)) {
+        return true;
+    }
+    let mut cfg = Config::defaults();
+    for key in ["provider", "api_base", "api_key_env", "auth"] {
+        if let Some(v) = settings.get(key).filter(|v| truthy(v)) {
+            cfg.set(key, v.clone());
+        }
+    }
+    settings::credentials_problem(&cfg).is_none()
+}
+
+
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_command_runs_and_returns_its_output() {
+        let root = std::env::temp_dir().join(format!("handfree-shell-{}-{}", std::process::id(), crate::home::uuid4_hex()));
+        std::fs::create_dir_all(&root).expect("a temp session");
+        let controller = Controller::open(&root, &root).expect("a controller");
+        let out = controller.shell("echo hello-shell", false).expect("a command");
+        assert_eq!(out["rc"], 0, "{out}");
+        assert!(out["output"].as_str().unwrap_or_default().contains("hello-shell"), "{out}");
+        assert_eq!(out["shared"], false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_command_is_refused() {
+        let root = std::env::temp_dir().join(format!("handfree-shell-empty-{}-{}", std::process::id(), crate::home::uuid4_hex()));
+        std::fs::create_dir_all(&root).expect("a temp session");
+        let controller = Controller::open(&root, &root).expect("a controller");
+        assert!(controller.shell("   ", false).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

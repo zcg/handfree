@@ -4,9 +4,9 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const CORE_ENV: [&str; 13] = [
+const CORE_ENV: [&str; 14] = [
     "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER", "TZ", "FREEHAND_HOME",
-    "FREEHAND_SESSION",
+    "HANDFREE_HOME", "FREEHAND_SESSION",
 ];
 const DEFAULT_ENV_EXCLUDES: [&str; 3] = ["*KEY*", "*SECRET*", "*TOKEN*"];
 

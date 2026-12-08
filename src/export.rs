@@ -1,4 +1,4 @@
-//! A session's history from its journal (`log/journal.jsonl`): the Markdown and HTML exports of `tokencode sessions export`.
+//! A session's history from its journal (`log/journal.jsonl`): the Markdown and HTML exports of `handfree sessions export`.
 //!
 //! The journal records everything that happened, including what the model later cut from its own context. Attached
 //! images are stored in the session's `images/` directory in the order they were sent.
@@ -241,10 +241,49 @@ fn bash_output(entry: &ToolEntry) -> String {
     }
 }
 
-fn stored_images(dir: &Path) -> Vec<PathBuf> {
+pub fn stored_images(dir: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = fs::read_dir(dir.join("images")).into_iter().flatten().flatten().map(|e| e.path()).collect();
     found.sort();
     found
+}
+
+/// Keeps an image with the session, under the next free number (what the page later asks for by name). The name is
+/// the number padded to four digits and the extension the bytes call for, so `stored_images`, which sorts the
+/// folder, lists them in the order they were stored. Two writers at once cannot take the same number: the file is
+/// created new, and a number already taken moves on to the next one.
+pub fn store_image(dir: &Path, data: &[u8]) -> PathBuf {
+    let folder = dir.join("images");
+    let _ = fs::create_dir_all(&folder);
+    let ext = match image_mime(data) {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        _ => ".bin",
+    };
+    let number = fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().split('.').next()?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut n = number;
+    loop {
+        let path = folder.join(format!("{n:04}{ext}"));
+        match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = file.write_all(data);
+                return path;
+            }
+            // another writer may have chosen this number meanwhile
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            // anything else (no permission, no such folder): give the number up rather than spin on it
+            Err(_) => return path,
+        }
+    }
 }
 
 pub fn image_mime(data: &[u8]) -> &'static str {
@@ -494,7 +533,7 @@ pub fn export_html(dir: &Path) -> String {
         esc(&started)
     );
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · Freehand</title><style>{CSS}</style></head><body><main>{head}{}<footer>Exported from tokencode {} on {} · session {}</footer></main></body></html>\n",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{} · Freehand</title><style>{CSS}</style></head><body><main>{head}{}<footer>Exported from handfree {} on {} · session {}</footer></main></body></html>\n",
         esc(&title),
         out.join("\n"),
         env!("CARGO_PKG_VERSION"),
@@ -609,3 +648,4 @@ mod tests {
         assert!(splitlines("").is_empty());
     }
 }
+

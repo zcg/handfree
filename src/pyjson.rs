@@ -1,5 +1,5 @@
 //! JSON text byte-for-byte as Python's `json.dumps` writes it. FreeHand hashes what it writes (transcript.json's
-//! sha in meta.json, request hashes in the call trace), so a session `freehand` and `tokencode` share must be written the
+//! sha in meta.json, request hashes in the call trace), so a session `freehand` and `handfree` share must be written the
 //! same way by both.
 
 use serde_json::Value;

@@ -3,15 +3,47 @@
 mod support;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
 use support::*;
 
 fn auth_json(s: &Scratch) -> Value {
     read_json(&s.home().join("auth.json"))
 }
 
+/// The mode bits of a file (Unix), or the mode that means the same privacy on Windows: a DACL whose only entry
+/// grants the current user.
 fn mode(path: &std::path::Path) -> u32 {
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+    #[cfg(windows)]
+    {
+        // Windows has no mode bits: the equivalent of 0600 is an ACL whose only entry is the current user. The
+        // DACL is read back through icacls, which prints one `PRINCIPAL:(rights)` per entry in the language the
+        // system is set to (so `ACCESS_ALLOWED` is not in it): the entries are the tokens that carry `:(`, and the
+        // first line holds the path followed by the first of them.
+        let out = std::process::Command::new("icacls").arg(path).output().expect("icacls");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let principals: Vec<String> = text
+            .lines()
+            .flat_map(|line| line.split_whitespace())
+            .filter_map(|token| token.split_once(":(").map(|(name, _)| name.to_lowercase()))
+            .collect();
+        let me = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
+        assert_eq!(principals.len(), 1, "only the current user may be granted access: {text}");
+        let owner = &principals[0];
+        assert!(
+            owner == &me || owner.ends_with(&format!("\\{me}")),
+            "the only entry must be the current user ({me}), not {owner}: {text}"
+        );
+        // 0700 for a directory and 0600 for a file: what this privacy means in mode bits.
+        if path.is_dir() {
+            0o700
+        } else {
+            0o600
+        }
+    }
 }
 
 fn b64url(data: &[u8]) -> String {
@@ -47,7 +79,7 @@ fn env(auth: &FakeAuth) -> Vec<(&'static str, String)> {
 fn run(s: &Scratch, auth: &FakeAuth, args: &[&str]) -> Output {
     let e = env(auth);
     let pairs: Vec<(&str, &str)> = e.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    tokencode(s, args, &pairs, "")
+    handfree(s, args, &pairs, "")
 }
 
 #[test]
@@ -134,7 +166,7 @@ fn a_nonce_that_does_not_match_is_rejected() {
     let (s, auth) = (Scratch::new("nonce"), FakeAuth::start());
     // The fake server signs the nonce of the latest sign-in; a second sign-in changes it while the first is open.
     let run = {
-        let mut child = tokencode_command(&s, &["login", "--no-browser", "--port", "0"], &[("FREEHAND_AUTH_BASE", &auth.server.url)]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let mut child = handfree_command(&s, &["login", "--no-browser", "--port", "0"], &[("FREEHAND_AUTH_BASE", &auth.server.url)]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         use std::io::{BufRead, Read};
         let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
@@ -172,7 +204,7 @@ fn a_grant_without_the_plan_scope_disables_plan_usage() {
     assert_eq!(run.output.code, 1);
     assert!(run.output.stdout.contains("Plan usage was not granted"));
     assert_eq!(auth_json(&s)["accounts"]["user-1"]["plan_usage"], false);
-    let status = tokencode(&s, &["status"], &[], "");
+    let status = handfree(&s, &["status"], &[], "");
     assert!(status.stdout.contains("Plan usage is not enabled for this sign-in"));
 }
 
@@ -251,23 +283,23 @@ fn a_python_written_credential_file_signs_in_and_status_reports_it() {
 #[test]
 fn saved_api_keys_sign_requests_and_are_never_printed() {
     let s = Scratch::new("keys");
-    let out = tokencode(&s, &["login", "openai"], &[], "sk-saved-key\n");
+    let out = handfree(&s, &["login", "openai"], &[], "sk-saved-key\n");
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert!(out.stdout.contains("Saved in ") && out.stdout.contains("(only your account can read it)"));
     assert!(!out.stdout.contains("New sessions use"), "OpenAI is already the provider of new sessions: {}", out.stdout);
     assert_eq!(mode(&s.home().join("auth.json")), 0o600);
     assert_eq!(auth_json(&s)["api_keys"], json!({"OPENAI_API_KEY": "sk-saved-key"}));
-    let status = tokencode(&s, &["status"], &[], "");
+    let status = handfree(&s, &["status"], &[], "");
     assert_eq!(status.code, 0);
     assert!(status.stdout.contains("API key OPENAI_API_KEY: saved"));
     assert!(!(status.stdout.clone() + &status.stderr).contains("sk-saved-key"));
-    assert!(tokencode(&s, &["status"], &[("OPENAI_API_KEY", "x")], "").stdout.contains("API key OPENAI_API_KEY: environment"));
+    assert!(handfree(&s, &["status"], &[("OPENAI_API_KEY", "x")], "").stdout.contains("API key OPENAI_API_KEY: environment"));
 
-    let removed = tokencode(&s, &["logout", "openai"], &[], "");
+    let removed = handfree(&s, &["logout", "openai"], &[], "");
     assert_eq!(removed.stdout, "Removed the saved OpenAI API key.\n");
     assert_eq!(auth_json(&s)["api_keys"], json!({}));
-    assert_eq!(tokencode(&s, &["logout", "openai"], &[], "").stdout, "No OpenAI API key is saved.\n");
-    assert_eq!(tokencode(&s, &["status"], &[], "").code, 1, "nothing to sign requests with");
+    assert_eq!(handfree(&s, &["logout", "openai"], &[], "").stdout, "No OpenAI API key is saved.\n");
+    assert_eq!(handfree(&s, &["status"], &[], "").code, 1, "nothing to sign requests with");
 }
 
 #[test]
@@ -275,7 +307,7 @@ fn the_only_credential_decides_the_provider_and_a_second_one_changes_nothing_by_
     let s = Scratch::new("provider");
     std::fs::create_dir_all(s.home()).unwrap();
     std::fs::write(s.home().join("config.json"), r#"{"model": "gpt-6-astra"}"#).unwrap();
-    let first = tokencode(&s, &["login", "anthropic"], &[], "sk-ant\n");
+    let first = handfree(&s, &["login", "anthropic"], &[], "sk-ant\n");
     assert!(first.stdout.contains("New sessions use Anthropic (removed the previous provider's model from"), "{}", first.stdout);
     let config = read_json(&s.home().join("config.json"));
     assert_eq!(config["provider"], "anthropic");
@@ -283,29 +315,29 @@ fn the_only_credential_decides_the_provider_and_a_second_one_changes_nothing_by_
     assert_eq!(config["connections"]["current"]["config"]["model"], "gpt-6-astra");
     assert_eq!(config["active_connection"].as_str().map(str::len), Some(12));
 
-    let second = tokencode(&s, &["login", "openai"], &[], "sk-openai\n");
+    let second = handfree(&s, &["login", "openai"], &[], "sk-openai\n");
     assert!(second.stdout.contains("--default"), "{}", second.stdout);
     assert_eq!(read_json(&s.home().join("config.json"))["provider"], "anthropic");
-    tokencode(&s, &["login", "openai", "--default"], &[], "sk-openai\n");
+    handfree(&s, &["login", "openai", "--default"], &[], "sk-openai\n");
     assert_eq!(read_json(&s.home().join("config.json"))["provider"], "openai-responses");
 }
 
 #[test]
 fn a_key_for_a_named_variable_is_saved_under_that_name() {
     let s = Scratch::new("keyenv");
-    let out = tokencode(&s, &["login", "--key-env", "GATEWAY_API_KEY"], &[], "gw-key\n");
+    let out = handfree(&s, &["login", "--key-env", "GATEWAY_API_KEY"], &[], "gw-key\n");
     assert_eq!(out.code, 0);
     assert!(out.stdout.contains("\"api_key_env\": \"GATEWAY_API_KEY\""));
     assert_eq!(auth_json(&s)["api_keys"]["GATEWAY_API_KEY"], "gw-key");
     assert!(!s.home().join("config.json").exists(), "a key for an unknown service changes no settings");
-    tokencode(&s, &["logout", "--key-env", "GATEWAY_API_KEY"], &[], "");
+    handfree(&s, &["logout", "--key-env", "GATEWAY_API_KEY"], &[], "");
     assert_eq!(auth_json(&s)["api_keys"], json!({}));
 }
 
 #[test]
 fn an_empty_key_saves_nothing() {
     let s = Scratch::new("emptykey");
-    let out = tokencode(&s, &["login", "openai"], &[], "\n");
+    let out = handfree(&s, &["login", "openai"], &[], "\n");
     assert_eq!(out.code, 1);
     assert_eq!(out.stderr, "No key given; nothing was saved.\n");
     assert!(!s.home().join("auth.json").exists());
@@ -317,12 +349,12 @@ fn a_broken_settings_file_stops_every_command_without_touching_it() {
     std::fs::create_dir_all(s.home()).unwrap();
     let broken = "{\n \"model\": \n";
     std::fs::write(s.home().join("config.json"), broken).unwrap();
-    let out = tokencode(&s, &["status"], &[], "");
+    let out = handfree(&s, &["status"], &[], "");
     assert_eq!(out.code, 2);
     assert!(out.stderr.contains("config.json is not valid JSON (line 3, column ") && out.stderr.contains("Fix it"), "{}", out.stderr);
     assert_eq!(std::fs::read_to_string(s.home().join("config.json")).unwrap(), broken);
     std::fs::write(s.home().join("config.json"), r#"["model"]"#).unwrap();
-    let out = tokencode(&s, &["sessions"], &[], "");
+    let out = handfree(&s, &["sessions"], &[], "");
     assert_eq!(out.code, 2);
     assert!(out.stderr.contains("must hold a JSON object ({...}), not list"));
 }
@@ -339,13 +371,13 @@ fn models_from_an_api_key_endpoint_and_the_catalog_sync_fill_models_json() {
     }));
     std::fs::create_dir_all(s.home()).unwrap();
     std::fs::write(s.home().join("config.json"), json!({"provider": "openai-chat", "api_base": format!("{}/keys/v1", server.url), "api_key_env": "K"}).to_string()).unwrap();
-    let listed = tokencode(&s, &["models"], &[("K", "abc")], "");
+    let listed = handfree(&s, &["models"], &[("K", "abc")], "");
     assert_eq!(listed.stdout, "gpt-x\nplain\n", "{}", listed.stderr);
     let seen = server.requests.lock().unwrap();
     assert_eq!(seen[0].headers["authorization"], "Bearer abc");
     drop(seen);
 
-    let synced = tokencode(&s, &["models", "--sync", "--catalog-url", &format!("{}/catalog.json", server.url)], &[], "");
+    let synced = handfree(&s, &["models", "--sync", "--catalog-url", &format!("{}/catalog.json", server.url)], &[], "");
     assert_eq!(synced.code, 0, "{}", synced.stderr);
     assert!(synced.stdout.starts_with("Synced 3 model entries into "), "{}", synced.stdout);
     let cache = read_json(&s.home().join("models.json"));
@@ -355,18 +387,18 @@ fn models_from_an_api_key_endpoint_and_the_catalog_sync_fill_models_json() {
     assert!(cache["catalog_synced"].is_number() && cache["models"]["vendor/gpt-y"].is_object());
 
     std::fs::write(s.home().join("config.json"), r#"{"model_catalog_url": null}"#).unwrap();
-    let disabled = tokencode(&s, &["models", "--sync"], &[], "");
+    let disabled = handfree(&s, &["models", "--sync"], &[], "");
     assert_eq!(disabled.stdout, "Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries.\n");
 }
 
 #[test]
 fn models_without_any_credential_say_how_to_get_one() {
     let s = Scratch::new("nocred");
-    let out = tokencode(&s, &["models"], &[], "");
+    let out = handfree(&s, &["models"], &[], "");
     assert_eq!(out.code, 1);
-    assert!(out.stderr.contains("Not signed in. One of these sets tokencode up:") && out.stderr.contains("tokencode login anthropic"));
-    let out = tokencode(&s, &["models", "--provider", "anthropic"], &[], "");
-    assert!(out.stderr.starts_with("No Anthropic API key. Save one with `tokencode login anthropic`, or set ANTHROPIC_API_KEY."));
+    assert!(out.stderr.contains("Not signed in. One of these sets handfree up:") && out.stderr.contains("handfree login anthropic"));
+    let out = handfree(&s, &["models", "--provider", "anthropic"], &[], "");
+    assert!(out.stderr.starts_with("No Anthropic API key. Save one with `handfree login anthropic`, or set ANTHROPIC_API_KEY."));
 }
 
 #[test]
@@ -375,7 +407,7 @@ fn a_run_on_the_plan_refreshes_an_expired_sign_in_before_calling_the_model() {
     signed_in(&s, -10.0);
     let config = json!({"api_base": format!("{}/v1", auth.server.url), "auth": "chatgpt"});
     std::fs::write(s.home().join("config.json"), config.to_string()).unwrap();
-    tokencode(&s, &["-p", "hi"], &[("FREEHAND_AUTH_BASE", &auth.server.url)], "");
+    handfree(&s, &["-p", "hi"], &[("FREEHAND_AUTH_BASE", &auth.server.url)], "");
     assert_eq!(auth.forms().len(), 1, "one refresh before the call");
     assert_eq!(auth.forms()[0]["grant_type"], "refresh_token");
     let requests = auth.server.requests.lock().unwrap();

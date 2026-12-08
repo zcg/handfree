@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Differential test: run FreeHand (Python) and tokencode (Rust) on the same scripted model API and compare what each
+"""Differential test: run FreeHand (Python) and handfree (Rust) on the same scripted model API and compare what each
 sent, kept and reported.
 
 Each scenario starts two fresh fake servers with the same script (FreeHand's own fakes from its tests/ directory),
 runs one implementation against each, and compares, after taking out what differs by nature (temporary paths, the
 session ID, timings): every request body, the transcript.json each wrote, meta.json's counters, the journal's events,
-the exit code, stdout, and the `--json` events. It also opens tokencode's call trace with FreeHand's own reader and checks
+the exit code, stdout, and the `--json` events. It also opens handfree's call trace with FreeHand's own reader and checks
 that every request rebuilds to its recorded hash, and continues sessions across the two implementations.
 
     python3 tests/differential/diff.py --freehand ~/FreeHand --python ~/FreeHand/.venv/bin/python \
-        --tokencode target/debug/tokencode [SCENARIO ...]
+        --handfree target/debug/handfree [SCENARIO ...]
 
 The Python interpreter must have FreeHand's dependencies (anthropic, rich, prompt_toolkit) and FreeHand installed so
 that `<python> -m freehand` works.
@@ -31,7 +31,7 @@ from pathlib import Path
 
 ARGS = argparse.Namespace()
 SCENARIOS: dict[str, object] = {}
-KEY_ENV = "TOKENCODE_DIFF_KEY"
+KEY_ENV = "HANDFREE_DIFF_KEY"
 
 
 def scenario(fn):
@@ -171,7 +171,7 @@ PROMPT = None
 
 def container(side: str, root: Path, kind: str, script, config: dict, task: str = "Create hello.txt containing hello.\n",
               setup=None, timeout: float = 120, interrupt_when_ready=None) -> Run:
-    """A session laid out as FreeHand's container mode has it, run by `python agent.py` or `tokencode runtime`."""
+    """A session laid out as FreeHand's container mode has it, run by `python agent.py` or `handfree runtime`."""
     h, work = root / "session", root / "work"
     work.mkdir(parents=True, exist_ok=True)
     h.mkdir(parents=True)
@@ -186,7 +186,7 @@ def container(side: str, root: Path, kind: str, script, config: dict, task: str 
         setup(h, work)
     env = {**side_env(root), "FREEHAND_SESSION": str(h)}
     cmd = ([ARGS.python, str(Path(ARGS.freehand) / "src/freehand/runtime/agent.py")] if side == "py"
-           else [ARGS.tokencode, "runtime"])
+           else [ARGS.handfree, "runtime"])
     try:
         if interrupt_when_ready:
             proc = interrupt_when(cmd, env, work, lambda: interrupt_when_ready(root), timeout)
@@ -214,10 +214,10 @@ def interrupt_when(cmd, env, cwd, ready, timeout):
 
 def cli(side: str, root: Path, args: list[str], srv=None, cwd: Path | None = None, stdin: str | None = None,
         timeout: float = 120, interrupt_when_ready=None) -> Run:
-    """`freehand ARGS` or `tokencode ARGS` with $FREEHAND_HOME under root."""
+    """`freehand ARGS` or `handfree ARGS` with $FREEHAND_HOME under root."""
     cwd = cwd or root / "work"
     cwd.mkdir(parents=True, exist_ok=True)
-    cmd = ([ARGS.python, "-m", "freehand"] if side == "py" else [ARGS.tokencode]) + args
+    cmd = ([ARGS.python, "-m", "freehand"] if side == "py" else [ARGS.handfree]) + args
     if interrupt_when_ready:
         proc = interrupt_when(cmd, side_env(root), cwd, lambda: interrupt_when_ready(root), timeout)
     else:
@@ -230,8 +230,8 @@ def cli(side: str, root: Path, args: list[str], srv=None, cwd: Path | None = Non
 
 # ---- normalizing --------------------------------------------------------------------------------------------------- #
 def own_name(text: str) -> str:
-    """FreeHand's sign-in hints name `freehand login`; tokencode, which has the same command, names its own."""
-    return text.replace("freehand login", "tokencode login").replace("sets Freehand up", "sets tokencode up")
+    """FreeHand's sign-in hints name `freehand login`; handfree, which has the same command, names its own."""
+    return text.replace("freehand login", "handfree login").replace("sets Freehand up", "sets handfree up")
 
 
 def normalize(value, run: Run):
@@ -266,12 +266,12 @@ class Mismatch(AssertionError):
     pass
 
 
-def same(label: str, py, tokencode, ordered: bool = True):
+def same(label: str, py, handfree, ordered: bool = True):
     a = json.dumps(py, indent=1, sort_keys=not ordered, ensure_ascii=False)
-    b = json.dumps(tokencode, indent=1, sort_keys=not ordered, ensure_ascii=False)
+    b = json.dumps(handfree, indent=1, sort_keys=not ordered, ensure_ascii=False)
     if a != b:
         import difflib
-        diff = "\n".join(list(difflib.unified_diff(a.splitlines(), b.splitlines(), "freehand", "tokencode", lineterm=""))[:80])
+        diff = "\n".join(list(difflib.unified_diff(a.splitlines(), b.splitlines(), "freehand", "handfree", lineterm=""))[:80])
         raise Mismatch(f"{label} differs:\n{diff}")
 
 
@@ -288,27 +288,27 @@ def journal_view(run: Run):
     return normalize(out, run)
 
 
-def compare(py: Run, tokencode: Run, *, ordered_requests: bool = True, stdout: bool = True, journal: bool = True):
-    if py.proc.returncode != tokencode.proc.returncode:
-        raise Mismatch(f"exit code: freehand {py.proc.returncode}, tokencode {tokencode.proc.returncode}\n"
-                       f"freehand stderr:\n{py.proc.stderr[-2000:]}\nmini stderr:\n{tokencode.proc.stderr[-2000:]}")
+def compare(py: Run, handfree: Run, *, ordered_requests: bool = True, stdout: bool = True, journal: bool = True):
+    if py.proc.returncode != handfree.proc.returncode:
+        raise Mismatch(f"exit code: freehand {py.proc.returncode}, handfree {handfree.proc.returncode}\n"
+                       f"freehand stderr:\n{py.proc.stderr[-2000:]}\nmini stderr:\n{handfree.proc.stderr[-2000:]}")
     if stdout:
-        same("stdout", normalize(py.proc.stdout, py), normalize(tokencode.proc.stdout, tokencode))
+        same("stdout", normalize(py.proc.stdout, py), normalize(handfree.proc.stdout, handfree))
     if py.srv is not None:
-        same("requests", [normalize(b, py) for b in py.srv.requests], [normalize(b, tokencode) for b in tokencode.srv.requests],
+        same("requests", [normalize(b, py) for b in py.srv.requests], [normalize(b, handfree) for b in handfree.srv.requests],
              ordered=ordered_requests)
     if py.session is not None and (py.session / "transcript.json").exists() or (
-            tokencode.session is not None and (tokencode.session / "transcript.json").exists()):
-        same("transcript.json", normalize(py.transcript(), py), normalize(tokencode.transcript(), tokencode))
-        pm, mm = py.meta(), tokencode.meta()
-        same("meta.json", normalize({k: pm.get(k) for k in META_KEYS}, py), normalize({k: mm.get(k) for k in META_KEYS}, tokencode))
+            handfree.session is not None and (handfree.session / "transcript.json").exists()):
+        same("transcript.json", normalize(py.transcript(), py), normalize(handfree.transcript(), handfree))
+        pm, mm = py.meta(), handfree.meta()
+        same("meta.json", normalize({k: pm.get(k) for k in META_KEYS}, py), normalize({k: mm.get(k) for k in META_KEYS}, handfree))
         if journal:
-            same("journal.jsonl", journal_view(py), journal_view(tokencode))
-        check_trace(tokencode)
+            same("journal.jsonl", journal_view(py), journal_view(handfree))
+        check_trace(handfree)
 
 
 def check_trace(run: Run):
-    """FreeHand's own reader rebuilds every request tokencode recorded, to the hash tokencode recorded."""
+    """FreeHand's own reader rebuilds every request handfree recorded, to the hash handfree recorded."""
     sys.path.insert(0, str(Path(ARGS.freehand) / "src"))
     from freehand.runtime import calltrace
     d = calltrace.trace_dir(run.session)
@@ -329,34 +329,34 @@ def scratch(prefix: str) -> Path:
 
 
 def both(fn, *args, **kwargs):
-    tmp = scratch("tokencode-diff-")
+    tmp = scratch("handfree-diff-")
     # Directory names of one length: the prompt names the transcript's path, and its size counts in estimates.
-    return fn("py", tmp / "py", *args, **kwargs), fn("tokencode", tmp / "rs", *args, **kwargs)
+    return fn("py", tmp / "py", *args, **kwargs), fn("handfree", tmp / "rs", *args, **kwargs)
 
 
 def both_container(kind, script, config=None, **kw):
-    py, tokencode = both(container, kind, script, config or {}, **kw)
-    return py, tokencode
+    py, handfree = both(container, kind, script, config or {}, **kw)
+    return py, handfree
 
 
 # ---- scenarios: the loop ------------------------------------------------------------------------------------------ #
 @scenario
 def bash_then_reply():
-    py, tokencode = both_container("responses", [[call("bash", 1, command="echo hello > hello.txt && cat hello.txt",
+    py, handfree = both_container("responses", [[call("bash", 1, command="echo hello > hello.txt && cat hello.txt",
                                                     description="Write hello")], [say("Done.")]])
-    compare(py, tokencode)
-    assert "hello" in json.dumps(tokencode.transcript())
+    compare(py, handfree)
+    assert "hello" in json.dumps(handfree.transcript())
 
 
 @scenario
 def tool_argument_problems():
     bad_json = {"type": "function_call", "id": "fc_x", "call_id": "call_x", "name": "bash", "arguments": "{\"command\": "}
-    py, tokencode = both_container("responses", [[
+    py, handfree = both_container("responses", [[
         call("bash", 1, description="no command"), bad_json, call("frob", 2, x=1),
         call("bash", 3, command="true", timeout_s="soon"), call("bash", 4, command="true", timeout_s=0),
         call("bash", 5, command="printf 'a\\nb'", timeout_s="3"),
     ], [say("ok")]])
-    compare(py, tokencode)
+    compare(py, handfree)
 
 
 @scenario
@@ -413,7 +413,7 @@ def long_output_is_truncated_in_the_middle():
 
 @scenario
 def shell_environment_policy():
-    compare(*both_container("responses", [[call("bash", 1, command="env | grep -c TOKENCODE_DIFF_KEY; echo $SET_ME")],
+    compare(*both_container("responses", [[call("bash", 1, command="env | grep -c HANDFREE_DIFF_KEY; echo $SET_ME")],
                                           [say("ok")]],
                             {"shell_environment_policy": {"ignore_default_excludes": False, "set": {"SET_ME": "yes"}}}))
 
@@ -550,9 +550,9 @@ def nothing_listening_locally():
 def reasoning_summaries_are_journaled_and_streamed():
     compare(*both_container("responses", [("summary", "Thinking it over.", [call("bash", 1, command="echo a")]),
                                           ("summary", "Done now.", [say("ok")])], {"reasoning_summary": "auto"}))
-    py, tokencode = cli_pair([("summary", "Considering.", [say("The answer.")])], ["-p", "q", "--json"])
+    py, handfree = cli_pair([("summary", "Considering.", [say("The answer.")])], ["-p", "q", "--json"])
     events = lambda run: [scrub(normalize(json.loads(line), run)) for line in run.proc.stdout.splitlines()]
-    same("--json events", events(py), events(tokencode))
+    same("--json events", events(py), events(handfree))
 
 
 @scenario
@@ -626,14 +626,14 @@ def hooks_block_and_observe_commands():
             "pre_bash": [{"command": f"cat >> {log}; grep -q forbidden {log} && {{ echo 'not that' >&2; exit 3; }}; true",
                           "timeout_s": 5}],
             "post_bash": [f"cat >> {log}"]}}))
-    py, tokencode = cli_pair([[call("bash", 1, command="echo allowed")], [call("bash", 2, command="echo forbidden")],
+    py, handfree = cli_pair([[call("bash", 1, command="echo allowed")], [call("bash", 2, command="echo forbidden")],
                          [say("ok")]], ["-p", "go"], cwd_setup=settings_with_hooks)
-    compare(py, tokencode)
+    compare(py, handfree)
     events = lambda run: [scrub(normalize(json.loads(line), run)) for line in (run.root / "hook.log").read_text().splitlines()]
     # Deliberate difference: FreeHand's headless run tells hooks the runtime's default workdir (/app), read before
-    # the session's config.json is loaded; tokencode tells them the session's own working directory.
+    # the session's config.json is loaded; handfree tells them the session's own working directory.
     fixed = [{**e, "cwd": "<ROOT>/work"} if e.get("cwd") == "/app" else e for e in events(py)]
-    same("hook events", fixed, events(tokencode))
+    same("hook events", fixed, events(handfree))
 
 
 @scenario
@@ -647,11 +647,11 @@ def session_lock_refuses_a_second_writer():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             setup.lock = lock
         return container(side, root, "responses", [[say("never")]], {}, setup=setup)
-    py, tokencode = both(run)
-    assert py.proc.returncode == tokencode.proc.returncode == 1, (py.proc.returncode, tokencode.proc.returncode)
-    assert not py.srv.requests and not tokencode.srv.requests
+    py, handfree = both(run)
+    assert py.proc.returncode == handfree.proc.returncode == 1, (py.proc.returncode, handfree.proc.returncode)
+    assert not py.srv.requests and not handfree.srv.requests
     assert "already running" in (py.root / "session/log/harness.log").read_text()
-    assert "already running" in (tokencode.root / "session/log/harness.log").read_text()
+    assert "already running" in (handfree.root / "session/log/harness.log").read_text()
 
 
 # ---- scenarios: Anthropic and Chat Completions -------------------------------------------------------------------- #
@@ -708,7 +708,7 @@ def anthropic_errors():
 
 @scenario
 def anthropic_without_a_key():
-    compare(*both_container("anthropic", [], claude({"api_key_env": "TOKENCODE_DIFF_NO_SUCH_KEY"})), ordered_requests=False)
+    compare(*both_container("anthropic", [], claude({"api_key_env": "HANDFREE_DIFF_NO_SUCH_KEY"})), ordered_requests=False)
 
 
 @scenario
@@ -761,22 +761,22 @@ def cli_pair(script, args, kind="responses", settings=None, cwd_setup=None, stdi
 
 @scenario
 def print_mode_new_session():
-    py, tokencode = cli_pair([[call("bash", 1, command="echo hi")], [say("The answer.")]], ["-p", "do it"])
-    compare(py, tokencode)
-    for run in (py, tokencode):
+    py, handfree = cli_pair([[call("bash", 1, command="echo hi")], [say("The answer.")]], ["-p", "do it"])
+    compare(py, handfree)
+    for run in (py, handfree):
         cfg = json.loads((run.session / "config.json").read_text())
         info = json.loads((run.session / "session.json").read_text())
         assert cfg["project_instructions"] is False and info["interactive"] is False, run.side
     same("config.json", normalize(json.loads((py.session / "config.json").read_text()), py),
-         normalize(json.loads((tokencode.session / "config.json").read_text()), tokencode))
+         normalize(json.loads((handfree.session / "config.json").read_text()), handfree))
 
 
 @scenario
 def print_mode_json_events():
-    py, tokencode = cli_pair([[call("bash", 1, command="echo hi")], [say("The answer.")]], ["-p", "do it", "--json"])
+    py, handfree = cli_pair([[call("bash", 1, command="echo hi")], [say("The answer.")]], ["-p", "do it", "--json"])
     events = lambda run: [scrub(normalize(json.loads(line), run)) for line in run.proc.stdout.splitlines()]
-    same("--json events", events(py), events(tokencode))
-    compare(py, tokencode, stdout=False)
+    same("--json events", events(py), events(handfree))
+    compare(py, handfree, stdout=False)
 
 
 @scenario
@@ -784,17 +784,17 @@ def print_mode_json_retries_and_edits():
     edit = ("python3 - <<'EOF'\nimport json, os\np = os.environ['FREEHAND_SESSION'] + '/transcript.json'\n"
             "d = json.load(open(p))\nd['items'] = d['items'][:1]\njson.dump(d, open(p, 'w'))\nEOF")
     script = [("error", 503, {"error": {"message": "busy"}}), [call("bash", 1, command=edit)], [], [say("ok")]]
-    py, tokencode = cli_pair(script, ["-p", "go", "--json"])
+    py, handfree = cli_pair(script, ["-p", "go", "--json"])
     events = lambda run: [scrub(normalize(json.loads(line), run)) for line in run.proc.stdout.splitlines()]
-    same("--json events", events(py), events(tokencode))
-    compare(py, tokencode, stdout=False)
+    same("--json events", events(py), events(handfree))
+    compare(py, handfree, stdout=False)
 
 
 @scenario
 def print_mode_reads_stdin_and_errors_go_to_stderr():
-    py, tokencode = cli_pair([("error", 401, {"error": {"message": "bad key"}})], ["-p", "-"], stdin="from stdin")
-    compare(py, tokencode)
-    same("stderr tail", own_name(py.proc.stderr.strip().splitlines()[-1]), tokencode.proc.stderr.strip().splitlines()[-1])
+    py, handfree = cli_pair([("error", 401, {"error": {"message": "bad key"}})], ["-p", "-"], stdin="from stdin")
+    compare(py, handfree)
+    same("stderr tail", own_name(py.proc.stderr.strip().splitlines()[-1]), handfree.proc.stderr.strip().splitlines()[-1])
 
 
 @scenario
@@ -805,16 +805,16 @@ def trusted_folder_brings_its_instructions():
         skill = root / "fh" / "skills" / "deploy"
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text("---\nname: deploy\ndescription: >\n  Ship it\n  safely\n---\nbody\n")
-    py, tokencode = cli_pair([[say("ok")]], ["-p", "hi"], cwd_setup=trusted)
-    compare(py, tokencode)
-    assert "Always be brief." in json.dumps(tokencode.srv.requests[0])
+    py, handfree = cli_pair([[say("ok")]], ["-p", "hi"], cwd_setup=trusted)
+    compare(py, handfree)
+    assert "Always be brief." in json.dumps(handfree.srv.requests[0])
 
 
 @scenario
 def untrusted_folder_is_named_on_stderr():
-    py, tokencode = cli_pair([[say("ok")]], ["-p", "hi"], cwd_setup=lambda root, work: (work / "AGENTS.md").write_text("x"))
-    compare(py, tokencode)
-    assert "not trusted" in py.proc.stderr and "not trusted" in tokencode.proc.stderr
+    py, handfree = cli_pair([[say("ok")]], ["-p", "hi"], cwd_setup=lambda root, work: (work / "AGENTS.md").write_text("x"))
+    compare(py, handfree)
+    assert "not trusted" in py.proc.stderr and "not trusted" in handfree.proc.stderr
 
 
 @scenario
@@ -822,17 +822,17 @@ def missing_key_is_refused_before_any_request():
     def run(side, root):
         (root / "fh").mkdir(parents=True)
         return cli(side, root, ["-p", "hi", "--json", "--provider", "anthropic"])
-    py, tokencode = both(run)
-    same("stdout", own_name(py.proc.stdout), tokencode.proc.stdout)
-    same("stderr", own_name(py.proc.stderr), tokencode.proc.stderr)
-    assert py.proc.returncode == tokencode.proc.returncode == 2
+    py, handfree = both(run)
+    same("stdout", own_name(py.proc.stdout), handfree.proc.stdout)
+    same("stderr", own_name(py.proc.stderr), handfree.proc.stderr)
+    assert py.proc.returncode == handfree.proc.returncode == 2
 
 
 @scenario
 def continue_and_resume_across_implementations():
     """A session either one started is continued by the other: same layout, same files."""
-    tmp = scratch("tokencode-diff-cross-")
-    for first, second in (("py", "tokencode"), ("tokencode", "py")):
+    tmp = scratch("handfree-diff-cross-")
+    for first, second in (("py", "handfree"), ("handfree", "py")):
         root = tmp / f"{first}-{second}"
         srv = server("responses", [[call("bash", 1, command="echo one")], [say("first")], [say("second")],
                                    [say("third")]])
@@ -861,29 +861,29 @@ def continue_and_resume_across_implementations():
 
 @scenario
 def ctrl_c_in_print_mode_closes_the_open_call():
-    py, tokencode = cli_pair([[call("bash", 1, command="sleep 30")]], ["-p", "wait"], interrupt_when_ready=bash_started)
-    compare(py, tokencode)
+    py, handfree = cli_pair([[call("bash", 1, command="sleep 30")]], ["-p", "wait"], interrupt_when_ready=bash_started)
+    compare(py, handfree)
 
 
 @scenario
 def ctrl_c_while_waiting_for_the_service():
     sent = lambda root: any(p.stat().st_size for p in root.rglob("requests.jsonl"))
-    py, tokencode = cli_pair([("hang", 20)], ["-p", "wait"], interrupt_when_ready=sent)
-    compare(py, tokencode)
-    assert tokencode.proc.returncode == 130
+    py, handfree = cli_pair([("hang", 20)], ["-p", "wait"], interrupt_when_ready=sent)
+    compare(py, handfree)
+    assert handfree.proc.returncode == 130
 
 
 @scenario
 def fork_leaves_the_original_session():
-    """tokencode -p --resume ID --fork (FreeHand forks only in its interactive mode, so this checks tokencode alone)."""
-    tmp = scratch("tokencode-diff-fork-")
+    """handfree -p --resume ID --fork (FreeHand forks only in its interactive mode, so this checks handfree alone)."""
+    tmp = scratch("handfree-diff-fork-")
     srv = server("responses", [[say("first")], [say("in the fork")]])
     try:
         (tmp / "fh").mkdir(parents=True)
         common = ["--provider", "openai-responses", "--api-base", srv.url, "--model", "fake", "--api-key-env", KEY_ENV]
-        a = cli("tokencode", tmp, ["-p", "start"] + common)
+        a = cli("handfree", tmp, ["-p", "start"] + common)
         before = (a.session / "transcript.json").read_text()
-        b = cli("tokencode", tmp, ["--resume", a.session.name, "--fork", "-p", "branch"] + common)
+        b = cli("handfree", tmp, ["--resume", a.session.name, "--fork", "-p", "branch"] + common)
         assert b.proc.returncode == 0 and b.proc.stdout.strip() == "in the fork", b.proc.stderr
         assert (a.session / "transcript.json").read_text() == before
         forks = [d for d in (tmp / "fh" / "sessions").iterdir() if d != a.session]
@@ -899,35 +899,35 @@ def fork_leaves_the_original_session():
 
 @scenario
 def one_session_across_the_waves():
-    """tokencode alone, end to end: a skill and an MCP server reach the first message, the model calls the server through
-    `tokencode mcp call`, and the session that run made is listed, exported, verified and counted."""
-    tmp = scratch("tokencode-diff-waves-")
-    tokencode = str(Path(ARGS.tokencode).resolve())
+    """handfree alone, end to end: a skill and an MCP server reach the first message, the model calls the server through
+    `handfree mcp call`, and the session that run made is listed, exported, verified and counted."""
+    tmp = scratch("handfree-diff-waves-")
+    handfree = str(Path(ARGS.handfree).resolve())
     fake_mcp = str(Path(__file__).resolve().parent.parent / "fixtures" / "fake_mcp.py")
     skill = tmp / "fh" / "skills" / "deploy" / "SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text("---\nname: deploy\ndescription: How we ship.\n---\nRun make ship.\n")
-    added = cli("tokencode", tmp, ["mcp", "add", "files", "--", "python3", fake_mcp])
+    added = cli("handfree", tmp, ["mcp", "add", "files", "--", "python3", fake_mcp])
     assert added.proc.returncode == 0, added.proc.stderr
-    command = f"{tokencode} mcp call files echo '{{\"text\": \"across\"}}'"
+    command = f"{handfree} mcp call files echo '{{\"text\": \"across\"}}'"
     srv = server("responses", [[call("bash", 1, command=command)], [say("done")]])
     try:
         common = ["--provider", "openai-responses", "--api-base", srv.url, "--model", "fake", "--api-key-env", KEY_ENV]
-        run = cli("tokencode", tmp, ["-p", "ship it"] + common, srv)
+        run = cli("handfree", tmp, ["-p", "ship it"] + common, srv)
         assert run.proc.returncode == 0 and run.proc.stdout == "done\n", run.proc.stderr
         first = json.dumps(srv.requests[0]["input"][0])
         assert "<skills>" in first and "- deploy: How we ship." in first, first
-        assert "<mcp_servers>" in first and "- files" in first and f"{tokencode} mcp call" in first, first
+        assert "<mcp_servers>" in first and "- files" in first and f"{handfree} mcp call" in first, first
         outputs = [it["output"] for it in srv.requests[1]["input"] if it.get("type") == "function_call_output"]
         assert any("across | roots: -32601" in o for o in outputs), outputs
         sid = run.session.name
-        listed = cli("tokencode", tmp, ["sessions", "list", "--all"])
+        listed = cli("handfree", tmp, ["sessions", "list", "--all"])
         assert listed.proc.returncode == 0 and sid in listed.proc.stdout and "ship it" in listed.proc.stdout, listed.proc
-        exported = cli("tokencode", tmp, ["sessions", "export", sid])
+        exported = cli("handfree", tmp, ["sessions", "export", sid])
         assert exported.proc.returncode == 0 and "across | roots: -32601" in exported.proc.stdout, exported.proc
-        verified = cli("tokencode", tmp, ["trace", sid, "--verify"])
+        verified = cli("handfree", tmp, ["trace", sid, "--verify"])
         assert verified.proc.stdout.strip() == "2 of 2 requests rebuild exactly as sent", verified.proc
-        stats = cli("tokencode", tmp, ["stats", "--days", "1"])
+        stats = cli("handfree", tmp, ["stats", "--days", "1"])
         row = [line.split() for line in stats.proc.stdout.splitlines() if line.startswith("Freehand")]
         assert stats.proc.returncode == 0 and row and row[0][1:3] == ["1", "2"], stats.proc.stdout
         check_trace(run)
@@ -940,11 +940,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--freehand", required=True, help="FreeHand's repository (its tests/ holds the fakes)")
     parser.add_argument("--python", required=True, help="a Python with FreeHand installed")
-    parser.add_argument("--tokencode", required=True, help="the tokencode binary")
+    parser.add_argument("--handfree", required=True, help="the handfree binary")
     parser.add_argument("--keep", action="store_true", help="keep the temporary directories")
     parser.add_argument("scenarios", nargs="*")
     parser.parse_args(namespace=ARGS)
-    ARGS.tokencode = str(Path(ARGS.tokencode).resolve())
+    ARGS.handfree = str(Path(ARGS.handfree).resolve())
     sys.path.insert(0, str(Path(ARGS.freehand) / "tests"))
     names = ARGS.scenarios or list(SCENARIOS)
     failed = []

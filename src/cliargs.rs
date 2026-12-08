@@ -18,8 +18,25 @@ impl Parsed {
 }
 
 pub fn usage_error(prog: &str, message: &str) -> i32 {
-    eprintln!("tokencode {prog}: error: {message}");
+    eprintln!("handfree {prog}: error: {message}");
     2
+}
+
+/// A bare word that reads as a command, and what to say about it: `handfree fork` must not start a session with
+/// the task "fork". Only the whole argument is matched, and `-p fork` is explicit, so it stays a task there.
+pub fn command_word_refusal(word: &str) -> Option<String> {
+    let hint = match word {
+        "fork" => "`--fork` goes with `--resume` or `-c`.",
+        "export" => "`handfree sessions export <id>`.",
+        "undo" => "It is not part of handfree; the TUI has `/undo`.",
+        "copy" => "It is not part of handfree; the TUI has `/copy`.",
+        "context" | "diff" => "It is not part of handfree.",
+        "new" => "`handfree` alone starts a new session.",
+        "list" => "`handfree sessions list` lists sessions.",
+        "help" => "`handfree --help` prints the commands.",
+        _ => return None,
+    };
+    Some(format!("`{word}` is not a command. {hint}\nTo give it to the agent as the task, pass it to -p: handfree -p {word}"))
 }
 
 /// `valued` and `switches` list long options, each optionally with a short alias as `"--output|-o"`. Returns the exit

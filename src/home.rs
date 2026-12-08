@@ -1,23 +1,48 @@
-//! Files under FreeHand's home ($FREEHAND_HOME, default ~/.freehand) and the small helpers every module needs to
-//! read and write them the way FreeHand does.
+//! Files under this program's home ($HANDFREE_HOME, else $FREEHAND_HOME, default ~/.handfree), in the layout
+//! FreeHand writes, and the small helpers every module needs to read and write them.
 
+use crate::platform;
 use crate::pyjson;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use crate::platform::{FileLock, LocalTime};
+
 pub fn home() -> PathBuf {
-    match std::env::var("FREEHAND_HOME") {
-        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => user_home().join(".freehand"),
+    if let Some(dir) = resolved_home(|name| std::env::var(name).ok()) {
+        return dir;
     }
+    let user = user_home();
+    let mine = user.join(".handfree");
+    let theirs = user.join(".freehand");
+    // One move, the first time this runs against an existing FreeHand home: sessions, config and sign-in move
+    // with it. If the move is refused the old home is used as it stands rather than losing it.
+    if !mine.exists() && theirs.is_dir() && fs::rename(&theirs, &mine).is_err() && !mine.exists() {
+        return theirs;
+    }
+    mine
+}
+
+/// `FREEHAND_HOME` is FreeHand's own variable; `HANDFREE_HOME` is the same home under this program's name. The
+/// first one set (and not empty) wins, and it is the one this program writes to. This is the only place either is
+/// read, so the alias means the same home everywhere.
+fn resolved_home(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    ["HANDFREE_HOME", "FREEHAND_HOME"]
+        .iter()
+        .find_map(|name| lookup(name).filter(|dir| !dir.is_empty()).map(PathBuf::from))
 }
 
 pub fn user_home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()))
+    platform::user_home()
+}
+
+/// Creates a directory only the current user can read (0700, or a one-entry ACL on Windows).
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    platform::create_private_dir(path)
 }
 
 pub fn sessions_dir() -> PathBuf {
@@ -33,11 +58,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; n];
-    if let Ok(mut source) = fs::File::open("/dev/urandom") {
-        let _ = source.read_exact(&mut buf);
-    }
-    buf
+    platform::random_bytes(n)
 }
 
 pub fn random_hex(bytes: usize) -> String {
@@ -71,13 +92,48 @@ pub fn read_json(path: &Path) -> Option<Value> {
 
 /// Written as FreeHand writes a session's files (`indent=1`, a final newline), through a temporary file so a reader
 /// never sees half of it. Returns the bytes written.
+///
+/// The temporary file carries this process and a random suffix in its name. A fixed `<file>.tmp` is shared by
+/// every writer of that file, and the TUI and the web server write the same session: with one name, whoever
+/// renames first takes the other writer's temporary file with it, and the second rename fails with "the system
+/// cannot find the file specified". Two writers of 300 files each lost five writes that way.
 pub fn write_json(path: &Path, data: &Value) -> std::io::Result<Vec<u8>> {
     let raw = (pyjson::indented(data) + "\n").into_bytes();
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), random_hex(3)));
     fs::write(&tmp, &raw)?;
-    fs::rename(&tmp, path)?;
+    if let Err(e) = replace(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(raw)
+}
+
+/// `fs::rename`, retried for a moment when Windows refuses it because another process has the file open.
+///
+/// Windows will not replace a file that somebody else holds open without delete-sharing, so a settings or
+/// session file written while the other half of the program (the TUI while the web server runs, or the other
+/// way round) has it open fails with "access denied" after a few milliseconds. The other process holds it only
+/// for as long as its own read or write takes, so a short retry turns a spurious failure into a success. Eight
+/// attempts with a growing pause come to about a second.
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // 5 is ERROR_ACCESS_DENIED, 32 ERROR_SHARING_VIOLATION and 145 ERROR_NOACCESS on Windows.
+                let busy = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(145));
+                attempt += 1;
+                if !busy || attempt >= 8 {
+                    return Err(e);
+                }
+                let pause = 10u64 * u64::from(attempt) * u64::from(attempt);
+                std::thread::sleep(std::time::Duration::from_millis(pause.min(150)));
+            }
+        }
+    }
 }
 
 /// Settings files are replaced through a uniquely named temporary file: several processes write them.
@@ -88,34 +144,29 @@ pub fn atomic_write_json(path: &Path, data: &Value) -> std::io::Result<()> {
 /// Replaces `path` through a uniquely named temporary file beside it. With `mode`, the file ends with exactly
 /// those permissions whatever the umask (credentials are 0600).
 pub fn atomic_write(path: &Path, text: &str, mode: Option<u32>) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), random_hex(3)));
-    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode.unwrap_or(0o666)).open(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    if let Some(mode) = mode {
-        file.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    fs::write(&tmp, text.as_bytes())?;
+    if mode.is_some() {
+        // Credentials and other private files: readable by this user alone (mode 0600, or a one-entry ACL).
+        platform::restrict_to_current_user(&tmp, false)?;
     }
-    fs::rename(&tmp, path)
+    match replace(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // A temporary file nobody will ever rename is litter in the home directory.
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// `%Y-%m-%dT%H:%M:%SZ` of a Unix time.
 pub fn iso_utc(seconds: f64) -> String {
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::gmtime_r(&(seconds.floor() as _), &mut tm) };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    )
+    platform::iso_utc(seconds)
 }
 
 pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
@@ -124,88 +175,10 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     f.write_all(b"\n")
 }
 
-/// An exclusive advisory lock on `path` for as long as the value lives.
-pub struct FileLock {
-    file: fs::File,
-}
-
-impl FileLock {
-    pub fn acquire(path: &Path, wait: bool) -> std::io::Result<Option<FileLock>> {
-        use std::os::unix::io::AsRawFd;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = fs::OpenOptions::new().create(true).append(true).read(true).open(path)?;
-        let flags = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
-        if unsafe { libc::flock(file.as_raw_fd(), flags) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Ok(None);
-            }
-            return Err(err);
-        }
-        Ok(Some(FileLock { file }))
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-pub struct LocalTime {
-    pub year: i32,
-    pub month: u32,
-    pub day: u32,
-    pub hour: u32,
-    pub minute: u32,
-    pub second: u32,
-    pub gmtoff: i64,
-}
+/// An exclusive lock on `path` for as long as the value lives (`flock` on Unix, `LockFileEx` on Windows).
 
 pub fn local_time(seconds: f64) -> LocalTime {
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&(seconds as _), &mut tm) };
-    LocalTime {
-        year: tm.tm_year + 1900,
-        month: (tm.tm_mon + 1) as u32,
-        day: tm.tm_mday as u32,
-        hour: tm.tm_hour as u32,
-        minute: tm.tm_min as u32,
-        second: tm.tm_sec as u32,
-        gmtoff: tm.tm_gmtoff as i64,
-    }
-}
-
-impl LocalTime {
-    /// `%Y%m%d-%H%M%S`
-    pub fn compact(&self) -> String {
-        format!("{:04}{:02}{:02}-{:02}{:02}{:02}", self.year, self.month, self.day, self.hour, self.minute, self.second)
-    }
-
-    /// `%Y-%m-%d`
-    pub fn date(&self) -> String {
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
-    }
-
-    /// `%Y-%m-%d %H:%M`
-    pub fn minutes(&self) -> String {
-        format!("{} {:02}:{:02}", self.date(), self.hour, self.minute)
-    }
-
-    /// `%H:%M:%S`
-    pub fn clock(&self) -> String {
-        format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second)
-    }
-
-    /// `%Y-%m-%dT%H:%M:%S%z`
-    pub fn iso(&self) -> String {
-        let sign = if self.gmtoff < 0 { '-' } else { '+' };
-        let off = self.gmtoff.abs();
-        format!("{}T{}{sign}{:02}{:02}", self.date(), self.clock(), off / 3600, off % 3600 / 60)
-    }
+    platform::local_time(seconds)
 }
 
 #[cfg(test)]
@@ -225,6 +198,19 @@ mod tests {
     fn utc_dates_format() {
         assert_eq!(iso_utc(0.0), "1970-01-01T00:00:00Z");
         assert_eq!(iso_utc(1_796_356_069.9), "2026-12-04T03:47:49Z");
+    }
+
+    fn picked(pairs: &[(&str, &str)]) -> Option<PathBuf> {
+        let pairs: Vec<(String, String)> = pairs.iter().map(|(n, v)| ((*n).to_string(), (*v).to_string())).collect();
+        resolved_home(|name| pairs.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()))
+    }
+
+    #[test]
+    fn handfree_home_wins_and_freehand_home_is_the_fallback() {
+        assert_eq!(picked(&[("FREEHAND_HOME", "/a"), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
+        assert_eq!(picked(&[("FREEHAND_HOME", "/a")]), Some(PathBuf::from("/a")));
+        assert_eq!(picked(&[("HANDFREE_HOME", ""), ("FREEHAND_HOME", "/a")]), Some(PathBuf::from("/a")));
+        assert_eq!(picked(&[]), None);
     }
 
     #[test]

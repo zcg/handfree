@@ -12,6 +12,7 @@
 //! The call trace (calltrace.rs) is kept outside this tree, where the model does not look for what it removed.
 
 pub mod failures;
+pub mod inbox;
 pub mod transcript;
 
 use crate::auth::{self, AuthError};
@@ -24,18 +25,28 @@ use crate::hooks::SessionHooks;
 use crate::pricing;
 use crate::progress;
 use crate::providers::{self, http::NetError, Exchange, ProviderKind, Request, SendError};
+use crate::platform;
 use crate::pyjson;
 use crate::shellenv;
 use failures::{error_detail, failure_text, image_input_error, ModelError, USAGE_LIMIT_CODE};
+pub use inbox::Inbox;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "0.1.1";
+/// The one version of the program. It is Cargo's, so `--version`, `doctor`, the session metadata, the ACP
+/// handshake and the `User-Agent` cannot drift apart: there used to be a second hand-written string here that
+/// said 0.1.1 while the binary said 0.1.0.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What every outgoing request carries in `User-Agent`: `freehand/<version>`, the same product string
+/// FreeHand's `Agent.user_agent` sends. Without it ureq announces itself as `ureq/<version>` and a gateway
+/// watching the traffic sees a bare HTTP library instead of the program.
+pub const USER_AGENT: &str = concat!("freehand/", env!("CARGO_PKG_VERSION"));
 const RETRY_DELAY_S: f64 = 0.2;
 const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
 const LOCAL_REFUSED_TRIES: u32 = 3;
@@ -129,6 +140,8 @@ struct SummaryRequest {
     cfg: Config,
     items: Vec<Value>,
     request_ends: Vec<usize>,
+    /// The instructions this request carries: compaction's, or a suggestion's own.
+    prompt: String,
 }
 
 pub struct Agent {
@@ -148,6 +161,15 @@ pub struct Agent {
     context_est: Option<i64>,
     /// Harness notes queued for the next turn.
     notes: Vec<String>,
+    /// Messages the person typed while the turn runs, shared with the interface, which writes them and can take one
+    /// back until the model has. A text-only message may go into a running steerable response at once.
+    inbox: Option<Arc<Mutex<Inbox>>>,
+    /// Where a steerable call leaves the function that pushes a message into the response it is streaming.
+    steer_slot: providers::SteerSlot,
+    /// Set by an interface someone types into: only then is the WebSocket mode worth its cost.
+    pub steerable: bool,
+    /// The service refused WebSocket mode: HTTP for the rest of the session.
+    ws_off: bool,
     pub meta: Map<String, Value>,
     wire: Wire,
     summary_request: Option<SummaryRequest>,
@@ -162,18 +184,7 @@ pub struct Agent {
 }
 
 fn user_name() -> String {
-    for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
-        if let Ok(name) = std::env::var(var) {
-            if !name.is_empty() {
-                return name;
-            }
-        }
-    }
-    let pw = unsafe { libc::getpwuid(libc::getuid()) };
-    if pw.is_null() {
-        return "the current user".into();
-    }
-    unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_string_lossy().into_owned()
+    platform::user_name()
 }
 
 fn int(v: &Value) -> i64 {
@@ -229,6 +240,10 @@ impl Agent {
             edited_pending: false,
             context_est: None,
             notes: Vec::new(),
+            inbox: None,
+            steer_slot: providers::SteerSlot::default(),
+            steerable: false,
+            ws_off: false,
             meta: meta.as_object().cloned().unwrap_or_default(),
             wire: Wire {
                 trace: Trace::open(&trace_dir(root)),
@@ -245,7 +260,7 @@ impl Agent {
             retry_waited: 0.0,
             hooks: None,
             log_to_stderr: true,
-            login_hint: "`tokencode login`".into(),
+            login_hint: "`handfree login`".into(),
             user: user_name(),
             provider: ProviderKind::Responses,
         })
@@ -256,7 +271,7 @@ impl Agent {
     }
 
     pub fn tools(&self) -> Value {
-        transcript::tool_specs(&self.user)
+        transcript::tool_specs(&self.user, self.cfg.text("shell"))
     }
 
     fn turn(&self) -> i64 {
@@ -291,6 +306,66 @@ impl Agent {
             rec.extend(fields);
         }
         let _ = append_line(&self.log_dir.join("journal.jsonl"), &pyjson::unicode(&Value::Object(rec)));
+    }
+
+    /// The interface's inbox, written while a turn runs and shared with the thread that owns this agent.
+    /// Adopt the interface's queue, and its steer slot with it.
+    ///
+    /// Takes the inbox lock briefly to clone the slot. Every caller runs this at setup, before a turn exists
+    /// (`control.rs` when the session opens, `host.rs` on the turn thread's first line), so nothing can hold
+    /// that lock here; do not call it from inside the queue or from a turn's observer.
+    pub fn set_inbox(&mut self, inbox: Arc<Mutex<Inbox>>) {
+        // The queue steers a running response through this slot; the call installs its hook there, so both
+        // sides must be the same cell.
+        self.steer_slot = inbox.lock().unwrap_or_else(|e| e.into_inner()).steer_slot();
+        self.inbox = Some(inbox);
+    }
+
+    /// What the person queued while this turn ran, in delivery order; taken once.
+    fn take_pending(&mut self) -> Vec<(String, Vec<Value>)> {
+        self.inbox
+            .as_ref()
+            .map_or_else(Vec::new, |inbox| inbox.lock().unwrap_or_else(|e| e.into_inner()).take())
+    }
+
+    /// Interactive, between turns: something the person shares without asking for a turn (`!command`'s output).
+    pub fn add_user_context(&mut self, text: &str) {
+        self.load_transcript_if_edited("between turns");
+        self.items.push(self.provider.user(vec![json!({"type": "input_text", "text": text})]));
+        self.journal("user", json!({"text": text, "context_only": true}));
+        self.save_transcript(true);
+    }
+
+    /// Messages a running response took in mid-turn: out of the inbox, into the journal where they went in.
+    fn steered(&mut self, texts: &[String]) {
+        if let Some(inbox) = &self.inbox {
+            let mut inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
+            for text in texts {
+                inbox.steered(text);
+            }
+        }
+        for text in texts {
+            self.journal("user", json!({"text": text, "queued": true, "steered": true}));
+            self.observe("delivered", json!({"text": text, "steered": true}));
+        }
+    }
+
+    /// Put what the person queued while this turn ran into the transcript before the next model step, as
+    /// FreeHand's inbox does: a user message, journaled `queued: true` so the export says it came mid-turn, and
+    /// announced with a `delivered` event the interface shows.
+    fn deliver_pending(&mut self) {
+        let pending = self.take_pending();
+        if pending.is_empty() {
+            return;
+        }
+        for (text, images) in pending {
+            let mut parts = vec![json!({"type": "input_text", "text": text.clone()})];
+            parts.extend(images.iter().cloned());
+            self.items.push(self.provider.user(parts));
+            self.journal("user", json!({"text": text.clone(), "queued": true, "images": images.len()}));
+            self.observe("delivered", json!({"text": text, "images": images.len()}));
+        }
+        self.save_transcript(true);
     }
 
     pub fn load_config(&mut self) {
@@ -330,10 +405,13 @@ impl Agent {
             let _ = fs::write(&p, &raw);
             raw
         });
-        // The prompt names the transcript by its real path, and an image in the words of the transcript's API.
+        // The prompt names the transcript by its real path, an image in the words of the transcript's API, and
+        // the shell the commands really run in.
+        let shell = platform::shell_name(self.cfg.text("shell"));
         self.prompt = String::from_utf8_lossy(&raw)
             .replace("{transcript_path}", &self.h.join("transcript.json").display().to_string())
-            .replace("{image_part}", self.provider.image_part());
+            .replace("{image_part}", self.provider.image_part())
+            .replace("{shell}", &shell);
         if self.cfg.get("progress_updates") == &Value::Bool(true) {
             self.prompt.push_str(progress::PROMPT);
         }
@@ -345,7 +423,7 @@ impl Agent {
         self.provider.add_note(&mut self.items, &model, text);
     }
 
-    fn flush_notes(&mut self) {
+    pub(crate) fn flush_notes(&mut self) {
         if !self.notes.is_empty() {
             let text = std::mem::take(&mut self.notes).join("\n");
             self.append_note(&text);
@@ -472,6 +550,18 @@ impl Agent {
         );
     }
 
+    /// Re-read the counters another `Agent` on this session wrote (the turn runs one of its own), leaving the
+    /// transcript alone: the footer's context and cost come from here, so they must not freeze at session open.
+    pub fn reload_meta(&mut self) -> bool {
+        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(|m| truthy(m)) else {
+            return false;
+        };
+        for (k, v) in meta {
+            self.meta.insert(k, v);
+        }
+        true
+    }
+
     pub fn save_meta(&mut self) {
         let t0 = self.meta.get("t0").and_then(number).unwrap_or_else(now);
         self.meta.insert("elapsed_s".into(), json!(pyjson::round(now() - t0, 1)));
@@ -525,6 +615,21 @@ impl Agent {
             }
         }
         auth::Store::new().has_login()
+    }
+
+    /// The token a model list asks with, without a refresh: the ChatGPT sign-in where the plan signs this config,
+    /// else its key. Mirror `credentials`, which is what the next request uses.
+    pub fn list_token(&self) -> Option<String> {
+        if self.plan_signs() {
+            return auth::Store::new().access_token(false).ok();
+        }
+        let mode = self.cfg.text_or("auth", "auto");
+        if mode == "auto" || mode == "api_key" {
+            let kind = ProviderKind::of(&self.cfg).unwrap_or(ProviderKind::Responses);
+            let env = self.cfg.text("api_key_env").unwrap_or(kind.api_key_env()).to_string();
+            return auth::api_key(&env);
+        }
+        None
     }
 
     /// The secret for the next call and which credential it is: "chatgpt", "api_key" or "none".
@@ -591,7 +696,7 @@ impl Agent {
             Some(s) => {
                 let req = Request {
                     cfg: &s.cfg,
-                    prompt: compaction::SYSTEM,
+                    prompt: &s.prompt,
                     items: &s.items,
                     tools: &json!([]),
                     session_id: &session_id,
@@ -602,20 +707,7 @@ impl Agent {
                 };
                 providers::send(self.provider, req, &mut self.wire)
             }
-            None => {
-                let req = Request {
-                    cfg: &self.cfg,
-                    prompt: &self.prompt,
-                    items: &self.items,
-                    tools: &tools,
-                    session_id: &session_id,
-                    request_ends: &mut self.request_ends,
-                    no_stream_options: &mut self.no_stream_options,
-                    token,
-                    chatgpt,
-                };
-                providers::send(self.provider, req, &mut self.wire)
-            }
+            None => self.send_main(token, chatgpt, &tools, &session_id),
         };
         let latency = pyjson::round(now() - t1, 3);
         match result {
@@ -627,6 +719,7 @@ impl Agent {
                     SendError::Network(net) => ("URLError", Value::Null, Value::Null, net.detail.clone()),
                     SendError::Unparseable(m) => ("JSONDecodeError", Value::Null, Value::Null, m.clone()),
                     SendError::Fatal(m) => ("URLError", Value::Null, Value::Null, m.clone()),
+                    SendError::WsFallback(m) => ("URLError", Value::Null, Value::Null, m.clone()),
                     SendError::Cancelled => ("Cancelled", Value::Null, Value::Null, String::new()),
                 };
                 let mut fields = Map::new();
@@ -658,6 +751,64 @@ impl Agent {
                 Ok(out)
             }
         }
+    }
+
+    /// One call of the conversation: over the WebSocket mode when it is worth it, else (or after it is refused) over
+    /// HTTP with server-sent events.
+    fn send_main(&mut self, token: Option<&str>, chatgpt: bool, tools: &Value, session_id: &str) -> Result<Value, SendError> {
+        if self.can_steer() {
+            let (url, headers, body) = {
+                let req = Request {
+                    cfg: &self.cfg,
+                    prompt: &self.prompt,
+                    items: &self.items,
+                    tools,
+                    session_id,
+                    request_ends: &mut self.request_ends,
+                    no_stream_options: &mut self.no_stream_options,
+                    token,
+                    chatgpt,
+                };
+                providers::responses::request_parts(&req, chatgpt)
+            };
+            self.wire.sending(&body, "input", None);
+            match providers::responses::send_ws(&self.cfg, &url, &headers, &body, &mut self.wire, &self.steer_slot) {
+                Err(SendError::WsFallback(detail)) => self.fallback_http(&detail),
+                other => return other,
+            }
+        }
+        let req = Request {
+            cfg: &self.cfg,
+            prompt: &self.prompt,
+            items: &self.items,
+            tools,
+            session_id,
+            request_ends: &mut self.request_ends,
+            no_stream_options: &mut self.no_stream_options,
+            token,
+            chatgpt,
+        };
+        providers::send(self.provider, req, &mut self.wire)
+    }
+
+    /// Whether this call goes over the WebSocket mode, where a message typed while the model works steers the
+    /// running response instead of waiting for the next call.
+    ///
+    /// Only for an interface someone types into, and by default only where it exists: the GPT-6 family at OpenAI
+    /// itself. `mid_turn_steering`: "auto", "on" or "off".
+    fn can_steer(&self) -> bool {
+        // A compaction request never steers: it has its own prompt and no one is typing into it.
+        self.summary_request.is_none() && self.cfg.steer_available(self.steerable, self.ws_off)
+    }
+    /// The service refused the WebSocket mode (a firewall, an upgrade it will not do): HTTP for the session.
+    fn fallback_http(&mut self, detail: &str) {
+        self.ws_off = true;
+        let message = "Falling back from WebSockets to HTTPS transport.";
+        self.log(&format!("{message} {detail}"));
+        self.observe(
+            "transport_fallback",
+            json!({"message": message, "detail": detail.chars().take(2000).collect::<String>()}),
+        );
     }
 
     fn api_base(&self) -> String {
@@ -700,6 +851,7 @@ impl Agent {
                         return Err(self.gave_up(Failure::Net(net), false).into());
                     }
                 }
+                Err(SendError::WsFallback(m)) => return Err(ModelError::new(0, m).into()),
                 Err(SendError::Cancelled) => return Err(Stop::Cancelled),
                 other => return Ok(other),
             }
@@ -829,6 +981,7 @@ impl Agent {
                     last = Failure::Net(net);
                 }
                 Err(SendError::Fatal(m)) => return Err(ModelError::new(0, m).into()),
+                Err(SendError::WsFallback(m)) => return Err(ModelError::new(0, m).into()),
                 Err(SendError::Cancelled) => return Err(Stop::Cancelled),
             }
             if cancel::requested() {
@@ -1031,7 +1184,7 @@ impl Agent {
             cfg.set("mid_turn_steering", json!("off"));
             cfg.set("parallel_tool_calls", json!(true));
             cfg.set("request_extra", Value::Object(extra));
-            self.summary_request = Some(SummaryRequest { cfg, items, request_ends: Vec::new() });
+            self.summary_request = Some(SummaryRequest { cfg, items, request_ends: Vec::new(), prompt: compaction::SYSTEM.into() });
             let resp = self.call_model().map_err(SummaryFailure::Stop)?;
             self.account(&resp);
             self.meta.insert("last_context_tokens".into(), last_context.clone());
@@ -1048,6 +1201,36 @@ impl Agent {
             parts.push(format!("{}{}", if split { "## Current Task (Early Messages)\n" } else { "" }, digest.text.trim()));
         }
         Ok(parts.join("\n\n"))
+    }
+
+    /// One call outside the turn: this prompt and one user message, no tools, nothing of the session's transcript
+    /// touched. Used for the next-question suggestion, which must never be billed twice or leak into the history.
+    pub fn one_shot(&mut self, prompt: &str, text: &str) -> Result<String, String> {
+        let items = vec![self.provider.user_text(text)];
+        let mut cfg = self.cfg.clone();
+        cfg.set("max_output_tokens", json!(512));
+        cfg.set("mid_turn_steering", json!("off"));
+        cfg.set("parallel_tool_calls", json!(true));
+        cfg.set("reasoning_effort", json!("low"));
+        cfg.set("status_line", json!(false));
+        cfg.set("progress_updates", json!(false));
+        let mut extra = cfg.get("request_extra").as_object().cloned().unwrap_or_default();
+        for key in [
+            "tools", "tool_choice", "parallel_tool_calls", "messages", "input", "system", "instructions", "max_tokens",
+            "max_completion_tokens", "max_output_tokens", "response_format", "text",
+        ] {
+            extra.shift_remove(key);
+        }
+        cfg.set("request_extra", Value::Object(extra));
+        self.summary_request = Some(SummaryRequest { cfg, items, request_ends: Vec::new(), prompt: prompt.to_string() });
+        let answer = self.call_model();
+        self.summary_request = None;
+        let resp = answer.map_err(|e| format!("{e:?}"))?;
+        let digest = self.provider.digest(&resp, false);
+        if resp["status"] != "completed" || !digest.calls.is_empty() {
+            return Err("the model did not answer with text".into());
+        }
+        Ok(digest.text)
     }
 
     // ---- tools ---------------------------------------------------------------------------------------------- //
@@ -1074,7 +1257,13 @@ impl Agent {
         if !(1..=86400).contains(&timeout) {
             return Ok(format!("bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"));
         }
-        let cwd = PathBuf::from(self.cfg.text_or("workdir", "/app"));
+        // The workdir a session runs its commands in: config.json's `workdir`, else the directory the session
+        // was started in (FreeHand's `/app` default is the container image's working directory, which is where a
+        // headless run on a workstation is started too).
+        let cwd = match self.cfg.get("workdir") {
+            v if truthy(v) => PathBuf::from(self.cfg.text_or("workdir", "/app")),
+            _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
         let _ = fs::create_dir_all(&cwd);
         let outfile = self.out_path(k);
         let mut env = shellenv::filter_env(std::env::vars().collect(), self.cfg.get("shell_environment_policy"));
@@ -1089,34 +1278,36 @@ impl Agent {
             let out = fs::File::create(&outfile)?;
             use std::io::Write;
             (&out).write_all(prefix.as_bytes())?;
-            let shell = which("bash").or_else(|| which("sh")).unwrap_or_else(|| PathBuf::from("bash"));
-            let mut child = Command::new(shell)
-                .arg("-lc")
+            let shell = platform::shell(self.cfg.text("shell").as_deref())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
+            let mut command = Command::new(&shell.program);
+            command
+                .args(&shell.args)
                 .arg(&cmd)
                 .current_dir(&cwd)
                 .env_clear()
                 .envs(&env)
                 .stdin(Stdio::null())
                 .stdout(out.try_clone()?)
-                .stderr(out)
-                .process_group(0)
-                .spawn()?;
+                .stderr(out);
+            platform::detach_process_group(&mut command);
+            let mut child = command.spawn()?;
             let deadline = started + Duration::from_secs(timeout as u64);
-            let kill = |child: &std::process::Child| unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
             loop {
                 if let Some(status) = child.try_wait()? {
-                    return Ok((status.code().unwrap_or_else(|| -status.signal().unwrap_or(0)), false));
+                    return Ok((platform::exit_code(status), false));
                 }
                 if cancel::requested() {
-                    kill(&child);
+                    platform::kill_tree(&child);
                     child.wait()?;
                     return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
                 }
                 if Instant::now() >= deadline {
-                    // The child leads its own process group, so this reaches everything it started.
-                    kill(&child);
+                    // The child leads its own process group (Unix) or tree (Windows), so this reaches
+                    // everything it started.
+                    platform::kill_tree(&child);
                     let status = child.wait()?;
-                    return Ok((status.code().unwrap_or_else(|| -status.signal().unwrap_or(0)), true));
+                    return Ok((platform::exit_code(status), true));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1198,7 +1389,7 @@ impl Agent {
         self.load_config();
         self.provider = ProviderKind::of(&self.cfg)?;
         self.load_prompt();
-        self.meta.insert("src_hash".into(), json!(format!("tokencode-{}", env!("CARGO_PKG_VERSION"))));
+        self.meta.insert("src_hash".into(), json!(format!("handfree-{}", env!("CARGO_PKG_VERSION"))));
         if resumed {
             self.repair_tool_pairs();
         }
@@ -1231,6 +1422,12 @@ impl Agent {
 
     /// Adds the person's message and runs one turn (the next message of a resumed session).
     pub fn submit(&mut self, text: &str) -> Result<Outcome, Stop> {
+        self.submit_with_images(text, &[])
+    }
+
+    /// `submit` with the person's images, each already in the transcript's own part format (an `input_image`): the
+    /// text comes first and the images after it, as the APIs take a message.
+    pub fn submit_with_images(&mut self, text: &str, images: &[Value]) -> Result<Outcome, Stop> {
         let _lock = self.session_lock().map_err(|e| Stop::Model(ModelError::new(0, e)))?;
         if cancel::requested() {
             return Err(Stop::Cancelled);
@@ -1238,8 +1435,10 @@ impl Agent {
         self.sync();
         self.load_transcript_if_edited("between turns");
         self.flush_notes();
-        self.items.push(self.provider.user_text(text));
-        self.journal("user", json!({"text": text, "images": 0}));
+        let mut parts = vec![json!({"type": "input_text", "text": text})];
+        parts.extend_from_slice(images);
+        self.items.push(self.provider.user(parts));
+        self.journal("user", json!({"text": text, "images": images.len()}));
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true);
         let outcome = self.run_turn(true)?;
@@ -1253,8 +1452,40 @@ impl Agent {
         Ok(outcome)
     }
 
+    /// Move the session to another model, and to the API that serves it when `provider` names a different format:
+    /// the transcript is converted first, earlier reasoning is left out (it only verifies for the model that wrote
+    /// it), and the model is told. The callers persist the flat settings; this keeps the agent's config and the
+    /// transcript in step, as FreeHand's `switch_api` does.
+    pub fn switch_api(&mut self, model: &str, provider: &str, settings: &Map<String, Value>) -> Result<(), String> {
+        let dst = ProviderKind::parse(Some(provider))?;
+        self.load_transcript_if_edited("between turns");
+        let src = self.provider;
+        let before = self.items.len();
+        let previous = self.cfg.model();
+        self.items = providers::convert::convert(&self.items, src, dst);
+        self.cfg.set("model", json!(model));
+        self.cfg.set("provider", json!(provider));
+        for (key, value) in settings {
+            self.cfg.set(key, value.clone());
+        }
+        self.provider = dst;
+        self.load_prompt();
+        self.request_ends.clear();
+        self.edited_pending = false;
+        if src != dst && before > 0 {
+            self.notes.push(format!(
+                "[harness] the person switched the model from {previous} to {model}. {} was converted to the {provider} API format; earlier reasoning could not be carried over.",
+                self.h.join("transcript.json").display()
+            ));
+            self.journal("api_switch", json!({"model": model, "before": src.name(), "after": provider, "items_before": before, "items_after": self.items.len()}));
+        }
+        self.save_transcript(true);
+        self.save_meta();
+        Ok(())
+    }
+
     /// Takes up what another process did with this session since this one last saved it.
-    fn sync(&mut self) -> bool {
+    pub(crate) fn sync(&mut self) -> bool {
         let theirs = read_json(&self.state_dir.join("meta.json")).and_then(|m| m["transcript_sha"].as_str().map(str::to_string));
         let Some(theirs) = theirs.filter(|t| !t.is_empty() && *t != self.transcript_sha) else { return false };
         match fs::read(self.h.join("transcript.json")) {
@@ -1391,6 +1622,9 @@ impl Agent {
             }
             self.load_transcript_if_edited("before the call");
             self.flush_notes();
+            // What the person typed while the turn ran goes in before this step, as FreeHand's inbox does: the
+            // message is part of this turn, journaled as queued so the export can say so.
+            self.deliver_pending();
             let turn = self.turn() + 1;
             self.set_turn(turn);
             if !overflow_compacted {
@@ -1420,6 +1654,14 @@ impl Agent {
             };
             self.edited_pending = false;
             self.account(&resp);
+            // A chain of steered responses counts each earlier response's use too.
+            for earlier in resp["_earlier"].as_array().cloned().unwrap_or_default() {
+                self.account(&earlier);
+            }
+            if let Some(steered) = resp["_steered"].as_array() {
+                let texts: Vec<String> = steered.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                self.steered(&texts);
+            }
             overflow_compacted = false;
             if let Some(mut checkpoint) = checkpoint {
                 checkpoint["tokens"] = self.meta.get("last_context_tokens").cloned().unwrap_or(json!(0));
@@ -1559,10 +1801,6 @@ enum SummaryFailure {
 enum BashError {
     Cancelled,
     Io(std::io::Error),
-}
-
-fn which(name: &str) -> Option<PathBuf> {
-    std::env::var("PATH").ok()?.split(':').map(|d| Path::new(d).join(name)).find(|p| p.is_file())
 }
 
 /// The output file whole, or its two ends with a marker between them when it is too large to read.

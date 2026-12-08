@@ -1,4 +1,4 @@
-//! Shared helpers for the integration tests: scratch homes, running `tokencode`, and a fake OpenAI auth server.
+//! Shared helpers for the integration tests: scratch homes, running `handfree`, and a fake OpenAI auth server.
 #![allow(dead_code)]
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new(label: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!("tokencode-test-{label}-{}-{}", std::process::id(), nanos()));
+        let dir = std::env::temp_dir().join(format!("handfree-test-{label}-{}-{}", std::process::id(), nanos()));
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
     }
@@ -44,8 +44,8 @@ pub struct Output {
     pub stderr: String,
 }
 
-pub fn tokencode_command(scratch: &Scratch, args: &[&str], envs: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tokencode"));
+pub fn handfree_command(scratch: &Scratch, args: &[&str], envs: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_handfree"));
     command
         .args(args)
         .current_dir(scratch.work())
@@ -60,8 +60,8 @@ pub fn tokencode_command(scratch: &Scratch, args: &[&str], envs: &[(&str, &str)]
     command
 }
 
-pub fn tokencode(scratch: &Scratch, args: &[&str], envs: &[(&str, &str)], stdin: &str) -> Output {
-    let mut child = tokencode_command(scratch, args, envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+pub fn handfree(scratch: &Scratch, args: &[&str], envs: &[(&str, &str)], stdin: &str) -> Output {
+    let mut child = handfree_command(scratch, args, envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     Output { code: out.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&out.stdout).into_owned(), stderr: String::from_utf8_lossy(&out.stderr).into_owned() }
@@ -246,7 +246,7 @@ fn crate_now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
 }
 
-/// What the person's browser does: reads the authorize URL `tokencode login` printed and lands on the redirect URI.
+/// What the person's browser does: reads the authorize URL `handfree login` printed and lands on the redirect URI.
 pub struct Browser {
     pub client_id: Option<String>,
     pub state: Option<String>,
@@ -269,12 +269,34 @@ pub struct LoginRun {
 pub fn browser_login(scratch: &Scratch, auth: &FakeAuth, extra: &[&str], browser: &Browser) -> LoginRun {
     let mut args = vec!["login", "--no-browser", "--port", "0"];
     args.extend_from_slice(extra);
-    let mut child = tokencode_command(scratch, &args, &[("FREEHAND_AUTH_BASE", &auth.server.url)]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = handfree_command(scratch, &args, &[("FREEHAND_AUTH_BASE", &auth.server.url)]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut seen = String::new();
     let url = loop {
         let mut line = String::new();
-        assert!(stdout.read_line(&mut line).unwrap() > 0, "tokencode login ended before printing the sign-in link: {seen}");
+        if stdout.read_line(&mut line).unwrap() == 0 {
+            // The child closed stdout without printing the link. What it said on stderr and how it ended is the
+            // only way to tell a crash from a refusal, so both are read here: stderr on its own thread, so a child
+            // that keeps it open cannot hang the test.
+            let mut err_pipe = child.stderr.take();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut text = String::new();
+                if let Some(mut err) = err_pipe.take() {
+                    let _ = err.read_to_string(&mut text);
+                }
+                let _ = sender.send(text);
+            });
+            let stderr = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| "<the child kept stderr open for 5s>".to_string());
+            let code = child.try_wait().ok().flatten().and_then(|status| status.code());
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "handfree login ended before printing the sign-in link (exit {code:?})\n--- stdout ---\n{seen}\n--- stderr ---\n{stderr}"
+            );
+        }
         seen.push_str(&line);
         if line.starts_with("http") {
             break line.trim().to_string();

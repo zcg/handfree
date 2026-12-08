@@ -9,18 +9,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
-const USER_SETTINGS: [&str; 19] = [
+const USER_SETTINGS: [&str; 21] = [
     "model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
-    "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
+    // The shell commands run in. It is a machine-level choice rather than a per-connection one, so it is copied
+    // into every new session whatever provider is active: `shell` in ~/.freehand/config.json then decides what
+    // the model is told to write, and what the bash tool actually starts.
+    "shell", "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
     "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates", "next_question",
-    "context_window", "max_output_tokens", "model_options",
+    "context_window", "max_output_tokens", "model_options", "service_tier",
 ];
-pub const PROVIDER_SETTINGS: [&str; 8] =
-    ["model", "api_base", "auth", "api_key_env", "request_extra", "context_window", "max_output_tokens", "model_options"];
+pub const PROVIDER_SETTINGS: [&str; 9] =
+    ["model", "api_base", "auth", "api_key_env", "request_extra", "context_window", "max_output_tokens", "model_options", "service_tier"];
 /// What a connection profile (`connections` in config.json) records of the flat settings.
-pub const CONNECTION_SETTINGS: [&str; 11] = [
+pub const CONNECTION_SETTINGS: [&str; 12] = [
     "provider", "gateway", "reasoning_effort", "model", "api_base", "auth", "api_key_env", "request_extra",
-    "context_window", "max_output_tokens", "model_options",
+    "context_window", "max_output_tokens", "model_options", "service_tier",
 ];
 const CONTEXT_WINDOWS: &[(&str, i64)] = &[
     ("gpt-6.2-astra", 1050000), ("gpt-6.2-sol", 1050000), ("gpt-6.1-terra", 1050000), ("gpt-6.1-sol", 500000),
@@ -124,13 +127,19 @@ pub fn save_setting(key: &str, value: Value) -> Result<(), String> {
     write_settings(&data).map_err(|e| format!("{} cannot be written ({e}).", settings_path().display()))
 }
 
-/// Provider settings for `model` through a gateway: Claude models take the Messages API at the base without /v1 (or
-/// at `anthropic_api_base`), Gemini models Chat Completions, the rest the Responses API.
+/// Provider settings for `model` through a gateway. A `provider` in the gateway is taken as given; without one the
+/// protocol is guessed from the model's name: Claude models take the Messages API at the base without /v1 (or at
+/// `anthropic_api_base`), Gemini models Chat Completions, the rest the Responses API.
 pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Map<String, Value> {
     let base = gw.get("api_base").and_then(Value::as_str).unwrap_or("").trim_end_matches('/').to_string();
     let mut route = Map::new();
     let null = Value::Null;
-    let (provider, api_base) = if model.contains("claude-") {
+    // Saying which protocol to speak beats inferring it from the model's name, which only works for the vendors
+    // whose model names Handfree happens to recognise.
+    let explicit = gw.get("provider").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
+    let (provider, api_base) = if let Some(explicit) = explicit {
+        (explicit, json!(base))
+    } else if model.contains("claude-") {
         let anthropic = gw.get("anthropic_api_base").filter(|v| truthy(v)).cloned();
         let stripped = base.strip_suffix("/v1").unwrap_or(&base).to_string();
         ("anthropic", anthropic.unwrap_or_else(|| json!(stripped)))
@@ -307,14 +316,14 @@ pub fn credentials_problem(cfg: &Config) -> Option<String> {
     }
     if kind == ProviderKind::Anthropic {
         return Some(format!(
-            "No Anthropic API key. Save one with `tokencode login anthropic`, or set {env}.\n(Claude subscriptions cannot be used; Claude models need an API key.)"
+            "No Anthropic API key. Save one with `handfree login anthropic`, or set {env}.\n(Claude subscriptions cannot be used; Claude models need an API key.)"
         ));
     }
     if mode == "chatgpt" {
-        return Some("Not signed in with ChatGPT. Run `tokencode login`.".into());
+        return Some("Not signed in with ChatGPT. Run `handfree login`.".into());
     }
     Some(format!(
-        "Not signed in. One of these sets tokencode up:\n  tokencode login             sign in with ChatGPT (uses your Plus or Pro plan)\n  tokencode login openai      save an OpenAI API key (or set {env})\n  tokencode login anthropic   save an Anthropic API key and use Claude models"
+        "Not signed in. One of these sets handfree up:\n  handfree login             sign in with ChatGPT (uses your Plus or Pro plan)\n  handfree login openai      save an OpenAI API key (or set {env})\n  handfree login anthropic   save an Anthropic API key and use Claude models"
     ))
 }
 
@@ -347,7 +356,6 @@ pub fn trust(cwd: &Path) -> Option<bool> {
     }
 }
 
-#[allow(dead_code)] // asked by an interface the first time in a folder
 pub fn set_trust(cwd: &Path, trusted: bool) -> Result<(), String> {
     let _lock = lock().map_err(|e| e.to_string())?;
     let mut data = read_settings()?;
@@ -372,7 +380,7 @@ pub mod test_home {
 
     pub fn scratch_home(name: &str) -> ScratchHome {
         let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("tokencode-unit-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("handfree-unit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home")).unwrap();
         std::env::set_var("FREEHAND_HOME", dir.join("home"));
@@ -398,5 +406,27 @@ mod tests {
     fn context_window_falls_back_to_the_base_model() {
         assert_eq!(context_window("gw-gpt-6-astra"), Some(272000));
         assert_eq!(context_window("nonesuch"), None);
+    }
+}
+
+#[cfg(test)]
+mod shell_setting_tests {
+    use super::*;
+
+    /// `shell` in ~/.freehand/config.json has to reach a new session's config, or the model is told the wrong
+    /// shell and the bash tool starts the wrong one.
+    #[test]
+    fn the_shell_setting_is_copied_into_a_new_session() {
+        assert!(USER_SETTINGS.contains(&"shell"), "shell must be a user setting");
+        let mut settings = Map::new();
+        settings.insert("shell".into(), json!("pwsh"));
+        // The same walk `new_config` does over the settings.
+        let mut config = Map::new();
+        for (k, v) in &settings {
+            if USER_SETTINGS.contains(&k.as_str()) {
+                config.insert(k.clone(), v.clone());
+            }
+        }
+        assert_eq!(config.get("shell").and_then(Value::as_str), Some("pwsh"));
     }
 }

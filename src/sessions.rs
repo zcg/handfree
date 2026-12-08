@@ -1,10 +1,11 @@
-//! `tokencode sessions list|export|rm`.
+//! `handfree sessions list|export|rm`.
 use crate::cliargs;
 use crate::export;
 use crate::{config, home, pyjson};
 use crate::session;
 use std::fs;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 fn confirm(prompt: &str) -> bool {
     print!("{prompt}");
@@ -33,7 +34,7 @@ pub fn run(args: &[String]) -> i32 {
     if action == "rm" || action == "export" {
         let id = parsed.positional.get(1).filter(|s| !s.is_empty());
         let Some(dir) = id.and_then(|id| session::find(id)) else {
-            eprintln!("No single session matches {} (see `tokencode sessions`).", id.map_or("None".to_string(), |i| pyjson::py_repr(i)));
+            eprintln!("No single session matches {} (see `handfree sessions`).", id.map_or("None".to_string(), |i| pyjson::py_repr(i)));
             return 1;
         };
         let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -67,7 +68,10 @@ pub fn run(args: &[String]) -> i32 {
     }
     let all = parsed.flag("--all");
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-    let rows: Vec<_> = session::all_sessions().into_iter().filter(|r| all || r.cwd() == Some(cwd.as_str())).collect();
+    let rows: Vec<_> = session::all_sessions()
+        .into_iter()
+        .filter(|r| all || r.cwd().is_some_and(|recorded| session::same_path(Path::new(recorded), Path::new(&cwd))))
+        .collect();
     let shown = if limit < 0 { rows.len().saturating_sub(limit.unsigned_abs() as usize) } else { (limit as usize).min(rows.len()) };
     for r in &rows[..shown] {
         let when = home::local_time(r.updated).minutes();

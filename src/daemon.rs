@@ -1,32 +1,30 @@
 //! The background process that keeps `--persistent` stdio MCP servers alive across calls.
 //!
-//! One daemon per server spec, behind a 0600 Unix socket whose name changes when the server's command, args, cwd or
-//! env change. The daemon starts on the first call, answers one JSON line per connection (`ping`, `tools`, `call`,
-//! `stop`), and ends once it has been idle for `DAEMON_IDLE_S`.
+//! One daemon per server spec, behind a socket private to its owner (a 0600 Unix socket, a named pipe on Windows)
+//! whose name changes when the server's command, args, cwd or env change. The daemon starts on the first call,
+//! answers one JSON line per connection (`ping`, `tools`, `call`, `stop`), and ends once it has been idle for
+//! `DAEMON_IDLE_S`.
 
 use crate::mcp::{expand, Client, McpError, McpSession, Result, TIMEOUT_S};
 use crate::config::truthy;
-use crate::pyjson::unicode;
+#[cfg(windows)]
 use crate::home;
+use crate::platform::{self, FileLock, SocketAddr};
+use crate::pyjson::unicode;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const DAEMON_IDLE_S: f64 = 300.0;
-const SOCKET_PATH_LIMIT: usize = 96;
 
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// Stable Unix socket path for a persistent stdio server.
-pub fn socket_path(name: &str, spec: &Value) -> PathBuf {
+/// Stable address of a persistent stdio server's daemon.
+pub fn socket_path(name: &str, spec: &Value) -> SocketAddr {
     let env: BTreeMap<String, String> =
         spec["env"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), expand(v))).collect();
     let signature = json!({
@@ -34,30 +32,20 @@ pub fn socket_path(name: &str, spec: &Value) -> PathBuf {
         "command": spec["command"], "cwd": spec["cwd"], "env": env,
     });
     let sig = format!("{:016x}", fnv1a(signature.to_string().as_bytes()))[..12].to_string();
-    let root = home::home().join("mcp");
-    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root);
     let short: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
         .take(20)
         .collect();
-    let path = root.join(format!("{short}-{sig}.sock"));
-    if path.as_os_str().len() > SOCKET_PATH_LIMIT {
-        let uid = unsafe { libc::getuid() };
-        return std::env::temp_dir().join(format!("tokencode-mcp-{uid}-{sig}.sock"));
-    }
-    path
+    platform::daemon_addr(&short, &sig)
 }
 
-fn sock_call(path: &Path, payload: &Value, timeout: Duration) -> Result<Value> {
+fn sock_call(addr: &SocketAddr, payload: &Value, timeout: Duration) -> Result<Value> {
     let unreachable = |e: std::io::Error| McpError(format!("could not reach the persistent MCP proxy ({e})"));
-    let mut stream = UnixStream::connect(path).map_err(unreachable)?;
-    stream.set_read_timeout(Some(timeout)).map_err(unreachable)?;
-    stream.set_write_timeout(Some(timeout)).map_err(unreachable)?;
-    stream.write_all(format!("{}\n", unicode(payload)).as_bytes()).map_err(unreachable)?;
-    stream.shutdown(std::net::Shutdown::Write).map_err(unreachable)?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(unreachable)?;
+    let mut stream = platform::connect(addr, timeout).map_err(unreachable)?;
+    stream.set_timeout(timeout);
+    stream.write_all(format!("{}\n", unicode(payload)).as_bytes());
+    let raw = stream.read_request();
     let text = String::from_utf8_lossy(&raw);
     if text.trim().is_empty() {
         return Err(McpError("the persistent MCP proxy closed without answering".into()));
@@ -68,18 +56,6 @@ fn sock_call(path: &Path, payload: &Value, timeout: Duration) -> Result<Value> {
         return Err(McpError(crate::pyjson::py_str(&data["error"])));
     }
     Ok(data)
-}
-
-fn read_request(conn: &mut UnixStream) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 65536];
-    while !buf.ends_with(b"\n") {
-        match conn.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
-    }
-    buf
 }
 
 enum Outcome {
@@ -100,95 +76,117 @@ fn answer(client: &mut Client, request: &Value) -> Result<Outcome> {
     }))
 }
 
-/// Keep one stdio MCP server alive behind a 0600 Unix domain socket until idle for `idle`.
+/// The file that says which process is the daemon behind `addr`. It is beside the socket on Unix and in
+/// FreeHand's home on Windows, where the pipe has no file of its own; the name comes from the address, so two
+/// different servers never share one lock.
+fn start_lock_path(addr: &SocketAddr) -> PathBuf {
+    match addr {
+        #[cfg(unix)]
+        SocketAddr::Unix(path) => path.with_file_name(addr.lock_file_name()),
+        #[cfg(windows)]
+        SocketAddr::Pipe(_) => home::home().join("mcp").join(addr.lock_file_name()),
+    }
+}
+
+/// The start lock: taken by every daemon, whoever asked it to start. The OS releases it when the process ends,
+/// so a daemon that crashes never leaves a lock behind.
+fn start_lock(addr: &SocketAddr) -> Option<FileLock> {
+    FileLock::acquire(&start_lock_path(addr), false).ok().flatten()
+}
+
+/// Keep one stdio MCP server alive behind a socket private to its owner until idle for `idle`.
 pub fn serve(name: &str, spec: &Value, idle: Duration) -> i32 {
-    let path = socket_path(name, spec);
-    let _ = std::fs::remove_file(&path);
-    let old_umask = unsafe { libc::umask(0o177) };
-    let bound = UnixListener::bind(&path);
-    unsafe { libc::umask(old_umask) };
-    let Ok(listener) = bound else { return 1 };
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    let _ = listener.set_nonblocking(true);
+    let addr = socket_path(name, spec);
+    // Whoever starts a daemon, the daemon itself takes the start lock and holds it until it ends. That is what
+    // makes "one daemon per server" true rather than likely: two callers that both find no daemon both start one,
+    // and a named pipe lets any number of processes bind the same name, so without this the clients would be
+    // split between two daemons, each holding its own copy of the server. The loser here is a daemon whose
+    // starter is already waiting for it, and it has nothing to do, so it ends at once.
+    let Some(_start) = start_lock(&addr) else { return 0 };
+    addr.remove();
+    let Some(mut listener) = platform::Listener::bind(&addr) else { return 1 };
     let mut spec = spec.clone();
     spec["persistent"] = json!(false);
     let status = match Client::open(&spec, Duration::from_secs_f64(TIMEOUT_S)) {
         Ok(mut client) => {
-            serve_connections(&listener, &mut client, idle);
+            serve_connections(&mut listener, &mut client, idle);
             0
         }
         Err(_) => 1,
     };
-    let _ = std::fs::remove_file(&path);
+    addr.remove();
     status
 }
 
-fn serve_connections(listener: &UnixListener, client: &mut Client, idle: Duration) {
+fn serve_connections(listener: &mut platform::Listener, client: &mut Client, idle: Duration) {
     let mut last_active = Instant::now();
     while last_active.elapsed() < idle {
-        let mut conn = match listener.accept() {
-            Ok((conn, _)) => conn,
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-        };
-        let _ = conn.set_nonblocking(false);
-        let _ = conn.set_read_timeout(Some(Duration::from_secs_f64(TIMEOUT_S)));
-        let text = String::from_utf8_lossy(&read_request(&mut conn)).into_owned();
+        // The listener is non-blocking on both platforms: a poll that finds nobody returns at once.
+        let Some(mut conn) = listener.accept(Duration::from_millis(20)) else { continue };
+        conn.set_timeout(Duration::from_secs_f64(TIMEOUT_S));
+        let text = String::from_utf8_lossy(&conn.read_request()).into_owned();
         let reply = match serde_json::from_str::<Value>(if text.trim().is_empty() { "{}" } else { &text }) {
             Ok(request) => match answer(client, &request) {
                 Ok(Outcome::Reply(reply)) => reply,
                 Ok(Outcome::Stop) => {
-                    let _ = conn.write_all(b"{\"ok\":true}\n");
+                    conn.write_all(b"{\"ok\":true}\n");
                     return;
                 }
                 Err(e) => json!({"error": e.0}),
             },
             Err(e) => json!({"error": e.to_string()}),
         };
-        let _ = conn.write_all(format!("{}\n", unicode(&reply)).as_bytes());
+        conn.write_all(format!("{}\n", unicode(&reply)).as_bytes());
         last_active = Instant::now();
     }
 }
 
 /// Talks to a persistent stdio MCP daemon (starting it on demand); same interface as a fresh `Client`.
 pub struct PersistentClient {
-    socket: PathBuf,
+    addr: SocketAddr,
     timeout: Duration,
 }
 
 impl PersistentClient {
     pub fn open(name: &str, spec: &Value, timeout: Duration) -> Result<PersistentClient> {
-        let client = PersistentClient { socket: socket_path(name, spec), timeout };
+        let client = PersistentClient { addr: socket_path(name, spec), timeout };
         client.ensure_running(name)?;
         Ok(client)
     }
 
     fn answers_ping(&self) -> bool {
-        sock_call(&self.socket, &json!({"op": "ping"}), Duration::from_secs(2)).is_ok()
+        sock_call(&self.addr, &json!({"op": "ping"}), Duration::from_secs(2)).is_ok()
+    }
+
+    /// Whether a daemon is already listening: a ping, and nothing else.
+    ///
+    /// Probing with `exists()` first looks cheaper, but a Windows named pipe has no file to stat, so `exists` has
+    /// to open it, and that open connects to the daemon's only waiting instance and hands it straight back. The
+    /// daemon then answers an empty request (`{"error": ...}` for `{}`), so the ping that follows is what decides,
+    /// and the address must not be probed twice per attempt.
+    fn running(&self) -> bool {
+        self.answers_ping()
     }
 
     fn ensure_running(&self, name: &str) -> Result<()> {
-        if self.socket.exists() {
-            if self.answers_ping() {
-                return Ok(());
-            }
-            let _ = std::fs::remove_file(&self.socket);
+        if self.running() {
+            return Ok(());
         }
+        // A socket left by a daemon that died is taken over: the new daemon binds the same address.
+        self.addr.remove();
+        let deadline = Instant::now() + self.timeout.min(Duration::from_secs(15));
         let exe = std::env::current_exe().map_err(|e| McpError(format!("cannot find this program ({e})")))?;
         let mut daemon = Command::new(exe);
         daemon.args(["mcp", "_daemon", name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        unsafe {
-            daemon.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            })
-        };
-        daemon.spawn().map_err(|e| McpError(format!("could not start the persistent server ({e})")))?;
-        let deadline = Instant::now() + self.timeout.min(Duration::from_secs(15));
+        // Detached, and without this process's own pipes: the daemon outlives the call, and a caller reading its
+        // output would wait for the end of a pipe the daemon is still holding open.
+        platform::spawn_detached(&mut daemon)
+            .map_err(|e| McpError(format!("could not start the persistent server ({e})")))?;
+        // Wait for a daemon to answer, whichever it is. A second caller that started its own while the first was
+        // still starting sees its daemon end at once (the first one holds the start lock) and then finds the
+        // first one's pipe, which is the same address: one daemon serves them all.
         while Instant::now() < deadline {
-            if self.socket.exists() && self.answers_ping() {
+            if self.running() {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -199,12 +197,12 @@ impl PersistentClient {
 
 impl McpSession for PersistentClient {
     fn tools(&mut self) -> Result<Vec<Value>> {
-        let reply = sock_call(&self.socket, &json!({"op": "tools"}), self.timeout)?;
+        let reply = sock_call(&self.addr, &json!({"op": "tools"}), self.timeout)?;
         Ok(reply["tools"].as_array().cloned().unwrap_or_default())
     }
 
     fn call(&mut self, tool: &str, arguments: &Value) -> Result<Value> {
-        let reply = sock_call(&self.socket, &json!({"op": "call", "tool": tool, "arguments": arguments}), self.timeout)?;
+        let reply = sock_call(&self.addr, &json!({"op": "call", "tool": tool, "arguments": arguments}), self.timeout)?;
         Ok(if reply["result"].is_object() { reply["result"].clone() } else { json!({}) })
     }
 }

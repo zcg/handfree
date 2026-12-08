@@ -1,0 +1,2146 @@
+//! The interactive session: the input stays at the bottom while the model works in a background thread. Enter while
+//! it works queues a message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle.
+//!
+//! This is FreeHand's `Interactive` (ui.py), the host `tui.py` draws for: it owns the agent, turns what the agent
+//! reports into the thread in the log, and answers the input area's questions (what the model is doing, what the
+//! footer shows, what a paste stands for).
+
+use super::{duration, style, InputArea, Line, Pick, Read, ScreenLog, Style};
+use crossterm::{cursor, queue, terminal};
+use std::io::Write;
+use crate::agent::{Agent, Stop};
+use crate::connections;
+use crate::inputs;
+use crate::meter;
+use crate::session;
+use crate::providers::ProviderKind;
+use crate::settings;
+use crate::{cancel, home, platform, pyjson, usercommands};
+use base64::Engine;
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// The dot, the pipe, the branch and the close the thread is drawn with.
+const DOT: &str = "●";
+const PIPE: &str = " │";
+const BRANCH: &str = " ├─ ";
+const CLOSE: &str = " ╰─ ";
+/// What a reply's rows carry under the thread, after its first row's branch.
+const REST: &str = " │  ";
+const SCROLLBACK_LINES: usize = 5000;
+
+/// What the input area asks the session.
+pub trait Host {
+    fn busy(&self) -> bool;
+    fn palette(&self) -> &'static style::Palette;
+    /// Print what the turn's thread has queued into `log`, the log the input area draws. This is the only path
+    /// from the model to the screen, so the input loop calls it on every pass while a turn runs.
+    fn drain(&mut self, log: &mut ScreenLog);
+    /// The activity line while the model works, laid out for `log`'s width.
+    fn activity(&mut self, log: &ScreenLog) -> Vec<Line>;
+    /// How many rows the activity line takes.
+    fn activity_rows(&self) -> usize;
+    /// (model and effort, share of the context window, what follows the bar).
+    fn footer_parts(&self) -> (String, Option<f64>, String);
+    fn interrupt(&mut self) -> Option<String>;
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String;
+    /// Ctrl-V: the token to insert for the image on the clipboard. `None` when the clipboard holds no image (the
+    /// input area says so); an empty token when the image was refused, which the session has already said why.
+    fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String>;
+    fn expand_last(&mut self);
+    fn take_back(&mut self) -> Option<String>;
+    /// A queued message the model's last step never took: it goes back in the input, taken once.
+    fn take_unsent(&mut self) -> Option<String> {
+        None
+    }
+    /// A context edit big enough to see: (before, after, note, the model did it), for the input's stage.
+    fn take_slam(&mut self) -> Option<(f64, f64, String, bool)> {
+        None
+    }
+    fn queued(&self) -> usize;
+    fn mouse_capture(&self) -> bool;
+    /// What the text stands for, as it goes to the model.
+    fn expand_pastes(&self, text: &str) -> String;
+    /// What ↑ brings back of a sent message.
+    fn for_history(&self, text: &str) -> String;
+    /// Draw the log again at a new width.
+    fn reflow(&mut self, width: usize);
+}
+
+/// What the agent's observer tells the session while a turn runs.
+#[derive(Default)]
+struct Live {
+    /// What the model is doing, for the activity line.
+    doing: String,
+    /// What a running command is, and when it started.
+    tool: Option<(String, String)>,
+    /// The characters streamed so far this turn.
+    stream_chars: usize,
+    /// Whether the reply has started (so the next text goes on a new line).
+    writing: bool,
+    /// The log line the turn's last block started on, to draw it again when it grows.
+    block: Option<(usize, String)>,
+}
+
+/// The session.
+pub struct Interactive {
+    dir: PathBuf,
+    cwd: PathBuf,
+    agent: Agent,
+    /// The screen's log lives in the input area, which is what draws it; the session prints into it by being
+    /// handed it (`print`, `drain`, and every method that takes `log`). One log, as FreeHand has one: what the
+    /// model prints and what the person sees cannot then be two different things.
+    live: Arc<Mutex<Live>>,
+    /// Printed by the working thread, read by the one that draws.
+    events: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Set by the working thread once the turn is over, cleared by `drain` when it has shown the closing line.
+    turn_finished: Arc<AtomicBool>,
+    /// The reply as it streams: a block is held until it is whole, then drawn as Markdown.
+    reply: super::markdown::Stream,
+    /// Whether a block of the reply has been drawn: the next one is separated by a single thread row.
+    in_reply: bool,
+    busy: Arc<AtomicBool>,
+    /// The turn whose events may still reach the screen. Ctrl-C raises it, so a thread that never returns cannot
+    /// write into the turn the person is now typing into.
+    turn_gen: Arc<std::sync::atomic::AtomicU64>,
+    turn_t0: f64,
+    queued: Vec<String>,
+    sent_as: Vec<(String, String)>,
+    /// Messages typed while a turn runs, shared with the turn thread's agent, which takes them at its next model
+    /// step. `take_back` removes from it until the model has; what it never takes comes back to the input.
+    inbox: Arc<Mutex<crate::agent::Inbox>>,
+    images: Vec<(String, Vec<u8>)>,
+    image_paths: Vec<(usize, String)>,
+    pastes: Vec<(usize, String)>,
+    /// Until the next request reports real usage, the estimate after a context edit.
+    context_estimate: Option<(f64, i64)>,
+    theme: &'static str,
+    theme_setting: String,
+    mouse: bool,
+    bar_kind: meter::Kind,
+    vim: bool,
+    /// What a stopped turn left for the next read.
+    prefill: String,
+    /// A queued message the model's last step did not take, to put back in the input.
+    unsent: Option<String>,
+    /// A context edit's stage (before, after, note, the model did it), for the input area to play.
+    slam_request: Option<(f64, f64, String, bool)>,
+    /// Whether this turn has already said that a command waits for the model.
+    deferred_notice: bool,
+    /// A ChatGPT sign-in is waiting for its browser callback: one at a time, on its own port.
+    logging_in: Arc<AtomicBool>,
+    /// The first message, sent at once.
+    first: Option<String>,
+    /// Whether the session's own instructions have gone in (the first message carries them).
+    fresh: bool,
+    /// Whether a title has been asked for: one try per session opened, a failed one is not repeated.
+    titling: bool,
+}
+
+impl Interactive {
+    pub fn open(dir: &Path, cwd: &Path, overrides: &Map<String, Value>, first: Option<String>) -> Result<Interactive, String> {
+        let mut agent = Agent::open(dir).map_err(|e| format!("cannot open the session {}: {e}", dir.display()))?;
+        agent.log_to_stderr = false;
+        let resumed = agent.start()?;
+        agent.cfg.update(overrides);
+        agent.login_hint = login_hint_for(&agent.cfg).into(); // a failed sign-in is fixed from here, without leaving
+        let settings = settings::load_settings();
+        let theme_setting = settings.get("theme").and_then(Value::as_str).unwrap_or("auto").to_string();
+        let theme = style::detect(Some(&theme_setting), None);
+        let bar_kind = settings.get("context_bar").and_then(Value::as_str).filter(|name| meter::KINDS.contains(name)).and_then(meter::Kind::parse).unwrap_or(meter::Kind::Wide);
+        let fresh = !resumed || agent.items.is_empty();
+        let mut interactive = Interactive {
+            dir: dir.to_path_buf(),
+            cwd: cwd.to_path_buf(),
+            agent,
+            live: Arc::new(Mutex::new(Live::default())),
+            events: Arc::new(Mutex::new(Vec::new())),
+            turn_finished: Arc::new(AtomicBool::new(false)),
+            reply: super::markdown::Stream::new(),
+            in_reply: false,
+            busy: Arc::new(AtomicBool::new(false)),
+            turn_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            turn_t0: 0.0,
+            queued: Vec::new(),
+            sent_as: Vec::new(),
+            inbox: Arc::new(Mutex::new(crate::agent::Inbox::new())),
+            images: Vec::new(),
+            image_paths: Vec::new(),
+            pastes: Vec::new(),
+            context_estimate: None,
+            theme,
+            theme_setting,
+            mouse: settings.get("mouse").and_then(Value::as_bool).unwrap_or(true),
+            bar_kind,
+            vim: settings.get("editor_mode").and_then(Value::as_str) == Some("vim"),
+            prefill: String::new(),
+            unsent: None,
+            slam_request: None,
+            deferred_notice: false,
+            logging_in: Arc::new(AtomicBool::new(false)),
+            first: first.clone(),
+            fresh,
+            titling: false,
+        };
+        if first.is_some() && settings::credentials_problem(&interactive.agent.cfg).is_some() {
+            // the message waits in the input while the person signs in first
+            interactive.prefill = first.unwrap_or_default();
+            interactive.first = None;
+        }
+        Ok(interactive)
+    }
+
+    /// The commands the `/` menu lists: the session's own, then the ones that are messages (yours, the project's
+    /// when it is trusted, the skills by name).
+    pub fn menu_commands(&self) -> Vec<(String, String)> {
+        let mut commands = COMMANDS.iter().map(|(name, about)| (name.to_string(), about.to_string())).collect::<Vec<_>>();
+        let taken: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
+        for command in usercommands::available(&self.cwd, self.trusted(), &taken) {
+            let about = if command.kind == usercommands::Kind::Skill { format!("{} (skill)", command.description) } else { command.description };
+            commands.push((format!("/{}", command.name), about));
+        }
+        commands
+    }
+
+    pub fn trusted(&self) -> bool {
+        self.agent.cfg.get("project_instructions") != &Value::Bool(false)
+    }
+
+    fn print(log: &mut ScreenLog, line: &Line) {
+        let mut text = String::new();
+        for (st, part) in &line.parts {
+            text.push_str(&st.ansi());
+            text.push_str(part.replace("\r\n", "\n").trim_end_matches('\r'));
+            text.push_str("\x1b[0m");
+        }
+        text.push('\n');
+        log.write(&text);
+    }
+
+    fn say(log: &mut ScreenLog, p: &style::Palette, text: &str, role: &str) {
+        let colour = match role {
+            "err" => p.err,
+            "warn" => p.warn,
+            "ok" => p.ok,
+            "dim" => p.dim,
+            _ => p.text,
+        };
+        let mut line = Line::new();
+        line.add(" ", Style::default());
+        line.add(text, Style::fg(colour));
+        Self::print(log, &line);
+    }
+
+    fn user(log: &mut ScreenLog, p: &style::Palette, text: &str, labels: &[String]) {
+        let mut line = Line::new();
+        line.add(&format!("{DOT} "), Style { fg: Some(p.accent.to_string()), bold: true, ..Style::default() });
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 {
+                line.add(&format!("\n{PIPE} "), Style::fg(p.rule));
+            }
+            line.add(part, Style::default());
+        }
+        for label in labels {
+            line.add(&format!("\n{PIPE} "), Style::fg(p.rule));
+            line.add(&format!("[{label}]"), Style::fg(p.dim));
+        }
+        Self::print(log, &line);
+        log.marks.push(log.mark() - 1);
+    }
+
+    fn close_turn(log: &mut ScreenLog, p: &style::Palette, text: &str, ok: bool) {
+        let mut line = Line::new();
+        line.add(CLOSE, Style::fg(p.rule));
+        line.add(if ok { "✓ " } else { "✗ " }, Style::fg(if ok { p.ok } else { p.err }));
+        line.add(text, Style::fg(p.dim));
+        Self::print(log, &line);
+    }
+
+    /// What the agent reports, turned into the thread in the log. Runs on the working thread, so it only queues
+    /// what to print; `drain` prints it on the thread that draws.
+    fn observe(kind: &str, data: &Value, live: &Arc<Mutex<Live>>, events: &Arc<Mutex<Vec<(String, Value)>>>, generation: u64, current: &Arc<std::sync::atomic::AtomicU64>) {
+        if current.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        {
+            let mut live = live.lock().unwrap();
+            match kind {
+                "model_call" => {
+                    live.doing = "Thinking".into();
+                    live.writing = false;
+                }
+                "stream" => {
+                    let event = data["event"].as_str().unwrap_or_default();
+                    if event == "response.output_text.delta" {
+                        let delta = data["data"]["delta"].as_str().unwrap_or_default();
+                        live.stream_chars += delta.chars().count();
+                        if !live.writing {
+                            live.writing = true;
+                            live.doing = "Writing".into();
+                            live.block = None;
+                        }
+                        events.lock().unwrap().push(("text".into(), json!(delta)));
+                    } else if event == "response.reasoning_summary_text.delta" {
+                        live.doing = "Thinking".into();
+                    }
+                }
+                "tool_start" => {
+                    let name = data["name"].as_str().unwrap_or_default().to_string();
+                    let args = &data["args"];
+                    let shown = args["description"].as_str().or_else(|| args["command"].as_str()).unwrap_or(name.as_str()).to_string();
+                    live.doing = if name == "bash" { "Running a command".into() } else { format!("Calling {name}") };
+                    live.tool = Some((name.clone(), shown.clone()));
+                    live.writing = false;
+                    live.block = None;
+                    events.lock().unwrap().push(("tool".into(), json!({"name": name, "shown": shown})));
+                }
+                "tool_end" => {
+                    live.tool = None;
+                    live.doing = "Thinking".into();
+                    let result = data["result"].as_str().unwrap_or_default().to_string();
+                    events.lock().unwrap().push(("result".into(), json!(result)));
+                }
+                "retry" => {
+                    live.doing = format!("Retrying: {}", data["reason"].as_str().unwrap_or_default());
+                    events.lock().unwrap().push(("retry".into(), data.clone()));
+                }
+                "transport_fallback" => {
+                    live.doing = "Reconnecting".into();
+                    events.lock().unwrap().push(("note".into(), json!("The connection dropped; trying again.")));
+                }
+                "compaction_start" => live.doing = "Compacting the context".into(),
+                "compaction" => events.lock().unwrap().push(("compaction".into(), data.clone())),
+                "compaction_failed" => events.lock().unwrap().push(("note".into(), json!(format!("Compaction failed: {}", data["error"].as_str().unwrap_or_default())))),
+                "transcript_edit" => events.lock().unwrap().push(("transcript_edit".into(), data.clone())),
+                "delivered" => events.lock().unwrap().push(("delivered".into(), data.clone())),
+                "login" => events.lock().unwrap().push(("login".into(), data.clone())),
+                "log" => {}
+                _ => {}
+            }
+        }
+    }
+
+    /// Print what the working thread queued, in order, into `log` — the one the input area draws, which is not
+    /// the session's own. Everything the model does reaches the screen only here.
+    fn drain(&mut self, log: &mut ScreenLog) {
+        let queued = std::mem::take(&mut *self.events.lock().unwrap());
+        // The turn's last word is `turn`: if the thread has finished and its closing line is not in this batch, the
+        // loop is not draining while the turn runs, and the reply was never shown. That is invisible to a build and
+        // to any test that does not run a turn, so make it loud in a debug build.
+        debug_assert!(
+            queued.iter().any(|(kind, _)| kind == "turn") || !self.turn_finished.load(Ordering::SeqCst),
+            "the turn ended but its output was never drained: `read` must call `drain` on every pass"
+        );
+        if queued.iter().any(|(kind, _)| kind == "turn") {
+            self.turn_finished.store(false, Ordering::SeqCst);
+        }
+        let p = self.palette();
+        for (kind, data) in queued {
+            match kind.as_str() {
+                "text" => {
+                    let delta = data.as_str().unwrap_or_default();
+                    for rows in self.reply.push(delta, log.width, BRANCH, REST, &p) {
+                        self.reply_block(log, &p, rows);
+                    }
+                }
+                "tool" => {
+                    self.flush_reply(log, &p);
+                    let name = data["name"].as_str().unwrap_or_default();
+                    let mut line = Line::new();
+                    line.add(BRANCH, Style::fg(p.rule));
+                    line.add(&data["shown"].as_str().unwrap_or_default().to_string(), Style::default());
+                    Self::print(log, &line);
+                    let _ = name;
+                }
+                "result" => {
+                    self.flush_reply(log, &p);
+                    let result = data.as_str().unwrap_or_default();
+                    let mut lines = result.trim_end().split('\n');
+                    let first = lines.next().unwrap_or_default();
+                    let mut line = Line::new();
+                    line.add(CLOSE, Style::fg(p.rule));
+                    line.add(&style::fit(first, log.width.saturating_sub(6).max(10)), Style::fg(p.dim));
+                    Self::print(log, &line);
+                    for extra in lines.take(3) {
+                        let mut line = Line::new();
+                        line.add(&format!("{PIPE}    "), Style::fg(p.rule));
+                        line.add(&style::fit(extra, log.width.saturating_sub(8).max(10)), Style::fg(p.dim));
+                        Self::print(log, &line);
+                    }
+                }
+                "retry" => {
+                    self.flush_reply(log, &p);
+                    let mut line = Line::new();
+                    line.add(BRANCH, Style::fg(p.rule));
+                    line.add(&format!("retrying: {} (in {}s)", data["reason"].as_str().unwrap_or_default(), pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0))), Style::fg(p.warn));
+                    Self::print(log, &line);
+                }
+                "note" => {
+                    self.flush_reply(log, &p);
+                    Self::say(log, p, data.as_str().unwrap_or_default(), "dim");
+                }
+                "compaction" => {
+                    self.flush_reply(log, &p);
+                    let mut line = Line::new();
+                    line.add(BRANCH, Style::fg(p.rule));
+                    line.add(&format!("context compacted ({} → {} items)", data["old_items"], data["new_items"]), Style::fg(p.dim));
+                    Self::print(log, &line);
+                }
+                "login" => {
+                    let text = data["text"].as_str().unwrap_or_default();
+                    let role = data["role"].as_str().unwrap_or("dim");
+                    Self::say(log, p, text, role);
+                }
+                "delivered" => {
+                    let text = data["text"].as_str().unwrap_or_default().to_string();
+                    if let Some(at) = self.sent_as.iter().position(|(_, model)| model == &text) {
+                        let typed = self.sent_as.remove(at).0;
+                        if let Some(i) = self.queued.iter().position(|t| *t == typed) {
+                            self.queued.remove(i);
+                        }
+                    }
+                    self.flush_reply(log, &p);
+                    Self::user(log, p, &text, &[]);
+                }
+                "unsent" => {
+                    let models: Vec<String> = data.as_array().map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect()).unwrap_or_default();
+                    let mut restored: Vec<String> = Vec::new();
+                    for model in models {
+                        let typed = match self.sent_as.iter().position(|(_, m)| m == &model) {
+                            Some(i) => self.sent_as.remove(i).0,
+                            None => model,
+                        };
+                        if let Some(i) = self.queued.iter().position(|t| *t == typed) {
+                            self.queued.remove(i);
+                        }
+                        restored.push(typed);
+                    }
+                    if !restored.is_empty() {
+                        let firsts: Vec<String> = restored.iter().map(|t| t.lines().next().unwrap_or_default().chars().take(60).collect()).collect();
+                        Self::say(log, p, &format!("Not sent: {} · back in the input", firsts.join(" / ")), "dim");
+                        self.unsent = Some(restored.join("\n\n"));
+                    }
+                }
+                "turn" => {
+                    // The turn ran its own Agent, so this one's counters are as old as the session open:
+                    // re-read them, or the context bar and the cost sit at 0 for the whole session.
+                    self.agent.reload_meta();
+                    self.context_estimate = None;
+                    self.flush_reply(log, &p);
+                    let ok = data["ok"].as_bool().unwrap_or(false);
+                    let text = data["text"].as_str().unwrap_or_default().to_string();
+                    Self::close_turn(log, p, &text, ok);
+                    if ok && !self.titling && session::auto_titles() {
+                        // one small call of its own, in a thread: the session goes on meanwhile
+                        self.titling = true;
+                        let dir = self.dir.clone();
+                        std::thread::spawn(move || {
+                            session::auto_title(&dir);
+                        });
+                    }
+                }
+                "transcript_edit" => {
+                    self.flush_reply(log, &p);
+                    self.context_edited(log, &data);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The share of the context window the session is using. `None` only when no usable window is configured:
+    /// before the first response this is an estimate from the transcript, so the bar is never blank.
+    fn context_level(&self) -> Option<f64> {
+        let window = self.agent.cfg.number("context_window").filter(|w| *w > 0.0)?;
+        let used = self.agent.meta.get("last_context_tokens").and_then(Value::as_f64).unwrap_or(0.0);
+        if let Some((share, at)) = self.context_estimate {
+            if Some(at) == self.agent.meta.get("last_context_tokens").and_then(Value::as_i64) {
+                return Some(share.clamp(0.0, 1.0));
+            }
+        }
+        if used > 0.0 {
+            return Some((used / window).clamp(0.0, 1.0));
+        }
+        Some((crate::compaction::estimate_items(&self.agent.items) as f64 / window).clamp(0.0, 1.0))
+    }
+
+    /// A context edit: the bar shows the runtime's token estimate until the next request reports real usage, and
+    /// the stage plays when the move is big enough to see it.
+    fn context_edited(&mut self, log: &mut ScreenLog, data: &Value) {
+        let before = self.context_level();
+        let window = self.agent.cfg.number("context_window");
+        let after_tokens = data["tokens_after_est"].as_f64();
+        if let (Some(before), Some(window), Some(tokens)) = (before, window, after_tokens) {
+            let after = (tokens / window).min(1.0);
+            self.context_estimate = Some((after, self.agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0)));
+            // A fresh session has a real baseline of 0 now, so a zero-token event must not announce an edit.
+            if (after - before).abs() <= f64::EPSILON {
+                return;
+            }
+            let note = crate::export::edit_note(data);
+            if (after - before).abs() > 0.005 && !data["viewed"].as_bool().unwrap_or(false) {
+                self.slam_request = Some((before, after, note.clone(), data["when"].as_str() != Some("between turns")));
+            }
+            let p = self.palette();
+            let mut line = Line::new();
+            line.add(" ◆ ", Style::fg(p.text));
+            line.add("The model edited its own context", Style { fg: Some(p.text.to_string()), bold: true, ..Style::default() });
+            line.add(&format!(" · {note}"), Style::fg(p.dim));
+            Self::print(log, &line);
+        }
+    }
+
+    /// Draw one whole block of the reply. The first block of a reply takes the branch; every later one is separated
+    /// from the last by a single thread row, as FreeHand's `reply` does (ui.py:713-725): one row between blocks, and
+    /// nothing blank inside or around them.
+    fn reply_block(&mut self, log: &mut ScreenLog, p: &style::Palette, rows: Vec<Line>) {
+        if rows.is_empty() {
+            return;
+        }
+        if self.in_reply {
+            let mut gap = Line::new();
+            gap.add(PIPE, Style::fg(p.rule));
+            Self::print(log, &gap);
+        }
+        self.in_reply = true;
+        for row in rows {
+            Self::print(log, &row);
+        }
+    }
+
+    /// Draw the block still held when something else is printed, or the turn ends.
+    fn flush_reply(&mut self, log: &mut ScreenLog, p: &style::Palette) {
+        let rows = self.reply.finish(log.width, BRANCH, REST, p);
+        for block in rows {
+            self.reply_block(log, p, block);
+        }
+    }
+
+    /// Start a turn in a thread of its own; the input keeps drawing and taking keys meanwhile.
+    fn start_turn(&mut self, text: String, images: Vec<(String, Vec<u8>)>) {
+        cancel::clear();
+        self.in_reply = false;
+        self.busy.store(true, Ordering::SeqCst);
+        self.deferred_notice = false;
+        self.turn_t0 = home::now();
+        *self.live.lock().unwrap() = Live { doing: "Thinking".into(), ..Live::default() };
+        let generation = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let current = self.turn_gen.clone();
+        let (live, events, busy) = (self.live.clone(), self.events.clone(), self.busy.clone());
+        self.turn_finished.store(false, Ordering::SeqCst);
+        let finished = self.turn_finished.clone();
+        let dir = self.dir.clone();
+        let inbox = self.inbox.clone();
+        let t0 = self.turn_t0;
+        let mut text = text;
+        if self.fresh {
+            text = session::context_block(&self.cwd, self.trusted(), self.agent.cfg.text("shell")) + &text;
+            self.fresh = false;
+        }
+        std::thread::spawn(move || {
+            let mut agent = match Agent::open(&dir) {
+                Ok(agent) => agent,
+                Err(e) => {
+                    if current.load(Ordering::SeqCst) == generation {
+                        events.lock().unwrap().push(("note".into(), json!(format!("cannot open the session: {e}"))));
+                    }
+                    finished.store(false, Ordering::SeqCst);
+                    busy.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+            agent.log_to_stderr = false;
+            agent.set_inbox(inbox.clone());
+            agent.steerable = true;
+            if agent.start().is_err() {
+                if current.load(Ordering::SeqCst) == generation {
+                    events.lock().unwrap().push(("note".into(), json!("the session could not be loaded")));
+                }
+                finished.store(false, Ordering::SeqCst);
+                busy.store(false, Ordering::SeqCst);
+                return;
+            }
+            agent.login_hint = login_hint_for(&agent.cfg).into();
+            {
+                let (live, events) = (live.clone(), events.clone());
+                let current = current.clone();
+                agent.set_observer(Box::new(move |kind, data| Interactive::observe(kind, data, &live, &events, generation, &current)));
+            }
+            // The turn goes through `submit` either way, so it takes the session lock, syncs, flushes the harness
+            // notes, journals the message and saves the transcript; with images, the message is the text and then
+            // the pictures, as `agent.py` builds it.
+            let mut parts: Vec<Value> = Vec::new();
+            for (_, data) in &images {
+                if let Some(part) = inputs::image_part(data) {
+                    // kept with the session, as the export and the page read them back: one file per part, so the
+                    // folder and the journal's image count stay in step
+                    crate::export::store_image(&dir, data);
+                    parts.push(part);
+                }
+            }
+            let outcome = if parts.is_empty() { agent.submit(&text) } else { agent.submit_with_images(&text, &parts) };
+            if current.load(Ordering::SeqCst) == generation {
+                report(outcome, &events, t0);
+            }
+            finished.store(true, Ordering::SeqCst);
+            busy.store(false, Ordering::SeqCst);
+            // What the model's last step did not take: the turn is over, so it goes back to the input rather than
+            // waiting invisibly for the next one.
+            let unsent: Vec<String> = {
+                let mut inbox = inbox.lock().unwrap();
+                inbox.take().into_iter().map(|(text, _)| text).collect()
+            };
+            if !unsent.is_empty() && current.load(Ordering::SeqCst) == generation {
+                events.lock().unwrap().push(("unsent".into(), json!(unsent)));
+            }
+        });
+    }
+
+    fn busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
+    /// What the input area is built from: the file index, the history file and the log.
+    /// The pieces the input area is built from. Its log is the one log: the session prints into it, the area
+    /// draws it.
+    pub fn parts(&self) -> (inputs::FileIndex, inputs::ProjectHistory, ScreenLog) {
+        (
+            inputs::FileIndex::new(&self.cwd),
+            inputs::ProjectHistory::new(&crate::home::home().join("history"), &self.cwd),
+            ScreenLog::new(),
+        )
+    }
+
+    /// What is waiting for the model's next step: the typed text for the display, the model's text for the agent.
+    fn queue(&mut self, typed: String, model: String) {
+        self.inbox.lock().unwrap().push(model.clone(), Vec::new());
+        self.sent_as.push((typed.clone(), model));
+        self.queued.push(typed);
+    }
+
+    fn size_text(n: usize) -> String {
+        if n >= 1_000_000 {
+            format!("{:.1} MB", n as f64 / 1e6)
+        } else if n >= 1000 {
+            format!("{:.0} KB", n as f64 / 1e3)
+        } else {
+            format!("{n} B")
+        }
+    }
+
+    fn add_image(&mut self, log: &mut ScreenLog, data: Vec<u8>, label: &str) -> String {
+        let limit = self.agent.cfg.number("image_max_bytes").unwrap_or(4_000_000.0) as usize;
+        if crate::export::image_mime(&data).is_empty() {
+            Self::flash(log, self.palette(), &format!("{label} is not a png, jpeg, gif or webp image"));
+            return String::new();
+        }
+        if data.len() > limit {
+            Self::flash(log, self.palette(), &format!("{label} is {}, above the {} limit", Self::size_text(data.len()), Self::size_text(limit)));
+            return String::new();
+        }
+        self.images.push((label.to_string(), data));
+        format!("[Image #{}]", self.images.len())
+    }
+
+    fn flash(log: &mut ScreenLog, p: &style::Palette, text: &str) {
+        Self::say(log, p, text, "warn");
+    }
+
+    /// What the model receives: pasted text expanded, `[Image #n]` and named image files attached. Returns
+    /// (text, images as (label, bytes), attachment labels to show, problems).
+    fn compose(&mut self, text: &str) -> (String, Vec<(String, Vec<u8>)>, Vec<String>, Vec<String>) {
+        let text = self.expand_pastes(text);
+        let mut images = Vec::new();
+        let mut labels = Vec::new();
+        let mut seen: Vec<usize> = Vec::new();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("[Image #") {
+            let tail = &rest[at + 8..];
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            let Some(n) = digits.parse::<usize>().ok().filter(|_| tail[digits.len()..].starts_with(']')) else {
+                rest = &rest[at + 8..];
+                continue;
+            };
+            if !seen.contains(&n) && n >= 1 && n <= self.images.len() {
+                seen.push(n);
+                let (label, data) = self.images[n - 1].clone();
+                labels.push(format!("[Image #{n}] {label} · {}", Self::size_text(data.len())));
+                images.push((label, data));
+            }
+            rest = &rest[at + 8 + digits.len() + 1..];
+        }
+        let max = self.agent.cfg.number("image_max_bytes").unwrap_or(4_000_000.0) as usize;
+        let (found, problems) = inputs::find_images(&text, &self.cwd, max);
+        for (path, _) in found {
+            if let Ok(data) = std::fs::read(&path) {
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                labels.push(format!("{name} · {}", Self::size_text(data.len())));
+                images.push((name, data));
+            }
+        }
+        (text, images, labels, problems)
+    }
+
+    /// What is typed: a `!command`, a `/command`, a command of your own that is a message, or a message.
+    fn handle(&mut self, area: &mut InputArea, text: &str) -> Option<Read> {
+        let stripped = text.trim();
+        let literal = text.chars().next().is_some_and(char::is_whitespace);
+        if !literal && stripped.starts_with('!') {
+            self.shell(area, stripped);
+            return None;
+        }
+        let cmd = if literal || stripped.is_empty() { String::new() } else { stripped.split_whitespace().next().unwrap_or_default().to_string() };
+        let mut stripped = stripped.to_string();
+        if let Some((alias, to)) = ALIASES.iter().find(|(a, _)| *a == cmd) {
+            stripped = format!("{to}{}", &stripped[alias.len()..]);
+        }
+        let cmd = ALIASES.iter().find(|(a, _)| *a == cmd).map_or(cmd, |(_, to)| to.to_string());
+        if stripped.starts_with('/') && COMMANDS.iter().any(|(name, _)| *name == cmd) {
+            if self.busy() && !BUSY_OK.contains(&cmd.as_str()) {
+                // it cannot run mid-turn; back in the input, Enter runs it once the model is done. Say so once:
+                // pressing Enter again is not news.
+                self.prefill = stripped.clone();
+                if !self.deferred_notice {
+                    self.deferred_notice = true;
+                    Self::say(&mut area.log, self.palette(), &format!("{cmd} runs once the model is done; it is back in the input (esc stops the model)"), "dim");
+                }
+                return None;
+            }
+            return self.command(area, &stripped, &cmd);
+        }
+        let mut model_text = None;
+        if is_command_name(&cmd) {
+            // a command of your own, a skill by name, /init or /review: its text is the message
+            let taken: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
+            model_text = usercommands::expand(&self.cwd, &stripped, self.trusted(), &taken);
+        }
+        if model_text.is_none() && is_command_name(&cmd) {
+            let near = self.menu_commands().into_iter().find(|(name, _)| name.starts_with(&cmd) || name.contains(cmd.trim_start_matches('/')));
+            Self::say(&mut area.log, self.palette(), &format!("No command {cmd}.{} /help lists them; a space first sends it to the model.", near.map_or(String::new(), |(n, _)| format!(" Did you mean {n}?"))), "warn");
+            self.prefill = stripped;
+            return None;
+        }
+        if !self.busy() {
+            if let Some(problem) = settings::credentials_problem(&self.agent.cfg) {
+                // the message waits in the input while the person signs in
+                self.prefill = text.to_string();
+                Self::say(&mut area.log, self.palette(), &problem, "warn");
+                Self::say(&mut area.log, self.palette(), "Run /login here to sign in with ChatGPT, or /provider to add an API key; then press Enter to send your message.", "dim");
+                return None;
+            }
+        }
+        let (model_text, images, labels, problems) = self.compose(model_text.as_deref().unwrap_or(text));
+        if self.busy() {
+            if !images.is_empty() {
+                Self::say(&mut area.log, self.palette(), "Images go with a new message once the model is done (esc stops it); your message is back in the input.", "warn");
+                self.prefill = text.to_string();
+                return None;
+            }
+            self.queue(stripped.clone(), model_text);
+            return None;
+        }
+        Self::user(&mut area.log, self.palette(), &stripped, &labels);
+        for note in problems {
+            Self::say(&mut area.log, self.palette(), &note, "warn");
+        }
+        self.start_turn(model_text, images);
+        None
+    }
+
+    /// `!command` runs in your shell and the model gets the output with your next message; `!!command` only runs.
+    fn shell(&mut self, area: &mut InputArea, text: &str) {
+        let share = !text.starts_with("!!");
+        let command = if share { text[1..].trim() } else { text[2..].trim() }.to_string();
+        if command.is_empty() {
+            return;
+        }
+        let limit = self.agent.cfg.number("tool_output_max_chars").unwrap_or(40000.0) as usize;
+        let first = command.lines().next().unwrap_or_default();
+        let label = format!("Running {}", first.chars().take(48).collect::<String>());
+        let chunks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let tail_chunks = chunks.clone();
+        let tail = Box::new(move || inputs::shown_so_far(&tail_chunks.lock().unwrap(), 200_000));
+        let (program, args) = crate::platform::shell(self.agent.cfg.text("shell")).map_or(("sh".to_string(), vec!["-c".to_string()]), |s| (s.program.display().to_string(), s.args.clone()));
+        let work = Box::new({
+            let (command, cwd, chunks) = (command.clone(), self.cwd.clone(), chunks.clone());
+            move || inputs::run_shell(&command, &cwd, None, limit, None, Some(&mut chunks.lock().unwrap()))
+        });
+        let (done, got) = super::wait(&mut area.log, self.palette(), &label, work, Some(tail));
+        let _ = (program, args);
+        if !done {
+            Self::say(&mut area.log, self.palette(), &format!("stopped: {}", first.chars().take(60).collect::<String>()), "warn");
+            return;
+        }
+        let Some(Ok((rc, output))) = got else {
+            Self::say(&mut area.log, self.palette(), "The command could not be run.", "err");
+            return;
+        };
+        let p = self.palette();
+        let mut line = Line::new();
+        line.add(BRANCH, Style::fg(p.rule));
+        line.add("$ ", Style::fg(p.shell));
+        line.add(&command, Style::default());
+        line.add(&format!("  [exit {rc}]"), Style::fg(if rc == 0 { p.dim } else { p.err }));
+        Self::print(&mut area.log, &line);
+        for out in output.trim_end().split('\n').take(8) {
+            let mut line = Line::new();
+            line.add(&format!("{PIPE}    "), Style::fg(p.rule));
+            line.add(&style::fit(out, area.log.width.saturating_sub(8).max(10)), Style::fg(p.dim));
+            Self::print(&mut area.log, &line);
+        }
+        if !share {
+            return;
+        }
+        let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
+        if self.busy() {
+            // the model sees the output at its next step, but it is not one of the person's queued messages
+            self.inbox.lock().unwrap().push(shared.clone(), Vec::new());
+        } else {
+            self.agent.append_note(&shared);
+        }
+        let later = if self.busy() { "at its next step" } else { "with your next message" };
+        Self::say(&mut area.log, self.palette(), &format!("The model will see this output {later} (!! runs without sharing)."), "dim");
+    }
+
+    /// One of the session's own `/commands`. `Some(Read::Quit)` ends the session.
+    fn command(&mut self, area: &mut InputArea, text: &str, cmd: &str) -> Option<Read> {
+        let rest = text[cmd.len()..].trim();
+        let p = self.palette();
+        let mut echo = Line::new();
+        echo.add(" ", Style::default());
+        echo.add(text, Style::fg(p.dim));
+        Self::print(&mut area.log, &echo);
+        match cmd {
+            "/quit" => return Some(Read::Quit),
+            "/help" => {
+                for (group, items) in COMMAND_GROUPS.iter() {
+                    let mut line = Line::new();
+                    line.add(&format!(" {group}"), Style::bold());
+                    Self::print(&mut area.log, &line);
+                    for (name, about) in items.iter() {
+                        let mut line = Line::new();
+                        line.add(&format!("   {name}  "), Style::fg(p.accent));
+                        line.add(about, Style::fg(p.dim));
+                        Self::print(&mut area.log, &line);
+                    }
+                }
+                Self::say(&mut area.log, self.palette(), "? on an empty input lists the keys.", "dim");
+            }
+            "/status" => {
+                let m = self.agent.meta.clone();
+                let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
+                let share = self.context_level().map(|s| format!("{:.0}% of the window", s * 100.0)).unwrap_or_else(|| "not reported yet".into());
+                Self::say(&mut area.log, self.palette(), &format!("{} · {} · context {} ({share})", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none"), crate::export::kfmt(get("last_context_tokens") as f64)), "dim");
+                Self::say(&mut area.log, self.palette(), &format!("session in {} out {} · {} model calls · {} tool calls", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64), get("turn"), get("tool_calls")), "dim");
+                if let Some(problem) = settings::credentials_problem(&self.agent.cfg) {
+                    Self::say(&mut area.log, self.palette(), &problem, "warn");
+                }
+            }
+            "/usage" => {
+                let m = &self.agent.meta;
+                let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
+                let cost = if m.get("cost_known").map_or(true, crate::config::truthy) { format!(" · ${:.2}", m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)) } else { String::new() };
+                Self::say(&mut area.log, self.palette(), &format!("in {} (cached {}) · out {}{cost}", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("cached_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64)), "dim");
+                Self::say(&mut area.log, self.palette(), &format!("Your plan's usage page: {}", crate::auth::USAGE_URL), "dim");
+            }
+            "/model" => self.model_picker(area, rest),
+            "/provider" => self.provider_menu(area),
+            "/effort" => {
+                let levels = ["low", "medium", "high", "xhigh", "max"];
+                let rows: Vec<(String, String)> = levels.iter().map(|l| (l.to_string(), String::new())).collect();
+                if let Pick::Row(i) = super::select(&mut area.log, &p, "Reasoning effort", &rows, "", levels.iter().position(|l| *l == self.agent.cfg.text_or("reasoning_effort", "high")).unwrap_or(2), false, None, "") {
+                    self.set_config(area, "reasoning_effort", json!(levels[i]));
+                }
+            }
+            "/thinking" => {
+                let on = !self.agent.cfg.flag("show_thinking", false);
+                self.set_config(area, "show_thinking", json!(on));
+                Self::say(&mut area.log, self.palette(), if on { "Reasoning summaries are shown." } else { "Reasoning summaries are left out." }, "dim");
+            }
+            "/theme" => {
+                let names = style::THEMES;
+                let rows: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), String::new())).collect();
+                if let Pick::Row(i) = super::select(&mut area.log, &p, "Colours", &rows, "auto follows the terminal's background", names.iter().position(|n| *n == self.theme_setting.as_str()).unwrap_or(0), false, None, "") {
+                    self.theme_setting = names[i].to_string();
+                    self.theme = style::detect(Some(&self.theme_setting), None);
+                    let _ = settings::save_setting("theme", json!(names[i]));
+                    Self::say(&mut area.log, self.palette(), &format!("Colours: {}", names[i]), "dim");
+                }
+            }
+            "/vim" => {
+                self.vim = !self.vim;
+                let _ = settings::save_setting("editor_mode", json!(if self.vim { "vim" } else { "emacs" }));
+                Self::say(&mut area.log, self.palette(), if self.vim { "Vim keys in the input." } else { "The usual keys in the input." }, "dim");
+            }
+            "/mouse" => {
+                self.mouse = !self.mouse;
+                let _ = settings::save_setting("mouse", json!(self.mouse));
+                Self::say(&mut area.log, self.palette(), if self.mouse { "Mouse capture on: the wheel scrolls, a drag copies." } else { "Mouse capture off: the terminal's own selection works." }, "dim");
+            }
+            "/new" => {
+                Self::say(&mut area.log, self.palette(), "Starting a new session is done from the command line: quit (Ctrl-D) and run `handfree` again.", "dim");
+            }
+            "/rename" => {
+                if rest.is_empty() {
+                    Self::say(&mut area.log, self.palette(), "Give the title after /rename.", "warn");
+                } else if let Err(e) = session::set_title(&self.dir, rest) {
+                    Self::say(&mut area.log, self.palette(), &format!("Not renamed: {e}"), "err");
+                } else {
+                    Self::say(&mut area.log, self.palette(), &format!("Renamed to {rest}."), "dim");
+                }
+            }
+            "/login" => self.login(area),
+            "/logout" => self.logout(area),
+            "/resume" => self.resume(area, rest),
+            "/fork" => self.fork(area),
+            "/export" => self.export(area, rest),
+            "/copy" => self.copy_reply(area),
+            "/context" => self.context(area),
+            "/mcp" => Self::say(&mut area.log, self.palette(), "MCP servers and tools: run `handfree mcp` in a terminal.", "dim"),
+            "/skills" => Self::say(&mut area.log, self.palette(), "Skills: run `handfree skills` in a terminal.", "dim"),
+            "/diff" | "/undo" => Self::say(&mut area.log, self.palette(), "File checkpoints (diff and undo) are not part of the interactive session yet; no files were touched.", "dim"),
+            _ => {}
+        }
+        None
+    }
+
+    fn set_config(&mut self, _area: &mut InputArea, key: &str, value: Value) {
+        self.agent.cfg.set(key, value.clone());
+        let path = self.dir.join("config.json");
+        if let Some(Value::Object(mut cfg)) = home::read_json(&path) {
+            cfg.insert(key.to_string(), value.clone());
+            let _ = home::atomic_write_json(&path, &Value::Object(cfg));
+        }
+        let _ = session::save_session_setting(&self.agent.cfg.0, key, value);
+    }
+
+    /// Another session on the screen: its directory, agent, transcript, files and history replace this one's.
+    /// Everything the turn thread and the input area use comes from `self`, so a half switch cannot write to the old
+    /// folder by accident.
+    fn switch_to(&mut self, area: &mut InputArea, dir: &Path) -> Result<(), String> {
+        let info = crate::session::info(dir).ok_or_else(|| format!("{} is not a readable session", dir.display()))?;
+        let cwd = info.cwd().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| self.cwd.clone());
+        let mut fresh = Interactive::open(dir, &cwd, &Map::new(), None)?;
+        let (files, history, mut log) = fresh.parts();
+        log.width = area.width.max(40);
+        log.height = area.height.max(10);
+        fresh.banner(&mut log);
+        fresh.replay(&mut log);
+        *self = fresh;
+        area.files = files;
+        area.history = history;
+        area.log = log;
+        area.buffer.reset("");
+        area.buffer.set_history(area.history.strings());
+        area.reset_packet();
+        area.menu.clear();
+        area.menu_closed = true;
+        area.help = false;
+        area.bar_drawn = None;
+        area.commands = self.menu_commands();
+        Ok(())
+    }
+
+    /// The conversation this session already holds, drawn again after a switch.
+    fn replay(&mut self, log: &mut ScreenLog) {
+        let p = self.palette();
+        for item in &self.agent.items {
+            let kind = item["type"].as_str();
+            if kind == Some("message") || (kind.is_none() && item["role"].is_string()) {
+                let text = message_text(item);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if item["role"] == "user" {
+                    Self::user(log, p, &text, &[]);
+                } else {
+                    for row in super::markdown::block(&text, log.width.max(8), BRANCH, REST, p) {
+                        Self::print(log, &row);
+                    }
+                }
+            } else if kind == Some("function_call") {
+                let name = item["name"].as_str().unwrap_or("tool");
+                Self::say(log, p, &format!("(tool) {name}"), "dim");
+            }
+        }
+    }
+
+    /// /resume [id]: an earlier session of this folder, or (when it has none) every folder's, switched to here.
+    fn resume(&mut self, area: &mut InputArea, rest: &str) {
+        let p = self.palette();
+        if !rest.trim().is_empty() {
+            match crate::session::find(rest.trim()) {
+                Some(dir) => {
+                    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    match self.switch_to(area, &dir) {
+                        Ok(()) => Self::say(&mut area.log, self.palette(), &format!("Resumed {name}."), "dim"),
+                        Err(e) => Self::say(&mut area.log, self.palette(), &format!("Could not resume {name}: {e}"), "err"),
+                    }
+                }
+                None => Self::say(&mut area.log, p, &format!("No single session matches {rest}."), "err"),
+            }
+            return;
+        }
+        let mut found: Vec<crate::session::SessionInfo> = crate::session::for_cwd(&self.cwd, true).into_iter().filter(|s| s.path != self.dir).collect();
+        let local = found.len();
+        let everywhere = local == 0;
+        if everywhere {
+            found = crate::session::all_sessions().into_iter().filter(|s| s.path != self.dir).take(50).collect();
+        } else if local < 3 {
+            // A short list in this folder: the other folders' sessions are worth offering too.
+            for s in crate::session::all_sessions() {
+                if found.len() >= 50 {
+                    break;
+                }
+                if s.path != self.dir && !found.iter().any(|f| f.path == s.path) {
+                    found.push(s);
+                }
+            }
+        }
+        let mixed = !everywhere && found.len() > local;
+        if found.is_empty() {
+            Self::say(&mut area.log, p, "No earlier sessions.", "dim");
+            return;
+        }
+        let rows: Vec<(String, String)> = found
+            .iter()
+            .map(|s| {
+                let title = if s.title.is_empty() { s.id.clone() } else { s.title.chars().take(60).collect::<String>() };
+                let when = crate::home::local_time(s.updated).minutes();
+                (title, format!("{} · {} · {} turn(s)", s.id, when, s.turns))
+            })
+            .collect();
+        let subtitle = if everywhere { "No session in this folder: every folder's, newest first" } else if mixed { "This folder first, then other folders · Esc cancels" } else { "This folder · Esc cancels" };
+        if let Pick::Row(i) = super::select(&mut area.log, &p, "Resume a session", &rows, subtitle, 0, true, None, "") {
+            let chosen = &found[i];
+            let name = chosen.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let title = if chosen.title.is_empty() { "untitled".to_string() } else { chosen.title.clone() };
+            match self.switch_to(area, &chosen.path) {
+                Ok(()) => Self::say(&mut area.log, self.palette(), &format!("Resumed {name} · {title}"), "dim"),
+                Err(e) => Self::say(&mut area.log, self.palette(), &format!("Could not resume {name}: {e}"), "err"),
+            }
+        }
+    }
+
+    /// /fork: this conversation copied into a new session, which is the one that goes on.
+    fn fork(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        if self.agent.items.is_empty() {
+            Self::say(&mut area.log, p, "Nothing to fork yet: send a message first.", "dim");
+            return;
+        }
+        let before = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.agent.save_transcript(true);
+        match crate::session::fork(&self.dir) {
+            Ok(dir) => {
+                let after = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match self.switch_to(area, &dir) {
+                    Ok(()) => Self::say(&mut area.log, self.palette(), &format!("Forked into {after}; the conversation goes on here. {before} is kept as it was."), "dim"),
+                    Err(e) => Self::say(&mut area.log, self.palette(), &format!("Forked into {after}, but this session did not switch: {e}"), "err"),
+                }
+            }
+            Err(e) => Self::say(&mut area.log, p, &format!("Could not fork: {e}"), "err"),
+        }
+    }
+
+    /// /export [md|html|PATH]: the same text `handfree sessions export` writes, saved to a file.
+    fn export(&mut self, area: &mut InputArea, rest: &str) {
+        let p = self.palette();
+        let id = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let arg = rest.trim();
+        let mut path = if arg.is_empty() || arg.eq_ignore_ascii_case("md") || arg.eq_ignore_ascii_case("markdown") {
+            self.cwd.join(format!("freehand-{id}.md"))
+        } else if arg.eq_ignore_ascii_case("html") {
+            self.cwd.join(format!("freehand-{id}.html"))
+        } else {
+            PathBuf::from(arg)
+        };
+        if !path.is_absolute() {
+            path = self.cwd.join(path);
+        }
+        let html = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+        let text = if html { crate::export::export_html(&self.dir) } else { crate::export::export_markdown(&self.dir) };
+        match std::fs::write(&path, text) {
+            Ok(()) => Self::say(&mut area.log, p, &format!("Exported to {}", path.display()), "dim"),
+            Err(e) => Self::say(&mut area.log, p, &format!("Could not write {}: {e}", path.display()), "err"),
+        }
+    }
+
+    /// /copy: the model's last reply, through the terminal's own clipboard path (OSC 52).
+    fn copy_reply(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        match self.last_reply() {
+            Some(text) => {
+                let count = text.chars().count();
+                area.copy_to_clipboard(&text);
+                let message = format!("Copied {count} characters");
+                area.flash(&message, 2.0);
+                Self::say(&mut area.log, p, &message, "dim");
+            }
+            None => Self::say(&mut area.log, p, "No reply to copy yet.", "dim"),
+        }
+    }
+
+    /// The model's last reply as text, skipping a message that held only tool calls.
+    fn last_reply(&self) -> Option<String> {
+        self.agent.items.iter().rev().find_map(|item| {
+            if item["role"] != "assistant" {
+                return None;
+            }
+            let text = message_text(item);
+            (!text.trim().is_empty()).then_some(text)
+        })
+    }
+
+    /// /context: how much is in the transcript and how much room is left.
+    fn context(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        let m = &self.agent.meta;
+        let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
+        Self::say(
+            &mut area.log,
+            p,
+            &format!(
+                "transcript: {} items · in {} (cached {}) · out {}",
+                self.agent.items.len(),
+                crate::export::kfmt(get("input_tokens") as f64),
+                crate::export::kfmt(get("cached_tokens") as f64),
+                crate::export::kfmt(get("output_tokens") as f64)
+            ),
+            "dim",
+        );
+        match self.agent.cfg.number("context_window") {
+            Some(window) if window > 0.0 => {
+                let window = window as i64;
+                let used = get("last_context_tokens");
+                let free = (window - used).max(0);
+                let share = self.context_level().map(|s| s * 100.0).unwrap_or(0.0);
+                Self::say(
+                    &mut area.log,
+                    p,
+                    &format!(
+                        "window: {} tokens · using {} ({share:.0}%) · {} free{}",
+                        crate::export::kfmt(window as f64),
+                        crate::export::kfmt(used as f64),
+                        crate::export::kfmt(free as f64),
+                        if used == 0 { " · nothing sent yet" } else { "" }
+                    ),
+                    "dim",
+                );
+            }
+            _ => Self::say(&mut area.log, p, "window: not known for this model", "dim"),
+        }
+    }
+
+    /// /model and Alt-P: the models this session's provider offers, plus what was typed. The list is asked with the
+    /// same credential the next request would use, and an error is shown rather than leaving just the current model.
+    fn model_picker(&mut self, area: &mut InputArea, _typed: &str) {
+        let p = self.palette();
+        let current = self.agent.cfg.model();
+        let provider = self.agent.cfg.text_or("provider", "openai-responses");
+        let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
+        let base = self.agent.cfg.text_or("api_base", kind.api_base());
+        let token = self.agent.list_token();
+        let mut rows: Vec<(String, String)> = vec![(current.clone(), Self::model_detail("this session's model", &current))];
+        for name in connections::saved_models(&self.agent.cfg.0).unwrap_or_default() {
+            if !rows.iter().any(|r| r.0 == name) {
+                rows.push((name.clone(), Self::model_detail("saved for this connection", &name)));
+            }
+        }
+        let mut subtitle = format!("{provider} · {} · Enter picks · typing filters", if base.is_empty() { "the provider's address" } else { base.as_str() });
+        match crate::models::refresh_models(token.as_deref().unwrap_or(""), &base, &provider) {
+            Ok(models) => {
+                for model in models {
+                    let name = model["slug"]
+                        .as_str()
+                        .or_else(|| model["id"].as_str())
+                        .or_else(|| model["name"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if name.is_empty() || name == current || rows.iter().any(|r| r.0 == name) {
+                        continue;
+                    }
+                    let shown = model["display_name"]
+                        .as_str()
+                        .or_else(|| model["name"].as_str())
+                        .filter(|s| !s.is_empty() && *s != name)
+                        .unwrap_or_default()
+                        .to_string();
+                    let note = if shown.is_empty() { "listed by the provider".to_string() } else { shown };
+                    rows.push((name.clone(), Self::model_detail(&note, &name)));
+                }
+            }
+            Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
+        }
+        let pick = super::select(&mut area.log, &p, "Switch the model", &rows, &subtitle, 0, true, Some(("Use “{}”", "a name the service did not list")), "");
+        let name = match pick {
+            Pick::Row(i) => rows[i].0.clone(),
+            Pick::Typed(text) => text,
+            _ => return,
+        };
+        if name == current {
+            return;
+        }
+        // A pick moves the session through `switch_api`, then the setting is written to this session's config.
+        if let Err(e) = self.agent.switch_api(&name, &provider, &Map::new()) {
+            Self::say(&mut area.log, self.palette(), &format!("Not switched: {e}"), "err");
+            return;
+        }
+        self.set_config(area, "model", json!(name));
+        if let Some(window) = settings::context_window(&name) {
+            self.set_config(area, "context_window", json!(window));
+        }
+        Self::say(&mut area.log, self.palette(), &format!("Model: {name} (from the next turn)."), "dim");
+    }
+
+    /// What a model row says: its note, then the context window when a catalog knows the model.
+    fn model_detail(note: &str, model: &str) -> String {
+        match settings::context_window(model) {
+            Some(window) => format!("{note} · {} context", crate::export::kfmt(window as f64)),
+            None => note.to_string(),
+        }
+    }
+
+    /// Whether an address is this machine: a local server may need no key at all, as fx allows.
+    fn loopback(base: &str) -> bool {
+        let Some((scheme, rest)) = base.split_once("://") else { return false };
+        if scheme != "http" && scheme != "https" {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = match authority.find('[') {
+            Some(open) => authority[open + 1..].split(']').next().unwrap_or(""),
+            None => authority.split(':').next().unwrap_or(""),
+        };
+        matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+    }
+
+    /// /login: the ChatGPT browser sign-in, on a thread so the wheel, Esc and Ctrl-C keep working while it waits.
+    /// The URL goes into the log as a line like any other, selectable with the mouse.
+    fn login(&mut self, area: &mut InputArea) {
+        self.login_with(area, Arc::new(|url: &str| {
+            let _ = platform::open_with_default(url);
+        }));
+    }
+
+    /// The sign-in itself; the opener is a parameter so the caller decides how the URL is opened.
+    fn login_with(&mut self, area: &mut InputArea, open_browser: Arc<dyn Fn(&str) + Send + Sync>) {
+        let p = self.palette();
+        if self.logging_in.swap(true, Ordering::SeqCst) {
+            Self::say(&mut area.log, p, "A ChatGPT sign-in is already waiting for the browser.", "dim");
+            return;
+        }
+        Self::say(&mut area.log, p, "ChatGPT sign-in: opening the browser; the log shows the link as well.", "dim");
+        let events = self.events.clone();
+        let running = self.logging_in.clone();
+        std::thread::spawn(move || {
+            let store = crate::auth::Store::new();
+            let notify = |text: &str| {
+                let mut message = text.to_string();
+                // The authorize URL is longer than the pane and would be clipped; a short path keeps it reachable
+                // (and copyable on a machine where the browser opened somewhere else).
+                if let Some(url) = text.lines().find(|line| line.starts_with("http://") || line.starts_with("https://")) {
+                    let path = home::home().join("login-url.txt");
+                    if std::fs::write(&path, format!("{url}\n")).is_ok() {
+                        message.push_str(&format!("\nThe full link is also in {}", path.display()));
+                    }
+                }
+                events.lock().unwrap().push(("login".into(), json!({"text": message, "role": "dim"})));
+            };
+            let open = |url: &str| open_browser(url);
+            let options = crate::auth::LoginOptions {
+                new_account: false,
+                port: crate::auth::DEFAULT_PORT,
+                open_browser: &open,
+                notify: &notify,
+                timeout: std::time::Duration::from_secs(600),
+            };
+            let (role, text) = match crate::auth::login(&store, &options) {
+                Ok((acct, first)) => {
+                    let who = ["email", "subject"].iter().find_map(|k| acct.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).unwrap_or("");
+                    if !acct.get("plan_usage").is_some_and(crate::config::truthy) {
+                        let text = format!(
+                            "Signed in as {who}, but plan usage was not granted: the ChatGPT plan cannot be used. Run /login again and allow it, or add an API key with /provider."
+                        );
+                        ("err", text)
+                    } else {
+                        let mut text = format!("Signed in with ChatGPT as {who}.");
+                        if first {
+                            text.push_str(&format!("\nUsing ChatGPT plan · Manage usage: {}", crate::auth::USAGE_URL));
+                        }
+                        ("ok", text)
+                    }
+                }
+                Err(e) => ("err", format!("Sign-in failed: {e}")),
+            };
+            events.lock().unwrap().push(("login".into(), json!({"text": text, "role": role})));
+            running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// /logout: what `handfree logout` does with no service named: revoke and forget the ChatGPT sign-in.
+    fn logout(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        if self.logging_in.load(Ordering::SeqCst) {
+            Self::say(&mut area.log, p, "A sign-in is waiting for the browser; finish it, or wait for it to time out.", "dim");
+            return;
+        }
+        let store = crate::auth::Store::new();
+        if !store.active().is_some_and(|a| a.get("refresh_token").is_some_and(crate::config::truthy)) {
+            Self::say(&mut area.log, p, "Not signed in with ChatGPT.", "dim");
+            return;
+        }
+        Self::say(&mut area.log, p, "Signing out of ChatGPT…", "dim");
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let (role, text) = match crate::auth::logout(&store) {
+                Ok(true) => ("dim", "Signed out; the refresh token was revoked.".to_string()),
+                Ok(false) => (
+                    "warn",
+                    "Signed out locally, but revocation could not be confirmed. To be sure, disconnect the sign-in in ChatGPT Settings > Security and login > Sign in with ChatGPT.".to_string(),
+                ),
+                Err(e) => ("err", format!("Sign-out failed: {e}")),
+            };
+            events.lock().unwrap().push(("login".into(), json!({"text": text, "role": role})));
+        });
+    }
+
+    /// The model list for a connection, offered the way `/model` offers this session's.
+    fn choose_model(&mut self, area: &mut InputArea, provider: &str, base: &str, token: Option<&str>, saved: &[String], current: Option<&str>) -> Option<String> {
+        let p = self.palette();
+        let mut rows: Vec<(String, String)> = Vec::new();
+        if let Some(current) = current.filter(|m| !m.is_empty()) {
+            rows.push((current.to_string(), Self::model_detail("this connection's model", current)));
+        }
+        for name in saved {
+            if !rows.iter().any(|r| r.0 == *name) {
+                rows.push((name.clone(), Self::model_detail("saved for this connection", name)));
+            }
+        }
+        let kind = ProviderKind::parse(Some(provider)).unwrap_or(ProviderKind::Responses);
+        let base = if base.trim().is_empty() { kind.api_base() } else { base };
+        let mut subtitle = format!("{provider} · {} · Enter picks · typing filters", if base.is_empty() { "its address" } else { base });
+        match crate::models::refresh_models(token.unwrap_or(""), base, provider) {
+            Ok(models) => {
+                for model in models {
+                    let name = model["slug"].as_str().or_else(|| model["id"].as_str()).or_else(|| model["name"].as_str()).unwrap_or_default().to_string();
+                    if name.is_empty() || rows.iter().any(|r| r.0 == name) {
+                        continue;
+                    }
+                    let shown = model["display_name"].as_str().or_else(|| model["name"].as_str()).filter(|s| !s.is_empty() && *s != name).unwrap_or_default().to_string();
+                    let note = if shown.is_empty() { "listed by the provider".to_string() } else { shown };
+                    rows.push((name.clone(), Self::model_detail(&note, &name)));
+                }
+            }
+            Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
+        }
+        let pick = super::select(&mut area.log, &p, "Model", &rows, &subtitle, 0, true, Some(("Use “{}”", "a name the service did not list")), "");
+        match pick {
+            Pick::Row(i) => Some(rows[i].0.clone()),
+            Pick::Typed(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// /provider: switch this session to a saved connection, or add a custom one from the interface.
+    fn provider_menu(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        let overview = match connections::overview() {
+            Ok(overview) => overview,
+            Err(e) => {
+                Self::say(&mut area.log, p, &format!("Providers cannot be read: {e}"), "err");
+                return;
+            }
+        };
+        let current = self.agent.cfg.text_or("connection_id", "current");
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut items: Vec<Value> = Vec::new();
+        for item in overview["items"].as_array().into_iter().flatten() {
+            let id = item["id"].as_str().unwrap_or_default().to_string();
+            let name = item["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_string();
+            let config = &item["config"];
+            let provider = config["provider"].as_str().unwrap_or(ProviderKind::Responses.name());
+            let base = config["api_base"].as_str().unwrap_or("");
+            let saved = item["models"].as_array().map_or(0, |m| m.len());
+            let here = if id == current { "this session's · " } else { "" };
+            let saved = if saved == 0 { String::new() } else { format!(" · {saved} saved model(s)") };
+            rows.push((name, format!("{here}{provider} · {base}{saved}")));
+            items.push(item.clone());
+        }
+        let add = rows.len();
+        rows.push(("Add a provider…".to_string(), "a name, protocol, address, key and model".to_string()));
+        let pick = super::select(&mut area.log, &p, "Provider", &rows, "Enter picks · a saved connection, or a new one", 0, false, None, "");
+        match pick {
+            Pick::Row(i) if i == add => self.new_provider(area),
+            Pick::Row(i) => self.use_connection(area, &items[i]),
+            _ => {}
+        }
+    }
+
+    /// A saved connection picked in `/provider`: choose its model, convert the transcript if its API differs, and
+    /// make it this session's provider.
+    fn use_connection(&mut self, area: &mut InputArea, item: &Value) {
+        let config = item["config"].as_object().cloned().unwrap_or_default();
+        let provider = config.get("provider").and_then(Value::as_str).unwrap_or(ProviderKind::Responses.name()).to_string();
+        let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
+        let base = config.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(kind.api_base()).to_string();
+        let env = config.get("api_key_env").and_then(Value::as_str).unwrap_or("").to_string();
+        let auth = config.get("auth").and_then(Value::as_str).unwrap_or("auto");
+        let official = base.trim_end_matches('/') == kind.api_base().trim_end_matches('/');
+        let token = if auth == "chatgpt" || (auth == "auto" && kind == ProviderKind::Responses && official && crate::auth::Store::new().has_login()) {
+            crate::auth::Store::new().access_token(false).ok()
+        } else {
+            crate::auth::api_key(&env)
+        };
+        let saved: Vec<String> = item["models"].as_array().map(|m| m.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let current = config.get("model").and_then(Value::as_str);
+        let Some(model) = self.choose_model(area, &provider, &base, token.as_deref(), &saved, current) else { return };
+        let mut settings = config.clone();
+        settings.remove("model");
+        settings.insert("connection_id".into(), item["id"].clone());
+        if let Err(e) = self.agent.switch_api(&model, &provider, &settings) {
+            Self::say(&mut area.log, self.palette(), &format!("Not switched: {e}"), "err");
+            return;
+        }
+        self.persist_connection(area, &settings, &model);
+        let name = item["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&provider).to_string();
+        Self::say(&mut area.log, self.palette(), &format!("Provider: {name} · model {model} (from the next turn)."), "dim");
+    }
+
+    /// A new connection, step by step: name, protocol, address, key and model, saved through `connections::mutate`
+    /// so the web editor and this session see the same profile.
+    fn new_provider(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        let name = loop {
+            let Some(name) = super::ask(&mut area.log, &p, "New provider", "A name for this connection", "", false) else { return };
+            if name.chars().count() <= 80 {
+                break name;
+            }
+            Self::say(&mut area.log, p, "Name the connection (1–80 characters).", "warn");
+        };
+        let protocols: Vec<(String, String)> = crate::providers::NAMES
+            .iter()
+            .map(|n| {
+                let detail = match *n {
+                    "openai-responses" => "OpenAI Responses: the ChatGPT sign-in or an API key",
+                    "anthropic" => "Anthropic Messages: an API key",
+                    _ => "OpenAI Chat Completions: a gateway or a local server",
+                };
+                (n.to_string(), detail.to_string())
+            })
+            .collect();
+        let protocol = match super::select(&mut area.log, &p, "Protocol", &protocols, "What the service speaks", 0, false, None, "") {
+            Pick::Row(i) => protocols[i].0.clone(),
+            _ => return,
+        };
+        let kind = match ProviderKind::parse(Some(&protocol)) {
+            Ok(kind) => kind,
+            Err(e) => {
+                Self::say(&mut area.log, p, &e, "err");
+                return;
+            }
+        };
+        let default_base = kind.api_base();
+        let base = loop {
+            let subtitle = format!("The service's http(s) address{}", if default_base.is_empty() { "" } else { " (leave empty for its default)" });
+            let Some(text) = super::ask(&mut area.log, &p, "API base", &subtitle, default_base, false) else { return };
+            let base = if text.trim().is_empty() { default_base.to_string() } else { text.trim().to_string() };
+            if base.is_empty() {
+                Self::say(&mut area.log, p, "An address is needed for this protocol.", "warn");
+                continue;
+            }
+            let mut probe = Map::new();
+            probe.insert("provider".into(), json!(protocol));
+            probe.insert("api_base".into(), json!(base));
+            match connections::validate(&Value::Object(probe)) {
+                Ok(_) => break base,
+                Err(e) => Self::say(&mut area.log, p, &format!("{e} · try again"), "warn"),
+            }
+        };
+        let official = base.trim_end_matches('/') == kind.api_base().trim_end_matches('/');
+        let login = kind == ProviderKind::Responses && official && crate::auth::Store::new().has_login();
+        let local = Self::loopback(&base);
+        let env_default = kind.api_key_env();
+        // A custom service gets a variable of its own from `connections::mutate`; borrowing OPENAI_API_KEY here
+        // would send an OpenAI key to a server that is not OpenAI.
+        let fallback = if official { env_default } else { "" };
+        let env = if login || local {
+            fallback.to_string()
+        } else {
+            let subtitle = if fallback.is_empty() {
+                "The variable the key is read from; empty gives this connection a variable of its own".to_string()
+            } else {
+                format!("The variable the key is read from; empty uses {fallback}")
+            };
+            match super::ask(&mut area.log, &p, "Key environment variable", &subtitle, fallback, false) {
+                Some(env) if !env.trim().is_empty() => env.trim().to_string(),
+                _ => fallback.to_string(),
+            }
+        };
+        let mut key: Option<String> = None;
+        let mut token = if login { crate::auth::Store::new().access_token(false).ok() } else { crate::auth::api_key(&env) };
+        if !login && token.is_none() {
+            let subtitle = if env.is_empty() {
+                "Paste it to save it with this connection; Enter skips a key".to_string()
+            } else if local {
+                format!("Optional for a local server: Enter skips (a key would be read from {env})")
+            } else {
+                format!("Not found in {env}: paste it to save it, or leave empty to set the variable yourself")
+            };
+            key = super::ask(&mut area.log, &p, "API key", &subtitle, "", true);
+            token = key.clone();
+        }
+        let Some(model) = self.choose_model(area, &protocol, &base, token.as_deref(), &[], None) else { return };
+        let mut config = Map::new();
+        config.insert("provider".into(), json!(protocol));
+        if !base.is_empty() {
+            config.insert("api_base".into(), json!(base));
+        }
+        if !env.is_empty() {
+            config.insert("api_key_env".into(), json!(env));
+        }
+        config.insert("auth".into(), json!(if login { "chatgpt" } else { "api_key" }));
+        config.insert("model".into(), json!(model));
+        let mut request = Map::new();
+        request.insert("operation".into(), json!("save"));
+        request.insert("name".into(), json!(name));
+        request.insert("config".into(), Value::Object(config.clone()));
+        request.insert("default".into(), json!(true));
+        if let Some(key) = &key {
+            request.insert("key".into(), json!(key));
+        }
+        let saved = match connections::mutate(&request) {
+            Ok(saved) => saved,
+            Err(e) => {
+                Self::say(&mut area.log, p, &format!("Not saved: {e}"), "err");
+                return;
+            }
+        };
+        let saved_id = saved.id;
+        // `mutate` may give a custom connection its own key variable; the session must carry that name, not the
+        // one this form would have guessed.
+        let mut settings = connections::overview()
+            .ok()
+            .and_then(|overview| {
+                let item = overview["items"].as_array()?.iter().find(|item| item["id"].as_str() == Some(saved_id.as_str()))?;
+                item["config"].as_object().cloned()
+            })
+            .unwrap_or(config);
+        settings.remove("model");
+        settings.insert("connection_id".into(), json!(saved_id));
+        if let Err(e) = self.agent.switch_api(&model, &protocol, &settings) {
+            Self::say(&mut area.log, p, &format!("Saved, but this session did not switch: {e}"), "err");
+            return;
+        }
+        self.persist_connection(area, &settings, &model);
+        Self::say(&mut area.log, self.palette(), &format!("Provider: {name} · {protocol} · model {model} (from the next turn)."), "dim");
+    }
+
+    /// Write the connection's settings to this session, so the next turn opens with them.
+    fn persist_connection(&mut self, area: &mut InputArea, settings: &Map<String, Value>, model: &str) {
+        if let Some(id) = settings.get("connection_id") {
+            self.set_config(area, "connection_id", id.clone());
+        }
+        for (key, value) in settings {
+            if key != "connection_id" && !value.is_null() {
+                self.set_config(area, key, value.clone());
+            }
+        }
+        self.set_config(area, "model", json!(model));
+        if let Some(window) = settings::context_window(model) {
+            self.set_config(area, "context_window", json!(window));
+        }
+    }
+
+    /// Ctrl-R: what was sent, newest first, filtered by typing; the pick goes in the input, else what was there.
+    fn search_history(&mut self, area: &mut InputArea) {
+        let left = area.left.clone();
+        let mut sent: Vec<String> = Vec::new();
+        for text in area.buffer.strings() {
+            if !sent.contains(text) {
+                sent.push(text.clone());
+            }
+        }
+        if sent.is_empty() {
+            area.flash("Nothing sent yet", 1.5);
+            self.prefill = left;
+            return;
+        }
+        let rows: Vec<(String, String)> = sent
+            .iter()
+            .map(|t| {
+                let first: String = t.lines().next().unwrap_or_default().chars().take(200).collect();
+                let more = if t.contains('\n') { format!("+{} lines", t.lines().count() - 1) } else { String::new() };
+                (first, more)
+            })
+            .collect();
+        let pick = super::select(&mut area.log, self.palette(), "Search what you sent", &rows, "Type to filter · Enter puts it in the input", 0, true, None, "");
+        match pick {
+            Pick::Row(i) => {
+                if !left.trim().is_empty() && left != sent[i] {
+                    area.history.append(&left); // replaced, not lost: ↑ brings it back
+                    area.buffer.append_history(&left);
+                }
+                self.prefill = sent[i].clone();
+            }
+            _ => self.prefill = left,
+        }
+    }
+
+    /// Esc Esc on an empty input: put the last message back in the input to send again or change.
+    fn rewind(&mut self, area: &mut InputArea) {
+        let entries = crate::export::timeline(&self.dir);
+        let mut last: Option<String> = None;
+        for entry in entries {
+            if let crate::export::Entry::User { text, queued: false, .. } = entry {
+                last = Some(crate::export::user_text(&text));
+            }
+        }
+        match last {
+            Some(text) if !text.trim().is_empty() => {
+                Self::say(&mut area.log, self.palette(), "Rewinding the conversation and the files is not part of handfree; the message is back in the input to send again.", "dim");
+                self.prefill = text;
+                let _ = area;
+            }
+            _ => Self::say(&mut area.log, self.palette(), "Nothing to rewind yet.", "dim"),
+        }
+    }
+
+    /// The welcome at the top of a clean page.
+    fn banner(&mut self, log: &mut ScreenLog) {
+        let p = self.palette();
+        let drawn = log.width >= style::MARK_WIDTH + 24;
+        let mark = style::mark(&p);
+        let about = format!("{} · {}", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none"));
+        let beside: Vec<Line> = vec![
+            {
+                let mut line = Line::new();
+                line.add(style::NAME, Style::bold());
+                line.add(&format!("  v{}", crate::cli::VERSION), Style::fg(p.dim));
+                line
+            },
+            {
+                let mut line = Line::new();
+                line.add(style::SLOGAN, Style { fg: Some(p.dim.to_string()), italic: true, ..Style::default() });
+                line
+            },
+            {
+                let mut line = Line::new();
+                line.add(&about, Style::fg(p.dim));
+                line
+            },
+            {
+                let mut line = Line::new();
+                line.add(&self.cwd.display().to_string(), Style::fg(p.dim));
+                line
+            },
+        ];
+        for (i, row) in mark.iter().enumerate() {
+            let mut line = Line::new();
+            line.add("  ", Style::default());
+            if drawn {
+                for (st, text) in &row.parts {
+                    line.add(text, st.clone());
+                }
+                line.add("   ", Style::default());
+            }
+            if let Some(text) = beside.get(i) {
+                for (st, part) in &text.parts {
+                    line.add(part, st.clone());
+                }
+            }
+            Self::print(log, &line);
+        }
+        for text in beside.iter().skip(mark.len()) {
+            let mut line = Line::new();
+            line.add("  ", Style::default());
+            if drawn {
+                line.add(&" ".repeat(style::MARK_WIDTH + 3), Style::default());
+            }
+            for (st, part) in &text.parts {
+                line.add(part, st.clone());
+            }
+            Self::print(log, &line);
+        }
+    }
+
+    /// The session: the alternate screen, the welcome, then the input until Ctrl-D.
+    pub fn run_with(this: &mut Interactive, mut area: InputArea) -> i32 {
+        platform::console_utf8();
+        let mut out = std::io::stdout();
+        let _ = terminal::enable_raw_mode();
+        let _ = super::enter_terminal(&mut out);
+        // Without this the terminal keeps the wheel for its own scrollback and we never see it, so the pane above
+        // the input could not be scrolled at all. `/mouse` turns it off again, for the terminal's own selection.
+        if this.mouse {
+            let _ = queue!(out, crossterm::event::EnableMouseCapture);
+        }
+        let _ = out.flush();
+        let (width, height) = terminal::size().unwrap_or((80, 24));
+        area.log.width = width as usize;
+        area.log.height = height as usize;
+        area.width = width as usize;
+        area.height = height as usize;
+        area.bar_kind = this.bar_kind;
+        this.banner(&mut area.log);
+        let mut quit = false;
+        loop {
+            // Between messages: anything the turn's thread queued while `read` was not looking. `read` drains on
+            // every pass of its own; this is only for the moments it is not running (a picker, a command).
+            this.drain(&mut area.log);
+            let prefill = std::mem::take(&mut this.prefill);
+            let first = this.first.take();
+            area.commands = this.menu_commands();
+            let read = match first {
+                Some(text) => Read::Text(text),
+                None => area.read(&prefill),
+            };
+            match read {
+                Read::Quit => break,
+                Read::Text(text) => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(Read::Quit) = this.handle(&mut area, &text) {
+                        quit = true;
+                        break;
+                    }
+                }
+                Read::History => this.search_history(&mut area),
+                Read::Model => {
+                    this.prefill = area.left.clone();
+                    this.model_picker(&mut area, "");
+                }
+                Read::Rewind => this.rewind(&mut area),
+            }
+        }
+        let _ = quit;
+        // a turn still running goes with the session
+        if this.busy() {
+            cancel::request();
+            for _ in 0..100 {
+                if !this.busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let mut out = std::io::stdout();
+        let _ = out.write_all(b"\x1b[?5522l");
+        let _ = queue!(out, crossterm::event::DisableBracketedPaste, crossterm::event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = out.flush();
+        let _ = terminal::disable_raw_mode();
+        // the conversation stays in the terminal's scrollback, as other coding agents leave it
+        for line in area.log.lines.iter().rev().take(SCROLLBACK_LINES).collect::<Vec<_>>().into_iter().rev() {
+            let plain = super::parse_ansi(line).text();
+            println!("{plain}\x1b[0m");
+        }
+        let m = &this.agent.meta;
+        let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
+        let used = if get("input_tokens") > 0 { format!("{} in · {} out", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64)) } else { String::new() };
+        println!("{}", ["Session saved".to_string(), used, format!("handfree -c resumes it here (or --resume {})", this.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
+        platform::restore_console();
+        0
+    }
+}
+
+impl Host for Interactive {
+    fn busy(&self) -> bool {
+        self.busy()
+    }
+
+    fn drain(&mut self, log: &mut ScreenLog) {
+        Interactive::drain(self, log)
+    }
+
+    fn palette(&self) -> &'static style::Palette {
+        style::palette(self.theme)
+    }
+
+    fn activity(&mut self, log: &ScreenLog) -> Vec<Line> {
+        let p = self.palette();
+        let now = home::now();
+        let live = self.live.lock().unwrap();
+        let pulse = 0.5 + 0.5 * (now * 2.0 * std::f64::consts::PI / meter::BREATH).sin();
+        let mut line = Line::new();
+        line.add(&format!(" {DOT} "), Style::fg(&style::tint(p.dim, p.accent, 0.35 + 0.65 * pulse, 0.0)));
+        let mut parts = vec![duration(now - self.turn_t0)];
+        let tokens = live.stream_chars / 4;
+        if tokens > 0 {
+            parts.push(format!("↓ {} tokens", crate::export::kfmt(tokens as f64).to_lowercase()));
+        }
+        parts.push("esc to interrupt".into());
+        let doing = live.doing.clone();
+        let width = log.width;
+        while parts.len() > 1 && style::width(&doing) + format!("  {}", parts.join(" · ")).chars().count() + 5 > width {
+            parts.pop(); // what is being done comes before the key and the count
+        }
+        let tail = format!("  {}", parts.join(" · "));
+        let shown = style::fit(&doing, width.saturating_sub(tail.chars().count() + 6).max(12));
+        let text = if shown.ends_with('…') { shown } else { format!("{shown}…") };
+        for (ch, colour) in text.chars().zip(meter::shimmer(text.chars().count(), now, &p)) {
+            line.push(ch, Style::fg(&colour));
+        }
+        line.add(&tail, Style::fg(p.dim));
+        let mut out = vec![line];
+        if let Some((name, shown)) = &live.tool {
+            if name == "bash" {
+                let mut row = Line::new();
+                row.add(&format!("{PIPE}  "), Style::fg(p.rule));
+                row.add("$ ", Style::fg(p.shell));
+                row.add(&style::fit(shown, width.saturating_sub(8).max(12)), Style::default());
+                out.push(row);
+            }
+        }
+        for text in &self.queued {
+            let mut row = Line::new();
+            row.add(&format!("{PIPE}  "), Style::fg(p.rule));
+            row.add("↳ ", Style::fg(p.accent));
+            row.add(&style::fit(text.lines().next().unwrap_or_default(), width.saturating_sub(24).max(12)), Style::fg(p.dim));
+            row.add(" · at the next step", Style::fg(p.dim));
+            out.push(row);
+        }
+        out
+    }
+
+    fn activity_rows(&self) -> usize {
+        let bash = self.live.lock().unwrap().tool.as_ref().is_some_and(|(name, _)| name == "bash");
+        1 + self.queued.len() + usize::from(bash)
+    }
+
+    fn footer_parts(&self) -> (String, Option<f64>, String) {
+        let cost = self.agent.meta.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+        let tail = if self.agent.meta.get("cost_known").map_or(true, crate::config::truthy) && cost >= 0.01 { format!("${cost:.2}") } else { String::new() };
+        (format!("{} · {}", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none")), self.context_level(), tail)
+    }
+
+    fn interrupt(&mut self) -> Option<String> {
+        if !self.busy() {
+            return None;
+        }
+        cancel::request();
+        // The UI is not waiting for the network: this turn is over here. A new generation and new idle and
+        // completion flags mean the old thread's clones can only write to state nobody reads.
+        self.turn_gen.fetch_add(1, Ordering::SeqCst);
+        self.busy = Arc::new(AtomicBool::new(false));
+        self.turn_finished = Arc::new(AtomicBool::new(false));
+        self.events = Arc::new(Mutex::new(Vec::new()));
+        self.live = Arc::new(Mutex::new(Live::default()));
+        self.reply = super::markdown::Stream::new();
+        self.in_reply = false;
+        // Messages typed during the stopped turn belong to the person, not to the next turn's inbox. What the
+        // model had not taken goes back to the input; what it had taken is already in the old turn's transcript.
+        let pending: Vec<(String, Vec<Value>)> = self.inbox.lock().unwrap().take();
+        let mut back: Vec<String> = Vec::new();
+        for (model, _) in pending {
+            if let Some(at) = self.sent_as.iter().position(|(_, sent)| sent == &model) {
+                let typed = self.sent_as.remove(at).0;
+                self.queued.retain(|text| text != &typed);
+                back.push(typed);
+            }
+        }
+        self.queued.clear();
+        self.sent_as.clear();
+        if !back.is_empty() {
+            self.prefill = back.join("\n");
+        }
+        Some("Stopped; you can keep typing. The request may still be in flight.".to_string())
+    }
+
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String {
+        // Some terminals hand the program their own clipboard protocol instead of the text. Trust the system
+        // clipboard over the packet, and never insert the packet itself.
+        let mut replacing: Option<String> = None;
+        if packet_like(data) {
+            match platform::read_clipboard_text() {
+                Some(text) if !text.trim().is_empty() && !packet_like(&text) => replacing = Some(text),
+                _ => {
+                    Self::flash(log, self.palette(), "Ignored a terminal clipboard packet");
+                    return String::new();
+                }
+            }
+        }
+        let source = replacing.as_deref().unwrap_or(data);
+        let cleaned = strip_terminal_sequences(source);
+        let data = cleaned.as_str();
+        // An image copied as a data URL arrives as text; it is an attachment, not a paragraph.
+        if let Some(rest) = data.strip_prefix("data:image/") {
+            if let Some((_meta, payload)) = rest.split_once(";base64,") {
+                let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+                match base64::engine::general_purpose::STANDARD.decode(clean) {
+                    Ok(bytes) => {
+                        let token = self.add_image(log, bytes, "clipboard");
+                        return if token.is_empty() { String::new() } else { format!("{token} ") };
+                    }
+                    Err(_) => {
+                        Self::flash(log, self.palette(), "That image data could not be decoded");
+                        return String::new();
+                    }
+                }
+            }
+        }
+        if let Some(path) = inputs::image_path(data, &self.cwd) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let token = self.add_image(log, bytes, &name);
+                if !token.is_empty() {
+                    self.image_paths.push((self.images.len(), path.display().to_string()));
+                    return format!("{token} ");
+                }
+            }
+        }
+        // A bare run of base64 is a wall of letters nobody can read, and guessing an image out of it is worse.
+        let compact: String = data.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        if compact.len() > 4096 && compact.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) {
+            self.pastes.push((self.pastes.len() + 1, data.to_string()));
+            Self::flash(log, self.palette(), &format!("Pasted base64 text ({} KB) — not inserted", data.len().div_ceil(1024)));
+            return String::new();
+        }
+        let lines = data.split('\n').count();
+        if data.chars().count() > 1500 || lines > 20 {
+            self.pastes.push((self.pastes.len() + 1, data.to_string()));
+            return format!("[Pasted text #{} +{lines} lines] ", self.pastes.len());
+        }
+        data.to_string()
+    }
+
+    fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String> {
+        // nothing on the clipboard: the input area says so, as FreeHand's brief notice does
+        let data = platform::read_clipboard_image()?;
+        let token = self.add_image(log, data, "clipboard");
+        if token.is_empty() {
+            return Some(String::new()); // not an image, or above the limit: said in the log
+        }
+        Some(format!("{token} "))
+    }
+
+    fn expand_last(&mut self) {}
+
+    fn take_back(&mut self) -> Option<String> {
+        let model = self.sent_as.last()?.1.clone();
+        {
+            let mut inbox = self.inbox.lock().unwrap();
+            if !inbox.take_back(&model) {
+                return None;
+            }
+        }
+        self.sent_as.pop();
+        self.queued.pop()
+    }
+
+    fn take_unsent(&mut self) -> Option<String> {
+        self.unsent.take()
+    }
+
+    fn take_slam(&mut self) -> Option<(f64, f64, String, bool)> {
+        self.slam_request.take()
+    }
+
+    fn queued(&self) -> usize {
+        self.queued.len()
+    }
+
+    fn mouse_capture(&self) -> bool {
+        self.mouse
+    }
+
+    fn expand_pastes(&self, text: &str) -> String {
+        let mut text = text.to_string();
+        for (n, body) in &self.pastes {
+            let lines = body.split('\n').count();
+            text = text.replace(&format!("[Pasted text #{n} +{lines} lines]"), body);
+        }
+        text
+    }
+
+    fn for_history(&self, text: &str) -> String {
+        let mut text = self.expand_pastes(text);
+        for (n, path) in &self.image_paths {
+            text = text.replace(&format!("[Image #{n}]"), &format!("\"{path}\""));
+        }
+        // a clipboard image, which nothing can bring back, is left out
+        while let Some(at) = text.find("[Image #") {
+            let tail = &text[at + 8..];
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            if digits.is_empty() || !tail[digits.len()..].starts_with(']') {
+                break;
+            }
+            let end = at + 8 + digits.len() + 1;
+            let after = text[end..].strip_prefix(' ').map_or(end, |rest| text.len() - rest.len());
+            text.replace_range(at..after, "");
+        }
+        text
+    }
+
+    fn reflow(&mut self, _width: usize) {}
+}
+
+/// The commands as /help groups them; the `/` menu lists them in this order.
+const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Session",
+        &[
+            ("/status", "model, credentials, context and cost of this session"),
+            ("/new", "start a new session in this directory"),
+            ("/rename", "give this session a title"),
+            ("/quit", "leave (Ctrl-D also works)"),
+        ],
+    ),
+    ("Model", &[("/model", "switch the model"), ("/effort", "reasoning effort, among those the model takes"), ("/usage", "this session's tokens and cost (and your ChatGPT plan's page)")]),
+    (
+        "Setup",
+        &[
+            ("/theme", "dark or light colours, or auto (the terminal's)"),
+            ("/vim", "vim keys in the input, or back to the usual ones"),
+            ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
+            ("/thinking", "show the model's reasoning summaries or leave them out"),
+            ("/help", "commands and keys"),
+        ],
+    ),
+];
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("/status", "model, credentials, context and cost of this session"),
+    ("/new", "start a new session in this directory"),
+    ("/rename", "give this session a title"),
+    ("/quit", "leave (Ctrl-D also works)"),
+    ("/model", "switch the model"),
+    ("/provider", "add a provider from the interface, or switch to a saved one"),
+    ("/effort", "reasoning effort, among those the model takes"),
+    ("/usage", "this session's tokens and cost (and your ChatGPT plan's page)"),
+    ("/theme", "dark or light colours, or auto (the terminal's)"),
+    ("/vim", "vim keys in the input, or back to the usual ones"),
+    ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
+    ("/thinking", "show the model's reasoning summaries or leave them out"),
+    ("/help", "commands and keys"),
+    ("/resume", "switch to an earlier session in this window"),
+    ("/fork", "copy this conversation into a new session and go on there"),
+    ("/export", "save this session as Markdown, or `/export html` / `/export notes.html`"),
+    ("/copy", "copy the model's last reply to the clipboard"),
+    ("/context", "transcript size, tokens and the context window"),
+    ("/login", "ChatGPT sign-in in your browser; Claude and Gemini need API keys, see /provider"),
+    ("/logout", "sign out of ChatGPT"),
+    ("/mcp", "your MCP servers and their tools (run `handfree mcp`)"),
+    ("/skills", "the skills a new session here is told about (run `handfree skills`)"),
+];
+
+/// Commands that are answered while the model works.
+const BUSY_OK: [&str; 6] = ["/help", "/status", "/usage", "/theme", "/vim", "/mouse"];
+/// The words other coding agents use for these, so that habit does not end in "no command"; not in the menu.
+const ALIASES: &[(&str, &str)] = &[("/exit", "/quit"), ("/clear", "/new"), ("/branch", "/fork"), ("/connect", "/provider")];
+
+fn is_command_name(cmd: &str) -> bool {
+    let Some(rest) = cmd.strip_prefix('/') else { return false };
+    let mut chars = rest.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// The text a transcript message carries, in any of the three API shapes.
+/// Whether text is a terminal's clipboard-protocol packet rather than what the person copied.
+fn packet_like(text: &str) -> bool {
+    let visible = text.trim_start_matches('\u{1b}');
+    if let Some(rest) = visible.strip_prefix(']').or_else(|| visible.strip_prefix('】')) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let tail = &rest[digits.len()..];
+            if tail.starts_with(';') || tail.starts_with('；') {
+                return true;
+            }
+        }
+    }
+    ["type=read", "status=OK", "status=DATA", "status=DONE", "pw=", "mime="].iter().any(|needle| text.contains(needle))
+}
+
+/// Removes terminal escape runs (OSC, CSI, DCS/SOS/PM/APC and their introducers) from a paste. Ordinary text,
+/// including Chinese and Windows paths, is returned byte for byte.
+fn strip_terminal_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some('[') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some('P') | Some('Q') | Some('X') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c != '\u{7}' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn message_text(item: &Value) -> String {
+    match &item["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|part| part["text"].as_str().or_else(|| part["output_text"].as_str())).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Where a 401 is fixed from here: the ChatGPT sign-in, or the connection's key and address.
+fn login_hint_for(cfg: &crate::config::Config) -> &'static str {
+    let kind = ProviderKind::of(cfg).unwrap_or(ProviderKind::Responses);
+    let mode = cfg.text_or("auth", "auto");
+    let official = cfg.text_or("api_base", kind.api_base()).trim_end_matches('/') == kind.api_base().trim_end_matches('/');
+    if kind == ProviderKind::Responses && official && (mode == "auto" || mode == "chatgpt") && crate::auth::Store::new().has_login() {
+        "/login"
+    } else {
+        "/provider"
+    }
+}
+
+/// What a finished turn says in the log.
+fn report(outcome: Result<crate::agent::Outcome, Stop>, events: &Arc<Mutex<Vec<(String, Value)>>>, t0: f64) {
+    let mut events = events.lock().unwrap();
+    match outcome {
+        Ok(outcome) => {
+            let ok = matches!(outcome.status.as_str(), "replied" | "done");
+            let text = if ok { format!("Worked for {}", duration(home::now() - t0)) } else { format!("{}: {}", outcome.status, outcome.summary) };
+            events.push(("turn".into(), json!({"ok": ok, "text": text})));
+        }
+        Err(Stop::Cancelled) => events.push(("turn".into(), json!({"ok": false, "text": "Interrupted"}))),
+        Err(Stop::Model(err)) => events.push(("turn".into(), json!({"ok": false, "text": format!("error: {err}")}))),
+        Err(Stop::NeedLogin(message)) => events.push(("turn".into(), json!({"ok": false, "text": message}))),
+    }
+}

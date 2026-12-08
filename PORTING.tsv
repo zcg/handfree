@@ -1,37 +1,44 @@
 python	lines	rust	wave	status
-runtime/agent.py	1854	src/agent/, src/config.rs, src/pricing.rs	core	done: loop, stop conditions, retries, 400 repairs, notes, journal, trace, lock, Ctrl-C, container mode (`tokencode runtime`); not ported: the interactive-only inbox and mid-turn steering, /model's switch_api
-runtime/providers.py	1597	src/providers/	core	partial: Responses, Messages (direct HTTP, no SDK) and Chat Completions over HTTP+SSE; ChatGPT tokens refresh through src/auth.rs (before a call when due, and once after a 401); not ported: WebSocket steering (wsclient)
-runtime/compaction.py	260	src/compaction.rs	core	done
-runtime/calltrace.py	182	src/calltrace.rs	core	done: writer and Reader; `tokencode trace` (src/tracecmd.rs) reads with it; FreeHand's Reader verifies tokencode's traces
-runtime/progress.py	52	src/progress.rs	core	done
-runtime/shellenv.py	43	src/shellenv.rs	core	done
-runtime/wsclient.py	209	-	core	not ported: WebSocket mode only serves an interface someone types into; tokencode runs headless over HTTP
-meter.py	333	src/tui.rs	tui	todo: this is the terminal's context-meter animation; pricing and cost accounting live in agent.py and are ported in src/pricing.rs (scripts/gen_pricing.py --check compares the table with FreeHand's)
-hooks.py	91	src/hooks.rs	core	done: on_session_start, pre_bash, post_bash; post_turn fires only in the interactive UI
-session.py	912	src/session.rs, src/settings.rs, src/models.rs, src/export.rs	core, account	partial: on-disk layout, create, info, find, for_cwd, all_sessions, fork, set_title, context block (AGENTS.md; skills from src/skills.rs, MCP note from src/mcp.rs), trust, new_config, credentials_problem, save_setting, export_markdown, models refresh and catalog sync; not ported: trash (the web's delete; `sessions rm` deletes, as freehand's does), auto_title, save_session_setting, the interactive trust prompt that calls set_trust
-connections.py	226	src/connections.rs	account, web	partial: profile switching for `tokencode login --default` (materialize, activate, switch_provider) and sync on every settings write; not ported: editing profiles (the web settings)
-inputs.py	270	src/tui.rs	tui	todo: input completion, history, clipboard and image paths of the terminal UI; `freehand -p` attaches no images, so tokencode -p does not either
-mcp.py	442	src/mcp.rs	tools	done: `tokencode mcp list|add|remove|tools|call` and the first message's MCP note; tests/differential/mcp_cmp.sh matches freehand
-daemon.py	165	src/daemon.rs	tools	partial: the persistent MCP server daemon (`tokencode mcp _daemon`, which lives in mcp.py upstream); the web background server needs src/server.rs
-usercommands.py	106	src/usercommands.rs	tools	partial: library done and tested; only the interactive front ends expand /commands, and they are not ported
-runtime/auth.py	423	src/auth.rs	account	done: ChatGPT sign-in (PKCE, loopback callback), refresh, revoke, saved API keys; the runtime signs with it
-export.py	369	src/export.rs, src/markdown.rs, src/export.css	account	done: Markdown and HTML export; goldens from FreeHand (scripts/regen_golden.sh)
-stats.py	150	src/stats.rs	account	done: FreeHand, Codex and Claude Code usage; cost from src/pricing.rs at standard rates
-cli.py	1150	src/cli/, src/account.rs, src/sessions.rs, src/tracecmd.rs, src/cliargs.rs	all	partial: -p, --json, -c, --resume, --fork, --model, --effort, --provider, --api-base, --api-key-env, the settings check, and login, logout, status, models, sessions, trace, stats, mcp, skills, runtime, each with --help; not ported: the interactive session (tui), web, doctor, gc, update, check
-control.py	1098	src/control.rs	web	todo
-server.py	1148	src/server.rs	web	todo
-ui.py	3081	src/ui/ (embedded web page)	web	todo
-workbench.py	721	src/workbench.rs	web	todo
-workbench_state.py	89	src/workbench.rs	web	todo
-snapshots.py	352	src/snapshots.rs	web	todo
-gitflow.py	228	src/gitflow.rs	web	todo
-terminals.py	108	src/terminals.rs	web	todo
-terminal_child.py	17	src/terminals.rs	web	todo
-tui.py	1737	src/tui.rs	tui	todo
-suggestions.py	155	src/suggestions.rs	tui	todo
-style.py	170	src/style.rs	tui	todo
-terminal_theme.py	123	src/style.rs	tui	todo
-brand.py	65	src/style.rs	tui	todo
-modelicons.py	156	src/ui/	web	todo
-integrations/harbor.py	232	-	none	not planned (Python benchmark adapter)
-desktop/ (Electron)	-	-	later	todo
+runtime/agent.py	1725	src/agent/, src/config.rs, src/pricing.rs	core	done: loop, stop conditions, retries, 400 repairs, notes, journal, trace, lock, Ctrl-C, container mode (`handfree runtime`), and `/model`'s switch_api (src/providers/convert.rs rewrites the transcript when the protocol changes)
+runtime/providers.py	1591	src/providers/	core	partial: Responses, Messages (direct HTTP, no SDK) and Chat Completions over HTTP+SSE; ChatGPT tokens refresh through src/auth.rs (before a call when due, and once after a 401); steering is implemented in src/providers/ws.rs and called from src/providers/responses.rs; not planned: the Copilot provider (a vendor bridge around a private SDK)
+runtime/compaction.py	224	src/compaction.rs	core	done
+runtime/calltrace.py	152	src/calltrace.rs	core	done: writer and Reader; `handfree trace` (src/tracecmd.rs) reads with it; FreeHand's Reader verifies handfree's traces
+runtime/progress.py	45	src/progress.rs	core	done
+runtime/shellenv.py	37	src/shellenv.rs	core	done
+runtime/wsclient.py	190	src/providers/ws.rs	core	done: the client (handshake, TLS, proxy CONNECT, frames) and the steerable call (response.steer) with its continuation chain; a service that takes response.create but refuses steering falls back to HTTPS for the session and the message waits for the next step
+runtime/auth.py	431	src/auth.rs	account	done: ChatGPT sign-in (PKCE, loopback callback), refresh, revoke, saved API keys; the runtime signs with it
+runtime/copilot.py	177	-	core	not planned: the Copilot provider's one-turn SDK session bridge; it wraps a private SDK, and the three protocols handfree speaks cover the services this is pointed at
+runtime/copilot_bridge.py	271	-	core	not planned: see copilot.py
+meter.py	283	src/meter.rs	tui	done: the terminal's context-meter animation; pricing and cost accounting live in agent.py and are ported in src/pricing.rs (scripts/gen_pricing.py --check compares the table with FreeHand's)
+inputs.py	256	src/inputs.rs	tui	done: input completion, history, clipboard and image paths
+hooks.py	96	src/hooks.rs	core	done: on_session_start, pre_bash, post_bash, post_turn
+session.py	956	src/session.rs, src/settings.rs, src/models.rs, src/export.rs	core, account	done: on-disk layout, create, info, find, for_cwd, all_sessions, fork, set_title, context block (AGENTS.md; skills from src/skills.rs, MCP note from src/mcp.rs), trust, new_config, credentials_problem, save_setting, save_session_setting, auto_title, trash, export_markdown, models refresh and catalog sync; `sessions rm` deletes outright, as freehand's does
+connections.py	347	src/connections.rs	account, web	done: profiles, materialize, activate, switch_provider, validate, mutate and overview; the browser page edits connections and lists a connection's models (`/api/models`)
+mcp.py	405	src/mcp.rs	tools	done: `handfree mcp list|add|remove|tools|call` and the first message's MCP note; tests/differential/mcp_cmp.sh matches freehand
+daemon.py	151	src/daemon.rs	tools	done: the persistent MCP server daemon; the browser interface is served by its own process (src/server.rs), not through this
+usercommands.py	92	src/usercommands.rs	tools	done: the library, and both interfaces expand /commands (the terminal and the browser page)
+export.py	337	src/export.rs, src/markdown.rs, src/export.css	account	done: Markdown and HTML export; goldens from FreeHand (scripts/regen_golden.sh)
+stats.py	130	src/stats.rs	account	done: FreeHand, Codex and Claude Code usage; cost from src/pricing.rs at standard rates
+cli.py	1246	src/cli/, src/account.rs, src/sessions.rs, src/tracecmd.rs, src/cliargs.rs	all	done: -p, --json, -c, --resume, --fork, --model, --effort, --provider, --api-base, --api-key-env, the settings check, the interactive session, and login, logout, status, models, sessions, trace, stats, mcp, skills, web, acp, doctor, gc, update, check, runtime, each with --help
+control.py	1066	src/control.rs	web	partial: one session driven by a program, its turns in a thread, history from the journal, images, file snapshots with undo and rewind; the `!command` shell, and steering (a message goes into the running response where the service supports it, else it waits for the next turn); not ported: model icons (server.py)
+server.py	1165	src/server.rs	web	done: HTTP/1.1 on loopback behind a token and a SameSite cookie, Host and Origin checks, one event stream per session, the page's files, images, file previews and the separate preview origin (html_preview.py), the workbench API; not ported: model icons (modelicons.py; /api/model-icons answers none)
+ui.py	3006	src/web/	web	done: the page, split into app.js, workbench.js, panels.js, md.js, i18n.js (with the Chinese text), timeline.js, terminal.js, state.js and the rest
+workbench.py	722	src/workbench.rs	web	done: files, Git, terminals, settings, connections, skills, limits, model metadata and app management, with FreeHand's checks and confirmations
+workbench_state.py	77	src/workbench.rs	web	done: one JSON file (workbench_state.json) where FreeHand keeps SQLite, with the same revisions map
+snapshots.py	493	src/snapshots.rs	web	done: a checkpoint before every turn in one private repository per folder, undo, rewind and the changed-files list
+gitflow.py	198	src/gitflow.rs	web	done: the header's one-click commit, push and pull request, the branch, and a worktree of its own for a new conversation
+terminals.py	100	src/terminals.rs	web	done: Unix runs the shell on a PTY; Windows has no PTY in the standard library, so there the terminal is a pipe and interactive programs (pagers, editors) do not work
+terminal_child.py	12	src/terminals.rs	web	done: folded in; nothing to run in a fresh interpreter where the shell keeps the PTY
+tui.py	1511	src/tui/	tui	done: the thread, the activity line, the input between two rules, pickers, the footer, scrollback, search and the mouse; Esc Esc puts the last message back (file undo is the browser page's)
+suggestions.py	138	src/suggestions.rs	tui	done: one paid request per completed turn, cached in .state/suggestion.json; the page asks for it
+style.py	142	src/style.rs	tui	done: palettes, the mark and the brand
+terminal_theme.py	104	src/style.rs	tui	done: light, dark or the terminal's own colours
+brand.py	55	src/style.rs	tui	done: the name and the mark
+modelmetadata.py	149	src/modelmetadata.rs	account, web	done: context windows, output caps and effort levels per service and model, for catalog sync and the connection editor
+limits.py	160	src/limits.rs	account, web	done: a plan's remaining use per service, in the shape the page draws
+html_preview.py	94	src/server.rs	web	done: documents served on a separate loopback origin, by a one-use grant
+modelicons.py	133	src/web/	web	partial: the page asks /api/model-icons for a model's brand icon; the server answers none, so no model is drawn with one yet
+acp.py	407	src/acp.rs	all	done: ACP v1 over stdio, sessions created and loaded, prompts in a thread of their own mirrored as updates, images, cancellation
+acp_mcp.py	294	src/acp_mcp.rs	all	done: the MCP servers a client hands an ACP session, as a private worker process
+integrations/harbor.py	209	-	none	not planned (Python benchmark adapter)
+desktop/ (Electron)	-	-	later	todo: the desktop app

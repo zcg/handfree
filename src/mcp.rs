@@ -1,6 +1,6 @@
-//! MCP servers, reached from the command line: `tokencode mcp tools <server>`, `tokencode mcp call <server> <tool>`.
+//! MCP servers, reached from the command line: `handfree mcp tools <server>`, `handfree mcp call <server> <tool>`.
 //!
-//! Servers are named under "mcp_servers" in `~/.freehand/config.json`, the same file and format FreeHand writes.
+//! Servers are named under "mcp_servers" in `~/.handfree/config.json`, the same file and format FreeHand writes.
 //! A server with "command" is started for each call and spoken to over standard input and output; one with "url"
 //! is spoken to over HTTP (a POST per message, answered as JSON or as an event stream). `${NAME}` in env and
 //! headers is taken from the environment. A server's own requests are answered "not supported".
@@ -126,12 +126,13 @@ struct Stdio {
 
 impl Stdio {
     fn start(spec: &Value) -> Result<Stdio> {
+        let literal = truthy(&spec["_literal"]);
         let command = py_str(&spec["command"]);
         let args: Vec<String> = spec["args"].as_array().into_iter().flatten().map(py_str).collect();
         let mut cmd = Command::new(&command);
         cmd.args(&args).stdin(ProcStdio::piped()).stdout(ProcStdio::piped()).stderr(ProcStdio::piped());
         for (key, value) in spec["env"].as_object().into_iter().flatten() {
-            cmd.env(key, expand(value));
+            cmd.env(key, if literal { py_str(value) } else { expand(value) });
         }
         if truthy(&spec["cwd"]) {
             cmd.current_dir(py_str(&spec["cwd"]));
@@ -209,11 +210,13 @@ impl Stdio {
     }
 
     fn wait_for_exit(&mut self, limit: Duration) -> String {
-        use std::os::unix::process::ExitStatusExt;
         let deadline = Instant::now() + limit;
         loop {
             match self.child.try_wait() {
-                Ok(Some(status)) => return exit_status_text(status.code(), status.signal()),
+                Ok(Some(status)) => {
+                    let (code, signal) = crate::platform::exit_code_parts(status);
+                    return exit_status_text(code, signal);
+                }
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
                 _ => return "unknown".to_string(),
             }
@@ -259,8 +262,9 @@ struct Http {
 
 impl Http {
     fn start(spec: &Value, timeout: Duration) -> Http {
+        let literal = truthy(&spec["_literal"]);
         let headers =
-            spec["headers"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), expand(v))).collect();
+            spec["headers"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), if literal { py_str(v) } else { expand(v) })).collect();
         let agent = ureq::AgentBuilder::new().timeout_connect(timeout).timeout_read(timeout).build();
         Http {
             url: py_str(&spec["url"]),
@@ -278,7 +282,7 @@ impl Http {
             .post(&self.url)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream")
-            .set("User-Agent", concat!("tokencode/", env!("CARGO_PKG_VERSION")));
+            .set("User-Agent", crate::agent::USER_AGENT);
         for (key, value) in &self.headers {
             request = request.set(key, value);
         }
@@ -421,7 +425,7 @@ impl Client {
         let hello = self.request(
             "initialize",
             json!({"protocolVersion": PROTOCOL, "capabilities": {},
-                   "clientInfo": {"name": "tokencode", "version": env!("CARGO_PKG_VERSION")}}),
+                   "clientInfo": {"name": "handfree", "version": env!("CARGO_PKG_VERSION")}}),
         )?;
         if let Transport::Http(http) = &mut self.transport {
             http.version = Some(hello["protocolVersion"].as_str().filter(|v| !v.is_empty()).unwrap_or(PROTOCOL).into());
@@ -495,6 +499,10 @@ impl Drop for Client {
 
 /// A persistent stdio server is reached through the daemon (started on demand); any other starts for this call.
 pub fn open_client(name: &str, spec: &Value, timeout: Duration) -> Result<Box<dyn McpSession>> {
+    // A server an ACP client supplied is reached through its broker, not started here.
+    if spec.get("_acp_socket").is_some() {
+        return crate::acp_mcp::open_client(name, spec, timeout);
+    }
     if is_persistent_stdio(spec) {
         return Ok(Box::new(daemon::PersistentClient::open(name, spec, timeout)?));
     }
@@ -528,7 +536,7 @@ fn base64_decode(text: &str) -> Vec<u8> {
 
 fn fresh_temp_dir() -> PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    let dir = std::env::temp_dir().join(format!("tokencode-mcp-{}-{nanos:08x}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("handfree-mcp-{}-{nanos:08x}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -582,15 +590,15 @@ pub fn note(names: &[String], command: &str) -> String {
     )
 }
 
-/// How a command the model runs reaches this program: `tokencode` when that name on PATH is this binary, else its path.
+/// How a command the model runs reaches this program: `handfree` when that name on PATH is this binary, else its path.
 pub fn own_command() -> String {
-    let Ok(me) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return "tokencode".to_string() };
+    let Ok(me) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return "handfree".to_string() };
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).any(
-        |dir| dir.join("tokencode").canonicalize().map_or(false, |found| found == me),
+        |dir| dir.join("handfree").canonicalize().map_or(false, |found| found == me),
     );
     let shown = me.to_string_lossy();
     if on_path {
-        "tokencode".to_string()
+        "handfree".to_string()
     } else if shown.bytes().all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./-_".contains(&b)) {
         shown.into_owned()
     } else {
@@ -606,11 +614,11 @@ pub fn context_note() -> Option<String> {
 
 // ---- command line ------------------------------------------------------------------------------------------ //
 
-const USAGE: &str = "usage: tokencode mcp [list]
-       tokencode mcp add NAME [--url URL] [--header NAME=VALUE]... [--env NAME=VALUE]... [--persistent] [-- COMMAND [ARGS...]]
-       tokencode mcp remove NAME
-       tokencode mcp tools NAME [TOOL] [--json] [--timeout SECONDS]
-       tokencode mcp call NAME TOOL ['{\"key\": \"value\"}' | -] [--timeout SECONDS]";
+const USAGE: &str = "usage: handfree mcp [list]
+       handfree mcp add NAME [--url URL] [--header NAME=VALUE]... [--env NAME=VALUE]... [--persistent] [-- COMMAND [ARGS...]]
+       handfree mcp remove NAME
+       handfree mcp tools NAME [TOOL] [--json] [--timeout SECONDS]
+       handfree mcp call NAME TOOL ['{\"key\": \"value\"}' | -] [--timeout SECONDS]";
 
 #[derive(Default)]
 struct Parsed {
@@ -675,7 +683,7 @@ fn name_value_pairs(items: &[String]) -> std::result::Result<Map<String, Value>,
     Ok(pairs)
 }
 
-/// `tokencode mcp ...`; `args` are the words after `mcp`. Returns the exit status.
+/// `handfree mcp ...`; `args` are the words after `mcp`. Returns the exit status.
 pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
@@ -697,7 +705,19 @@ pub fn run(args: &[String]) -> i32 {
         Some(Value::Object(map)) => map.clone(),
         _ => Map::new(),
     };
-    let known = servers(&settings);
+    // Inside an ACP session (FREEHAND_SESSION) the client supplies servers of its own, reached through its
+    // broker; what it dropped is a tombstone the broker refuses.
+    let session = std::env::var("FREEHAND_SESSION").ok().filter(|s| !s.is_empty());
+    let known = match &session {
+        Some(dir) if matches!(action, "list" | "tools" | "call") => match crate::acp_mcp::servers(&settings, Path::new(dir)) {
+            Ok(found) => found,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        },
+        _ => servers(&settings),
+    };
     let positional = |n: usize| parsed.positionals.get(n).map(String::as_str);
     match action {
         "list" => list(&known),
@@ -710,7 +730,7 @@ pub fn run(args: &[String]) -> i32 {
             let Some(name) = positional(0) else { return usage_error(&format!("{action} needs a server name")) };
             let Some((_, spec)) = known.iter().find(|(n, _)| n == name) else {
                 let hint = if known.is_empty() {
-                    "; none is set up (`tokencode mcp add`).".to_string()
+                    "; none is set up (`handfree mcp add`).".to_string()
                 } else {
                     format!("; there are: {}.", known.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "))
                 };
@@ -732,11 +752,17 @@ pub fn run(args: &[String]) -> i32 {
 
 fn list(known: &[(String, Value)]) -> i32 {
     for (name, spec) in known {
-        let tag = if truthy(&spec["persistent"]) { " (persistent)" } else { "" };
+        let tag = if truthy(&spec["persistent"]) {
+            " (persistent)"
+        } else if spec.get("_acp_socket").is_some() {
+            " (ACP session server)"
+        } else {
+            ""
+        };
         println!("{name}  {}{tag}", describe(spec));
     }
     if known.is_empty() {
-        println!("No MCP servers. Add one with `tokencode mcp add NAME -- COMMAND [ARGS...]` or `tokencode mcp add NAME --url URL`.");
+        println!("No MCP servers. Add one with `handfree mcp add NAME -- COMMAND [ARGS...]` or `handfree mcp add NAME --url URL`.");
     }
     0
 }
@@ -781,7 +807,7 @@ fn add(parsed: &Parsed, mut raw: Map<String, Value>) -> i32 {
         return 2;
     }
     println!(
-        "Added {name}: {}\nNew sessions are told about it; `tokencode mcp tools {name}` checks that it answers.",
+        "Added {name}: {}\nNew sessions are told about it; `handfree mcp tools {name}` checks that it answers.",
         describe(&spec)
     );
     0
@@ -871,9 +897,9 @@ mod tests {
 
     #[test]
     fn expand_takes_names_from_the_environment_and_blanks_unset_ones() {
-        std::env::set_var("TOKENCODE_TEST_EXPAND", "secret-1");
-        assert_eq!(expand(&json!("Bearer ${TOKENCODE_TEST_EXPAND}!")), "Bearer secret-1!");
-        assert_eq!(expand(&json!("a${TOKENCODE_TEST_SURELY_UNSET}b")), "ab");
+        std::env::set_var("HANDFREE_TEST_EXPAND", "secret-1");
+        assert_eq!(expand(&json!("Bearer ${HANDFREE_TEST_EXPAND}!")), "Bearer secret-1!");
+        assert_eq!(expand(&json!("a${HANDFREE_TEST_SURELY_UNSET}b")), "ab");
         assert_eq!(expand(&json!("${1bad} ${ }")), "${1bad} ${ }");
         assert_eq!(expand(&json!(5)), "5");
     }
@@ -893,7 +919,7 @@ mod tests {
 
     #[test]
     fn a_tool_s_image_is_saved_and_its_path_is_what_the_model_gets() {
-        let dir = std::env::temp_dir().join(format!("tokencode-mcp-image-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("handfree-mcp-image-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
         let result = json!({"content": [{"type": "text", "text": "a chart"},
@@ -918,10 +944,10 @@ mod tests {
 
     #[test]
     fn the_note_names_the_servers_and_how_bash_reaches_them() {
-        let text = note(&["files".into(), "docs".into()], "tokencode mcp");
+        let text = note(&["files".into(), "docs".into()], "handfree mcp");
         assert!(text.starts_with("<mcp_servers>\n"));
         assert!(text.contains("\n- files\n- docs\n</mcp_servers>"));
-        assert!(text.contains("`tokencode mcp call <server> <tool> '<JSON arguments>'`"));
+        assert!(text.contains("`handfree mcp call <server> <tool> '<JSON arguments>'`"));
     }
 
     #[test]
