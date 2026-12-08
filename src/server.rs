@@ -1982,7 +1982,7 @@ fn preview_request(hub: &Hub, mut stream: TcpStream, port: u16) {
     let mut respond = |status: u16, body: &[u8], kind: &str, grant: &str| {
         let source = if grant.is_empty() { "'none'".to_string() } else { format!("http://127.0.0.1:{port}/{grant}/") };
         let head = format!(
-            "HTTP/1.1 {status} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nAccess-Control-Allow-Origin: *\r\nContent-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' {source}; style-src 'unsafe-inline' {source}; img-src data: blob: {source}; font-src data: {source}; media-src {source}; connect-src {source}; base-uri 'none'; form-action 'none'; object-src 'none'\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' {source}; style-src 'unsafe-inline' {source}; img-src data: blob: {source}; font-src data: {source}; media-src {source}; connect-src {source}; base-uri 'none'; form-action 'none'; object-src 'none'\r\nConnection: close\r\n\r\n",
             reason(status),
             body.len()
         );
