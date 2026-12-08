@@ -33,6 +33,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The one version of the program. It is Cargo's, so `--version`, `doctor`, the session metadata, the ACP
@@ -156,6 +157,9 @@ pub struct Agent {
     context_est: Option<i64>,
     /// Harness notes queued for the next turn.
     notes: Vec<String>,
+    /// Messages the person typed while the turn runs, for the next model step: (text, image parts). Shared
+    /// with the interface, which writes them and can take one back until the model has.
+    inbox: Option<Arc<Mutex<Vec<(String, Vec<Value>)>>>>,
     pub meta: Map<String, Value>,
     wire: Wire,
     summary_request: Option<SummaryRequest>,
@@ -226,6 +230,7 @@ impl Agent {
             edited_pending: false,
             context_est: None,
             notes: Vec::new(),
+            inbox: None,
             meta: meta.as_object().cloned().unwrap_or_default(),
             wire: Wire {
                 trace: Trace::open(&trace_dir(root)),
@@ -288,6 +293,34 @@ impl Agent {
             rec.extend(fields);
         }
         let _ = append_line(&self.log_dir.join("journal.jsonl"), &pyjson::unicode(&Value::Object(rec)));
+    }
+
+    /// The interface's inbox, written while a turn runs and shared with the thread that owns this agent.
+    pub fn set_inbox(&mut self, inbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>) {
+        self.inbox = Some(inbox);
+    }
+
+    /// What the person queued while this turn ran, in delivery order; taken once.
+    fn take_pending(&mut self) -> Vec<(String, Vec<Value>)> {
+        self.inbox.as_ref().map_or_else(Vec::new, |inbox| std::mem::take(&mut *inbox.lock().unwrap()))
+    }
+
+    /// Put what the person queued while this turn ran into the transcript before the next model step, as
+    /// FreeHand's inbox does: a user message, journaled `queued: true` so the export says it came mid-turn, and
+    /// announced with a `delivered` event the interface shows.
+    fn deliver_pending(&mut self) {
+        let pending = self.take_pending();
+        if pending.is_empty() {
+            return;
+        }
+        for (text, images) in pending {
+            let mut parts = vec![json!({"type": "input_text", "text": text.clone()})];
+            parts.extend(images.iter().cloned());
+            self.items.push(self.provider.user(parts));
+            self.journal("user", json!({"text": text.clone(), "queued": true, "images": images.len()}));
+            self.observe("delivered", json!({"text": text, "images": images.len()}));
+        }
+        self.save_transcript(true);
     }
 
     pub fn load_config(&mut self) {
@@ -525,6 +558,21 @@ impl Agent {
             }
         }
         auth::Store::new().has_login()
+    }
+
+    /// The token a model list asks with, without a refresh: the ChatGPT sign-in where the plan signs this config,
+    /// else its key. Mirror `credentials`, which is what the next request uses.
+    pub fn list_token(&self) -> Option<String> {
+        if self.plan_signs() {
+            return auth::Store::new().access_token(false).ok();
+        }
+        let mode = self.cfg.text_or("auth", "auto");
+        if mode == "auto" || mode == "api_key" {
+            let kind = ProviderKind::of(&self.cfg).unwrap_or(ProviderKind::Responses);
+            let env = self.cfg.text("api_key_env").unwrap_or(kind.api_key_env()).to_string();
+            return auth::api_key(&env);
+        }
+        None
     }
 
     /// The secret for the next call and which credential it is: "chatgpt", "api_key" or "none".
@@ -1269,6 +1317,38 @@ impl Agent {
         Ok(outcome)
     }
 
+    /// Move the session to another model, and to the API that serves it when `provider` names a different format:
+    /// the transcript is converted first, earlier reasoning is left out (it only verifies for the model that wrote
+    /// it), and the model is told. The callers persist the flat settings; this keeps the agent's config and the
+    /// transcript in step, as FreeHand's `switch_api` does.
+    pub fn switch_api(&mut self, model: &str, provider: &str, settings: &Map<String, Value>) -> Result<(), String> {
+        let dst = ProviderKind::parse(Some(provider))?;
+        self.load_transcript_if_edited("between turns");
+        let src = self.provider;
+        let before = self.items.len();
+        let previous = self.cfg.model();
+        self.items = providers::convert::convert(&self.items, src, dst);
+        self.cfg.set("model", json!(model));
+        self.cfg.set("provider", json!(provider));
+        for (key, value) in settings {
+            self.cfg.set(key, value.clone());
+        }
+        self.provider = dst;
+        self.load_prompt();
+        self.request_ends.clear();
+        self.edited_pending = false;
+        if src != dst && before > 0 {
+            self.notes.push(format!(
+                "[harness] the person switched the model from {previous} to {model}. {} was converted to the {provider} API format; earlier reasoning could not be carried over.",
+                self.h.join("transcript.json").display()
+            ));
+            self.journal("api_switch", json!({"model": model, "before": src.name(), "after": provider, "items_before": before, "items_after": self.items.len()}));
+        }
+        self.save_transcript(true);
+        self.save_meta();
+        Ok(())
+    }
+
     /// Takes up what another process did with this session since this one last saved it.
     pub(crate) fn sync(&mut self) -> bool {
         let theirs = read_json(&self.state_dir.join("meta.json")).and_then(|m| m["transcript_sha"].as_str().map(str::to_string));
@@ -1407,6 +1487,9 @@ impl Agent {
             }
             self.load_transcript_if_edited("before the call");
             self.flush_notes();
+            // What the person typed while the turn ran goes in before this step, as FreeHand's inbox does: the
+            // message is part of this turn, journaled as queued so the export can say so.
+            self.deliver_pending();
             let turn = self.turn() + 1;
             self.set_turn(turn);
             if !overflow_compacted {

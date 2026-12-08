@@ -2,7 +2,6 @@
 //! child leading its own process group so a timeout reaches everything it started, and without naming an operating
 //! system. The spawning itself goes through the platform layer (`src/platform/`), which is the only place that knows
 //! how a process tree is stopped on this system.
-#![allow(dead_code)] // used by limits, gitflow and snapshots, which no interface calls yet
 
 use crate::platform;
 use std::io::{self, Read};

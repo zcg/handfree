@@ -1,10 +1,9 @@
 //! Small, offline model capabilities shared by catalog sync and the connection editor.
-#![allow(dead_code)] // used by catalog sync and the connection editor, which the browser page drives
 
 use crate::home;
 use crate::pyjson;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 const LIMITS: [&str; 2] = ["context_window", "max_output_tokens"];
@@ -57,111 +56,8 @@ pub fn clean(value: &Value) -> Map<String, Value> {
     result
 }
 
-/// One catalog model's entry (`limit`, `modalities`, `reasoning`) as the fields `clean` keeps.
-pub fn capabilities(info: &Value) -> Map<String, Value> {
-    let limits = info.get("limit").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
-    let modalities = info.get("modalities").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
-    let mut raw = Map::new();
-    raw.insert("context_window".into(), limits.get("context").cloned().unwrap_or(Value::Null));
-    raw.insert("max_output_tokens".into(), limits.get("output").cloned().unwrap_or(Value::Null));
-    raw.insert("input_modalities".into(), modalities.get("input").cloned().unwrap_or(Value::Null));
-    raw.insert("reasoning".into(), info.get("reasoning").cloned().unwrap_or(Value::Null));
-    clean(&Value::Object(raw))
-}
 
-/// Keep exact IDs; add bare aliases only when they cannot shadow an exact ID.
-///
-/// Different hosts publish different limits for the same ID. Use the smallest reported limit rather than let
-/// catalog iteration order pick a host's larger allowance. These remain editable suggestions, not service facts.
-pub fn build(catalog: &Map<String, Value>) -> Map<String, Value> {
-    let mut groups: BTreeMap<String, Vec<Map<String, Value>>> = BTreeMap::new();
-    for provider in catalog.values() {
-        let Some(models) = provider.get("models").filter(|m| m.is_object()).and_then(Value::as_object) else { continue };
-        for (name, info) in models {
-            if name.is_empty() || !info.is_object() {
-                continue;
-            }
-            let entry = capabilities(info);
-            if !entry.is_empty() {
-                groups.entry(name.clone()).or_default().push(entry);
-            }
-        }
-    }
-    let mut all = groups.clone();
-    for (name, entries) in &groups {
-        let bare = name.rsplit('/').next().unwrap_or(name);
-        if !bare.is_empty() && !groups.contains_key(bare) {
-            all.entry(bare.to_string()).or_default().extend(entries.iter().cloned());
-        }
-    }
-    let mut result = Map::new();
-    for (name, entries) in all {
-        let mut merged = Map::new();
-        for key in LIMITS {
-            let values = entries.iter().filter_map(|e| e.get(key)).filter_map(Value::as_i64);
-            if let Some(smallest) = values.min() {
-                merged.insert(key.to_string(), json!(smallest));
-            }
-        }
-        let inputs: Vec<BTreeSet<&str>> = entries
-            .iter()
-            .filter_map(|e| e.get("input_modalities"))
-            .filter_map(Value::as_array)
-            .map(|m| m.iter().filter_map(Value::as_str).collect())
-            .collect();
-        if let Some((first, rest)) = inputs.split_first() {
-            let mut common = first.clone();
-            for set in rest {
-                common = common.intersection(set).copied().collect();
-            }
-            merged.insert("input_modalities".into(), json!(common));
-        }
-        let reasoning: Vec<bool> = entries.iter().filter_map(|e| e.get("reasoning")).filter_map(Value::as_bool).collect();
-        if !reasoning.is_empty() {
-            merged.insert("reasoning".into(), json!(reasoning.iter().all(|r| *r)));
-        }
-        result.insert(name, Value::Object(clean(&Value::Object(merged))));
-    }
-    result
-}
 
-/// A model's levels as one string ("low high max"); "" when its reasoning cannot be set, None when unknown.
-/// A model that can only turn thinking on or off gets "none high": off, and on at the default level.
-pub fn effort_levels(options: &Value) -> Option<String> {
-    let items = options.as_array()?;
-    if items.is_empty() {
-        return Some(String::new());
-    }
-    let mut levels: BTreeSet<&str> = BTreeSet::new();
-    let (mut toggle, mut known) = (false, false);
-    for option in items {
-        let Some(option) = option.as_object() else { continue };
-        match option.get("type").and_then(Value::as_str) {
-            Some("effort") => {
-                if let Some(values) = option.get("values").and_then(Value::as_array) {
-                    known = true;
-                    levels.extend(values.iter().filter_map(Value::as_str).filter(|v| LEVELS.contains(v)));
-                }
-            }
-            Some("toggle") => {
-                known = true;
-                toggle = true;
-            }
-            _ => {}
-        }
-    }
-    if !known {
-        // A token budget only: Freehand has no setting for it.
-        return None;
-    }
-    if toggle {
-        levels.insert("none");
-        if levels.len() == 1 {
-            levels.insert("high");
-        }
-    }
-    Some(LEVELS.iter().filter(|level| levels.contains(*level)).copied().collect::<Vec<_>>().join(" "))
-}
 
 /// Only the level tables that are well formed: a service that is not an object, a model whose levels are not a
 /// string, and a level Freehand does not have are all left out.
@@ -183,31 +79,6 @@ pub fn clean_efforts(value: &Value) -> Efforts {
     result
 }
 
-/// `{service: {model: levels}}`, the service being an API host or, without an address, the provider's name.
-pub fn build_efforts(catalog: &Map<String, Value>) -> Efforts {
-    let mut result = Efforts::new();
-    let mut providers: Vec<(&String, &Value)> = catalog.iter().collect();
-    providers.sort_by(|a, b| a.0.cmp(b.0));
-    for (name, provider) in providers {
-        let Some(models) = provider.get("models").filter(|m| m.is_object()).and_then(Value::as_object) else { continue };
-        let host = provider.get("api").and_then(Value::as_str).map(hostname).filter(|h| !h.is_empty());
-        let service = result.entry(host.unwrap_or_else(|| name.clone())).or_default();
-        for (model, info) in models {
-            let Some(levels) = info.get("reasoning_options").and_then(effort_levels) else { continue };
-            let levels = match service.get(model) {
-                // Two providers on one host: only the levels both accept.
-                Some(existing) => existing
-                    .split_whitespace()
-                    .filter(|v| levels.split_whitespace().any(|l| l == *v))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                None => levels,
-            };
-            service.insert(model.clone(), levels);
-        }
-    }
-    result.into_iter().filter(|(_, models)| !models.is_empty()).collect()
-}
 
 /// The levels the service at `api_base` publishes for `model`: `[]` when they cannot be set, None when unknown.
 pub fn efforts(tables: &[Efforts], api_base: &Value, model: &str) -> Option<Vec<String>> {

@@ -9,9 +9,11 @@ use super::{duration, style, InputArea, Line, Pick, Read, ScreenLog, Style};
 use crossterm::{cursor, queue, terminal};
 use std::io::Write;
 use crate::agent::{Agent, Stop};
+use crate::connections;
 use crate::inputs;
 use crate::meter;
 use crate::session;
+use crate::providers::ProviderKind;
 use crate::settings;
 use crate::{cancel, home, platform, pyjson, usercommands};
 use serde_json::{json, Map, Value};
@@ -48,6 +50,14 @@ pub trait Host {
     fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String>;
     fn expand_last(&mut self);
     fn take_back(&mut self) -> Option<String>;
+    /// A queued message the model's last step never took: it goes back in the input, taken once.
+    fn take_unsent(&mut self) -> Option<String> {
+        None
+    }
+    /// A context edit big enough to see: (before, after, note, the model did it), for the input's stage.
+    fn take_slam(&mut self) -> Option<(f64, f64, String, bool)> {
+        None
+    }
     fn queued(&self) -> usize;
     fn mouse_capture(&self) -> bool;
     /// What the text stands for, as it goes to the model.
@@ -69,8 +79,6 @@ struct Live {
     stream_chars: usize,
     /// Whether the reply has started (so the next text goes on a new line).
     writing: bool,
-    /// Whether a tool call is on screen with its result still to come.
-    open_tool: bool,
     /// The log line the turn's last block started on, to draw it again when it grows.
     block: Option<(usize, String)>,
 }
@@ -97,6 +105,9 @@ pub struct Interactive {
     turn_t0: f64,
     queued: Vec<String>,
     sent_as: Vec<(String, String)>,
+    /// Messages typed while a turn runs, shared with the turn thread's agent, which takes them at its next model
+    /// step. `take_back` removes from it until the model has; what it never takes comes back to the input.
+    inbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
     images: Vec<(String, Vec<u8>)>,
     image_paths: Vec<(usize, String)>,
     pastes: Vec<(usize, String)>,
@@ -109,6 +120,12 @@ pub struct Interactive {
     vim: bool,
     /// What a stopped turn left for the next read.
     prefill: String,
+    /// A queued message the model's last step did not take, to put back in the input.
+    unsent: Option<String>,
+    /// A context edit's stage (before, after, note, the model did it), for the input area to play.
+    slam_request: Option<(f64, f64, String, bool)>,
+    /// A ChatGPT sign-in is waiting for its browser callback: one at a time, on its own port.
+    logging_in: Arc<AtomicBool>,
     /// The first message, sent at once.
     first: Option<String>,
     /// Whether the session's own instructions have gone in (the first message carries them).
@@ -121,13 +138,13 @@ impl Interactive {
     pub fn open(dir: &Path, cwd: &Path, overrides: &Map<String, Value>, first: Option<String>) -> Result<Interactive, String> {
         let mut agent = Agent::open(dir).map_err(|e| format!("cannot open the session {}: {e}", dir.display()))?;
         agent.log_to_stderr = false;
-        agent.login_hint = "/login".into(); // a failed sign-in is fixed from here, without leaving
         let resumed = agent.start()?;
         agent.cfg.update(overrides);
+        agent.login_hint = login_hint_for(&agent.cfg).into(); // a failed sign-in is fixed from here, without leaving
         let settings = settings::load_settings();
         let theme_setting = settings.get("theme").and_then(Value::as_str).unwrap_or("auto").to_string();
         let theme = style::detect(Some(&theme_setting), None);
-        let bar_kind = settings.get("context_bar").and_then(Value::as_str).and_then(meter::Kind::parse).unwrap_or(meter::Kind::Wide);
+        let bar_kind = settings.get("context_bar").and_then(Value::as_str).filter(|name| meter::KINDS.contains(name)).and_then(meter::Kind::parse).unwrap_or(meter::Kind::Wide);
         let fresh = !resumed || agent.items.is_empty();
         let mut interactive = Interactive {
             dir: dir.to_path_buf(),
@@ -143,6 +160,7 @@ impl Interactive {
             turn_t0: 0.0,
             queued: Vec::new(),
             sent_as: Vec::new(),
+            inbox: Arc::new(Mutex::new(Vec::new())),
             images: Vec::new(),
             image_paths: Vec::new(),
             pastes: Vec::new(),
@@ -153,6 +171,9 @@ impl Interactive {
             bar_kind,
             vim: settings.get("editor_mode").and_then(Value::as_str) == Some("vim"),
             prefill: String::new(),
+            unsent: None,
+            slam_request: None,
+            logging_in: Arc::new(AtomicBool::new(false)),
             first: first.clone(),
             fresh,
             titling: false,
@@ -284,6 +305,8 @@ impl Interactive {
                 "compaction" => events.lock().unwrap().push(("compaction".into(), data.clone())),
                 "compaction_failed" => events.lock().unwrap().push(("note".into(), json!(format!("Compaction failed: {}", data["error"].as_str().unwrap_or_default())))),
                 "transcript_edit" => events.lock().unwrap().push(("transcript_edit".into(), data.clone())),
+                "delivered" => events.lock().unwrap().push(("delivered".into(), data.clone())),
+                "login" => events.lock().unwrap().push(("login".into(), data.clone())),
                 "log" => {}
                 _ => {}
             }
@@ -356,6 +379,41 @@ impl Interactive {
                     line.add(&format!("context compacted ({} → {} items)", data["old_items"], data["new_items"]), Style::fg(p.dim));
                     Self::print(log, &line);
                 }
+                "login" => {
+                    let text = data["text"].as_str().unwrap_or_default();
+                    let role = data["role"].as_str().unwrap_or("dim");
+                    Self::say(log, p, text, role);
+                }
+                "delivered" => {
+                    let text = data["text"].as_str().unwrap_or_default().to_string();
+                    if let Some(at) = self.sent_as.iter().position(|(_, model)| model == &text) {
+                        let typed = self.sent_as.remove(at).0;
+                        if let Some(i) = self.queued.iter().position(|t| *t == typed) {
+                            self.queued.remove(i);
+                        }
+                    }
+                    self.flush_reply(log, &p);
+                    Self::user(log, p, &text, &[]);
+                }
+                "unsent" => {
+                    let models: Vec<String> = data.as_array().map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect()).unwrap_or_default();
+                    let mut restored: Vec<String> = Vec::new();
+                    for model in models {
+                        let typed = match self.sent_as.iter().position(|(_, m)| m == &model) {
+                            Some(i) => self.sent_as.remove(i).0,
+                            None => model,
+                        };
+                        if let Some(i) = self.queued.iter().position(|t| *t == typed) {
+                            self.queued.remove(i);
+                        }
+                        restored.push(typed);
+                    }
+                    if !restored.is_empty() {
+                        let firsts: Vec<String> = restored.iter().map(|t| t.lines().next().unwrap_or_default().chars().take(60).collect()).collect();
+                        Self::say(log, p, &format!("Not sent: {} · back in the input", firsts.join(" / ")), "dim");
+                        self.unsent = Some(restored.join("\n\n"));
+                    }
+                }
                 "turn" => {
                     self.flush_reply(log, &p);
                     let ok = data["ok"].as_bool().unwrap_or(false);
@@ -400,10 +458,13 @@ impl Interactive {
         let before = self.context_level();
         let window = self.agent.cfg.number("context_window");
         let after_tokens = data["tokens_after_est"].as_f64();
-        if let (Some(_), Some(window), Some(tokens)) = (before, window, after_tokens) {
+        if let (Some(before), Some(window), Some(tokens)) = (before, window, after_tokens) {
             let after = (tokens / window).min(1.0);
             self.context_estimate = Some((after, self.agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0)));
             let note = crate::export::edit_note(data);
+            if (after - before).abs() > 0.005 && !data["viewed"].as_bool().unwrap_or(false) {
+                self.slam_request = Some((before, after, note.clone(), data["when"].as_str() != Some("between turns")));
+            }
             let p = self.palette();
             let mut line = Line::new();
             line.add(" ◆ ", Style::fg(p.text));
@@ -451,6 +512,7 @@ impl Interactive {
         self.turn_finished.store(false, Ordering::SeqCst);
         let finished = self.turn_finished.clone();
         let dir = self.dir.clone();
+        let inbox = self.inbox.clone();
         let t0 = self.turn_t0;
         let mut text = text;
         if self.fresh {
@@ -468,13 +530,14 @@ impl Interactive {
                 }
             };
             agent.log_to_stderr = false;
-            agent.login_hint = "/login".into();
+            agent.set_inbox(inbox.clone());
             if agent.start().is_err() {
                 events.lock().unwrap().push(("note".into(), json!("the session could not be loaded")));
                 finished.store(true, Ordering::SeqCst);
                 busy.store(false, Ordering::SeqCst);
                 return;
             }
+            agent.login_hint = login_hint_for(&agent.cfg).into();
             {
                 let (live, events) = (live.clone(), events.clone());
                 agent.set_observer(Box::new(move |kind, data| Interactive::observe(kind, data, &live, &events)));
@@ -495,6 +558,15 @@ impl Interactive {
             report(outcome, &events, &stopping, t0);
             finished.store(true, Ordering::SeqCst);
             busy.store(false, Ordering::SeqCst);
+            // What the model's last step did not take: the turn is over, so it goes back to the input rather than
+            // waiting invisibly for the next one.
+            let unsent: Vec<String> = {
+                let mut inbox = inbox.lock().unwrap();
+                std::mem::take(&mut *inbox).into_iter().map(|(text, _)| text).collect()
+            };
+            if !unsent.is_empty() {
+                events.lock().unwrap().push(("unsent".into(), json!(unsent)));
+            }
         });
     }
 
@@ -513,10 +585,11 @@ impl Interactive {
         )
     }
 
-    /// What is waiting for the model's next step.
-    fn queue(&mut self, text: String) {
-        self.sent_as.push((text.clone(), text.clone()));
-        self.queued.push(text);
+    /// What is waiting for the model's next step: the typed text for the display, the model's text for the agent.
+    fn queue(&mut self, typed: String, model: String) {
+        self.inbox.lock().unwrap().push((model.clone(), Vec::new()));
+        self.sent_as.push((typed.clone(), model));
+        self.queued.push(typed);
     }
 
     fn size_text(n: usize) -> String {
@@ -622,7 +695,7 @@ impl Interactive {
                 // the message waits in the input while the person signs in
                 self.prefill = text.to_string();
                 Self::say(&mut area.log, self.palette(), &problem, "warn");
-                Self::say(&mut area.log, self.palette(), "Run `tokencode login` in another terminal, then press Enter to send your message.", "dim");
+                Self::say(&mut area.log, self.palette(), "Run /login here to sign in with ChatGPT, or /provider to add an API key; then press Enter to send your message.", "dim");
                 return None;
             }
         }
@@ -633,7 +706,7 @@ impl Interactive {
                 self.prefill = text.to_string();
                 return None;
             }
-            self.queue(model_text);
+            self.queue(stripped.clone(), model_text);
             return None;
         }
         Self::user(&mut area.log, self.palette(), &stripped, &labels);
@@ -690,7 +763,8 @@ impl Interactive {
         }
         let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
         if self.busy() {
-            self.queue(shared);
+            // the model sees the output at its next step, but it is not one of the person's queued messages
+            self.inbox.lock().unwrap().push((shared.clone(), Vec::new()));
         } else {
             self.agent.append_note(&shared);
         }
@@ -740,10 +814,11 @@ impl Interactive {
                 Self::say(&mut area.log, self.palette(), &format!("Your plan's usage page: {}", crate::auth::USAGE_URL), "dim");
             }
             "/model" => self.model_picker(area, rest),
+            "/provider" => self.provider_menu(area),
             "/effort" => {
                 let levels = ["low", "medium", "high", "xhigh", "max"];
                 let rows: Vec<(String, String)> = levels.iter().map(|l| (l.to_string(), String::new())).collect();
-                if let Pick::Row(i) = super::select(&mut area.log, &p, "Reasoning effort", &rows, "", levels.iter().position(|l| *l == self.agent.cfg.text_or("reasoning_effort", "high")).unwrap_or(2), false, None, &[], "") {
+                if let Pick::Row(i) = super::select(&mut area.log, &p, "Reasoning effort", &rows, "", levels.iter().position(|l| *l == self.agent.cfg.text_or("reasoning_effort", "high")).unwrap_or(2), false, None, "") {
                     self.set_config(area, "reasoning_effort", json!(levels[i]));
                 }
             }
@@ -753,9 +828,9 @@ impl Interactive {
                 Self::say(&mut area.log, self.palette(), if on { "Reasoning summaries are shown." } else { "Reasoning summaries are left out." }, "dim");
             }
             "/theme" => {
-                let names = ["auto", "dark", "light"];
+                let names = style::THEMES;
                 let rows: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), String::new())).collect();
-                if let Pick::Row(i) = super::select(&mut area.log, &p, "Colours", &rows, "auto follows the terminal's background", names.iter().position(|n| *n == self.theme_setting).unwrap_or(0), false, None, &[], "") {
+                if let Pick::Row(i) = super::select(&mut area.log, &p, "Colours", &rows, "auto follows the terminal's background", names.iter().position(|n| *n == self.theme_setting.as_str()).unwrap_or(0), false, None, "") {
                     self.theme_setting = names[i].to_string();
                     self.theme = style::detect(Some(&self.theme_setting), None);
                     let _ = settings::save_setting("theme", json!(names[i]));
@@ -784,7 +859,9 @@ impl Interactive {
                     Self::say(&mut area.log, self.palette(), &format!("Renamed to {rest}."), "dim");
                 }
             }
-            "/resume" | "/fork" | "/export" | "/diff" | "/undo" | "/copy" | "/context" | "/login" | "/logout" | "/mcp" | "/skills" => {
+            "/login" => self.login(area),
+            "/logout" => self.logout(area),
+            "/resume" | "/fork" | "/export" | "/diff" | "/undo" | "/copy" | "/context" | "/mcp" | "/skills" => {
                 Self::say(&mut area.log, self.palette(), &format!("{cmd} is not part of the interactive session; run `tokencode {}` in a terminal.", cmd.trim_start_matches('/')), "dim");
             }
             _ => {}
@@ -802,20 +879,47 @@ impl Interactive {
         let _ = session::save_session_setting(&self.agent.cfg.0, key, value);
     }
 
-    /// /model and Alt-P: the models this session's provider offers, plus what was typed.
+    /// /model and Alt-P: the models this session's provider offers, plus what was typed. The list is asked with the
+    /// same credential the next request would use, and an error is shown rather than leaving just the current model.
     fn model_picker(&mut self, area: &mut InputArea, _typed: &str) {
         let p = self.palette();
         let current = self.agent.cfg.model();
-        let mut rows: Vec<(String, String)> = vec![(current.clone(), "this session's model".to_string())];
-        if let Ok(models) = crate::models::refresh_models("", &self.agent.cfg.text_or("api_base", ""), &self.agent.cfg.text_or("provider", "openai-responses")) {
-            for model in models {
-                let name = model["id"].as_str().or_else(|| model["name"].as_str()).unwrap_or_default().to_string();
-                if !name.is_empty() && name != current {
-                    rows.push((name, String::new()));
-                }
+        let provider = self.agent.cfg.text_or("provider", "openai-responses");
+        let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
+        let base = self.agent.cfg.text_or("api_base", kind.api_base());
+        let token = self.agent.list_token();
+        let mut rows: Vec<(String, String)> = vec![(current.clone(), Self::model_detail("this session's model", &current))];
+        for name in connections::saved_models(&self.agent.cfg.0).unwrap_or_default() {
+            if !rows.iter().any(|r| r.0 == name) {
+                rows.push((name.clone(), Self::model_detail("saved for this connection", &name)));
             }
         }
-        let pick = super::select(&mut area.log, &p, "Switch the model", &rows, "Enter picks · typing filters", 0, true, Some(("Use “{}”", "the model as typed")), &[], "");
+        let mut subtitle = format!("{provider} · {} · Enter picks · typing filters", if base.is_empty() { "the provider's address" } else { base.as_str() });
+        match crate::models::refresh_models(token.as_deref().unwrap_or(""), &base, &provider) {
+            Ok(models) => {
+                for model in models {
+                    let name = model["slug"]
+                        .as_str()
+                        .or_else(|| model["id"].as_str())
+                        .or_else(|| model["name"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    if name.is_empty() || name == current || rows.iter().any(|r| r.0 == name) {
+                        continue;
+                    }
+                    let shown = model["display_name"]
+                        .as_str()
+                        .or_else(|| model["name"].as_str())
+                        .filter(|s| !s.is_empty() && *s != name)
+                        .unwrap_or_default()
+                        .to_string();
+                    let note = if shown.is_empty() { "listed by the provider".to_string() } else { shown };
+                    rows.push((name.clone(), Self::model_detail(&note, &name)));
+                }
+            }
+            Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
+        }
+        let pick = super::select(&mut area.log, &p, "Switch the model", &rows, &subtitle, 0, true, Some(("Use “{}”", "a name the service did not list")), "");
         let name = match pick {
             Pick::Row(i) => rows[i].0.clone(),
             Pick::Typed(text) => text,
@@ -824,12 +928,345 @@ impl Interactive {
         if name == current {
             return;
         }
+        // A pick moves the session through `switch_api`, then the setting is written to this session's config.
+        if let Err(e) = self.agent.switch_api(&name, &provider, &Map::new()) {
+            Self::say(&mut area.log, self.palette(), &format!("Not switched: {e}"), "err");
+            return;
+        }
         self.set_config(area, "model", json!(name));
-        let window = settings::context_window(&name);
-        if let Some(window) = window {
+        if let Some(window) = settings::context_window(&name) {
             self.set_config(area, "context_window", json!(window));
         }
         Self::say(&mut area.log, self.palette(), &format!("Model: {name} (from the next turn)."), "dim");
+    }
+
+    /// What a model row says: its note, then the context window when a catalog knows the model.
+    fn model_detail(note: &str, model: &str) -> String {
+        match settings::context_window(model) {
+            Some(window) => format!("{note} · {} context", crate::export::kfmt(window as f64)),
+            None => note.to_string(),
+        }
+    }
+
+    /// Whether an address is this machine: a local server may need no key at all, as fx allows.
+    fn loopback(base: &str) -> bool {
+        let Some((scheme, rest)) = base.split_once("://") else { return false };
+        if scheme != "http" && scheme != "https" {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = match authority.find('[') {
+            Some(open) => authority[open + 1..].split(']').next().unwrap_or(""),
+            None => authority.split(':').next().unwrap_or(""),
+        };
+        matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+    }
+
+    /// /login: the ChatGPT browser sign-in, on a thread so the wheel, Esc and Ctrl-C keep working while it waits.
+    /// The URL goes into the log as a line like any other, selectable with the mouse.
+    fn login(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        if self.logging_in.swap(true, Ordering::SeqCst) {
+            Self::say(&mut area.log, p, "A ChatGPT sign-in is already waiting for the browser.", "dim");
+            return;
+        }
+        Self::say(&mut area.log, p, "ChatGPT sign-in: opening the browser; the log shows the link as well.", "dim");
+        let events = self.events.clone();
+        let running = self.logging_in.clone();
+        std::thread::spawn(move || {
+            let store = crate::auth::Store::new();
+            let notify = |text: &str| {
+                let mut message = text.to_string();
+                // The authorize URL is longer than the pane and would be clipped; a short path keeps it reachable
+                // (and copyable on a machine where the browser opened somewhere else).
+                if let Some(url) = text.lines().find(|line| line.starts_with("http://") || line.starts_with("https://")) {
+                    let path = home::home().join("login-url.txt");
+                    if std::fs::write(&path, format!("{url}\n")).is_ok() {
+                        message.push_str(&format!("\nThe full link is also in {}", path.display()));
+                    }
+                }
+                events.lock().unwrap().push(("login".into(), json!({"text": message, "role": "dim"})));
+            };
+            let open = |url: &str| {
+                let _ = platform::open_with_default(url);
+            };
+            let options = crate::auth::LoginOptions {
+                new_account: false,
+                port: crate::auth::DEFAULT_PORT,
+                open_browser: &open,
+                notify: &notify,
+                timeout: std::time::Duration::from_secs(600),
+            };
+            let (role, text) = match crate::auth::login(&store, &options) {
+                Ok((acct, first)) => {
+                    let who = ["email", "subject"].iter().find_map(|k| acct.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).unwrap_or("");
+                    if !acct.get("plan_usage").is_some_and(crate::config::truthy) {
+                        let text = format!(
+                            "Signed in as {who}, but plan usage was not granted: the ChatGPT plan cannot be used. Run /login again and allow it, or add an API key with /provider."
+                        );
+                        ("err", text)
+                    } else {
+                        let mut text = format!("Signed in with ChatGPT as {who}.");
+                        if first {
+                            text.push_str(&format!("\nUsing ChatGPT plan · Manage usage: {}", crate::auth::USAGE_URL));
+                        }
+                        ("ok", text)
+                    }
+                }
+                Err(e) => ("err", format!("Sign-in failed: {e}")),
+            };
+            events.lock().unwrap().push(("login".into(), json!({"text": text, "role": role})));
+            running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// /logout: what `tokencode logout` does with no service named: revoke and forget the ChatGPT sign-in.
+    fn logout(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        if self.logging_in.load(Ordering::SeqCst) {
+            Self::say(&mut area.log, p, "A sign-in is waiting for the browser; finish it, or wait for it to time out.", "dim");
+            return;
+        }
+        let store = crate::auth::Store::new();
+        if !store.active().is_some_and(|a| a.get("refresh_token").is_some_and(crate::config::truthy)) {
+            Self::say(&mut area.log, p, "Not signed in with ChatGPT.", "dim");
+            return;
+        }
+        Self::say(&mut area.log, p, "Signing out of ChatGPT…", "dim");
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let (role, text) = match crate::auth::logout(&store) {
+                Ok(true) => ("dim", "Signed out; the refresh token was revoked.".to_string()),
+                Ok(false) => (
+                    "warn",
+                    "Signed out locally, but revocation could not be confirmed. To be sure, disconnect the sign-in in ChatGPT Settings > Security and login > Sign in with ChatGPT.".to_string(),
+                ),
+                Err(e) => ("err", format!("Sign-out failed: {e}")),
+            };
+            events.lock().unwrap().push(("login".into(), json!({"text": text, "role": role})));
+        });
+    }
+
+    /// The model list for a connection, offered the way `/model` offers this session's.
+    fn choose_model(&mut self, area: &mut InputArea, provider: &str, base: &str, token: Option<&str>, saved: &[String], current: Option<&str>) -> Option<String> {
+        let p = self.palette();
+        let mut rows: Vec<(String, String)> = Vec::new();
+        if let Some(current) = current.filter(|m| !m.is_empty()) {
+            rows.push((current.to_string(), Self::model_detail("this connection's model", current)));
+        }
+        for name in saved {
+            if !rows.iter().any(|r| r.0 == *name) {
+                rows.push((name.clone(), Self::model_detail("saved for this connection", name)));
+            }
+        }
+        let kind = ProviderKind::parse(Some(provider)).unwrap_or(ProviderKind::Responses);
+        let base = if base.trim().is_empty() { kind.api_base() } else { base };
+        let mut subtitle = format!("{provider} · {} · Enter picks · typing filters", if base.is_empty() { "its address" } else { base });
+        match crate::models::refresh_models(token.unwrap_or(""), base, provider) {
+            Ok(models) => {
+                for model in models {
+                    let name = model["slug"].as_str().or_else(|| model["id"].as_str()).or_else(|| model["name"].as_str()).unwrap_or_default().to_string();
+                    if name.is_empty() || rows.iter().any(|r| r.0 == name) {
+                        continue;
+                    }
+                    let shown = model["display_name"].as_str().or_else(|| model["name"].as_str()).filter(|s| !s.is_empty() && *s != name).unwrap_or_default().to_string();
+                    let note = if shown.is_empty() { "listed by the provider".to_string() } else { shown };
+                    rows.push((name.clone(), Self::model_detail(&note, &name)));
+                }
+            }
+            Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
+        }
+        let pick = super::select(&mut area.log, &p, "Model", &rows, &subtitle, 0, true, Some(("Use “{}”", "a name the service did not list")), "");
+        match pick {
+            Pick::Row(i) => Some(rows[i].0.clone()),
+            Pick::Typed(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// /provider: switch this session to a saved connection, or add a custom one from the interface.
+    fn provider_menu(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        let overview = match connections::overview() {
+            Ok(overview) => overview,
+            Err(e) => {
+                Self::say(&mut area.log, p, &format!("Providers cannot be read: {e}"), "err");
+                return;
+            }
+        };
+        let current = self.agent.cfg.text_or("connection_id", "current");
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut items: Vec<Value> = Vec::new();
+        for item in overview["items"].as_array().into_iter().flatten() {
+            let id = item["id"].as_str().unwrap_or_default().to_string();
+            let name = item["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_string();
+            let config = &item["config"];
+            let provider = config["provider"].as_str().unwrap_or(ProviderKind::Responses.name());
+            let base = config["api_base"].as_str().unwrap_or("");
+            let saved = item["models"].as_array().map_or(0, |m| m.len());
+            let here = if id == current { "this session's · " } else { "" };
+            let saved = if saved == 0 { String::new() } else { format!(" · {saved} saved model(s)") };
+            rows.push((name, format!("{here}{provider} · {base}{saved}")));
+            items.push(item.clone());
+        }
+        let add = rows.len();
+        rows.push(("Add a provider…".to_string(), "a name, protocol, address, key and model".to_string()));
+        let pick = super::select(&mut area.log, &p, "Provider", &rows, "Enter picks · a saved connection, or a new one", 0, false, None, "");
+        match pick {
+            Pick::Row(i) if i == add => self.new_provider(area),
+            Pick::Row(i) => self.use_connection(area, &items[i]),
+            _ => {}
+        }
+    }
+
+    /// A saved connection picked in `/provider`: choose its model, convert the transcript if its API differs, and
+    /// make it this session's provider.
+    fn use_connection(&mut self, area: &mut InputArea, item: &Value) {
+        let config = item["config"].as_object().cloned().unwrap_or_default();
+        let provider = config.get("provider").and_then(Value::as_str).unwrap_or(ProviderKind::Responses.name()).to_string();
+        let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
+        let base = config.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(kind.api_base()).to_string();
+        let env = config.get("api_key_env").and_then(Value::as_str).unwrap_or("").to_string();
+        let auth = config.get("auth").and_then(Value::as_str).unwrap_or("auto");
+        let official = base.trim_end_matches('/') == kind.api_base().trim_end_matches('/');
+        let token = if auth == "chatgpt" || (auth == "auto" && kind == ProviderKind::Responses && official && crate::auth::Store::new().has_login()) {
+            crate::auth::Store::new().access_token(false).ok()
+        } else {
+            crate::auth::api_key(&env)
+        };
+        let saved: Vec<String> = item["models"].as_array().map(|m| m.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let current = config.get("model").and_then(Value::as_str);
+        let Some(model) = self.choose_model(area, &provider, &base, token.as_deref(), &saved, current) else { return };
+        let mut settings = config.clone();
+        settings.remove("model");
+        settings.insert("connection_id".into(), item["id"].clone());
+        if let Err(e) = self.agent.switch_api(&model, &provider, &settings) {
+            Self::say(&mut area.log, self.palette(), &format!("Not switched: {e}"), "err");
+            return;
+        }
+        self.persist_connection(area, &settings, &model);
+        let name = item["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&provider).to_string();
+        Self::say(&mut area.log, self.palette(), &format!("Provider: {name} · model {model} (from the next turn)."), "dim");
+    }
+
+    /// A new connection, step by step: name, protocol, address, key and model, saved through `connections::mutate`
+    /// so the web editor and this session see the same profile.
+    fn new_provider(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        let Some(name) = super::ask(&mut area.log, &p, "New provider", "A name for this connection", "", false) else { return };
+        let protocols: Vec<(String, String)> = crate::providers::NAMES
+            .iter()
+            .map(|n| {
+                let detail = match *n {
+                    "openai-responses" => "OpenAI Responses: the ChatGPT sign-in or an API key",
+                    "anthropic" => "Anthropic Messages: an API key",
+                    _ => "OpenAI Chat Completions: a gateway or a local server",
+                };
+                (n.to_string(), detail.to_string())
+            })
+            .collect();
+        let protocol = match super::select(&mut area.log, &p, "Protocol", &protocols, "What the service speaks", 0, false, None, "") {
+            Pick::Row(i) => protocols[i].0.clone(),
+            _ => return,
+        };
+        let kind = match ProviderKind::parse(Some(&protocol)) {
+            Ok(kind) => kind,
+            Err(e) => {
+                Self::say(&mut area.log, p, &e, "err");
+                return;
+            }
+        };
+        let default_base = kind.api_base();
+        let base = loop {
+            let subtitle = format!("The service's http(s) address{}", if default_base.is_empty() { "" } else { " (leave empty for its default)" });
+            let Some(text) = super::ask(&mut area.log, &p, "API base", &subtitle, default_base, false) else { return };
+            let base = if text.trim().is_empty() { default_base.to_string() } else { text.trim().to_string() };
+            if base.is_empty() {
+                Self::say(&mut area.log, p, "An address is needed for this protocol.", "warn");
+                continue;
+            }
+            let mut probe = Map::new();
+            probe.insert("provider".into(), json!(protocol));
+            probe.insert("api_base".into(), json!(base));
+            match connections::validate(&Value::Object(probe)) {
+                Ok(_) => break base,
+                Err(e) => Self::say(&mut area.log, p, &format!("{e} · try again"), "warn"),
+            }
+        };
+        let official = base.trim_end_matches('/') == kind.api_base().trim_end_matches('/');
+        let login = kind == ProviderKind::Responses && official && crate::auth::Store::new().has_login();
+        let local = Self::loopback(&base);
+        let env_default = kind.api_key_env();
+        let env = if login || local {
+            env_default.to_string()
+        } else {
+            match super::ask(&mut area.log, &p, "Key environment variable", &format!("The variable the key is read from; empty uses {env_default}"), env_default, false) {
+                Some(env) if !env.trim().is_empty() => env.trim().to_string(),
+                _ => env_default.to_string(),
+            }
+        };
+        let mut key: Option<String> = None;
+        let mut token = if login { crate::auth::Store::new().access_token(false).ok() } else { crate::auth::api_key(&env) };
+        if !login && token.is_none() {
+            let subtitle = if local {
+                format!("Optional for a local server: Enter skips (a key would be read from {env})")
+            } else {
+                format!("Not found in {env}: paste it to save it, or leave empty to set the variable yourself")
+            };
+            key = super::ask(&mut area.log, &p, "API key", &subtitle, "", true);
+            token = key.clone();
+        }
+        let Some(model) = self.choose_model(area, &protocol, &base, token.as_deref(), &[], None) else { return };
+        let mut config = Map::new();
+        config.insert("provider".into(), json!(protocol));
+        if !base.is_empty() {
+            config.insert("api_base".into(), json!(base));
+        }
+        if !env.is_empty() {
+            config.insert("api_key_env".into(), json!(env));
+        }
+        config.insert("auth".into(), json!(if login { "chatgpt" } else { "api_key" }));
+        config.insert("model".into(), json!(model));
+        let mut request = Map::new();
+        request.insert("operation".into(), json!("save"));
+        request.insert("name".into(), json!(name));
+        request.insert("config".into(), Value::Object(config.clone()));
+        request.insert("default".into(), json!(true));
+        if let Some(key) = &key {
+            request.insert("key".into(), json!(key));
+        }
+        let saved = match connections::mutate(&request) {
+            Ok(saved) => saved,
+            Err(e) => {
+                Self::say(&mut area.log, p, &format!("Not saved: {e}"), "err");
+                return;
+            }
+        };
+        let mut settings = config;
+        settings.remove("model");
+        settings.insert("connection_id".into(), json!(saved.id));
+        if let Err(e) = self.agent.switch_api(&model, &protocol, &settings) {
+            Self::say(&mut area.log, p, &format!("Saved, but this session did not switch: {e}"), "err");
+            return;
+        }
+        self.persist_connection(area, &settings, &model);
+        Self::say(&mut area.log, self.palette(), &format!("Provider: {name} · {protocol} · model {model} (from the next turn)."), "dim");
+    }
+
+    /// Write the connection's settings to this session, so the next turn opens with them.
+    fn persist_connection(&mut self, area: &mut InputArea, settings: &Map<String, Value>, model: &str) {
+        if let Some(id) = settings.get("connection_id") {
+            self.set_config(area, "connection_id", id.clone());
+        }
+        for (key, value) in settings {
+            if key != "connection_id" && !value.is_null() {
+                self.set_config(area, key, value.clone());
+            }
+        }
+        self.set_config(area, "model", json!(model));
+        if let Some(window) = settings::context_window(model) {
+            self.set_config(area, "context_window", json!(window));
+        }
     }
 
     /// Ctrl-R: what was sent, newest first, filtered by typing; the pick goes in the input, else what was there.
@@ -854,7 +1291,7 @@ impl Interactive {
                 (first, more)
             })
             .collect();
-        let pick = super::select(&mut area.log, self.palette(), "Search what you sent", &rows, "Type to filter · Enter puts it in the input", 0, true, None, &[], "");
+        let pick = super::select(&mut area.log, self.palette(), "Search what you sent", &rows, "Type to filter · Enter puts it in the input", 0, true, None, "");
         match pick {
             Pick::Row(i) => {
                 if !left.trim().is_empty() && left != sent[i] {
@@ -960,6 +1397,7 @@ impl Interactive {
         area.log.height = height as usize;
         area.width = width as usize;
         area.height = height as usize;
+        area.bar_kind = this.bar_kind;
         this.banner(&mut area.log);
         let mut quit = false;
         loop {
@@ -1131,7 +1569,22 @@ impl Host for Interactive {
     fn expand_last(&mut self) {}
 
     fn take_back(&mut self) -> Option<String> {
+        let model = self.sent_as.last()?.1.clone();
+        {
+            let mut inbox = self.inbox.lock().unwrap();
+            let at = inbox.iter().rposition(|(text, images)| text == &model && images.is_empty())?;
+            inbox.remove(at);
+        }
+        self.sent_as.pop();
         self.queued.pop()
+    }
+
+    fn take_unsent(&mut self) -> Option<String> {
+        self.unsent.take()
+    }
+
+    fn take_slam(&mut self) -> Option<(f64, f64, String, bool)> {
+        self.slam_request.take()
     }
 
     fn queued(&self) -> usize {
@@ -1203,6 +1656,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/rename", "give this session a title"),
     ("/quit", "leave (Ctrl-D also works)"),
     ("/model", "switch the model"),
+    ("/provider", "add a provider from the interface, or switch to a saved one"),
     ("/effort", "reasoning effort, among those the model takes"),
     ("/usage", "this session's tokens and cost (and your ChatGPT plan's page)"),
     ("/theme", "dark or light colours, or auto (the terminal's)"),
@@ -1218,8 +1672,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/undo", "put the files back (not part of tokencode)"),
     ("/copy", "copy the model's last reply (select it with the mouse instead)"),
     ("/context", "open the model's editable transcript (edit transcript.json)"),
-    ("/login", "sign in with ChatGPT, or save an API key (run `tokencode login`)"),
-    ("/logout", "remove the sign-in or a saved API key (run `tokencode logout`)"),
+    ("/login", "ChatGPT sign-in in your browser; Claude and Gemini need API keys, see /provider"),
+    ("/logout", "sign out of ChatGPT"),
     ("/mcp", "your MCP servers and their tools (run `tokencode mcp`)"),
     ("/skills", "the skills a new session here is told about (run `tokencode skills`)"),
 ];
@@ -1227,13 +1681,25 @@ const COMMANDS: &[(&str, &str)] = &[
 /// Commands that are answered while the model works.
 const BUSY_OK: [&str; 6] = ["/help", "/status", "/usage", "/theme", "/vim", "/mouse"];
 /// The words other coding agents use for these, so that habit does not end in "no command"; not in the menu.
-const ALIASES: &[(&str, &str)] = &[("/exit", "/quit"), ("/clear", "/new"), ("/branch", "/fork")];
+const ALIASES: &[(&str, &str)] = &[("/exit", "/quit"), ("/clear", "/new"), ("/branch", "/fork"), ("/connect", "/provider")];
 
 fn is_command_name(cmd: &str) -> bool {
     let Some(rest) = cmd.strip_prefix('/') else { return false };
     let mut chars = rest.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// Where a 401 is fixed from here: the ChatGPT sign-in, or the connection's key and address.
+fn login_hint_for(cfg: &crate::config::Config) -> &'static str {
+    let kind = ProviderKind::of(cfg).unwrap_or(ProviderKind::Responses);
+    let mode = cfg.text_or("auth", "auto");
+    let official = cfg.text_or("api_base", kind.api_base()).trim_end_matches('/') == kind.api_base().trim_end_matches('/');
+    if kind == ProviderKind::Responses && official && (mode == "auto" || mode == "chatgpt") && crate::auth::Store::new().has_login() {
+        "/login"
+    } else {
+        "/provider"
+    }
 }
 
 /// What a finished turn says in the log.

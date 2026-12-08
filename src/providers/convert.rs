@@ -316,7 +316,6 @@ pub fn chat_to_responses(items: &[Value]) -> Vec<Value> {
 }
 
 /// `items` in the transcript format of `dst`.
-#[allow(dead_code)] // moving a session to another API (/model in an interface)
 pub fn convert(items: &[Value], src: ProviderKind, dst: ProviderKind) -> Vec<Value> {
     if src == dst {
         return items.to_vec();

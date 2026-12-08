@@ -79,14 +79,6 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn name(self) -> &'static str {
-        match self {
-            Kind::Line => "line",
-            Kind::Wide => "wide",
-            Kind::Block => "block",
-        }
-    }
-
     pub fn parse(name: &str) -> Option<Kind> {
         match name {
             "line" => Some(Kind::Line),

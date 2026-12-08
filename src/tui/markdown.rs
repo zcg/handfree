@@ -11,24 +11,12 @@
 use super::{style, Line, Style};
 use crate::style::Palette;
 
-/// What one block of Markdown became: rows of styled text, with nothing blank at either end.
-pub struct Block {
-    pub rows: Vec<Line>,
-}
-
 /// One inline run: text and how it is drawn. Inline code, links and emphasis are kept as runs so that a style
 /// applies to the run only, as rich's `Text` spans do.
 #[derive(Clone)]
 struct Run {
     text: String,
     style: Style,
-}
-
-/// What the inline parser is inside of.
-#[derive(Clone, Copy, PartialEq)]
-enum Inline {
-    Plain,
-    Code,
 }
 
 /// `text` as inline runs: `**bold**`, `*italic*`, `` `code` ``, `[text](url)`, and `![alt](url)`.
@@ -202,15 +190,6 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
     out
 }
 
-/// The runs as one `Line`.
-fn line_of(runs: &[Run]) -> Line {
-    let mut line = Line::new();
-    for run in runs {
-        line.add(&run.text, run.style.clone());
-    }
-    line
-}
-
 /// The runs wrapped to `width` cells, each row starting with `indent` (drawn in `mark`). A word wider than the row
 /// is cut where the row ends, and a character wider than the room left for it gets a row of its own.
 fn wrap(runs: &[Run], width: usize, indent: &str, mark: &Style) -> Vec<Line> {
@@ -284,14 +263,6 @@ fn wrap(runs: &[Run], width: usize, indent: &str, mark: &Style) -> Vec<Line> {
     rows
 }
 
-
-/// A plain row: `indent` in `mark`, then `text` unstyled.
-fn row_from(text: &str, indent: &str, mark: &Style) -> Line {
-    let mut line = Line::new();
-    line.add(indent, mark.clone());
-    line.add(text, Style::default());
-    line
-}
 
 /// The table as FreeHand draws it: `rich.Table(box=SQUARE, show_lines=True)`, the header centred and bold, the
 /// borders in `markdown.table.border`.
@@ -655,11 +626,6 @@ pub struct Stream {
 impl Stream {
     pub fn new() -> Stream {
         Stream { lines: Vec::new(), partial: String::new(), fence: None, started: false }
-    }
-
-    /// Whether a block is waiting to be drawn.
-    pub fn pending(&self) -> bool {
-        !self.lines.is_empty()
     }
 
     /// Feed a delta; returns the blocks that are now complete, as rows.

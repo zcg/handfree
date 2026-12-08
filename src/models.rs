@@ -82,14 +82,20 @@ pub fn refresh_models(token: &str, api_base: &str, provider_name: &str) -> Resul
         }
     };
     let _lock = settings::lock().map_err(|e| format!("cannot lock {}: {e}", home::home().display()))?;
-    let mut known = known_models(&settings::models_cache());
+    let cached = settings::models_cache();
+    let mut known = known_models(&cached);
     for m in &models {
         let Some(slug) = m["slug"].as_str().filter(|s| !s.is_empty()) else { continue };
         let update = ["display_name", "context_window", "visibility", "input_modalities"].iter().filter(|k| !m[**k].is_null()).map(|k| (k.to_string(), m[*k].clone()));
         let merged = merge(known.get(slug), update);
         known.insert(slug.to_string(), merged);
     }
-    write_cache(&json!({"fetched": home::now(), "models": known}))?;
+    // Only when the list taught the cache something: opening the picker twice must not rewrite models.json or move
+    // the time it was fetched.
+    let same = cached.get("models").and_then(Value::as_object).is_some_and(|old| *old == known);
+    if !same {
+        write_cache(&json!({"fetched": home::now(), "models": known}))?;
+    }
     Ok(models)
 }
 

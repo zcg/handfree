@@ -419,9 +419,3 @@ pub fn run_shell(
     let text = String::from_utf8_lossy(&both).into_owned();
     Ok((status.code().unwrap_or(-1), crate::agent::transcript::truncate_middle(&text, max_chars, None)))
 }
-
-/// Stop a `!command` and what it started.
-pub fn stop_shell(child: &mut std::process::Child) {
-    platform::kill_tree(child);
-    let _ = child.wait();
-}

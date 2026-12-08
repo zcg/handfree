@@ -72,17 +72,8 @@ impl Style {
         Style { fg: Some(colour.to_string()), ..Style::default() }
     }
 
-    pub fn bg(colour: &str) -> Style {
-        Style { bg: Some(colour.to_string()), ..Style::default() }
-    }
-
     pub fn bold() -> Style {
         Style { bold: true, ..Style::default() }
-    }
-
-    pub fn on(mut self, colour: &str) -> Style {
-        self.bg = Some(colour.to_string());
-        self
     }
 
     /// The SGR sequence that turns this style on.
@@ -331,23 +322,6 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-pub fn ago(ts: f64, now: f64) -> String {
-    let s = ((now - ts).max(0.0)) as i64;
-    if s < 60 {
-        "just now".into()
-    } else if s < 3600 {
-        format!("{}m ago", s / 60)
-    } else if s < 86400 {
-        format!("{}h ago", s / 3600)
-    } else if s < 2 * 86400 {
-        "yesterday".into()
-    } else if s < 30 * 86400 {
-        format!("{}d ago", s / 86400)
-    } else {
-        crate::platform::local_time(ts).date()
-    }
-}
-
 pub fn duration(seconds: f64) -> String {
     let s = seconds as i64;
     if s < 60 {
@@ -445,23 +419,6 @@ impl ScreenLog {
     /// The line the next print starts on.
     pub fn mark(&self) -> usize {
         self.lines.len() - 1
-    }
-
-    /// The log from line `start` on, drawn again: all of it (`whole`: a new width, or ctrl+o), which starts at the
-    /// newest lines, or its end, which keeps the view where it is while scrolled back.
-    pub fn splice(&mut self, start: usize, text: &str, whole: bool) {
-        let before = self.lines.len();
-        self.lines.truncate(start);
-        for line in text.split('\n') {
-            self.lines.push(line.to_string());
-        }
-        if whole {
-            self.offset = 0;
-            self.sel = None;
-        } else if self.offset > 0 {
-            self.offset = (self.offset + self.lines.len()).saturating_sub(before);
-        }
-        self.total = self.count();
     }
 
     pub fn scroll(&mut self, lines: isize) {
@@ -1200,6 +1157,16 @@ impl<'a> InputArea<'a> {
             // It must run on EVERY pass, before the redraw is decided: without it the reply sits in the queue until
             // the next message is sent, while the activity line keeps moving. Do not move it below the fingerprint.
             self.host.drain(&mut self.log);
+            // A queued message the model's last step never took goes back into the input, where it can be seen.
+            let mut returned = false;
+            if let Some(text) = self.host.take_unsent() {
+                self.give_back(&text);
+                returned = true;
+            }
+            if let Some((before, after, note, by_model)) = self.host.take_slam() {
+                self.play_slam(before, after, &note, by_model);
+                returned = true;
+            }
             // How long to wait for a key. `event::poll` returns the moment a key arrives, so this is only how
             // often the screen is looked at when nothing is being typed — and a half second there is felt as the
             // terminal hanging. The animation still needs its frames; everything else wakes on a key instead.
@@ -1212,7 +1179,7 @@ impl<'a> InputArea<'a> {
             };
             // Wait for a key, then drain what else is already waiting rather than one event per pass: a paste or a
             // fast typist fills the queue faster than a pass at a time could empty it.
-            let mut moved = event::poll(every).unwrap_or(false);
+            let mut moved = event::poll(every).unwrap_or(false) || returned;
             if moved {
                 self.step();
             }
@@ -2179,7 +2146,6 @@ impl<'a> InputArea<'a> {
 pub enum Pick {
     Row(usize),
     Typed(String),
-    Action(String, Option<usize>),
     None,
 }
 
@@ -2364,8 +2330,8 @@ fn put_row(out: &mut impl Write, row: usize, line: &Line, width: usize) {
 }
 
 /// An arrow-key list: ↑/↓ move, Enter picks, Esc cancels, typing filters. `typed` ("Use “{}”", detail) is offered
-/// as a row of its own when no label is exactly what was typed, and returned as text when picked. `actions` maps a
-/// key to a name that ends the question; `keys` says them in the hint.
+/// as a row of its own when no label is exactly what was typed, and returned as text when picked. `keys` says the
+/// keys in the hint.
 #[allow(clippy::too_many_arguments)]
 pub fn select(
     log: &mut ScreenLog,
@@ -2376,7 +2342,6 @@ pub fn select(
     initial: usize,
     filterable: bool,
     typed: Option<(&str, &str)>,
-    actions: &[(KeyCode, String)],
     keys: &str,
 ) -> Pick {
     let mut pick = Pick::None;
@@ -2461,7 +2426,7 @@ pub fn select(
                 pick = Pick::None;
                 done = true;
             }
-            KeyCode::Char('d') if ctrl && !actions.iter().any(|(code, _)| *code == KeyCode::Char('d')) => {
+            KeyCode::Char('d') if ctrl => {
                 pick = Pick::None;
                 done = true;
             }
@@ -2469,12 +2434,7 @@ pub fn select(
                 filter.pop();
             }
             code => {
-                if let Some((_, name)) = actions.iter().find(|(c, _)| *c == code) {
-                    let idx = shown_of(rows, &filter, typed);
-                    let on = if idx.contains(&at) && at != extra { Some(at) } else { None };
-                    pick = Pick::Action(name.clone(), on);
-                    done = true;
-                } else if filterable {
+                if filterable {
                     if let KeyCode::Char(c) = code {
                         if !ctrl && !c.is_control() {
                             filter.push(c);
@@ -2491,11 +2451,6 @@ pub fn select(
     };
     question(log, p, &body, &mut on_key, Duration::from_millis(16));
     pick
-}
-
-pub fn confirm(log: &mut ScreenLog, p: &Palette, question: &str, yes: &str, no: &str) -> bool {
-    let rows = vec![(yes.to_string(), String::new()), (no.to_string(), String::new())];
-    matches!(select(log, p, question, &rows, "", 0, false, None, &[], ""), Pick::Row(0))
 }
 
 /// A line to type (`hidden`: shown as dots, its spaces dropped, as a key's are): Enter returns it, Esc gives it up.
@@ -2550,10 +2505,6 @@ pub fn ask(log: &mut ScreenLog, p: &Palette, title: &str, subtitle: &str, defaul
     };
     question(log, p, &body, &mut on_key, Duration::from_millis(16));
     result
-}
-
-pub fn secret(log: &mut ScreenLog, p: &Palette, title: &str, subtitle: &str) -> Option<String> {
-    ask(log, p, title, subtitle, "", true)
 }
 
 /// Run `work` in a thread while a line says what is being waited for, so the screen stays alive (and on the full

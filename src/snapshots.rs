@@ -8,7 +8,6 @@
 //! has committed are already there and are not stored again. Nothing is ever written
 //! to the project's own repository, index or branches. Files the project's .gitignore excludes are not snapshotted (and
 //! so not restored). Sessions from before this keep their own <session>/snapshots.git.
-#![allow(dead_code)] // asked by /undo and the browser page's rewind, which are not ported yet
 
 use crate::home::{self, FileLock};
 use crate::proc::{self, RunError};
@@ -57,26 +56,29 @@ impl std::fmt::Display for SnapshotError {
 #[derive(Debug, Clone)]
 pub struct SnapshotConflict {
     pub paths: Vec<String>,
-    pub message: String,
 }
 
 impl SnapshotConflict {
     fn new(paths: Vec<String>) -> SnapshotConflict {
-        let mut shown = paths.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
-        if paths.len() > 10 {
-            shown.push_str(&format!(" and {} more", paths.len() - 10));
+        SnapshotConflict { paths }
+    }
+
+    /// What the person is told: the paths (ten, then a count) and what happened.
+    pub fn message(&self) -> String {
+        let mut shown = self.paths.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+        if self.paths.len() > 10 {
+            shown.push_str(&format!(" and {} more", self.paths.len() - 10));
         }
-        let message = format!(
+        format!(
             "{shown} changed after the agent edited {}, in the same places. Nothing was restored, so those changes are kept.",
-            if paths.len() > 1 { "them" } else { "it" }
-        );
-        SnapshotConflict { paths, message }
+            if self.paths.len() > 1 { "them" } else { "it" }
+        )
     }
 }
 
 impl std::fmt::Display for SnapshotConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.message())
     }
 }
 
@@ -95,15 +97,6 @@ pub struct Step {
 pub enum Version {
     Blob(Vec<u8>),
     Entry(String, String),
-}
-
-impl Version {
-    fn blob(&self) -> Option<&[u8]> {
-        match self {
-            Version::Blob(bytes) => Some(bytes),
-            Version::Entry(_, _) => None,
-        }
-    }
 }
 
 /// One checkpoint in a session's list (snapshots.json).
@@ -140,7 +133,6 @@ pub struct Snapshots {
     /// The commit of the files before, and the paths, after a forced restore replaced someone's changes.
     overwritten: std::cell::RefCell<Option<(String, Vec<String>)>>,
     /// How many files were left out of the snapshots for being too large.
-    left_out: std::cell::Cell<usize>,
     /// One git at a time in this process as well, re-entered by a nested call.
     held: std::cell::Cell<bool>,
 }
@@ -149,11 +141,6 @@ impl Snapshots {
     /// The commit of the files before, and the paths, after a forced restore replaced someone's changes.
     pub fn overwritten(&self) -> Option<(String, Vec<String>)> {
         self.overwritten.borrow().clone()
-    }
-
-    /// How many files were left out of the snapshots for being too large.
-    pub fn left_out(&self) -> usize {
-        self.left_out.get()
     }
 
     /// Forgets what a forced restore overwrote, once the person has put their own changes back (put_back): what
@@ -181,7 +168,6 @@ impl Snapshots {
             workdir: workdir.to_path_buf(),
             disabled,
             overwritten: std::cell::RefCell::new(None),
-            left_out: std::cell::Cell::new(0),
             held: std::cell::Cell::new(false),
         }
     }
@@ -375,7 +361,6 @@ impl Snapshots {
             let text: String = big.iter().map(|p| format!("/{}\n", literal(p))).collect();
             append_text(&self.git_dir.join("info").join("exclude"), &text)?;
         }
-        self.left_out.set(self.left_out.get() + big.len());
         Ok(nested)
     }
 
@@ -900,7 +885,7 @@ impl From<UndoError> for SnapshotError {
     fn from(e: UndoError) -> SnapshotError {
         match e {
             UndoError::Snapshot(e) => e,
-            UndoError::Conflict(c) => SnapshotError(c.message),
+            UndoError::Conflict(c) => SnapshotError(c.message()),
         }
     }
 }
@@ -976,7 +961,7 @@ fn counts(old: &[u8], new: &[u8]) -> Option<(usize, usize)> {
     let (mut added, mut deleted) = (0, 0);
     for block in diff_blocks(&a, &b)? {
         match block {
-            Block::Equal(_) => {}
+            Block::Equal => {}
             Block::Delete(n) => deleted += n,
             Block::Insert(n) => added += n,
             Block::Replace(d, i) => {
@@ -990,7 +975,7 @@ fn counts(old: &[u8], new: &[u8]) -> Option<(usize, usize)> {
 
 /// One opcode of `SequenceMatcher.get_opcodes()`, as the lengths it covers on either side.
 enum Block {
-    Equal(usize),
+    Equal,
     Delete(usize),
     Insert(usize),
     Replace(usize, usize),
@@ -1065,7 +1050,7 @@ fn diff_blocks(a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<Block>> {
         i = ai + size;
         j = bj + size;
         if size > 0 {
-            out.push(Block::Equal(size));
+            out.push(Block::Equal);
         }
     }
     Some(out)

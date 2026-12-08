@@ -7,7 +7,6 @@
 //! welcome; what a person acts on, the context bar and the working dot are violet; the shell's `$` and `!` are pink;
 //! green, red and amber mean ok, error and warning and nothing else. The rest is ink on paper, in greys.
 
-use std::io::{IsTerminal, Write};
 
 /// The roles a palette names, plus `s1..s8`: the logo's ribbon from its left tip to its right one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,28 +215,6 @@ pub fn ramp(stops: &[&str], t: f64) -> String {
 
 // ---- which palette ------------------------------------------------------------------------------------------ //
 
-/// Decode an OSC 11 RGB reply: "light" or "dark", or `None` when it is not one.
-pub fn background_theme(reply: &str) -> Option<&'static str> {
-    let body = reply.strip_prefix("\x1b]11;").unwrap_or(reply);
-    let body = body.strip_suffix('\x07').or_else(|| body.strip_suffix("\x1b\\")).unwrap_or(body);
-    let body = body.strip_prefix("rgb:")?;
-    let mut parts = body.split('/');
-    let channel = |part: Option<&str>| -> Option<f64> {
-        let digits = part?;
-        if digits.is_empty() || digits.len() > 4 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        Some(i64::from_str_radix(digits, 16).ok()? as f64 / (16f64.powi(digits.len() as i32) - 1.0))
-    };
-    let r = channel(parts.next())?;
-    let g = channel(parts.next())?;
-    let b = channel(parts.next())?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(if 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5 { "light" } else { "dark" })
-}
-
 /// The palette for `setting`: dark or light as named, else ("auto", or none) by what the terminal answered
 /// (`asked`, read once at the start by whoever owns the input), else by COLORFGBG, else dark.
 pub fn detect(setting: Option<&str>, asked: Option<&str>) -> &'static str {
@@ -252,17 +229,6 @@ pub fn detect(setting: Option<&str>, asked: Option<&str>) -> &'static str {
         Some(7) | Some(15) => "light",
         _ => "dark",
     }
-}
-
-/// Whether the process's own stdin and stdout are a terminal.
-pub fn on_terminal() -> bool {
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-}
-
-/// Writes the OSC 11 query. The answer comes back on stdin and is read by whoever owns the input at the time.
-pub fn write_background_query(out: &mut impl Write) -> std::io::Result<()> {
-    out.write_all(b"\x1b]11;?\x1b\\")?;
-    out.flush()
 }
 
 // ---- terminal cells ------------------------------------------------------------------------------------------ //

@@ -14,7 +14,6 @@
 //! ChatGPT: the sign-in's own token cannot read the plan's limits (api.openai.com reports none, checked 2026-12-05),
 //! but the Codex CLI can, through its app server (`account/rateLimits/read`). So that is asked, when it is installed
 //! and signed in; its numbers are those of the account Codex is signed in to.
-#![allow(dead_code)] // asked by the browser page, which is not ported yet
 
 use crate::auth::USAGE_URL;
 use crate::home;

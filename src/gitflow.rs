@@ -1,6 +1,5 @@
 //! Git actions the person starts from the page's header and composer: the one-click action (commit, push, open a
 //! pull request), the branch, and a worktree of its own for a new conversation. Nothing here runs for the model.
-#![allow(dead_code)] // asked by the browser page, which is not ported yet
 
 use crate::home;
 use crate::proc::{self, RunError};

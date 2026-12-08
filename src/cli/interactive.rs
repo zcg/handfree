@@ -109,7 +109,7 @@ fn ask_trust(cwd: &Path) -> Option<bool> {
     ];
     let answer = if crossterm::terminal::enable_raw_mode().is_ok() {
         let palette = style::palette(style::detect(settings::load_settings().get("theme").and_then(|t| t.as_str()), None));
-        let pick = tui::select(&mut tui::ScreenLog::new(), palette, title.trim(), &rows, &subtitle, 0, false, None, &[], "");
+        let pick = tui::select(&mut tui::ScreenLog::new(), palette, title.trim(), &rows, &subtitle, 0, false, None, "");
         let _ = crossterm::terminal::disable_raw_mode();
         match pick {
             tui::Pick::Row(0) => session::TrustAnswer::Yes,
