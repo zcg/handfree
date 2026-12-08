@@ -4582,7 +4582,10 @@ function pickModelAndEffort() {
     }
     efforts.append(row);
   }
-  pop.append(search, list, efforts);
+  const addProvider = el("button", "add-provider", "Add a provider…");
+  addProvider.type = "button";
+  addProvider.addEventListener("click", () => { closeMenus(); openSettings("connections"); });
+  pop.append(search, list, efforts, addProvider);
   const place = () => {
     const box = anchor.getBoundingClientRect();
     const room = Math.max(box.top, innerHeight - box.bottom) - 16;
@@ -5236,7 +5239,8 @@ const showContext = guard(async () => {
 
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
-              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["skills", "Skills"],
+              ["account", "Models"], ["connections", "Connections"], ["context", "Context"],
+              ["mcp", "MCP servers"], ["skills", "Skills"],
               ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
 const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
 // what each page is for, under its title: one line, in the person's terms
@@ -5245,6 +5249,7 @@ const SETTINGS_HEADS = {
   appearance: ["Appearance", "Theme, type and spacing. The theme follows you to every window."],
   shortcuts: ["Shortcuts", "Keys for what you do most. Choose one and press the new keys."],
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
+  connections: ["Connections", "The services that run your models. Keys stay on this computer."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
   skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
@@ -5255,7 +5260,7 @@ const SETTINGS_HEADS = {
 };
 // the pages the workbench draws (its panels), in the one settings window rather than in a second one of their own
 const WORKBENCH_TABS = { context: "compaction", appearance: "appearance", shortcuts: "shortcuts",
-  usage: "usage", workspaces: "workspaces", trash: "trash" };
+  connections: "connections", usage: "usage", workspaces: "workspaces", trash: "trash" };
 
 // an option with a glyph shows only the glyph; its words stay in the button, for a screen reader and a tooltip
 function seg(options, current, change) {
@@ -5328,8 +5333,8 @@ function toggle(on, change, label) {
 // *adding*: open Models on adding a connection, to that service ("pick" for the list of them)
 async function openSettings(tab = null, adding = null) {
   // the models page while there is none to talk to; the general one after
-  // the old Advanced page is each connection's Advanced settings now; a page there is not, General
-  if (tab === "connections") { tab = "account"; adding = "advanced"; }
+  // a connection's Advanced settings are under its row in Connections, as they are under Models
+  // every page, Connections included, is drawn where it is asked for
   tab = { health: "about" }[tab] || tab || (view.overview && !view.overview.ready ? "account" : "defaults");
   if (!SETTINGS_HEADS[tab]) tab = "defaults";
   let data = null, loadError = null;

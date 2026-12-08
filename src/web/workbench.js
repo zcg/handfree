@@ -27,6 +27,13 @@
   // pages of the settings window (the workbench draws them there) and the settings tab each is on
   const settingsTab = { workspaces: "workspaces", usage: "usage", trash: "trash",
     skills: "skills", appearance: "appearance", health: "about", compaction: "context", shortcuts: "shortcuts" };
+  // A provider no preset names: any compatible endpoint. It is the last choice in a service list, and what the
+  // Connections page opens when a connection is added there.
+  const customPreset = { id: "custom", name: "Custom compatible service",
+    config: { provider: "openai-chat", auth: "api_key" }, address: "" };
+  const withCustom = (presets) => presets.some((p) => p.id === "custom") ? presets : [...presets, customPreset];
+  const protocolName = (id) => ({ "openai-responses": "OpenAI Responses", "openai-chat": "OpenAI Chat Completions",
+    anthropic: "Anthropic Messages", copilot: "GitHub Copilot (official SDK)" })[id] || id || "";
   const button = (text, run, cls = "") => {
     const node = el("button", "btn " + cls, text);
     node.type = "button";
@@ -1300,6 +1307,7 @@
       let data = await request("connections");
       if (!active(body)) return;
       body.classList.add("models-simple");
+      data.presets = withCustom(data.presets || []);
       const ordered = [...data.presets.filter((p) => p.id === "chatgpt"),
         ...data.presets.filter((p) => !["chatgpt", "custom", "ollama", "lmstudio"].includes(p.id)),
         ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
@@ -1797,6 +1805,9 @@
           if (!taken.has(n)) return n;
           for (let i = 2; ; i++) if (!taken.has(`${n} ${i}`)) return `${n} ${i}`;
         };
+        const addNote = el("span", "note form-error");
+        addNote.setAttribute("role", "status");
+        addNote.hidden = true;
         const create = async () => {
           for (const [k, node] of Object.entries(fieldsOf)) config[k] = node.value.trim() || config[k] || null;
           if (places.length) {
@@ -1836,18 +1847,27 @@
           if (active(body)) draw();
           toast(tr("Connection added", "连接已添加"));
         };
+        // Client and server refusals alike stay beside the button, not in a notice a modal covers.
+        const addConnection = async () => {
+          addNote.hidden = true;
+          try { await create(); }
+          catch (error) {
+            addNote.textContent = error.message;
+            addNote.hidden = false;
+          }
+        };
         if (preset.id === "copilot") {
           const ready = data.items.some((p) => p.config.provider === "copilot" && p.credential?.ready);
           nodes.push(actions(tr("Authorize with a GitHub device code. Requires freehand-ai[copilot].",
             "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
-          button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
-            () => ready ? create() : signIn(create, "copilot"), "ink")));
+          addNote, button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
+            () => ready ? addConnection() : signIn(addConnection, "copilot"), "ink")));
         } else if (preset.id === "chatgpt") {
           const ready = data.items.some((p) => serviceOf(p)?.id === "chatgpt" && p.credential?.ready);
           nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
-            button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
-              () => ready ? create() : signIn(create), "ink")));
-        } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
+            addNote, button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
+              () => ready ? addConnection() : signIn(addConnection), "ink")));
+        } else nodes.push(actions("", addNote, button(tr("Add connection", "添加连接"), addConnection, "ink")));
         return nodes;
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
@@ -1922,6 +1942,7 @@
     async connections(body, sid, options = {}) {
       let data = await request("connections");
       if (!active(body)) return;
+      data.presets = withCustom(data.presets || []);
       let selected = data.items.find((p) => p.id === options.connectionId)
         || data.items.find((p) => p.id === data.active);
       let dirty = false;
@@ -1974,6 +1995,13 @@
           // a name the person gave is theirs: "Gateway" stays Gateway in Chinese too
           what.append(el("b", p.name ? "raw" : "", p.name || tr("New connection", "新连接")));
           if (p.id) {
+            const meta = el("span", "svc-line conn-meta");
+            meta.append(el("span", "svc-detail", protocolName(p.config.provider)),
+              el("span", "svc-detail mono", p.config.api_base || tr("Service default address", "服务默认地址")),
+              el("span", "svc-detail", p.models?.length
+                ? tr(`${p.models.length} models saved`, `${p.models.length} 个模型已保存`)
+                : tr("No saved models", "没有已保存的模型")));
+            what.append(meta);
             const [model, state, missing] = status(p);
             const line = el("span", "svc-line");
             line.append(el("span", "svc-detail mono", model), el("span", missing ? "state warn" : "state", state));
@@ -2014,7 +2042,7 @@
         if (!profile.id) list.append(rowOf(profile));
         const add = button(tr("Add connection", "添加连接"), async () => {
           if (!await discard()) return;
-          const preset = data.presets[0];
+          const preset = data.presets.find((p) => p.id === "custom") || data.presets[0];
           await redraw({ name: "", config: { ...preset.config }, preset: preset.id });
         }, "quiet-btn");
         add.prepend(icon("plus"));
@@ -2161,6 +2189,17 @@
           + "A key from the environment takes priority.",
         "可选，用于保存或替换密钥。仅保存在 auth.json，不写入 config.json；环境变量中的密钥优先。"), key);
       if (profile && !ready && profile.id) keyCard.classList.add("needs");
+      // A local server may need no key at all: say so where the key is asked for, and say when one is needed.
+      const keyDetail = keyCard.querySelector(".what span");
+      const loopback = (base) => /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(base.trim());
+      const updateKeyDetail = () => {
+        if (!keyDetail || keyState[profile?.credential?.source]) return;
+        keyDetail.textContent = loopback(fields.api_base.value)
+          ? tr("Optional for a local server; a remote service needs a key.", "本地服务可不填；远程服务需要密钥。")
+          : tr("Needed before this connection can be used.", "设置后才能使用这个连接。");
+      };
+      fields.api_base.addEventListener("input", updateKeyDetail);
+      updateKeyDetail();
       if (!profile) connection.push(keyCard);
       if (profile?.credential?.saved) connection.push(card(tr("Remove saved key", "移除已保存的密钥"), tr(
         "Applied when saving. Shared key variables affect other connections too; environment variables stay unchanged.",
@@ -2352,7 +2391,24 @@
       // a link under the field it fills, so the box lines up with every other box
       browse.className = "link-btn load-models";
       model.querySelector(".what").append(browse);
+      // A rule the server would refuse, or refuse on save, said where the form is: the server's own words.
+      const formNote = el("span", "note form-error");
+      formNote.setAttribute("role", "status");
+      formNote.hidden = true;
       const save = button(profile ? tr("Save", "保存") : tr("Save defaults", "保存默认配置"), async () => {
+        formNote.hidden = true;
+        const typedName = profile ? profileName.value.trim() : "";
+        if (profile && (!typedName || typedName.length > 80)) {
+          formNote.textContent = tr("Name the connection (1–80 characters).", "请填写连接名称（1–80 个字符）。");
+          formNote.hidden = false; profileName.focus();
+          return;
+        }
+        if (provider.value === "openai-chat" && !fields.api_base.value.trim()) {
+          formNote.textContent = tr("Enter the service's address, such as https://…/v1.",
+            "请填写服务地址，例如 https://…/v1。");
+          formNote.hidden = false; fields.api_base.focus();
+          return;
+        }
         const selectedModel = fields.model.value.trim();
         await refreshLimits();
         if (fields.model.value.trim() !== selectedModel) throw new Error(tr(
@@ -2418,7 +2474,7 @@
         try {
           let result;
           if (profile) {
-            result = await post("connection", { id: profile.id || null, name: profileName.value,
+            result = await post("connection", { id: profile.id || null, name: typedName,
               config: next, key: key.value || null, remove_key: removeKey, default: makeDefault });
             key.value = "";
           } else await post("advanced", { values: next });
@@ -2434,6 +2490,9 @@
           if (options.saved) await options.saved(result);
           toast(profile && !options.isDefault && !makeDefault ? tr("Connection saved", "连接已保存")
             : tr("Defaults saved for new conversations", "已保存新会话默认值"));
+        } catch (error) {
+          formNote.textContent = error.message;
+          formNote.hidden = false;
         } finally {
           saving = false;
           for (const [node, disabled] of controls) node.disabled = disabled;
@@ -2464,7 +2523,7 @@
           effort, tierCard, keyCard, ...forNew, signInHint,
           disclosure(tr("Endpoint and authentication", "接口与认证"), ...connection, ...requestFields),
           disclosure(tr("Per-model overrides", "单模型覆盖"), modelOptions),
-          actions("", ...(options.footer || []), save));
+          actions("", ...(options.footer || []), formNote, save));
       }
       if (profile && !profile.id && profile.preset === "custom") body.querySelector("details").open = true;
       void refreshLimits();

@@ -940,13 +940,79 @@ impl Workbench {
         match action {
             "connection" | "connection-models" => {
                 if action == "connection-models" {
-                    // The models a connection offers: the ones saved for it, else nothing to show yet.
-                    let config = crate::connections::validate(data.get("config").unwrap_or(&Value::Null))
-                        .map_err(|e| WorkbenchError::coded(e.message, e.status, e.code))?;
-                    let models = crate::connections::saved_models(&config).unwrap_or_default();
+                    // The models a connection offers: its saved list, its configured model, and — for an edit not
+                    // yet saved — the draft config the editor submitted. The page sends only the connection ID.
+                    let (config, mut models) = match data.get("config").and_then(Value::as_object) {
+                        Some(_) => {
+                            let config = crate::connections::validate(data.get("config").unwrap_or(&Value::Null))
+                                .map_err(|e| WorkbenchError::coded(e.message, e.status, e.code))?;
+                            let models = crate::connections::saved_models(&config).unwrap_or_default();
+                            (config, models)
+                        }
+                        None => {
+                            let id = data.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+                                .ok_or_else(|| WorkbenchError::new("Choose a connection.", 400))?;
+                            let all = crate::settings::load_settings();
+                            let profile = all.get("connections").and_then(|c| c.get(id))
+                                .ok_or_else(|| WorkbenchError::new("Connection not found.", 404))?;
+                            let config = crate::connections::validate(profile.get("config").unwrap_or(&Value::Null))
+                                .map_err(|e| WorkbenchError::coded(e.message, e.status, e.code))?;
+                            let models = profile.get("models").and_then(Value::as_array).map(|list| {
+                                list.iter().filter_map(|m| m.as_str().map(str::to_string)).collect::<Vec<String>>()
+                            }).unwrap_or_default();
+                            (config, models)
+                        }
+                    };
+                    // A configured model is one the connection offers, even when no list was saved for it.
+                    if let Some(current) = config.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+                        if !models.iter().any(|m| m == current) {
+                            models.push(current.to_string());
+                        }
+                    }
+                    // What the service itself lists, asked with the credential a request would use. A check is
+                    // not a save: a refusal or an unreachable service leaves the saved list to show instead.
+                    let provider = crate::providers::ProviderKind::parse(config.get("provider").and_then(Value::as_str))
+                        .unwrap_or(crate::providers::ProviderKind::Responses);
+                    let base = config.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty())
+                        .unwrap_or_else(|| provider.api_base()).to_string();
+                    if !base.is_empty() {
+                        let mode = config.get("auth").and_then(Value::as_str).unwrap_or("auto");
+                        let env = config.get("gateway").and_then(|g| g.get("api_key_env")).filter(|v| truthy(v))
+                            .or_else(|| config.get("api_key_env").filter(|v| truthy(v)))
+                            .and_then(Value::as_str).unwrap_or(provider.api_key_env());
+                        let official = base.trim_end_matches('/') == provider.api_base().trim_end_matches('/');
+                        let token = if provider == crate::providers::ProviderKind::Responses && official
+                            && matches!(mode, "auto" | "chatgpt") && crate::auth::Store::new().has_login() {
+                            crate::auth::Store::new().access_token(false).unwrap_or_default()
+                        } else {
+                            std::env::var(env).ok().filter(|v| !v.is_empty())
+                                .or_else(|| crate::auth::api_key(env)).unwrap_or_default()
+                        };
+                        if let Ok(listed) = crate::models::refresh_models(&token, &base, provider.name()) {
+                            for model in listed {
+                                let id = model.get("slug").or_else(|| model.get("id")).and_then(Value::as_str);
+                                if let Some(id) = id.filter(|id| !id.is_empty()) {
+                                    if !models.iter().any(|m| m == id) {
+                                        models.push(id.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return Ok(json!({"models": models, "current": config.get("model").cloned().unwrap_or(Value::Null)}));
                 }
-                let done = crate::connections::mutate(data.as_object().unwrap_or(&Map::new()))
+                // The connection form may name the model beside the config as well as in it; the config wins, and
+                // connections::mutate stays the one schema both interfaces save through.
+                let mut request = data.as_object().cloned().unwrap_or_default();
+                if request.get("operation").and_then(Value::as_str).unwrap_or("save") == "save" {
+                    let model = request.get("model").filter(|m| m.is_string()).cloned();
+                    if let (Some(model), Some(config)) = (model, request.get_mut("config").and_then(Value::as_object_mut)) {
+                        if !config.get("model").is_some_and(truthy) {
+                            config.insert("model".into(), model);
+                        }
+                    }
+                }
+                let done = crate::connections::mutate(&request)
                     .map_err(|e| WorkbenchError::coded(e.message, e.status, e.code))?;
                 return Ok(json!({"id": done.id, "check_required": done.check_required}));
             }

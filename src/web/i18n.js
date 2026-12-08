@@ -491,9 +491,15 @@
     "Nothing to commit": "没有可提交的内容", "Git actions": "Git 操作",
     "Close (Esc)": "关闭（Esc）", "Show": "显示", "Sort by": "排序",
     "View options and actions": "显示选项与操作", "Folder actions": "文件夹操作", "Filter this folder": "筛选当前文件夹",
+    "Add a provider…": "添加服务商…", "No saved models": "没有已保存的模型",
+    "Optional for a local server; a remote service needs a key.": "本地服务可不填；远程服务需要密钥。",
+    "Service default address": "服务默认地址",
+    "Name the connection (1–80 characters).": "请填写连接名称（1–80 个字符）。",
+    "Enter the service's address, such as https://…/v1.": "请填写服务地址，例如 https://…/v1。",
   });
   patterns.push(
     [/^(\d+)% left$/, "剩余 $1%"], [/^Resets in (.+)$/, "$1 后重置"], [/^(\d+)h limit$/, "$1 小时限额"],
+    [/^(\d+) models saved$/, "$1 个模型已保存"],
     [/^(\d+)-day limit$/, "$1 天限额"], [/^Weekly limit$/, "每周限额"],
     [/^(.+) · Through your gateway$/, "$1 · 通过你的网关"],
     [/^(.+) · The (.+) API, at (.+)$/, "$1 · $2 接口，地址 $3"],

@@ -678,6 +678,9 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .pop.models .model-list .i { width: 15px; height: 15px; flex: none; color: var(--violet); }
 .pop.models .empty { color: var(--muted); font-size: 13px; padding: 10px; margin: 0; }
 .pop.models .efforts { border-top: 1px solid var(--hair); padding: 6px 4px 2px; }
+.pop.models .add-provider { border-top: 1px solid var(--hair); padding: 7px 10px; text-align: left;
+  color: var(--muted); font-size: 13px; border-radius: 0 0 7px 7px; }
+.pop.models .add-provider:hover { color: var(--ink); background: var(--hover); }
 .pop.models .efforts .sub { display: block; padding: 0 6px 6px; }
 .pop.models .seg { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--hover); }
 .pop.models .seg button { flex: 1; justify-content: center; padding: 4px 0; font-size: 12.5px; border-radius: 6px;
@@ -1368,6 +1371,7 @@ dialog.settings .seg button.glyph .i { display: block; width: 17px; height: 17px
   clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .settings-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 18px; }
 .settings-actions .note { margin-right: auto; font-size: 13px; color: var(--muted); }
+.settings-actions .note.form-error { color: var(--red); }
 dialog.settings details.more-settings { margin-top: 16px; border: 1px solid var(--set-line); border-radius: 16px;
   background: var(--set-card); overflow: hidden; }
 dialog.settings details.more-settings:has(+ details.more-settings) { border-bottom-left-radius: 0;
@@ -1694,6 +1698,8 @@ dialog.settings .connection-row[tabindex] { cursor: pointer; }
 dialog.settings .connection-row[tabindex]:hover { background: color-mix(in srgb, var(--raised) 94%, var(--ink)); }
 dialog.settings .connection-row[tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 dialog.settings .connection-row.selected { background: color-mix(in srgb, var(--ink) 5%, var(--set-card)); }
+dialog.settings .connection-row .conn-meta { margin-top: 1px; }
+dialog.settings .connection-row .conn-meta .svc-detail { font-size: 11.5px; }
 dialog.settings .card .what .svc-line .state { flex: none; color: var(--soft); font-size: 12px; }
 dialog.settings .card .what .svc-line .state::before { content: "·"; margin-right: 8px; color: var(--faint); }
 dialog.settings .card .what .svc-line .state.warn { color: var(--amber); }

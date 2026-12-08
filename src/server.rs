@@ -1196,7 +1196,13 @@ fn token_urlsafe(bytes: usize) -> String {
 /// listed model takes at this service.
 fn models_reply(cfg: &Map<String, Value>) -> Api<Value> {
     let config = crate::config::Config(cfg.clone());
-    let models = crate::connections::saved_models(cfg).unwrap_or_default();
+    let mut models = crate::connections::saved_models(cfg).unwrap_or_default();
+    // The model a connection is set to is one it offers, even when no list was saved for it.
+    if let Some(current) = cfg.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+        if !models.iter().any(|m| m == current) {
+            models.push(current.to_string());
+        }
+    }
     let mut efforts = Map::new();
     for name in &models {
         efforts.insert(name.clone(), json!(control::model_efforts(&config, Some(name))));
@@ -1444,7 +1450,11 @@ impl Server {
                 let cfg = match q.get("connection").filter(|c| !c.is_empty()) {
                     Some(cid) => {
                         let all = settings::load_settings();
-                        all.get("connections").and_then(|c| c.get(cid.as_str())).and_then(|p| p.get("config")).and_then(Value::as_object).cloned().unwrap_or_default()
+                        let mut cfg = all.get("connections").and_then(|c| c.get(cid.as_str())).and_then(|p| p.get("config"))
+                            .and_then(Value::as_object).cloned().unwrap_or_default();
+                        // The profile's saved list is found by its own connection ID, which a profile carries only as its key.
+                        cfg.insert("connection_id".into(), json!(cid));
+                        cfg
                     }
                     None => settings::new_config(hub.location(&query)?.as_deref().unwrap_or(&hub.cwd), true, &Map::new()).map_err(ApiError::from)?,
                 };
