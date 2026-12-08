@@ -221,7 +221,7 @@ pub fn run_doctor(args: &[String]) -> i32 {
     };
     let node = if platform::which("node").is_some() { "yes" } else { "no" };
     lines.push(row("✓", "tools", &format!("editor={editor}, clipboard={clip}, node={node}")));
-    // 5. Disk usage under ~/.freehand
+    // 5. Disk usage under the home
     let sizes: Vec<(&str, u64)> = ["sessions", "trace", "snapshots", "trash", "web.log"].iter().map(|name| (*name, dir_bytes(&home.join(name)))).collect();
     let total: u64 = sizes.iter().map(|(_, v)| *v).sum();
     let parts: Vec<String> = sizes.iter().filter(|(_, v)| *v > 0).map(|(k, v)| format!("{k} {}", fmt_bytes(*v))).collect();
@@ -234,7 +234,7 @@ pub fn run_doctor(args: &[String]) -> i32 {
     i32::from(!ok)
 }
 
-/// Reclaim disk space under ~/.freehand (old trash, orphan traces, stale snapshots, rotated logs, old outputs).
+/// Reclaim disk space under the home (old trash, orphan traces, stale snapshots, rotated logs, old outputs).
 pub fn run_gc(args: &[String]) -> i32 {
     let parsed = match cliargs::parse("gc", args, &["--days"], &["--dry-run"]) {
         Ok(p) => p,

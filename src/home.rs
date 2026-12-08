@@ -1,5 +1,5 @@
-//! Files under FreeHand's home ($FREEHAND_HOME, default ~/.freehand) and the small helpers every module needs to
-//! read and write them the way FreeHand does.
+//! Files under this program's home ($HANDFREE_HOME, else $FREEHAND_HOME, default ~/.handfree), in the layout
+//! FreeHand writes, and the small helpers every module needs to read and write them.
 
 use crate::platform;
 use crate::pyjson;
@@ -13,14 +13,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use crate::platform::{FileLock, LocalTime};
 
 pub fn home() -> PathBuf {
-    resolved_home(|name| std::env::var(name).ok()).unwrap_or_else(|| user_home().join(".freehand"))
+    if let Some(dir) = resolved_home(|name| std::env::var(name).ok()) {
+        return dir;
+    }
+    let user = user_home();
+    let mine = user.join(".handfree");
+    let theirs = user.join(".freehand");
+    // One move, the first time this runs against an existing FreeHand home: sessions, config and sign-in move
+    // with it. If the move is refused the old home is used as it stands rather than losing it.
+    if !mine.exists() && theirs.is_dir() && fs::rename(&theirs, &mine).is_err() && !mine.exists() {
+        return theirs;
+    }
+    mine
 }
 
 /// `FREEHAND_HOME` is FreeHand's own variable; `HANDFREE_HOME` is the same home under this program's name. The
 /// first one set (and not empty) wins, and it is the one this program writes to. This is the only place either is
 /// read, so the alias means the same home everywhere.
 fn resolved_home(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    ["FREEHAND_HOME", "HANDFREE_HOME"]
+    ["HANDFREE_HOME", "FREEHAND_HOME"]
         .iter()
         .find_map(|name| lookup(name).filter(|dir| !dir.is_empty()).map(PathBuf::from))
 }

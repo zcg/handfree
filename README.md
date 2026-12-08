@@ -81,7 +81,7 @@ handfree -p "task" \
 ```
 
 `--provider` takes `openai-responses`, `anthropic` or `openai-chat`; a local or LAN endpoint needs no key. You
-can also declare it once as a connection — in `~/.freehand/config.json`, or in the interface with `/provider`
+can also declare it once as a connection — in `~/.handfree/config.json`, or in the interface with `/provider`
 and Settings → Connections — and both interfaces see the same profile.
 
 ---
@@ -140,7 +140,7 @@ configured for the session.
 
 Windows is a first-class target, not a compatibility mode.
 
-- **The shell is configurable and defaults to PowerShell.** `"shell": "pwsh"` in `~/.freehand/config.json`
+- **The shell is configurable and defaults to PowerShell.** `"shell": "pwsh"` in `~/.handfree/config.json`
   selects `pwsh`, `powershell`, `bash` or `cmd`; the system prompt, the tool description and the environment
   block all follow it, so the model is told to write PowerShell when that is what runs the command.
 - **Process trees die properly.** Each spawned command joins a job object with kill-on-close, so a cancelled
@@ -152,16 +152,20 @@ Windows is a first-class target, not a compatibility mode.
 
 ## Compatible with FreeHand
 
-handfree keeps its sessions where FreeHand does — `$FREEHAND_HOME/sessions/`, defaulting to `~/.freehand` —
-with the same files written the same way. `FREEHAND_HOME` and the `freehand` name on the wire are deliberate:
-the layout *is* the compatibility, and FreeHand's trace reader rebuilds every request handfree recorded.
+handfree keeps its home at `~/.handfree` (`$HANDFREE_HOME` overrides it), in the same layout FreeHand uses —
+`sessions/<id>/` with `prompt.md`, `config.json`, `transcript.json`, `log/journal.jsonl`, `.state/meta.json`,
+and the call trace beside it — with the same files written the same way. The first run moves an existing
+`~/.handfree` across, so sessions, config and sign-in come with you. Point `FREEHAND_HOME` at the old home to
+keep both programs on one set of sessions; the `freehand` name on the wire and FreeHand's trace reader both
+still work, because the layout *is* the compatibility.
 
 - the same `config.json` keys, connection profiles, trusted folders, hooks, skills and MCP server list;
 - the same `auth.json`, so a ChatGPT sign-in is refreshed by whichever of the two finds it due;
 - ACP v1 on both sides, so either can be the agent an editor runs;
 - the same prompt (`src/prompt.md` is FreeHand's system prompt, unchanged).
 
-`HANDFREE_HOME` is accepted as a fallback when `FREEHAND_HOME` is unset.
+`FREEHAND_HOME` is still honoured when `HANDFREE_HOME` is unset, and an existing `~/.freehand` is moved to
+`~/.handfree` on first run rather than abandoned.
 
 ---
 
