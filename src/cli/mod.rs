@@ -13,8 +13,7 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const USAGE: &str = "usage: handfree [-p TASK] [--json] [-c | --resume [SESSION]] [--fork] [--model MODEL] [--effort LEVEL]
                  [--provider {openai-responses,anthropic,openai-chat}] [--api-base URL] [--api-key-env NAME]
 
-A Rust port of the FreeHand agent harness. Sessions live in $HANDFREE_HOME (default ~/.handfree), in FreeHand's
-layout: set FREEHAND_HOME to share them with freehand.
+A Rust port of the FreeHand agent harness. Sessions live in $FREEHAND_HOME (default ~/.freehand), shared with freehand.
 
   -p, --print TASK       run TASK headless; activity goes to stderr, the final reply to stdout (`-p -` reads stdin)
   --json                 with -p: one JSON event per line on stdout (text, tool_start, tool_end, context_edit, ...,
@@ -42,7 +41,7 @@ commands (each takes --help):
   skills                 the skills a session started here is told about
   web                    the interface in a browser window, served to this machine only
   doctor                 offline environment and security self-check (no API calls)
-  gc                     reclaim disk space under the home (old trash, orphan traces, snapshots)
+  gc                     reclaim disk space under ~/.freehand (old trash, orphan traces, snapshots)
   update                 upgrade Freehand with the tool that installed it (uv, pipx or pip)
   check [SERVICE]        live check of a provider or sign-in with a tiny agent run
   web                    the interface in a browser window, served to this machine only

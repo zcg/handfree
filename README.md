@@ -61,9 +61,11 @@ last on both, and only when the toolchain is actually installed. When none of th
 `~/.local/bin`, or `%LOCALAPPDATA%\handfree\bin` — and adds that directory to your shell profile or user PATH inside
 one marked block, so running the script again cannot duplicate it.
 
+Both scripts install **the newest release**, from `releases/latest/download`, so there is no version to pick
+and nothing to keep up to date by hand.
+
 | | |
 |---|---|
-| `HANDFREE_VERSION=v0.1.0` | install a specific release instead of the latest |
 | `HANDFREE_PREFIX=…` | install somewhere else; the binary goes in `<prefix>/bin` |
 | `HANDFREE_REPO=…` | install from a fork |
 | `HANDFREE_NO_PATH=1` | leave your shell profile or user PATH alone |
@@ -73,12 +75,14 @@ Prebuilt archives, one per platform:
 
 | Platform | Asset |
 |---|---|
-| Linux x64 | `handfree-<version>-linux-x64.tar.gz` |
-| Linux arm64 | `handfree-<version>-linux-arm64.tar.gz` |
-| macOS Intel | `handfree-<version>-macos-x64.tar.gz` |
-| macOS Apple silicon | `handfree-<version>-macos-arm64.tar.gz` |
-| Windows x64 | `handfree-<version>-windows-x64.zip` |
-| Windows arm64 | `handfree-<version>-windows-arm64.zip` |
+| Linux x64 | `handfree-linux-x64.tar.gz` |
+| Linux arm64 | `handfree-linux-arm64.tar.gz` |
+| macOS Intel | `handfree-macos-x64.tar.gz` |
+| macOS Apple silicon | `handfree-macos-arm64.tar.gz` |
+| Windows x64 | `handfree-windows-x64.zip` |
+| Windows arm64 | `handfree-windows-arm64.zip` |
+
+Every archive is a `cargo build --release` artifact, and each release carries a `SHA256SUMS` file beside them.
 
 ### From source
 

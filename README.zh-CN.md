@@ -55,9 +55,10 @@ Windows 上依次看 `~/.local/bin`、`~/bin`、Rust 自己的 `$CARGO_HOME/bin`
 `~/.local/bin`，或 `%LOCALAPPDATA%\handfree\bin` —— 并在 shell 配置或用户 PATH 里用一个带标记的区块加进去，
 重复运行不会写重复。
 
+两个脚本都**安装最新版本**，走 `releases/latest/download`，不需要选版本，也没有需要手动跟进的东西。
+
 | 变量 | 作用 |
 |---|---|
-| `HANDFREE_VERSION=v0.1.0` | 装指定版本，而不是最新版 |
 | `HANDFREE_PREFIX=…` | 装到别处，二进制落在 `<prefix>/bin` |
 | `HANDFREE_REPO=…` | 从自己的 fork 装 |
 | `HANDFREE_NO_PATH=1` | 不动你的 shell 配置或用户 PATH |
@@ -67,12 +68,14 @@ Windows 上依次看 `~/.local/bin`、`~/bin`、Rust 自己的 `$CARGO_HOME/bin`
 
 | 平台 | 文件 |
 |---|---|
-| Linux x64 | `handfree-<version>-linux-x64.tar.gz` |
-| Linux arm64 | `handfree-<version>-linux-arm64.tar.gz` |
-| macOS Intel | `handfree-<version>-macos-x64.tar.gz` |
-| macOS Apple silicon | `handfree-<version>-macos-arm64.tar.gz` |
-| Windows x64 | `handfree-<version>-windows-x64.zip` |
-| Windows arm64 | `handfree-<version>-windows-arm64.zip` |
+| Linux x64 | `handfree-linux-x64.tar.gz` |
+| Linux arm64 | `handfree-linux-arm64.tar.gz` |
+| macOS Intel | `handfree-macos-x64.tar.gz` |
+| macOS Apple silicon | `handfree-macos-arm64.tar.gz` |
+| Windows x64 | `handfree-windows-x64.zip` |
+| Windows arm64 | `handfree-windows-arm64.zip` |
+
+每个压缩包都是 `cargo build --release` 的产物，每个 Release 旁边都带一个 `SHA256SUMS`。
 
 ### 从源码
 

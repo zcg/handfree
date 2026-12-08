@@ -1,5 +1,6 @@
-//! Files under this program's home ($HANDFREE_HOME, else $FREEHAND_HOME, default ~/.handfree), in the layout
-//! FreeHand writes, and the small helpers every module needs to read and write them.
+//! Files under FreeHand's home ($FREEHAND_HOME, default ~/.freehand) and the small helpers every module needs
+//! to read and write them the way FreeHand does. Sharing the home is the compatibility: sessions, config and
+//! the sign-in are the same files, so `freehand` and `handfree` continue each other's work.
 
 use crate::platform;
 use crate::pyjson;
@@ -13,25 +14,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use crate::platform::{FileLock, LocalTime};
 
 pub fn home() -> PathBuf {
-    if let Some(dir) = resolved_home(|name| std::env::var(name).ok()) {
-        return dir;
-    }
-    let user = user_home();
-    let mine = user.join(".handfree");
-    let theirs = user.join(".freehand");
-    // One move, the first time this runs against an existing FreeHand home: sessions, config and sign-in move
-    // with it. If the move is refused the old home is used as it stands rather than losing it.
-    if !mine.exists() && theirs.is_dir() && fs::rename(&theirs, &mine).is_err() && !mine.exists() {
-        return theirs;
-    }
-    mine
+    resolved_home(|name| std::env::var(name).ok()).unwrap_or_else(|| user_home().join(".freehand"))
 }
 
-/// `FREEHAND_HOME` is FreeHand's own variable; `HANDFREE_HOME` is the same home under this program's name. The
-/// first one set (and not empty) wins, and it is the one this program writes to. This is the only place either is
-/// read, so the alias means the same home everywhere.
+/// `FREEHAND_HOME` is FreeHand's own variable and wins; `HANDFREE_HOME` is the same home under this program's
+/// name, for a machine that wants them apart. This is the only place either is read.
 fn resolved_home(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    ["HANDFREE_HOME", "FREEHAND_HOME"]
+    ["FREEHAND_HOME", "HANDFREE_HOME"]
         .iter()
         .find_map(|name| lookup(name).filter(|dir| !dir.is_empty()).map(PathBuf::from))
 }
@@ -204,10 +193,10 @@ mod tests {
     }
 
     #[test]
-    fn handfree_home_wins_and_freehand_home_is_the_fallback() {
-        assert_eq!(picked(&[("FREEHAND_HOME", "/a"), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
-        assert_eq!(picked(&[("FREEHAND_HOME", "/a")]), Some(PathBuf::from("/a")));
-        assert_eq!(picked(&[("HANDFREE_HOME", ""), ("FREEHAND_HOME", "/a")]), Some(PathBuf::from("/a")));
+    fn freehand_home_wins_and_handfree_home_is_the_fallback() {
+        assert_eq!(picked(&[("FREEHAND_HOME", "/a"), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/a")));
+        assert_eq!(picked(&[("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
+        assert_eq!(picked(&[("FREEHAND_HOME", ""), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
         assert_eq!(picked(&[]), None);
     }
 

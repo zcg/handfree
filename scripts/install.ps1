@@ -11,9 +11,6 @@
     Windows runs the x64 archive under emulation on Arm machines, so the architecture is read from the
     process as well as the OS: PROCESSOR_ARCHITEW6432 is set when a 32-bit host is running on a 64-bit OS.
 
-.PARAMETER Version
-    A release tag such as v0.1.0. Default: the latest release.
-
 .PARAMETER Prefix
     Install under here, binary in <prefix>\bin. Wins over the PATH search.
 
@@ -34,7 +31,6 @@
 #>
 param(
     [string] $Repo    = $(if ($env:HANDFREE_REPO)    { $env:HANDFREE_REPO }    else { 'zcg/handfree' }),
-    [string] $Version = $env:HANDFREE_VERSION,
     [string] $Prefix  = $env:HANDFREE_PREFIX,
     [switch] $NoPath,
     [switch] $DryRun
@@ -110,15 +106,10 @@ $onPath = Test-OnPath $bin
 Say "handfree for $name"
 Note "install directory: $bin$(if ($onPath) { ' (already on PATH)' })"
 
-if ($Version) {
-    $version = $Version.TrimStart('v')
-    $base    = "https://github.com/$Repo/releases/download/v$version"
-    $asset   = "handfree-$version-$name.zip"
-} else {
-    $base  = "https://github.com/$Repo/releases/latest/download"
-    $asset = "handfree-$name.zip"
-}
-Note "asset: $asset"
+# `releases/latest/download` is a stable URL: the assets carry no version, so the newest release always resolves.
+$base  = "https://github.com/$Repo/releases/latest/download"
+$asset = "handfree-$name.zip"
+Note "asset: $asset (latest release)"
 
 if ($DryRun) {
     Say ''

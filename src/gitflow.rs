@@ -341,7 +341,7 @@ pub fn branch_name(raw: &str) -> Result<String, GitError> {
 }
 
 /// A worktree of `project`'s repository on a new `branch` (from `base`, else from what is checked out), in
-/// ~/.handfree/worktrees/<repository>/: its own files and index, the same history.
+/// ~/.freehand/worktrees/<repository>/: its own files and index, the same history.
 pub fn new_worktree(project: &Path, branch: &str, base: &str) -> Result<PathBuf, GitError> {
     let root = git_root(project)?;
     let branch = branch_name(branch)?;

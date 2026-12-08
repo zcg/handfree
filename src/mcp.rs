@@ -1,6 +1,6 @@
 //! MCP servers, reached from the command line: `handfree mcp tools <server>`, `handfree mcp call <server> <tool>`.
 //!
-//! Servers are named under "mcp_servers" in `~/.handfree/config.json`, the same file and format FreeHand writes.
+//! Servers are named under "mcp_servers" in `~/.freehand/config.json`, the same file and format FreeHand writes.
 //! A server with "command" is started for each call and spoken to over standard input and output; one with "url"
 //! is spoken to over HTTP (a POST per message, answered as JSON or as an event stream). `${NAME}` in env and
 //! headers is taken from the environment. A server's own requests are answered "not supported".

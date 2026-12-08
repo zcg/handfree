@@ -8,7 +8,6 @@
 #
 # Environment:
 #   HANDFREE_REPO      GitHub repository, default zcg/handfree
-#   HANDFREE_VERSION   a tag such as v0.1.0, default the latest release
 #   HANDFREE_PREFIX    install under here, binary in <prefix>/bin (always wins over the PATH search)
 #   HANDFREE_NO_PATH   set to 1 to leave shell profiles alone
 #   HANDFREE_DRY_RUN   set to 1 to print the decision and stop before downloading
@@ -81,16 +80,10 @@ printf '%s' ":$PATH:" | grep -q ":$bin_dir:" && on_path=yes
 say "handfree for $name"
 note "install directory: $bin_dir$( [ "$on_path" = yes ] && printf ' (already on PATH)' )"
 
-# A release URL for either a tag or "latest".
-if [ -n "${HANDFREE_VERSION:-}" ]; then
-  version="${HANDFREE_VERSION#v}"
-  base="https://github.com/$REPO/releases/download/v$version"
-  asset="handfree-$version-$name.tar.gz"
-else
-  base="https://github.com/$REPO/releases/latest/download"
-  asset="handfree-$name.tar.gz"
-fi
-note "asset: $asset"
+# `releases/latest/download` is a stable URL: the assets carry no version, so the newest release always resolves.
+base="https://github.com/$REPO/releases/latest/download"
+asset="handfree-$name.tar.gz"
+note "asset: $asset (latest release)"
 
 if [ "$DRY" = 1 ]; then
   say ""

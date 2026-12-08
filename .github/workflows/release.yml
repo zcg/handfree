@@ -13,7 +13,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # One name per artifact: `handfree-<version>-<name>.zip|tar.gz`.
+  # One name per artifact, unversioned so `releases/latest/download/` resolves: handfree-<name>.zip|tar.gz
   BIN: handfree
 
 jobs:
@@ -56,9 +56,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          [ -z "$version" ] && version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          out="$BIN-$version-${{ matrix.name }}.zip"
+          # Unversioned on purpose: `releases/latest/download/<name>` is a stable URL the installers use,
+          # and each release already has its own set of assets.
+          out="$BIN-${{ matrix.name }}.zip"
           cp "target/${{ matrix.target }}/release/handfree.exe" handfree.exe
           tar -a -c -f "$out" handfree.exe
           rm handfree.exe
@@ -69,9 +69,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          [ -z "$version" ] && version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          out="$BIN-$version-${{ matrix.name }}.tar.gz"
+          out="$BIN-${{ matrix.name }}.tar.gz"
           cp "target/${{ matrix.target }}/release/handfree" handfree
           chmod +x handfree
           tar czf "$out" handfree
