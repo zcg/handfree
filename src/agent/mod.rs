@@ -309,6 +309,11 @@ impl Agent {
     }
 
     /// The interface's inbox, written while a turn runs and shared with the thread that owns this agent.
+    /// Adopt the interface's queue, and its steer slot with it.
+    ///
+    /// Takes the inbox lock briefly to clone the slot. Every caller runs this at setup, before a turn exists
+    /// (`control.rs` when the session opens, `host.rs` on the turn thread's first line), so nothing can hold
+    /// that lock here; do not call it from inside the queue or from a turn's observer.
     pub fn set_inbox(&mut self, inbox: Arc<Mutex<Inbox>>) {
         // The queue steers a running response through this slot; the call installs its hook there, so both
         // sides must be the same cell.

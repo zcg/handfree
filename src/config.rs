@@ -115,6 +115,16 @@ pub struct Config(pub Map<String, Value>);
 
 static NULL: Value = Value::Null;
 
+/// Whether a model slug names the GPT-6 family or later (`gpt-6`, `gpt-6.1`, `gpt-6-mini`, `gpt-10`): the models
+/// whose Responses endpoint takes a `response.steer` frame.
+fn is_gpt6_family(slug: &str) -> bool {
+    let Some(rest) = slug.strip_prefix("gpt-") else { return false };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let Ok(major) = digits.parse::<u32>() else { return false };
+    let tail = &rest[digits.len()..];
+    major >= 6 && (tail.is_empty() || tail.starts_with('.') || tail.starts_with('-'))
+}
+
 impl Config {
     pub fn defaults() -> Config {
         Config(default_config())
@@ -181,8 +191,7 @@ impl Config {
         let base = self.text_or("api_base", "");
         let host = base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").to_ascii_lowercase();
         let slug = self.model().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-        let gpt6 = regex_lite::Regex::new(r"gpt-(?:[6-9]|\d{2,})(?:[.\-]|$)").expect("a literal pattern").is_match(&slug);
-        host == "api.openai.com" && gpt6
+        host == "api.openai.com" && is_gpt6_family(&slug)
     }
 
     pub fn flag(&self, key: &str, default: bool) -> bool {
