@@ -75,13 +75,48 @@ pub fn read_json(path: &Path) -> Option<Value> {
 
 /// Written as FreeHand writes a session's files (`indent=1`, a final newline), through a temporary file so a reader
 /// never sees half of it. Returns the bytes written.
+///
+/// The temporary file carries this process and a random suffix in its name. A fixed `<file>.tmp` is shared by
+/// every writer of that file, and the TUI and the web server write the same session: with one name, whoever
+/// renames first takes the other writer's temporary file with it, and the second rename fails with "the system
+/// cannot find the file specified". Two writers of 300 files each lost five writes that way.
 pub fn write_json(path: &Path, data: &Value) -> std::io::Result<Vec<u8>> {
     let raw = (pyjson::indented(data) + "\n").into_bytes();
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), random_hex(3)));
     fs::write(&tmp, &raw)?;
-    fs::rename(&tmp, path)?;
+    if let Err(e) = replace(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(raw)
+}
+
+/// `fs::rename`, retried for a moment when Windows refuses it because another process has the file open.
+///
+/// Windows will not replace a file that somebody else holds open without delete-sharing, so a settings or
+/// session file written while the other half of the program (the TUI while the web server runs, or the other
+/// way round) has it open fails with "access denied" after a few milliseconds. The other process holds it only
+/// for as long as its own read or write takes, so a short retry turns a spurious failure into a success. Eight
+/// attempts with a growing pause come to about a second.
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // 5 is ERROR_ACCESS_DENIED, 32 ERROR_SHARING_VIOLATION and 145 ERROR_NOACCESS on Windows.
+                let busy = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(145));
+                attempt += 1;
+                if !busy || attempt >= 8 {
+                    return Err(e);
+                }
+                let pause = 10u64 * u64::from(attempt) * u64::from(attempt);
+                std::thread::sleep(std::time::Duration::from_millis(pause.min(150)));
+            }
+        }
+    }
 }
 
 /// Settings files are replaced through a uniquely named temporary file: several processes write them.
@@ -102,7 +137,14 @@ pub fn atomic_write(path: &Path, text: &str, mode: Option<u32>) -> std::io::Resu
         // Credentials and other private files: readable by this user alone (mode 0600, or a one-entry ACL).
         platform::restrict_to_current_user(&tmp, false)?;
     }
-    fs::rename(&tmp, path)
+    match replace(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // A temporary file nobody will ever rename is litter in the home directory.
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// `%Y-%m-%dT%H:%M:%SZ` of a Unix time.

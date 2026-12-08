@@ -570,7 +570,10 @@ impl PipeListener {
         }
         let mut overlapped = Box::new(OVERLAPPED::default());
         overlapped.hEvent = event;
-        if unsafe { ConnectNamedPipe(pipe, &mut overlapped as *mut Box<OVERLAPPED> as *mut OVERLAPPED) } == 0 {
+        // `&mut *overlapped` is the `OVERLAPPED` itself; `&mut overlapped` would be the box, and handing that to
+        // the kernel makes it write the completion into the box's own header.
+        let operation: *mut OVERLAPPED = &mut *overlapped;
+        if unsafe { ConnectNamedPipe(pipe, operation) } == 0 {
             let code = raw_error();
             // ERROR_PIPE_CONNECTED: a client was already there, which is a connection like any other.
             if code != ERROR_IO_PENDING && code != ERROR_PIPE_CONNECTED {
@@ -642,7 +645,9 @@ impl Drop for PipeListener {
                 // before the box that holds it is freed.
                 CancelIo(pipe);
                 let mut transferred = 0u32;
-                GetOverlappedResult(pipe, &*overlapped, &mut transferred, TRUE);
+                // This is expected to fail with ERROR_OPERATION_ABORTED: what matters is that it returns, which
+                // means the kernel is finished with the structure.
+                let _ = GetOverlappedResult(pipe, &*overlapped, &mut transferred, TRUE);
                 CloseHandle(pipe);
                 CloseHandle(event);
             }
@@ -721,12 +726,6 @@ impl PipeStream {
             }
         }
         out
-    }
-
-    /// The same write for a caller that has to know whether it worked: a failed write followed by a read waits
-    /// for an answer that was never asked for.
-    pub fn try_write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        self.write_all(data)
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {

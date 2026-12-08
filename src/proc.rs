@@ -7,6 +7,7 @@
 use crate::platform;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,17 +44,19 @@ pub fn output(mut command: Command, timeout: Duration) -> Result<Output, RunErro
     let mut child = command.spawn().map_err(RunError::Io)?;
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
-    // Both pipes are drained in threads of their own: a program that writes more than a pipe holds would otherwise
-    // block forever while this waits for it to end.
-    let out = thread::spawn(move || {
+    // Both pipes are drained in threads of their own, and each hands its bytes over when it reaches the end: a
+    // program that writes more than a pipe holds would otherwise block forever while this waits for it to end.
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err = thread::spawn(move || {
+    thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr.read_to_end(&mut buf);
-        buf
+        let _ = err_tx.send(buf);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -69,14 +72,22 @@ pub fn output(mut command: Command, timeout: Duration) -> Result<Output, RunErro
         if Instant::now() >= deadline {
             platform::kill_tree(&child);
             let _ = child.wait();
-            let _ = out.join();
-            let _ = err.join();
             return Err(RunError::Timeout);
         }
         thread::sleep(Duration::from_millis(5));
     };
-    Ok(Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+    // The program has ended, but something it started may still hold its pipes: a background process, a server
+    // the model was told to leave running. Waiting for the end of those pipes is waiting for a process this call
+    // knows nothing about, so what has been read is taken and the readers are given a moment to finish rather
+    // than all the time in the world. Joining them instead cost 20 seconds for a command that exits at once,
+    // against a deadline of three.
+    let stdout = out_rx.recv_timeout(PIPE_GRACE).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(PIPE_GRACE).unwrap_or_default();
+    Ok(Output { status, stdout, stderr })
 }
+
+/// How long the pipes of a program that has ended are waited for, in case something it started still holds them.
+const PIPE_GRACE: Duration = Duration::from_millis(250);
 
 /// What a program wrote, as Python's `encoding="utf-8", errors="replace"` reads it: undecodable bytes become
 /// U+FFFD rather than an error, so a diff or a Git message never fails on a file name that is not UTF-8.

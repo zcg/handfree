@@ -154,16 +154,7 @@ pub fn run_doctor(args: &[String]) -> i32 {
         }
         None => lines.push(row("!", "git", "not found (/undo snapshots disabled)")),
     }
-    // 2. Shell
-    let shell_bin = platform::which("bash").or_else(|| platform::which("sh"));
-    match &shell_bin {
-        Some(bin) => lines.push(row("✓", "shell", &bin.display().to_string())),
-        None => {
-            ok = false;
-            lines.push(row("✗", "shell", "neither bash nor sh found on PATH"));
-        }
-    }
-    // 3. Credentials & private file permissions
+    // 2. Credentials & private file permissions
     let cwd = std::env::current_dir().unwrap_or_default();
     let cfg = match settings::new_config(&cwd, true, &serde_json::Map::new()) {
         Ok(cfg) => Config(cfg),
@@ -172,6 +163,21 @@ pub fn run_doctor(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // 3. Shell — the one the commands run in, which is the configured `shell` and not whatever the platform
+    // would have picked. `platform::shell` resolves the setting the same way the bash tool does, so this row and
+    // the commands agree; a configured shell that is not installed is an error rather than a fallback to another
+    // shell, and `ok` is cleared so the exit code says the machine is not ready to run anything.
+    let configured = cfg.text("shell");
+    match platform::shell(configured) {
+        Ok(shell) => {
+            let source = if configured.is_some() { "configured" } else { "platform default" };
+            lines.push(row("✓", "shell", &format!("{} ({source}, {})", shell.program.display(), shell.label)));
+        }
+        Err(problem) => {
+            ok = false;
+            lines.push(row("✗", "shell", &problem));
+        }
+    }
     let prob = settings::credentials_problem(&cfg);
     if prob.is_some() {
         ok = false;

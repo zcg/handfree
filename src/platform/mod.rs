@@ -740,6 +740,23 @@ impl SocketAddr {
         }
     }
 
+    /// A file name that belongs to this address and to no other, for the lock that decides which process starts
+    /// the daemon behind it. On Windows the pipe itself lives in the pipe namespace and has no file, so the
+    /// name is derived from it; on Unix it is the socket's own path.
+    pub fn lock_file_name(&self) -> String {
+        match self {
+            #[cfg(unix)]
+            SocketAddr::Unix(path) => {
+                format!("{}.lock", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+            }
+            #[cfg(windows)]
+            SocketAddr::Pipe(name) => {
+                let stem = name.rsplit('\\').next().unwrap_or(name);
+                format!("{stem}.lock")
+            }
+        }
+    }
+
     /// Removes the address so a new daemon can bind it.
     pub fn remove(&self) {
         match self {
@@ -819,11 +836,6 @@ impl Stream {
         self.0.write_all(data);
     }
 
-    /// The same write, reporting why it failed. A caller that goes on to read after a failed write waits for an
-    /// answer that was never asked for, so the daemon uses this one and says so at once.
-    pub fn try_write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        self.0.try_write_all(data)
-    }
 }
 
 /// Connects to a daemon listening at `addr`.
@@ -893,10 +905,6 @@ mod imp {
         pub fn write_all(&mut self, data: &[u8]) {
             let _ = self.0.write_all(data);
         }
-
-        pub fn try_write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-            self.0.write_all(data)
-        }
     }
 }
 
@@ -937,10 +945,6 @@ mod imp {
 
         pub fn write_all(&mut self, data: &[u8]) {
             let _ = self.0.write_all(data);
-        }
-
-        pub fn try_write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-            self.0.try_write_all(data)
         }
     }
 }

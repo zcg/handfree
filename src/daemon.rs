@@ -7,10 +7,12 @@
 
 use crate::mcp::{expand, Client, McpError, McpSession, Result, TIMEOUT_S};
 use crate::config::truthy;
-use crate::platform::{self, SocketAddr};
+use crate::home;
+use crate::platform::{self, FileLock, SocketAddr};
 use crate::pyjson::unicode;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -73,9 +75,33 @@ fn answer(client: &mut Client, request: &Value) -> Result<Outcome> {
     }))
 }
 
+/// The file that says which process is the daemon behind `addr`. It is beside the socket on Unix and in
+/// FreeHand's home on Windows, where the pipe has no file of its own; the name comes from the address, so two
+/// different servers never share one lock.
+fn start_lock_path(addr: &SocketAddr) -> PathBuf {
+    match addr {
+        #[cfg(unix)]
+        SocketAddr::Unix(path) => path.with_file_name(addr.lock_file_name()),
+        #[cfg(windows)]
+        SocketAddr::Pipe(_) => home::home().join("mcp").join(addr.lock_file_name()),
+    }
+}
+
+/// The start lock: taken by every daemon, whoever asked it to start. The OS releases it when the process ends,
+/// so a daemon that crashes never leaves a lock behind.
+fn start_lock(addr: &SocketAddr) -> Option<FileLock> {
+    FileLock::acquire(&start_lock_path(addr), false).ok().flatten()
+}
+
 /// Keep one stdio MCP server alive behind a socket private to its owner until idle for `idle`.
 pub fn serve(name: &str, spec: &Value, idle: Duration) -> i32 {
     let addr = socket_path(name, spec);
+    // Whoever starts a daemon, the daemon itself takes the start lock and holds it until it ends. That is what
+    // makes "one daemon per server" true rather than likely: two callers that both find no daemon both start one,
+    // and a named pipe lets any number of processes bind the same name, so without this the clients would be
+    // split between two daemons, each holding its own copy of the server. The loser here is a daemon whose
+    // starter is already waiting for it, and it has nothing to do, so it ends at once.
+    let Some(_start) = start_lock(&addr) else { return 0 };
     addr.remove();
     let Some(mut listener) = platform::Listener::bind(&addr) else { return 1 };
     let mut spec = spec.clone();
@@ -147,6 +173,7 @@ impl PersistentClient {
         }
         // A socket left by a daemon that died is taken over: the new daemon binds the same address.
         self.addr.remove();
+        let deadline = Instant::now() + self.timeout.min(Duration::from_secs(15));
         let exe = std::env::current_exe().map_err(|e| McpError(format!("cannot find this program ({e})")))?;
         let mut daemon = Command::new(exe);
         daemon.args(["mcp", "_daemon", name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -154,7 +181,9 @@ impl PersistentClient {
         // output would wait for the end of a pipe the daemon is still holding open.
         platform::spawn_detached(&mut daemon)
             .map_err(|e| McpError(format!("could not start the persistent server ({e})")))?;
-        let deadline = Instant::now() + self.timeout.min(Duration::from_secs(15));
+        // Wait for a daemon to answer, whichever it is. A second caller that started its own while the first was
+        // still starting sees its daemon end at once (the first one holds the start lock) and then finds the
+        // first one's pipe, which is the same address: one daemon serves them all.
         while Instant::now() < deadline {
             if self.running() {
                 return Ok(());
