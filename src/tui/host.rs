@@ -924,6 +924,7 @@ impl Interactive {
         area.log = log;
         area.buffer.reset("");
         area.buffer.set_history(area.history.strings());
+        area.reset_packet();
         area.menu.clear();
         area.menu_closed = true;
         area.help = false;
@@ -1660,7 +1661,7 @@ impl Interactive {
         platform::console_utf8();
         let mut out = std::io::stdout();
         let _ = terminal::enable_raw_mode();
-        let _ = queue!(out, crossterm::event::EnableBracketedPaste, terminal::EnterAlternateScreen, terminal::Clear(terminal::ClearType::All), cursor::Hide);
+        let _ = super::enter_terminal(&mut out);
         // Without this the terminal keeps the wheel for its own scrollback and we never see it, so the pane above
         // the input could not be scrolled at all. `/mouse` turns it off again, for the terminal's own selection.
         if this.mouse {
@@ -1717,6 +1718,7 @@ impl Interactive {
             }
         }
         let mut out = std::io::stdout();
+        let _ = out.write_all(b"\x1b[?5522l");
         let _ = queue!(out, crossterm::event::DisableBracketedPaste, crossterm::event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();

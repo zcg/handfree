@@ -21,11 +21,21 @@ use std::time::{Duration, Instant};
 pub mod host;
 pub mod markdown;
 
+/// Enters the alternate screen. `?5522` is a terminal *mode* (Kitty paste events), not just an OSC number: a
+/// program that dies without clearing it leaves the terminal handing the next program protocol packets instead
+/// of text. TokenCode never wants paste events, so it turns the mode off whatever it inherited, then enables
+/// the normal bracketed paste it does understand.
+fn enter_terminal(out: &mut impl Write) -> std::io::Result<()> {
+    out.write_all(b"[?5522l")?;
+    queue!(out, event::EnableBracketedPaste, terminal::EnterAlternateScreen, terminal::Clear(terminal::ClearType::All), cursor::Hide)
+}
+
 /// Queues the way out of raw mode and the alternate screen. Split out so the order can be checked without exiting.
 fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
-    // DisableMouseCapture, cursor::Show, LeaveAlternateScreen: their sequences, written directly so this can be
-    // checked without a console. The order is the part that matters: no mouse, a cursor, then the shell's screen.
-    out.write_all(b"[?2004l[?1000l[?1006l[?25h[?1049l")?;
+    // ?5522l first: never leave paste events enabled for the next program. Then DisableMouseCapture,
+    // cursor::Show, LeaveAlternateScreen. They are written directly so this can be checked without a console; the
+    // order is the part that matters.
+    out.write_all(b"[?5522l[?2004l[?1000l[?1006l[?25h[?1049l")?;
     out.flush()
 }
 
@@ -718,6 +728,112 @@ fn image_placeholder(text: &str) -> Option<usize> {
     Some(text.len() - rest.len())
 }
 
+/// Watches characters inserted one by one for a terminal clipboard packet (`]5522;…`). The packet's opening is
+/// buffered until it matches or cannot; once it does, the rest is dropped to BEL, ESC\, a line break, or 8192
+/// characters. This is separate from `on_paste` because some consoles type the packet as key presses.
+struct PacketWatch {
+    /// `]`/`】` and the digits seen so far, still unseen in the input.
+    candidate: String,
+    /// Characters dropped since the opening matched; the bound keeps a stray `]12;` from eating a session.
+    swallow: Option<usize>,
+    /// An ESC ended the packet; a following `\` (the rest of ST) is dropped too.
+    after_esc: bool,
+}
+
+enum PacketFeed {
+    Insert(String),
+    Ignored,
+    Nothing,
+}
+
+impl PacketWatch {
+    fn new() -> PacketWatch {
+        PacketWatch { candidate: String::new(), swallow: None, after_esc: false }
+    }
+
+    fn active(&self) -> bool {
+        self.swallow.is_some()
+    }
+
+    fn candidate_pending(&self) -> bool {
+        !self.candidate.is_empty()
+    }
+
+    fn abort(&mut self, at_escape: bool) {
+        self.candidate.clear();
+        self.swallow = None;
+        self.after_esc = at_escape;
+    }
+
+    /// Backspace in a candidate removes its last character; in a packet it ends the swallow. True when consumed.
+    fn backspace(&mut self) -> bool {
+        if self.swallow.is_some() {
+            self.abort(false);
+            true
+        } else if self.candidate.pop().is_some() {
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Put a half-typed `]` or `】` back into the input, for a key that is not a character.
+    fn flush(&mut self, buffer: &mut InputBuffer) {
+        if !self.candidate.is_empty() {
+            let text = std::mem::take(&mut self.candidate);
+            buffer.insert(&text);
+        }
+    }
+
+    fn feed(&mut self, c: char) -> PacketFeed {
+        if self.after_esc {
+            self.after_esc = false;
+            if c == '\\' {
+                return PacketFeed::Nothing;
+            }
+        }
+        if let Some(seen) = self.swallow {
+            if c == '\u{7}' || c == '\n' || c == '\r' {
+                self.swallow = None;
+                return PacketFeed::Nothing;
+            }
+            if c == '\u{1b}' {
+                self.swallow = None;
+                self.after_esc = true;
+                return PacketFeed::Nothing;
+            }
+            let seen = seen + 1;
+            self.swallow = (seen <= 8192).then_some(seen);
+            return PacketFeed::Nothing;
+        }
+        if !self.candidate.is_empty() {
+            let digits = self.candidate.chars().skip(1).filter(|c| c.is_ascii_digit()).count();
+            if c.is_ascii_digit() && self.candidate.chars().count() < 64 {
+                self.candidate.push(c);
+                return PacketFeed::Nothing;
+            }
+            if digits >= 2 && (c == ';' || c == '；') {
+                self.candidate.clear();
+                self.swallow = Some(0);
+                return PacketFeed::Ignored;
+            }
+            let mut out = std::mem::take(&mut self.candidate);
+            if c == ']' || c == '】' {
+                self.candidate.push(c);
+            } else {
+                out.push(c);
+            }
+            return PacketFeed::Insert(out);
+        }
+        if c == ']' || c == '】' {
+            self.candidate.push(c);
+            PacketFeed::Nothing
+        } else {
+            PacketFeed::Insert(c.to_string())
+        }
+    }
+}
+
 /// The text being typed, with a cursor: prompt_toolkit's Buffer, as far as this screen uses it. Collapsed pastes
 /// and images are single editable units, and history is walked newest first.
 pub struct InputBuffer {
@@ -955,6 +1071,8 @@ pub struct InputArea<'a> {
     pub history: crate::inputs::ProjectHistory,
     pub log: ScreenLog,
     pub buffer: InputBuffer,
+    /// The `]5522;` clipboard packet, if the terminal is typing one into the input.
+    packet: PacketWatch,
     /// Ctrl-F's query.
     pub find: String,
     /// Ctrl-F: "typing" the query, or "moving" between its matches.
@@ -1001,6 +1119,7 @@ impl<'a> InputArea<'a> {
             history,
             log,
             buffer,
+            packet: PacketWatch::new(),
             find: String::new(),
             finding: None,
             found: (0, 0),
@@ -1034,6 +1153,24 @@ impl<'a> InputArea<'a> {
     /// One dim line in the log, for something the key did rather than the model.
     fn notice(&mut self, text: &str) {
         self.log.write(&format!("\x1b[2m {text}\x1b[0m\n"));
+    }
+
+    /// The character path of the key handler: a packet is swallowed rather than typed.
+    fn type_char(&mut self, c: char) {
+        match self.packet.feed(c) {
+            PacketFeed::Insert(text) => self.buffer.insert(&text),
+            PacketFeed::Ignored => self.notice("Ignored a terminal clipboard packet"),
+            PacketFeed::Nothing => {}
+        }
+    }
+
+    fn abort_packet(&mut self, at_escape: bool) {
+        self.packet.abort(at_escape);
+    }
+
+    /// A session switch must not inherit a half-seen packet from the old one.
+    fn reset_packet(&mut self) {
+        self.packet = PacketWatch::new();
     }
 
     fn flashing(&self) -> bool {
@@ -1447,6 +1584,49 @@ impl<'a> InputArea<'a> {
             }
             return true;
         }
+        if self.packet.active() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.abort_packet(true);
+                    return true;
+                }
+                KeyCode::Char('c') if ctrl => self.abort_packet(false),
+                KeyCode::Char('j') if ctrl => {
+                    self.abort_packet(false);
+                    return true;
+                }
+                KeyCode::Backspace => {
+                    self.abort_packet(false);
+                    return true;
+                }
+                KeyCode::Enter => {
+                    self.abort_packet(false);
+                    return true;
+                }
+                _ => {}
+            }
+        } else if self.packet.candidate_pending() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.abort_packet(true);
+                    return true;
+                }
+                KeyCode::Char('c') if ctrl => self.abort_packet(false),
+                KeyCode::Backspace => {
+                    self.packet.backspace();
+                    return true;
+                }
+                KeyCode::Char('j') if ctrl => {
+                    self.packet.flush(&mut self.buffer);
+                    self.text_changed();
+                }
+                KeyCode::Char(_) => {}
+                _ => {
+                    self.packet.flush(&mut self.buffer);
+                    self.text_changed();
+                }
+            }
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => {
                 if self.last_ctrl_c.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
@@ -1653,7 +1833,7 @@ impl<'a> InputArea<'a> {
                 self.help_page = 0;
             }
             KeyCode::Char(c) if !ctrl && !alt => {
-                self.buffer.insert(&c.to_string());
+                self.type_char(c);
                 self.text_changed();
             }
             _ => {}
