@@ -9,7 +9,7 @@ handfree 是微软 FreeHand 代理内核的完整 Rust 重写：一个循环，�
 启动只要毫秒，拷到哪里都能跑。
 
 ```
-  ⢰⠋⢳       handfree v0.1.2
+  ⢰⠋⢳       handfree v0.1.3
   ⢸ ⡼       Give the model a freehand!
   ⣼⠞⠁       auto/deepseek-v4.1-flash · high
   ⣠⠴⠚⣇⣠⠤⠖⠒⠂    D:\Projects\my-project
