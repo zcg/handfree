@@ -47,3 +47,5 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Formatting
+        run: cargo fmt --all --check
