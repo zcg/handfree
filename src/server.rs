@@ -302,7 +302,7 @@ fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBu
         }
     } else if let Some(colon) = raw.find(':') {
         let scheme = &raw[..colon];
-        let drive = cfg!(windows) && scheme.len() == 1 && scheme.chars().all(|c| c.is_ascii_alphabetic()) && raw[colon..].starts_with(['/', '\\']);
+        let drive = cfg!(windows) && scheme.len() == 1 && scheme.chars().all(|c| c.is_ascii_alphabetic()) && raw[colon + 1..].starts_with(['/', '\\']);
         let looks_like_scheme = !scheme.is_empty()
             && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
             && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
