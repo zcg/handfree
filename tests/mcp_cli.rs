@@ -327,12 +327,16 @@ fn a_persistent_server_stays_up_between_calls_until_told_to_stop() {
 
     #[cfg(unix)]
     {
-        let sockets: Vec<PathBuf> = std::fs::read_dir(home.0.join("home/mcp"))
+        // A socket name has a 96-byte limit, so a deep home puts the daemon in the temp directory: the address
+        // is recorded beside the home, and that is what a client (and this test) reads.
+        let recorded: Vec<PathBuf> = std::fs::read_dir(home.0.join("home/mcp"))
             .unwrap()
             .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "sock"))
+            .filter(|p| p.extension().is_some_and(|e| e == "addr"))
             .collect();
-        assert_eq!(sockets.len(), 1);
+        assert_eq!(recorded.len(), 1, "the daemon records one address");
+        let sockets: Vec<PathBuf> = vec![PathBuf::from(std::fs::read_to_string(&recorded[0]).unwrap().trim())];
+        assert!(sockets[0].exists(), "the recorded socket exists: {}", sockets[0].display());
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&sockets[0]).unwrap().permissions().mode() & 0o777, 0o600);
 

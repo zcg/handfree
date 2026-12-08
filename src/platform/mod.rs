@@ -847,10 +847,15 @@ pub fn daemon_addr(short: &str, sig: &str) -> SocketAddr {
         let root = crate::home::home().join("mcp");
         let _ = create_private_dir(&root);
         let path = root.join(format!("{short}-{sig}.sock"));
-        if path.as_os_str().len() > SOCKET_PATH_LIMIT {
-            return SocketAddr::Unix(std::env::temp_dir().join(format!("handfree-mcp-{}-{sig}.sock", user_id())));
-        }
-        SocketAddr::Unix(path)
+        // A socket name that long cannot be bound, so a deep home sends the daemon to the temp directory; the
+        // address is recorded beside the home either way, because nothing else can tell where to connect.
+        let socket = if path.as_os_str().len() > SOCKET_PATH_LIMIT {
+            std::env::temp_dir().join(format!("handfree-mcp-{}-{sig}.sock", user_id()))
+        } else {
+            path
+        };
+        let _ = std::fs::write(root.join(format!("{short}-{sig}.addr")), socket.to_string_lossy().as_bytes());
+        SocketAddr::Unix(socket)
     }
     #[cfg(windows)]
     {
