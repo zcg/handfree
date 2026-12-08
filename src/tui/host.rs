@@ -446,19 +446,20 @@ impl Interactive {
         }
     }
 
-    /// The share of the context window the last request used, or `None` before the first one.
+    /// The share of the context window the session is using. `None` only when no usable window is configured:
+    /// before the first response this is an estimate from the transcript, so the bar is never blank.
     fn context_level(&self) -> Option<f64> {
-        let window = self.agent.cfg.number("context_window")?;
+        let window = self.agent.cfg.number("context_window").filter(|w| *w > 0.0)?;
         let used = self.agent.meta.get("last_context_tokens").and_then(Value::as_f64).unwrap_or(0.0);
-        if used <= 0.0 {
-            return None;
-        }
         if let Some((share, at)) = self.context_estimate {
             if Some(at) == self.agent.meta.get("last_context_tokens").and_then(Value::as_i64) {
-                return Some(share);
+                return Some(share.clamp(0.0, 1.0));
             }
         }
-        Some((used / window).min(1.0))
+        if used > 0.0 {
+            return Some((used / window).clamp(0.0, 1.0));
+        }
+        Some((crate::compaction::estimate_items(&self.agent.items) as f64 / window).clamp(0.0, 1.0))
     }
 
     /// A context edit: the bar shows the runtime's token estimate until the next request reports real usage, and
@@ -470,6 +471,10 @@ impl Interactive {
         if let (Some(before), Some(window), Some(tokens)) = (before, window, after_tokens) {
             let after = (tokens / window).min(1.0);
             self.context_estimate = Some((after, self.agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0)));
+            // A fresh session has a real baseline of 0 now, so a zero-token event must not announce an edit.
+            if (after - before).abs() <= f64::EPSILON {
+                return;
+            }
             let note = crate::export::edit_note(data);
             if (after - before).abs() > 0.005 && !data["viewed"].as_bool().unwrap_or(false) {
                 self.slam_request = Some((before, after, note.clone(), data["when"].as_str() != Some("between turns")));
