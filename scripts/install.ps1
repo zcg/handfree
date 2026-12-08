@@ -156,12 +156,20 @@ try {
     $exe = Join-Path $tmp 'handfree.exe'
     if (-not (Test-Path $exe)) { throw 'the archive held no handfree.exe' }
 
-    # Copy beside the target and move it over, so a running copy is replaced rather than half-written.
+    # Copy beside the target and move it over, so a half-written file never replaces a good one. Windows will
+    # not replace a binary that is running, so that case is named instead of surfacing as 'access denied'.
     $target = Join-Path $bin 'handfree.exe'
     $stage  = Join-Path $bin ('.handfree-new-' + [guid]::NewGuid().ToString('N'))
     Copy-Item $exe $stage -Force
-    if (Test-Path $target) { Remove-Item $target -Force }
-    Move-Item $stage $target -Force
+    try {
+        if (Test-Path $target) { Remove-Item $target -Force -ErrorAction Stop }
+        Move-Item $stage $target -Force -ErrorAction Stop
+    } catch {
+        Remove-Item $stage -Force -ErrorAction SilentlyContinue
+        $pids = @(Get-Process handfree -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        $why  = if ($pids.Count -gt 0) { "handfree is running (pid $($pids -join ', '))" } else { 'the file is in use' }
+        throw "cannot replace $target - $why. Close it (a 'handfree web' server counts) and run this again."
+    }
     Note "installed $target"
 
     $probeVersion = & $target --version 2>$null
