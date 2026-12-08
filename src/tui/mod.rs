@@ -21,10 +21,27 @@ use std::time::{Duration, Instant};
 pub mod host;
 pub mod markdown;
 
+/// Queues the way out of raw mode and the alternate screen. Split out so the order can be checked without exiting.
+fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
+    // DisableMouseCapture, cursor::Show, LeaveAlternateScreen: their sequences, written directly so this can be
+    // checked without a console. The order is the part that matters: no mouse, a cursor, then the shell's screen.
+    out.write_all(b"[?1000l[?1006l[?25h[?1049l")?;
+    out.flush()
+}
+
+/// Ctrl-C twice: put the terminal back, then leave at once. A blocked turn thread must not be able to hold the
+/// process, so this does not join it or run destructors.
+fn quit_now() -> ! {
+    let mut out = std::io::stdout();
+    let _ = restore_terminal(&mut out);
+    let _ = terminal::disable_raw_mode();
+    std::process::exit(0)
+}
+
 pub use host::{Host, Interactive};
 
 /// The shortcuts `?` lists, in the order it shows them.
-pub const SHORTCUTS: [(&str, &str); 18] = [
+pub const SHORTCUTS: [(&str, &str); 19] = [
     ("/", "commands"),
     ("@", "mention a file"),
     ("!", "shell command"),
@@ -43,6 +60,7 @@ pub const SHORTCUTS: [(&str, &str); 18] = [
     ("alt+↑ ↓", "your messages"),
     ("ctrl+l", "redraw"),
     ("ctrl+d", "quit"),
+    ("ctrl+c", "clear input; twice quits"),
 ];
 pub const MENU_ROWS: usize = 8;
 pub const BAR_MIN: usize = 8; // cells: a context bar shorter than this is a percentage instead
@@ -1012,6 +1030,11 @@ impl<'a> InputArea<'a> {
         self.flash_until = Some(Instant::now() + Duration::from_secs_f64(seconds));
     }
 
+    /// One dim line in the log, for something the key did rather than the model.
+    fn notice(&mut self, text: &str) {
+        self.log.write(&format!("\x1b[2m {text}\x1b[0m\n"));
+    }
+
     fn flashing(&self) -> bool {
         self.flash_until.is_some_and(|until| Instant::now() < until)
     }
@@ -1415,15 +1438,19 @@ impl<'a> InputArea<'a> {
         }
         match key.code {
             KeyCode::Char('c') if ctrl => {
-                if self.host.busy() {
-                    self.host.interrupt();
-                } else if !empty {
+                if self.last_ctrl_c.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+                    quit_now();
+                }
+                self.last_ctrl_c = Some(Instant::now());
+                if !empty {
                     self.clear_input();
-                } else if self.last_ctrl_c.is_some_and(|at| at.elapsed() < Duration::from_millis(1500)) {
-                    self.done = Some(Read::Quit);
-                    return true;
+                }
+                if self.host.busy() {
+                    if let Some(note) = self.host.interrupt() {
+                        self.notice(&note);
+                    }
+                    self.flash("Stopped; Ctrl-C again quits", 2.0);
                 } else {
-                    self.last_ctrl_c = Some(Instant::now());
                     self.flash("Press Ctrl-C again to quit", 1.5);
                 }
             }
@@ -1593,7 +1620,9 @@ impl<'a> InputArea<'a> {
                 } else if self.help {
                     self.help = false;
                 } else if self.host.busy() {
-                    self.host.interrupt();
+                    if let Some(note) = self.host.interrupt() {
+                        self.notice(&note);
+                    }
                 } else if self.last_esc.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
                     // Esc Esc: clear the input, or rewind
                     self.last_esc = None;

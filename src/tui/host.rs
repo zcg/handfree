@@ -43,7 +43,7 @@ pub trait Host {
     fn activity_rows(&self) -> usize;
     /// (model and effort, share of the context window, what follows the bar).
     fn footer_parts(&self) -> (String, Option<f64>, String);
-    fn interrupt(&mut self);
+    fn interrupt(&mut self) -> Option<String>;
     fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String;
     /// Ctrl-V: the token to insert for the image on the clipboard. `None` when the clipboard holds no image (the
     /// input area says so); an empty token when the image was refused, which the session has already said why.
@@ -101,7 +101,9 @@ pub struct Interactive {
     /// Whether a block of the reply has been drawn: the next one is separated by a single thread row.
     in_reply: bool,
     busy: Arc<AtomicBool>,
-    stopping: Arc<AtomicBool>,
+    /// The turn whose events may still reach the screen. Ctrl-C raises it, so a thread that never returns cannot
+    /// write into the turn the person is now typing into.
+    turn_gen: Arc<std::sync::atomic::AtomicU64>,
     turn_t0: f64,
     queued: Vec<String>,
     sent_as: Vec<(String, String)>,
@@ -124,6 +126,8 @@ pub struct Interactive {
     unsent: Option<String>,
     /// A context edit's stage (before, after, note, the model did it), for the input area to play.
     slam_request: Option<(f64, f64, String, bool)>,
+    /// Whether this turn has already said that a command waits for the model.
+    deferred_notice: bool,
     /// A ChatGPT sign-in is waiting for its browser callback: one at a time, on its own port.
     logging_in: Arc<AtomicBool>,
     /// The first message, sent at once.
@@ -156,7 +160,7 @@ impl Interactive {
             reply: super::markdown::Stream::new(),
             in_reply: false,
             busy: Arc::new(AtomicBool::new(false)),
-            stopping: Arc::new(AtomicBool::new(false)),
+            turn_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             turn_t0: 0.0,
             queued: Vec::new(),
             sent_as: Vec::new(),
@@ -173,6 +177,7 @@ impl Interactive {
             prefill: String::new(),
             unsent: None,
             slam_request: None,
+            deferred_notice: false,
             logging_in: Arc::new(AtomicBool::new(false)),
             first: first.clone(),
             fresh,
@@ -254,7 +259,10 @@ impl Interactive {
 
     /// What the agent reports, turned into the thread in the log. Runs on the working thread, so it only queues
     /// what to print; `drain` prints it on the thread that draws.
-    fn observe(kind: &str, data: &Value, live: &Arc<Mutex<Live>>, events: &Arc<Mutex<Vec<(String, Value)>>>) {
+    fn observe(kind: &str, data: &Value, live: &Arc<Mutex<Live>>, events: &Arc<Mutex<Vec<(String, Value)>>>, generation: u64, current: &Arc<std::sync::atomic::AtomicU64>) {
+        if current.load(Ordering::SeqCst) != generation {
+            return;
+        }
         {
             let mut live = live.lock().unwrap();
             match kind {
@@ -505,10 +513,12 @@ impl Interactive {
         cancel::clear();
         self.in_reply = false;
         self.busy.store(true, Ordering::SeqCst);
-        self.stopping.store(false, Ordering::SeqCst);
+        self.deferred_notice = false;
         self.turn_t0 = home::now();
         *self.live.lock().unwrap() = Live { doing: "Thinking".into(), ..Live::default() };
-        let (live, events, busy, stopping) = (self.live.clone(), self.events.clone(), self.busy.clone(), self.stopping.clone());
+        let generation = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let current = self.turn_gen.clone();
+        let (live, events, busy) = (self.live.clone(), self.events.clone(), self.busy.clone());
         self.turn_finished.store(false, Ordering::SeqCst);
         let finished = self.turn_finished.clone();
         let dir = self.dir.clone();
@@ -523,8 +533,10 @@ impl Interactive {
             let mut agent = match Agent::open(&dir) {
                 Ok(agent) => agent,
                 Err(e) => {
-                    events.lock().unwrap().push(("note".into(), json!(format!("cannot open the session: {e}"))));
-                    finished.store(true, Ordering::SeqCst);
+                    if current.load(Ordering::SeqCst) == generation {
+                        events.lock().unwrap().push(("note".into(), json!(format!("cannot open the session: {e}"))));
+                    }
+                    finished.store(false, Ordering::SeqCst);
                     busy.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -532,15 +544,18 @@ impl Interactive {
             agent.log_to_stderr = false;
             agent.set_inbox(inbox.clone());
             if agent.start().is_err() {
-                events.lock().unwrap().push(("note".into(), json!("the session could not be loaded")));
-                finished.store(true, Ordering::SeqCst);
+                if current.load(Ordering::SeqCst) == generation {
+                    events.lock().unwrap().push(("note".into(), json!("the session could not be loaded")));
+                }
+                finished.store(false, Ordering::SeqCst);
                 busy.store(false, Ordering::SeqCst);
                 return;
             }
             agent.login_hint = login_hint_for(&agent.cfg).into();
             {
                 let (live, events) = (live.clone(), events.clone());
-                agent.set_observer(Box::new(move |kind, data| Interactive::observe(kind, data, &live, &events)));
+                let current = current.clone();
+                agent.set_observer(Box::new(move |kind, data| Interactive::observe(kind, data, &live, &events, generation, &current)));
             }
             // The turn goes through `submit` either way, so it takes the session lock, syncs, flushes the harness
             // notes, journals the message and saves the transcript; with images, the message is the text and then
@@ -555,7 +570,9 @@ impl Interactive {
                 }
             }
             let outcome = if parts.is_empty() { agent.submit(&text) } else { agent.submit_with_images(&text, &parts) };
-            report(outcome, &events, &stopping, t0);
+            if current.load(Ordering::SeqCst) == generation {
+                report(outcome, &events, t0);
+            }
             finished.store(true, Ordering::SeqCst);
             busy.store(false, Ordering::SeqCst);
             // What the model's last step did not take: the turn is over, so it goes back to the input rather than
@@ -564,7 +581,7 @@ impl Interactive {
                 let mut inbox = inbox.lock().unwrap();
                 std::mem::take(&mut *inbox).into_iter().map(|(text, _)| text).collect()
             };
-            if !unsent.is_empty() {
+            if !unsent.is_empty() && current.load(Ordering::SeqCst) == generation {
                 events.lock().unwrap().push(("unsent".into(), json!(unsent)));
             }
         });
@@ -671,9 +688,13 @@ impl Interactive {
         let cmd = ALIASES.iter().find(|(a, _)| *a == cmd).map_or(cmd, |(_, to)| to.to_string());
         if stripped.starts_with('/') && COMMANDS.iter().any(|(name, _)| *name == cmd) {
             if self.busy() && !BUSY_OK.contains(&cmd.as_str()) {
-                // it cannot run mid-turn; back in the input, Enter runs it once the model is done
+                // it cannot run mid-turn; back in the input, Enter runs it once the model is done. Say so once:
+                // pressing Enter again is not news.
                 self.prefill = stripped.clone();
-                Self::say(&mut area.log, self.palette(), &format!("{cmd} runs once the model is done; it is back in the input (esc stops the model)"), "dim");
+                if !self.deferred_notice {
+                    self.deferred_notice = true;
+                    Self::say(&mut area.log, self.palette(), &format!("{cmd} runs once the model is done; it is back in the input (esc stops the model)"), "dim");
+                }
                 return None;
             }
             return self.command(area, &stripped, &cmd);
@@ -1735,10 +1756,8 @@ impl Host for Interactive {
         if tokens > 0 {
             parts.push(format!("↓ {} tokens", crate::export::kfmt(tokens as f64).to_lowercase()));
         }
-        if !self.stopping.load(Ordering::SeqCst) {
-            parts.push("esc to interrupt".into());
-        }
-        let doing = if self.stopping.load(Ordering::SeqCst) { "Stopping".to_string() } else { live.doing.clone() };
+        parts.push("esc to interrupt".into());
+        let doing = live.doing.clone();
         let width = log.width;
         while parts.len() > 1 && style::width(&doing) + format!("  {}", parts.join(" · ")).chars().count() + 5 > width {
             parts.pop(); // what is being done comes before the key and the count
@@ -1782,11 +1801,37 @@ impl Host for Interactive {
         (format!("{} · {}", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none")), self.context_level(), tail)
     }
 
-    fn interrupt(&mut self) {
-        if self.busy() {
-            self.stopping.store(true, Ordering::SeqCst);
-            cancel::request();
+    fn interrupt(&mut self) -> Option<String> {
+        if !self.busy() {
+            return None;
         }
+        cancel::request();
+        // The UI is not waiting for the network: this turn is over here. A new generation and new idle and
+        // completion flags mean the old thread's clones can only write to state nobody reads.
+        self.turn_gen.fetch_add(1, Ordering::SeqCst);
+        self.busy = Arc::new(AtomicBool::new(false));
+        self.turn_finished = Arc::new(AtomicBool::new(false));
+        self.events = Arc::new(Mutex::new(Vec::new()));
+        self.live = Arc::new(Mutex::new(Live::default()));
+        self.reply = super::markdown::Stream::new();
+        self.in_reply = false;
+        // Messages typed during the stopped turn belong to the person, not to the next turn's inbox. What the
+        // model had not taken goes back to the input; what it had taken is already in the old turn's transcript.
+        let pending: Vec<(String, Vec<Value>)> = std::mem::take(&mut *self.inbox.lock().unwrap());
+        let mut back: Vec<String> = Vec::new();
+        for (model, _) in pending {
+            if let Some(at) = self.sent_as.iter().position(|(_, sent)| sent == &model) {
+                let typed = self.sent_as.remove(at).0;
+                self.queued.retain(|text| text != &typed);
+                back.push(typed);
+            }
+        }
+        self.queued.clear();
+        self.sent_as.clear();
+        if !back.is_empty() {
+            self.prefill = back.join("\n");
+        }
+        Some("Stopped; you can keep typing. The request may still be in flight.".to_string())
     }
 
     fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String {
@@ -1961,7 +2006,7 @@ fn login_hint_for(cfg: &crate::config::Config) -> &'static str {
 }
 
 /// What a finished turn says in the log.
-fn report(outcome: Result<crate::agent::Outcome, Stop>, events: &Arc<Mutex<Vec<(String, Value)>>>, stopping: &Arc<AtomicBool>, t0: f64) {
+fn report(outcome: Result<crate::agent::Outcome, Stop>, events: &Arc<Mutex<Vec<(String, Value)>>>, t0: f64) {
     let mut events = events.lock().unwrap();
     match outcome {
         Ok(outcome) => {
@@ -1969,7 +2014,7 @@ fn report(outcome: Result<crate::agent::Outcome, Stop>, events: &Arc<Mutex<Vec<(
             let text = if ok { format!("Worked for {}", duration(home::now() - t0)) } else { format!("{}: {}", outcome.status, outcome.summary) };
             events.push(("turn".into(), json!({"ok": ok, "text": text})));
         }
-        Err(Stop::Cancelled) => events.push(("turn".into(), json!({"ok": false, "text": if stopping.load(Ordering::SeqCst) { "Stopped".to_string() } else { "Interrupted".to_string() }}))),
+        Err(Stop::Cancelled) => events.push(("turn".into(), json!({"ok": false, "text": "Interrupted"}))),
         Err(Stop::Model(err)) => events.push(("turn".into(), json!({"ok": false, "text": format!("error: {err}")}))),
         Err(Stop::NeedLogin(message)) => events.push(("turn".into(), json!({"ok": false, "text": message}))),
     }

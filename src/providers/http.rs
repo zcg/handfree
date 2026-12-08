@@ -51,18 +51,90 @@ pub struct Response {
 }
 
 /// Turns a read interrupted by Ctrl-C into an error instead of the retry `BufRead` would do.
-pub struct CancelReader(Box<dyn Read + Send>);
+pub struct CancelReader {
+    chunks: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    current: Vec<u8>,
+    at: usize,
+    done: bool,
+}
 
-impl Read for CancelReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            match self.0.read(buf) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                    if cancel::requested() {
-                        return Err(std::io::Error::other("cancelled"));
+impl CancelReader {
+    fn new(reader: Box<dyn Read + Send>) -> CancelReader {
+        let (tx, chunks) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(Vec::new()));
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
                     }
                 }
-                other => return other,
+            }
+            // A read already blocked in the socket cannot be interrupted on Windows, and the response may still be
+            // open when the turn is cancelled. Dropping the receiver makes the next send fail; until then this thread
+            // stays blocked and is deliberately abandoned: it owns the socket and ends at the read timeout or with
+            // the process, and it touches nothing else.
+        });
+        CancelReader { chunks, current: Vec::new(), at: 0, done: false }
+    }
+
+    fn cancelled() -> std::io::Error {
+        std::io::Error::other("cancelled")
+    }
+}
+
+impl Read for CancelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if cancel::requested() {
+                return Err(Self::cancelled());
+            }
+            if self.at < self.current.len() {
+                let n = (self.current.len() - self.at).min(out.len());
+                out[..n].copy_from_slice(&self.current[self.at..self.at + n]);
+                self.at += n;
+                if self.at == self.current.len() {
+                    self.current.clear();
+                    self.at = 0;
+                }
+                return Ok(n);
+            }
+            if self.done {
+                return Ok(0);
+            }
+            match self.chunks.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(chunk)) if chunk.is_empty() => {
+                    self.done = true;
+                    return Ok(0);
+                }
+                Ok(Ok(chunk)) => {
+                    self.current = chunk;
+                    self.at = 0;
+                }
+                Ok(Err(e)) => {
+                    self.done = true;
+                    return Err(e);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.done = true;
+                    return Ok(0);
+                }
             }
         }
     }
@@ -242,7 +314,7 @@ pub fn post(url: &str, headers: &[(String, String)], body: &[u8], timeout_s: f64
         Ok(resp) => Ok(Response {
             content_type: resp.header("content-type").unwrap_or("").to_string(),
             retry_after: resp.header("retry-after").and_then(parse_retry_after),
-            body: BufReader::new(CancelReader(Box::new(resp.into_reader()))),
+            body: BufReader::new(CancelReader::new(Box::new(resp.into_reader()))),
         }),
         Err(ureq::Error::Status(status, resp)) => {
             let retry_after = resp.header("retry-after").and_then(parse_retry_after);
