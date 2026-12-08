@@ -250,7 +250,8 @@ unit tests for the pieces they share with it.
 
 ## License and credit
 
-MIT. See `LICENSE`.
+MIT. See `LICENSE`; `NOTICE` records what is derived from FreeHand, and `LICENSE-FreeHand` keeps the
+original MIT text.
 
 handfree is an independent reimplementation of **[FreeHand](https://github.com/microsoft/FreeHand)** by
 **Microsoft Corporation** and its authors. The design — one loop, one tool, the model owns its context — is

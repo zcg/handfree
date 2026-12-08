@@ -234,7 +234,7 @@ python3 tests/differential/diff.py --freehand PATH/TO/FreeHand --python PATH/TO/
 
 ## 许可与致谢
 
-MIT，见 `LICENSE`。
+MIT，见 `LICENSE`；`NOTICE` 记录了从 FreeHand 派生而来的部分，`LICENSE-FreeHand` 保留了原始 MIT 文本。
 
 handfree 是对 **[FreeHand](https://github.com/microsoft/FreeHand)** 的独立重写实现，原项目由
 **微软公司（Microsoft Corporation）** 及其作者完成。设计 —— 一个循环、一个工具、上下文归模型自己管 ——

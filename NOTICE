@@ -1,0 +1,12 @@
+handfree
+Copyright (c) 2026 云中江树 (yzfly), zcg
+
+This software is an independent Rust reimplementation of FreeHand, and portions of it are derived from that
+project: the system prompt (`src/prompt.md`), the on-disk session layout, the golden outputs under
+`tests/golden/`, the prices table, and the behaviour the differential harness checks.
+
+    FreeHand
+    Copyright (c) Microsoft Corporation
+    MIT License — the full text is in LICENSE-FreeHand.
+
+handfree is not affiliated with or endorsed by Microsoft.
