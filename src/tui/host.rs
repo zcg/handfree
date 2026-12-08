@@ -861,9 +861,14 @@ impl Interactive {
             }
             "/login" => self.login(area),
             "/logout" => self.logout(area),
-            "/resume" | "/fork" | "/export" | "/diff" | "/undo" | "/copy" | "/context" | "/mcp" | "/skills" => {
-                Self::say(&mut area.log, self.palette(), &format!("{cmd} is not part of the interactive session; run `tokencode {}` in a terminal.", cmd.trim_start_matches('/')), "dim");
-            }
+            "/resume" => self.resume(area, rest),
+            "/fork" => self.fork(area),
+            "/export" => self.export(area, rest),
+            "/copy" => self.copy_reply(area),
+            "/context" => self.context(area),
+            "/mcp" => Self::say(&mut area.log, self.palette(), "MCP servers and tools: run `tokencode mcp` in a terminal.", "dim"),
+            "/skills" => Self::say(&mut area.log, self.palette(), "Skills: run `tokencode skills` in a terminal.", "dim"),
+            "/diff" | "/undo" => Self::say(&mut area.log, self.palette(), "File checkpoints (diff and undo) are not part of the interactive session yet; no files were touched.", "dim"),
             _ => {}
         }
         None
@@ -877,6 +882,223 @@ impl Interactive {
             let _ = home::atomic_write_json(&path, &Value::Object(cfg));
         }
         let _ = session::save_session_setting(&self.agent.cfg.0, key, value);
+    }
+
+    /// Another session on the screen: its directory, agent, transcript, files and history replace this one's.
+    /// Everything the turn thread and the input area use comes from `self`, so a half switch cannot write to the old
+    /// folder by accident.
+    fn switch_to(&mut self, area: &mut InputArea, dir: &Path) -> Result<(), String> {
+        let info = crate::session::info(dir).ok_or_else(|| format!("{} is not a readable session", dir.display()))?;
+        let cwd = info.cwd().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| self.cwd.clone());
+        let mut fresh = Interactive::open(dir, &cwd, &Map::new(), None)?;
+        let (files, history, mut log) = fresh.parts();
+        log.width = area.width.max(40);
+        log.height = area.height.max(10);
+        fresh.banner(&mut log);
+        fresh.replay(&mut log);
+        *self = fresh;
+        area.files = files;
+        area.history = history;
+        area.log = log;
+        area.buffer.reset("");
+        area.buffer.set_history(area.history.strings());
+        area.menu.clear();
+        area.menu_closed = true;
+        area.help = false;
+        area.bar_drawn = None;
+        area.commands = self.menu_commands();
+        Ok(())
+    }
+
+    /// The conversation this session already holds, drawn again after a switch.
+    fn replay(&mut self, log: &mut ScreenLog) {
+        let p = self.palette();
+        for item in &self.agent.items {
+            let kind = item["type"].as_str();
+            if kind == Some("message") || (kind.is_none() && item["role"].is_string()) {
+                let text = message_text(item);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if item["role"] == "user" {
+                    Self::user(log, p, &text, &[]);
+                } else {
+                    for row in super::markdown::block(&text, log.width.max(8), BRANCH, REST, p) {
+                        Self::print(log, &row);
+                    }
+                }
+            } else if kind == Some("function_call") {
+                let name = item["name"].as_str().unwrap_or("tool");
+                Self::say(log, p, &format!("(tool) {name}"), "dim");
+            }
+        }
+    }
+
+    /// /resume [id]: an earlier session of this folder, or (when it has none) every folder's, switched to here.
+    fn resume(&mut self, area: &mut InputArea, rest: &str) {
+        let p = self.palette();
+        if !rest.trim().is_empty() {
+            match crate::session::find(rest.trim()) {
+                Some(dir) => {
+                    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    match self.switch_to(area, &dir) {
+                        Ok(()) => Self::say(&mut area.log, self.palette(), &format!("Resumed {name}."), "dim"),
+                        Err(e) => Self::say(&mut area.log, self.palette(), &format!("Could not resume {name}: {e}"), "err"),
+                    }
+                }
+                None => Self::say(&mut area.log, p, &format!("No single session matches {rest}."), "err"),
+            }
+            return;
+        }
+        let mut found: Vec<crate::session::SessionInfo> = crate::session::for_cwd(&self.cwd, true).into_iter().filter(|s| s.path != self.dir).collect();
+        let local = found.len();
+        let everywhere = local == 0;
+        if everywhere {
+            found = crate::session::all_sessions().into_iter().filter(|s| s.path != self.dir).take(50).collect();
+        } else if local < 3 {
+            // A short list in this folder: the other folders' sessions are worth offering too.
+            for s in crate::session::all_sessions() {
+                if found.len() >= 50 {
+                    break;
+                }
+                if s.path != self.dir && !found.iter().any(|f| f.path == s.path) {
+                    found.push(s);
+                }
+            }
+        }
+        let mixed = !everywhere && found.len() > local;
+        if found.is_empty() {
+            Self::say(&mut area.log, p, "No earlier sessions.", "dim");
+            return;
+        }
+        let rows: Vec<(String, String)> = found
+            .iter()
+            .map(|s| {
+                let title = if s.title.is_empty() { s.id.clone() } else { s.title.chars().take(60).collect::<String>() };
+                let when = crate::home::local_time(s.updated).minutes();
+                (title, format!("{} · {} · {} turn(s)", s.id, when, s.turns))
+            })
+            .collect();
+        let subtitle = if everywhere { "No session in this folder: every folder's, newest first" } else if mixed { "This folder first, then other folders · Esc cancels" } else { "This folder · Esc cancels" };
+        if let Pick::Row(i) = super::select(&mut area.log, &p, "Resume a session", &rows, subtitle, 0, true, None, "") {
+            let chosen = &found[i];
+            let name = chosen.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let title = if chosen.title.is_empty() { "untitled".to_string() } else { chosen.title.clone() };
+            match self.switch_to(area, &chosen.path) {
+                Ok(()) => Self::say(&mut area.log, self.palette(), &format!("Resumed {name} · {title}"), "dim"),
+                Err(e) => Self::say(&mut area.log, self.palette(), &format!("Could not resume {name}: {e}"), "err"),
+            }
+        }
+    }
+
+    /// /fork: this conversation copied into a new session, which is the one that goes on.
+    fn fork(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        if self.agent.items.is_empty() {
+            Self::say(&mut area.log, p, "Nothing to fork yet: send a message first.", "dim");
+            return;
+        }
+        let before = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.agent.save_transcript(true);
+        match crate::session::fork(&self.dir) {
+            Ok(dir) => {
+                let after = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match self.switch_to(area, &dir) {
+                    Ok(()) => Self::say(&mut area.log, self.palette(), &format!("Forked into {after}; the conversation goes on here. {before} is kept as it was."), "dim"),
+                    Err(e) => Self::say(&mut area.log, self.palette(), &format!("Forked into {after}, but this session did not switch: {e}"), "err"),
+                }
+            }
+            Err(e) => Self::say(&mut area.log, p, &format!("Could not fork: {e}"), "err"),
+        }
+    }
+
+    /// /export [md|html|PATH]: the same text `tokencode sessions export` writes, saved to a file.
+    fn export(&mut self, area: &mut InputArea, rest: &str) {
+        let p = self.palette();
+        let id = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let arg = rest.trim();
+        let mut path = if arg.is_empty() || arg.eq_ignore_ascii_case("md") || arg.eq_ignore_ascii_case("markdown") {
+            self.cwd.join(format!("freehand-{id}.md"))
+        } else if arg.eq_ignore_ascii_case("html") {
+            self.cwd.join(format!("freehand-{id}.html"))
+        } else {
+            PathBuf::from(arg)
+        };
+        if !path.is_absolute() {
+            path = self.cwd.join(path);
+        }
+        let html = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+        let text = if html { crate::export::export_html(&self.dir) } else { crate::export::export_markdown(&self.dir) };
+        match std::fs::write(&path, text) {
+            Ok(()) => Self::say(&mut area.log, p, &format!("Exported to {}", path.display()), "dim"),
+            Err(e) => Self::say(&mut area.log, p, &format!("Could not write {}: {e}", path.display()), "err"),
+        }
+    }
+
+    /// /copy: the model's last reply, through the terminal's own clipboard path (OSC 52).
+    fn copy_reply(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        match self.last_reply() {
+            Some(text) => {
+                let count = text.chars().count();
+                area.copy_to_clipboard(&text);
+                let message = format!("Copied {count} characters");
+                area.flash(&message, 2.0);
+                Self::say(&mut area.log, p, &message, "dim");
+            }
+            None => Self::say(&mut area.log, p, "No reply to copy yet.", "dim"),
+        }
+    }
+
+    /// The model's last reply as text, skipping a message that held only tool calls.
+    fn last_reply(&self) -> Option<String> {
+        self.agent.items.iter().rev().find_map(|item| {
+            if item["role"] != "assistant" {
+                return None;
+            }
+            let text = message_text(item);
+            (!text.trim().is_empty()).then_some(text)
+        })
+    }
+
+    /// /context: how much is in the transcript and how much room is left.
+    fn context(&mut self, area: &mut InputArea) {
+        let p = self.palette();
+        let m = &self.agent.meta;
+        let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
+        Self::say(
+            &mut area.log,
+            p,
+            &format!(
+                "transcript: {} items · in {} (cached {}) · out {}",
+                self.agent.items.len(),
+                crate::export::kfmt(get("input_tokens") as f64),
+                crate::export::kfmt(get("cached_tokens") as f64),
+                crate::export::kfmt(get("output_tokens") as f64)
+            ),
+            "dim",
+        );
+        match self.agent.cfg.number("context_window") {
+            Some(window) if window > 0.0 => {
+                let window = window as i64;
+                let used = get("last_context_tokens");
+                let free = (window - used).max(0);
+                let share = self.context_level().map(|s| s * 100.0).unwrap_or(0.0);
+                Self::say(
+                    &mut area.log,
+                    p,
+                    &format!(
+                        "window: {} tokens · using {} ({share:.0}%) · {} free{}",
+                        crate::export::kfmt(window as f64),
+                        crate::export::kfmt(used as f64),
+                        crate::export::kfmt(free as f64),
+                        if used == 0 { " · nothing sent yet" } else { "" }
+                    ),
+                    "dim",
+                );
+            }
+            _ => Self::say(&mut area.log, p, "window: not known for this model", "dim"),
+        }
     }
 
     /// /model and Alt-P: the models this session's provider offers, plus what was typed. The list is asked with the
@@ -1694,14 +1916,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
     ("/thinking", "show the model's reasoning summaries or leave them out"),
     ("/help", "commands and keys"),
-    // listed so that they are answered with what to run instead, rather than sent to the model
-    ("/resume", "switch to an earlier session (run `tokencode sessions list`)"),
-    ("/fork", "copy this conversation into a new session (run `tokencode --fork --resume`)"),
-    ("/export", "save this session as a web page (run `tokencode sessions export`)"),
-    ("/diff", "file changes since your last message (not part of tokencode)"),
-    ("/undo", "put the files back (not part of tokencode)"),
-    ("/copy", "copy the model's last reply (select it with the mouse instead)"),
-    ("/context", "open the model's editable transcript (edit transcript.json)"),
+    ("/resume", "switch to an earlier session in this window"),
+    ("/fork", "copy this conversation into a new session and go on there"),
+    ("/export", "save this session as Markdown, or `/export html` / `/export notes.html`"),
+    ("/copy", "copy the model's last reply to the clipboard"),
+    ("/context", "transcript size, tokens and the context window"),
     ("/login", "ChatGPT sign-in in your browser; Claude and Gemini need API keys, see /provider"),
     ("/logout", "sign out of ChatGPT"),
     ("/mcp", "your MCP servers and their tools (run `tokencode mcp`)"),
@@ -1718,6 +1937,15 @@ fn is_command_name(cmd: &str) -> bool {
     let mut chars = rest.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// The text a transcript message carries, in any of the three API shapes.
+fn message_text(item: &Value) -> String {
+    match &item["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|part| part["text"].as_str().or_else(|| part["output_text"].as_str())).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
 }
 
 /// Where a 401 is fixed from here: the ChatGPT sign-in, or the connection's key and address.

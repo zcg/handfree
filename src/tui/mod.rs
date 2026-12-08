@@ -2333,6 +2333,85 @@ fn put_row(out: &mut impl Write, row: usize, line: &Line, width: usize) {
 /// as a row of its own when no label is exactly what was typed, and returned as text when picked. `keys` says the
 /// keys in the hint.
 #[allow(clippy::too_many_arguments)]
+/// The rows a filter shows, and the row `at` moves to when it steps by `step`; `None` when nothing is shown.
+fn shown_of(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>) -> Vec<usize> {
+    let q = filter.to_lowercase();
+    let mut found: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (label, detail))| label.to_lowercase().contains(&q) || detail.to_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect();
+    if typed.is_some() && offered_of(rows, filter, typed) {
+        found.push(rows.len());
+    }
+    found
+}
+
+fn offered_of(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>) -> bool {
+    let q = filter.trim();
+    typed.is_some() && !q.is_empty() && !rows.iter().any(|(label, _)| label == q)
+}
+
+fn every_of(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>) -> Vec<(String, String)> {
+    if offered_of(rows, filter, typed) {
+        let mut all = rows.to_vec();
+        all.push((typed.unwrap().0.replace("{}", filter.trim()), typed.unwrap().1.to_string()));
+        all
+    } else {
+        rows.to_vec()
+    }
+}
+
+/// Where a step by `delta` lands in the rows the filter shows; the same place when nothing matches.
+fn picker_step(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>, at: usize, delta: isize) -> usize {
+    let idx = shown_of(rows, filter, typed);
+    if idx.is_empty() {
+        return at;
+    }
+    let pos = idx.iter().position(|i| *i == at).unwrap_or(0);
+    idx[(pos as isize + delta).clamp(0, idx.len() as isize - 1) as usize]
+}
+
+/// What Enter takes from the state on screen: a row, the typed value, or nothing.
+fn picker_enter(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>, at: usize, extra: usize) -> Pick {
+    let idx = shown_of(rows, filter, typed);
+    let chosen = if idx.contains(&at) { Some(at) } else { idx.first().copied() };
+    match chosen {
+        Some(i) if i == extra && offered_of(rows, filter, typed) => Pick::Typed(filter.trim().to_string()),
+        Some(i) => Pick::Row(i),
+        None => Pick::None,
+    }
+}
+
+/// The page reads the live cursor and filter, so the key handler's move is what the next frame draws.
+fn picker_frame<'a, 't>(
+    at: &'a std::cell::Cell<usize>,
+    filter: &'a std::cell::RefCell<String>,
+    title: &'a str,
+    rows: &'a [(String, String)],
+    typed: Option<(&'t str, &'t str)>,
+    filterable: bool,
+    subtitle: &'a str,
+    keys: &'a str,
+) -> impl Fn() -> Vec<Line> + 'a
+where
+    't: 'a,
+{
+    move || {
+        let filter = filter.borrow();
+        let mut hint = "↑↓ move · enter select · esc cancel".to_string();
+        if !keys.is_empty() {
+            hint.push_str(&format!(" · {keys}"));
+        }
+        if filterable {
+            hint.push_str(&if filter.is_empty() { " · type to filter".to_string() } else { format!(" · filter: {filter}") });
+        }
+        let (width, height) = terminal::size().unwrap_or((80, 24));
+        picker_body(title, &every_of(rows, &filter, typed), &shown_of(rows, &filter, typed), at.get(), width as usize, subtitle, &hint, (height as usize).saturating_sub(2).max(4))
+    }
+}
+
 pub fn select(
     log: &mut ScreenLog,
     p: &Palette,
@@ -2347,75 +2426,20 @@ pub fn select(
     let mut pick = Pick::None;
     let mut done = false;
     let extra = rows.len();
-    // The rows a filter shows, and the row `at` moves to when it steps by `step`; `None` when nothing is shown.
-    fn shown_of(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>) -> Vec<usize> {
-        let q = filter.to_lowercase();
-        let mut found: Vec<usize> = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, (label, detail))| label.to_lowercase().contains(&q) || detail.to_lowercase().contains(&q))
-            .map(|(i, _)| i)
-            .collect();
-        if let Some((_, _)) = typed {
-            if offered_of(rows, filter, typed) {
-                found.push(rows.len());
-            }
-        }
-        found
-    }
-    fn offered_of(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>) -> bool {
-        let q = filter.trim();
-        typed.is_some() && !q.is_empty() && !rows.iter().any(|(label, _)| label == q)
-    }
-    fn every_of(rows: &[(String, String)], filter: &str, typed: Option<(&str, &str)>) -> Vec<(String, String)> {
-        if offered_of(rows, filter, typed) {
-            let mut all = rows.to_vec();
-            all.push((typed.unwrap().0.replace("{}", filter.trim()), typed.unwrap().1.to_string()));
-            all
-        } else {
-            rows.to_vec()
-        }
-    }
-    let step = |at: usize, filter: &str, step: isize| -> usize {
-        let idx = shown_of(rows, filter, typed);
-        if idx.is_empty() {
-            return at;
-        }
-        let pos = idx.iter().position(|i| *i == at).unwrap_or(0);
-        idx[(pos as isize + step).clamp(0, idx.len() as isize - 1) as usize]
-    };
-    let mut at = initial.min(rows.len().saturating_sub(1));
-    let mut filter = String::new();
-    let page = move |at: usize, filter: &str| -> Vec<Line> {
-        let mut hint = "↑↓ move · enter select · esc cancel".to_string();
-        if !keys.is_empty() {
-            hint.push_str(&format!(" · {keys}"));
-        }
-        if filterable {
-            hint.push_str(&if filter.is_empty() { " · type to filter".to_string() } else { format!(" · filter: {filter}") });
-        }
-        let (width, height) = terminal::size().unwrap_or((80, 24));
-        picker_body(title, &every_of(rows, &filter, typed), &shown_of(rows, &filter, typed), at, width as usize, subtitle, &hint, (height as usize).saturating_sub(2).max(4))
-    };
-    // The page is drawn from a snapshot of the state, so the key handler can change it.
-    let body = { let (at, filter) = (at, filter.clone()); move || page(at, &filter) };
+    let at = std::cell::Cell::new(initial.min(rows.len().saturating_sub(1)));
+    let filter = std::cell::RefCell::new(String::new());
+    let body = picker_frame(&at, &filter, title, rows, typed, filterable, subtitle, keys);
     let mut on_key = |key: KeyEvent| -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Up => at = step(at, &filter, -1),
-            KeyCode::Char('p') if ctrl => at = step(at, &filter, -1),
-            KeyCode::Down => at = step(at, &filter, 1),
-            KeyCode::Char('n') if ctrl => at = step(at, &filter, 1),
-            KeyCode::PageUp => at = step(at, &filter, -(PICKER_ROWS as isize)),
-            KeyCode::PageDown => at = step(at, &filter, PICKER_ROWS as isize),
+            KeyCode::Up => at.set(picker_step(rows, &filter.borrow(), typed, at.get(), -1)),
+            KeyCode::Char('p') if ctrl => at.set(picker_step(rows, &filter.borrow(), typed, at.get(), -1)),
+            KeyCode::Down => at.set(picker_step(rows, &filter.borrow(), typed, at.get(), 1)),
+            KeyCode::Char('n') if ctrl => at.set(picker_step(rows, &filter.borrow(), typed, at.get(), 1)),
+            KeyCode::PageUp => at.set(picker_step(rows, &filter.borrow(), typed, at.get(), -(PICKER_ROWS as isize))),
+            KeyCode::PageDown => at.set(picker_step(rows, &filter.borrow(), typed, at.get(), PICKER_ROWS as isize)),
             KeyCode::Enter => {
-                let idx = shown_of(rows, &filter, typed);
-                let chosen = if idx.contains(&at) { Some(at) } else { idx.first().copied() };
-                pick = match chosen {
-                    Some(i) if i == extra && offered_of(rows, &filter, typed) => Pick::Typed(filter.trim().to_string()),
-                    Some(i) => Pick::Row(i),
-                    None => Pick::None,
-                };
+                pick = picker_enter(rows, &filter.borrow(), typed, at.get(), extra);
                 done = true;
             }
             KeyCode::Esc => {
@@ -2431,16 +2455,17 @@ pub fn select(
                 done = true;
             }
             KeyCode::Backspace => {
-                filter.pop();
+                filter.borrow_mut().pop();
             }
             code => {
                 if filterable {
                     if let KeyCode::Char(c) = code {
                         if !ctrl && !c.is_control() {
-                            filter.push(c);
-                            let idx = shown_of(rows, &filter, typed);
-                            if !idx.is_empty() && !idx.contains(&at) {
-                                at = idx[0];
+                            let mut live = filter.borrow_mut();
+                            live.push(c);
+                            let idx = shown_of(rows, &live, typed);
+                            if !idx.is_empty() && !idx.contains(&at.get()) {
+                                at.set(idx[0]);
                             }
                         }
                     }
@@ -2455,10 +2480,10 @@ pub fn select(
 
 /// A line to type (`hidden`: shown as dots, its spaces dropped, as a key's are): Enter returns it, Esc gives it up.
 pub fn ask(log: &mut ScreenLog, p: &Palette, title: &str, subtitle: &str, default: &str, hidden: bool) -> Option<String> {
-    let mut text = default.to_string();
+    let text = std::rc::Rc::new(std::cell::RefCell::new(default.to_string()));
     let mut result: Option<String> = None;
     let mut done = false;
-    let shown_text = text.clone();
+    let for_body = text.clone();
     let body = move || {
         let mut out = Vec::new();
         let mut line = Line::new();
@@ -2474,6 +2499,7 @@ pub fn ask(log: &mut ScreenLog, p: &Palette, title: &str, subtitle: &str, defaul
         }
         let mut line = Line::new();
         line.add(" › ", Style { fg: Some(p.accent.to_string()), bold: true, ..Style::default() });
+        let shown_text = for_body.borrow();
         let shown = if hidden { "•".repeat(shown_text.chars().filter(|c| !c.is_whitespace()).count()) } else { shown_text.clone() };
         line.add(&shown, Style::default());
         out.push(line);
@@ -2487,6 +2513,7 @@ pub fn ask(log: &mut ScreenLog, p: &Palette, title: &str, subtitle: &str, defaul
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Enter => {
+                let text = text.borrow();
                 let value = if hidden { text.split_whitespace().collect::<String>() } else { text.trim().to_string() };
                 result = if value.is_empty() { None } else { Some(value) };
                 done = true;
@@ -2496,9 +2523,9 @@ pub fn ask(log: &mut ScreenLog, p: &Palette, title: &str, subtitle: &str, defaul
                 done = true;
             }
             KeyCode::Backspace => {
-                text.pop();
+                text.borrow_mut().pop();
             }
-            KeyCode::Char(c) if !ctrl && !c.is_control() => text.push(c),
+            KeyCode::Char(c) if !ctrl && !c.is_control() => text.borrow_mut().push(c),
             _ => {}
         }
         done
