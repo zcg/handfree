@@ -32,7 +32,7 @@ use std::time::Duration;
 /// Every file of the page, read once at startup: the page a server hands out is the one it was started with, so an
 /// update on disk does not pair a new page with the old API until the server restarts.
 struct Assets {
-    files: HashMap<String, (&'static str, Vec<u8>)>,
+    files: HashMap<String, (&'static str, &'static [u8])>,
 }
 
 const TYPES: [(&str, &str); 4] = [
@@ -42,40 +42,44 @@ const TYPES: [(&str, &str); 4] = [
     ("svg", "image/svg+xml"),
 ];
 
-const PAGE_FILES: [(&str, &str); 23] = [
-    ("index.html", "html"),
-    ("app.js", "js"),
-    ("app.css", "css"),
-    ("favicon.svg", "svg"),
-    ("file-icons.css", "css"),
-    ("file-icons.js", "js"),
-    ("i18n.js", "js"),
-    ("logo-on-dark.svg", "svg"),
-    ("logo-on-light.svg", "svg"),
-    ("md.js", "js"),
-    ("panels.css", "css"),
-    ("panels.js", "js"),
-    ("pen.js", "js"),
-    ("splash.js", "js"),
-    ("splash.svg", "svg"),
-    ("state.js", "js"),
-    ("suggestions.js", "js"),
-    ("terminal.js", "js"),
-    ("timeline.js", "js"),
-    ("welcome-motion.js", "js"),
-    ("welcome-tagline.svg", "svg"),
-    ("workbench.css", "css"),
-    ("workbench.js", "js"),
+/// The page and its assets, **embedded**: a binary that reads them from `CARGO_MANIFEST_DIR` only works on the
+/// machine that compiled it, and a release is compiled on a runner whose paths are not on your disk.
+macro_rules! page {
+    ($name:literal, $kind:literal) => {
+        ($name, $kind, include_bytes!(concat!("web/", $name)).as_slice())
+    };
+}
+
+const PAGE_FILES: [(&str, &str, &[u8]); 23] = [
+    page!("index.html", "html"),
+    page!("app.js", "js"),
+    page!("app.css", "css"),
+    page!("favicon.svg", "svg"),
+    page!("file-icons.css", "css"),
+    page!("file-icons.js", "js"),
+    page!("i18n.js", "js"),
+    page!("logo-on-dark.svg", "svg"),
+    page!("logo-on-light.svg", "svg"),
+    page!("md.js", "js"),
+    page!("panels.css", "css"),
+    page!("panels.js", "js"),
+    page!("pen.js", "js"),
+    page!("splash.js", "js"),
+    page!("splash.svg", "svg"),
+    page!("state.js", "js"),
+    page!("suggestions.js", "js"),
+    page!("terminal.js", "js"),
+    page!("timeline.js", "js"),
+    page!("welcome-motion.js", "js"),
+    page!("welcome-tagline.svg", "svg"),
+    page!("workbench.css", "css"),
+    page!("workbench.js", "js"),
 ];
 
 impl Assets {
     fn load() -> Assets {
         let mut files = HashMap::new();
-        for (name, kind) in PAGE_FILES {
-            let data = match fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("web").join(name)) {
-                Ok(data) => data,
-                Err(_) => continue,
-            };
+        for (name, kind, data) in PAGE_FILES {
             let path = if name == "index.html" { "/".to_string() } else { format!("/{name}") };
             let kind = TYPES.iter().find(|(ext, _)| *ext == kind).map(|(_, t)| *t).unwrap_or("application/octet-stream");
             files.insert(path, (kind, data));
@@ -83,8 +87,8 @@ impl Assets {
         Assets { files }
     }
 
-    fn get(&self, path: &str) -> Option<(&'static str, Vec<u8>)> {
-        self.files.get(path).map(|(kind, data)| (*kind, data.clone()))
+    fn get(&self, path: &str) -> Option<(&'static str, &'static [u8])> {
+        self.files.get(path).copied()
     }
 }
 
@@ -1373,7 +1377,7 @@ impl Server {
             return;
         }
         if let Some((kind, data)) = self.assets.get(&request.path) {
-            let data = if request.path == "/" { themed(&data) } else { data };
+            let data: Vec<u8> = if request.path == "/" { themed(data) } else { data.to_vec() };
             let response = Response::new(200, kind, data).header(
                 "Content-Security-Policy",
                 "default-src 'self'; img-src 'self' data: blob: https://www.google.com https://*.gstatic.com; frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'",

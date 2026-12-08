@@ -1,6 +1,6 @@
 [package]
 name = "handfree"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Rust port of the FreeHand agent core: one loop, one bash tool"
