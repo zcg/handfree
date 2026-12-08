@@ -505,7 +505,7 @@ pub fn export_html(dir: &Path) -> String {
         let input = int_of(&meta["input_tokens"]);
         let cached = if input != 0 { format!("{:.0}%", 100.0 * int_of(&meta["cached_tokens"]) as f64 / input as f64) } else { "–".to_string() };
         let chatgpt = meta["auth"] == "chatgpt";
-        let cost = if meta.get("cost_known").map_or(true, truthy) {
+        let cost = if meta.get("cost_known").is_none_or(truthy) {
             format!("{}${:.2}", if chatgpt { "≈" } else { "" }, config::number(&meta["cost_usd"]).unwrap_or(0.0))
         } else {
             "unknown".to_string()
@@ -612,7 +612,7 @@ pub fn export_markdown(dir: &Path) -> String {
         let input = int_of(&meta["input_tokens"]);
         let cached = if input != 0 { 100.0 * int_of(&meta["cached_tokens"]) as f64 / input as f64 } else { 0.0 };
         let count = |key: &str| if meta[key].is_null() { "0".to_string() } else { pystr(&meta[key]) };
-        let cost = if meta.get("cost_known").map_or(true, truthy) {
+        let cost = if meta.get("cost_known").is_none_or(truthy) {
             format!("${:.2} at API prices", if meta["cost_usd"].is_null() { 0.0 } else { config::number(&meta["cost_usd"]).unwrap_or(0.0) })
         } else {
             "cost unknown".to_string()

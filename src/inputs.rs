@@ -122,7 +122,7 @@ pub fn image_names(text: &str) -> Vec<(String, bool)> {
         }
         if j > i {
             let run = &text[at..end];
-            let next = chars.get(j).map_or(None, |(_, c)| Some(*c));
+            let next = chars.get(j).map(|(_, c)| *c);
             let stops = next.is_none_or(|c| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | ')' | '!' | '?'));
             if is_image_name(run) && !run.contains('\n') && stops {
                 found.push((run.to_string(), true));
@@ -360,7 +360,7 @@ impl ProjectHistory {
         let stamp = platform::local_time(crate::home::now());
         let _ = write!(file, "\n# {} {}:{:02}:{:02} · {}\n", stamp.date(), stamp.hour, stamp.minute, stamp.second, self.cwd);
         for line in text.split('\n') {
-            let _ = write!(file, "+{line}\n");
+            let _ = writeln!(file, "+{line}");
         }
     }
 }

@@ -175,11 +175,11 @@ fn chars(value: &Value) -> usize {
 
 /// Tokens by the usual four characters each; an image counts as 1200.
 pub fn estimate(value: &Value) -> i64 {
-    ((chars(value) + 3) / 4) as i64
+    chars(value).div_ceil(4) as i64
 }
 
 pub fn estimate_items(items: &[Value]) -> i64 {
-    ((items.iter().map(chars).sum::<usize>() + 3) / 4) as i64
+    items.iter().map(chars).sum::<usize>().div_ceil(4) as i64
 }
 
 pub fn sorted_keys(value: &Value) -> Value {
@@ -294,7 +294,7 @@ pub fn prepare(items: &[Value], keep_tokens: i64) -> Option<Prepared> {
             break;
         }
     }
-    let cut = *valid.iter().filter(|&&i| start < i && i <= target).last()?;
+    let cut = *valid.iter().rfind(|&&i| start < i && i <= target)?;
     let turn_start = (start..=cut).filter(|&i| user_start(&items[i])).max().unwrap_or(start);
     let split = !user_start(&items[cut]) && turn_start < cut;
     Some(Prepared {

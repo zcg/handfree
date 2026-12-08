@@ -82,7 +82,7 @@ pub fn which(name: &str) -> Option<PathBuf> {
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).map_or(false, |m| m.permissions().mode() & 0o111 != 0)
+    fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(windows)]
@@ -405,7 +405,7 @@ pub fn open_with_default(target: &str) -> io::Result<()> {
         let wide: Vec<u16> = std::ffi::OsStr::new(target).encode_wide().chain(std::iter::once(0)).collect();
         let handle = unsafe { win::ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
         // ShellExecuteW returns an instance handle on success and an error code (32 or less) on failure.
-        return if handle as isize > 32 { Ok(()) } else { Err(io::Error::other(format!("the system could not open {target} (code {})", handle as isize))) };
+        if handle as isize > 32 { Ok(()) } else { Err(io::Error::other(format!("the system could not open {target} (code {})", handle as isize))) }
     }
     #[cfg(target_os = "macos")]
     {

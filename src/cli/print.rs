@@ -169,7 +169,7 @@ fn kfmt(n: i64) -> String {
 fn status_text(agent: &Agent) -> String {
     let m = &agent.meta;
     let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
-    let cost = if m.get("cost_known").map_or(true, truthy) {
+    let cost = if m.get("cost_known").is_none_or(truthy) {
         format!(" · ${:.2}", m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0))
     } else {
         String::new()

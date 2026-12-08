@@ -147,7 +147,7 @@ fn item_separator(style: Style) -> &'static str {
 fn newline(out: &mut String, style: Style, depth: usize) {
     if indents(style) {
         out.push('\n');
-        out.extend(std::iter::repeat(' ').take(depth));
+        out.extend(std::iter::repeat_n(' ', depth));
     }
 }
 
@@ -237,7 +237,7 @@ pub fn commas(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

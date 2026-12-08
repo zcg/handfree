@@ -220,13 +220,10 @@ fn percent_decode(text: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            match u8::from_str_radix(hex, 16) {
-                Ok(byte) => {
-                    out.push(byte);
-                    i += 3;
-                    continue;
-                }
-                Err(_) => {}
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
             }
         }
         out.push(bytes[i]);
@@ -530,7 +527,7 @@ impl Hub {
     }
 
     pub fn busy(&self) -> bool {
-        lock(&self.controllers()).values().any(|c| c.busy())
+        lock(self.controllers()).values().any(|c| c.busy())
     }
 
 
@@ -559,7 +556,7 @@ impl Hub {
     }
 
     fn controller(&self, sid: &str) -> Api<Arc<Controller>> {
-        if let Some(found) = lock(&self.controllers()).get(sid) {
+        if let Some(found) = lock(self.controllers()).get(sid) {
             return Ok(Arc::clone(found));
         }
         let d = home::sessions_dir().join(sid);
@@ -569,7 +566,7 @@ impl Hub {
         let cwd = session::info(&d).and_then(|s| s.cwd().map(PathBuf::from)).unwrap_or_else(|| self.cwd.clone());
         // The map is not held while a session is opened: that reads its files and starts its watcher.
         let controller = Controller::open(&d, &cwd)?;
-        let mut controllers = lock(&self.controllers());
+        let mut controllers = lock(self.controllers());
         // Another request may have opened it in the meantime: one controller per session.
         if let Some(found) = controllers.get(sid) {
             return Ok(Arc::clone(found));
@@ -581,7 +578,7 @@ impl Hub {
     fn listed_sessions(&self) -> Vec<session::SessionInfo> {
         let mut found = session::all_sessions();
         let known: HashSet<String> = found.iter().map(|s| s.id.clone()).collect();
-        let starting: Vec<Arc<Controller>> = lock(&self.controllers()).values().filter(|c| c.busy() && !known.contains(&c.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).cloned().collect();
+        let starting: Vec<Arc<Controller>> = lock(self.controllers()).values().filter(|c| c.busy() && !known.contains(&c.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).cloned().collect();
         for c in starting {
             if let Some(mut s) = session::info(&c.dir) {
                 if c.asked_at() != 0.0 {
@@ -595,7 +592,7 @@ impl Hub {
     }
 
     fn row(&self, s: &session::SessionInfo) -> Value {
-        let c = lock(&self.controllers()).get(&s.id).cloned();
+        let c = lock(self.controllers()).get(&s.id).cloned();
         let folder = s.data.get("project").or_else(|| s.data.get("cwd")).and_then(Value::as_str);
         json!({
             "id": s.id, "title": s.title, "updated": s.updated, "asked": s.asked,
@@ -610,7 +607,7 @@ impl Hub {
 
     fn overview(&self, cwd: Option<&Path>, limit: usize, every: &[Value]) -> Api<Value> {
         let found = self.listed_sessions();
-        let projects = hub_projects(&self.controllers(), &self.cwd, 1_000_000, every, Some(&found));
+        let projects = hub_projects(self.controllers(), &self.cwd, 1_000_000, every, Some(&found));
         let listed: HashSet<String> = projects.iter().filter_map(|p| p["path"].as_str().map(str::to_string)).collect();
         let loose: Vec<&session::SessionInfo> = found.iter().filter(|s| s.interactive() && s.data.get("project").or_else(|| s.data.get("cwd")).is_none_or(Value::is_null)).collect();
         let archived = loose.iter().filter(|s| truthy(s.data.get("archived").unwrap_or(&Value::Null))).count();
@@ -623,7 +620,7 @@ impl Hub {
         let pinned: Vec<Value> = found
             .iter()
             .filter(|s| s.interactive() && truthy(s.data.get("pinned").unwrap_or(&Value::Null)) && !truthy(s.data.get("archived").unwrap_or(&Value::Null)))
-            .filter(|s| s.data.get("project").or_else(|| s.data.get("cwd")).and_then(Value::as_str).map_or(true, |p| listed.contains(p)))
+            .filter(|s| s.data.get("project").or_else(|| s.data.get("cwd")).and_then(Value::as_str).is_none_or(|p| listed.contains(p)))
             .map(|s| self.row(s))
             .collect();
         let total = projects.len();
@@ -712,7 +709,7 @@ impl Hub {
         if needle.is_empty() {
             return vec![];
         }
-        hub_projects(&self.controllers(), cwd.unwrap_or(&self.cwd), 1_000_000, &[], None)
+        hub_projects(self.controllers(), cwd.unwrap_or(&self.cwd), 1_000_000, &[], None)
             .into_iter()
             .filter(|p| p["name"].as_str().unwrap_or_default().to_lowercase().contains(&needle) && !truthy(&p["missing"]))
             .take(10)
@@ -830,7 +827,7 @@ impl Hub {
         let info = session::info(&d).ok_or_else(|| ApiError::new(409, "The session could not be created."))?;
         let cwd = info.cwd().map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
         let controller = Controller::open(&d, &cwd)?;
-        lock(&self.controllers()).insert(d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), Arc::clone(&controller));
+        lock(self.controllers()).insert(d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), Arc::clone(&controller));
         Ok(controller)
     }
 
@@ -850,7 +847,7 @@ impl Hub {
         }
         c.emit(json!({"type": "deleted"})); // a page open on it elsewhere moves on, and says why
         c.close();
-        lock(&self.controllers()).remove(sid);
+        lock(self.controllers()).remove(sid);
         // Its directory is moved to trash/ under FreeHand's home, not deleted.
         crate::session::trash(&c.dir).map_err(|e| ApiError::new(409, &format!("The session could not be moved to Trash ({e}).")))?;
         Ok(())
@@ -1732,7 +1729,7 @@ impl Server {
                 if truthy(data.get("remove").unwrap_or(&Value::Null)) {
                     servers.shift_remove(&name);
                     settings::save_setting("mcp_servers", Value::Object(servers)).map_err(ApiError::from)?;
-                    return Ok(hub.settings(hub.location(&data)?.as_deref())?);
+                    return hub.settings(hub.location(&data)?.as_deref());
                 }
                 if !crate::workbench::is_server_name(&name) {
                     return Err(ApiError::new(400, "A server's name is letters, digits, `_`, `.` and `-`."));
@@ -1798,7 +1795,7 @@ impl Server {
                     }
                     "shell" => {
                         let command = crate::export::pystr(data.get("command").unwrap_or(&Value::Null));
-                        let share = data.get("share").map(|v| truthy(v)).unwrap_or(true);
+                        let share = data.get("share").map(truthy).unwrap_or(true);
                         Ok(c.shell(&command, share)?)
                     }
                     "revert-files" => {
@@ -2034,10 +2031,10 @@ impl Running {
 
     /// Stops what is running so every transcript is left closed.
     pub fn close(&self) {
-        for controller in lock(&self.hub.controllers()).values() {
+        for controller in lock(self.hub.controllers()).values() {
             controller.interrupt();
         }
-        for controller in lock(&self.hub.controllers()).values() {
+        for controller in lock(self.hub.controllers()).values() {
             controller.close();
         }
         self.workbench.close();

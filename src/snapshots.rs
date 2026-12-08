@@ -110,6 +110,9 @@ pub struct Entry {
     pub end_time: Option<f64>,
 }
 
+/// A checkpoint taken back: the checkpoint itself, and the files it changed as (path, text).
+type Undo = Option<(Entry, Vec<(String, String)>)>;
+
 /// The folder's snapshot repository, shared by every session that works in it.
 pub fn store_for(workdir: &Path) -> PathBuf {
     let root = home::home();
@@ -624,11 +627,11 @@ impl Snapshots {
     }
 
     /// Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or None.
-    pub fn undo(&mut self, require_end: bool, force: bool) -> Result<Option<(Entry, Vec<(String, String)>)>, UndoError> {
+    pub fn undo(&mut self, require_end: bool, force: bool) -> Result<Undo, UndoError> {
         let entries = self.entries();
         let Some(last) = entries.last().cloned() else { return Ok(None) };
         let kept = self.entry_values(&entries[..entries.len() - 1]);
-        self.locked(|| -> Result<Option<(Entry, Vec<(String, String)>)>, UndoError> {
+        self.locked(|| -> Result<Undo, UndoError> {
             let planned = self.plan(std::slice::from_ref(&last))?;
             if require_end && planned.is_none() {
                 return Err(UndoError::Snapshot(SnapshotError(
@@ -913,7 +916,7 @@ fn status(now: Option<&Version>, result: Option<&Version>) -> String {
 /// The `(status, path)` pairs of a `-z` name-status listing, in the order git wrote them.
 fn pairs(out: &str) -> Vec<(String, String)> {
     let parts: Vec<&str> = out.split('\0').filter(|p| !p.is_empty()).collect();
-    parts.chunks_exact(2).map(|pair| (pair[0].to_string(), pair[1].to_string())).collect()
+    parts.as_chunks::<2>().0.iter().map(|pair| (pair[0].to_string(), pair[1].to_string())).collect()
 }
 
 /// `bytes.splitlines()`: the lines of `data`, broken at a line feed, a carriage return, or the two together, with
@@ -1068,11 +1071,11 @@ fn longest_match(
     budget: &mut usize,
 ) -> Option<(usize, usize, usize)> {
     let (mut besti, mut bestj, mut bestsize) = (alo, blo, 0u64);
-    for i in alo..ahi {
+    for (i, line) in a.iter().enumerate().take(ahi).skip(alo) {
         *budget = budget.checked_sub(1)?;
         runs.round_now += 1;
         let previous = runs.round_now - 1;
-        if let Some(places) = b2j.get(a[i]) {
+        if let Some(places) = b2j.get(line) {
             for &j in places {
                 if j < blo {
                     continue;

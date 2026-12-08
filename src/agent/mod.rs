@@ -136,6 +136,18 @@ impl Exchange for Wire {
 }
 
 /// The request a compaction sends: its own items, prompt and settings, the agent's transport and accounting.
+/// A failed attempt on its way to a retry: how long to wait, why it failed, which attempt it was, the status a
+/// request got (none when it never got one), the detail to show, the layer it failed in, and that layer's budget.
+struct Retry<'a> {
+    wait: f64,
+    reason: &'a str,
+    attempt: u32,
+    status: Option<u16>,
+    detail: &'a str,
+    layer: &'a str,
+    max_retries: Option<u32>,
+}
+
 struct SummaryRequest {
     cfg: Config,
     items: Vec<Value>,
@@ -553,7 +565,7 @@ impl Agent {
     /// Re-read the counters another `Agent` on this session wrote (the turn runs one of its own), leaving the
     /// transcript alone: the footer's context and cost come from here, so they must not freeze at session open.
     pub fn reload_meta(&mut self) -> bool {
-        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(|m| truthy(m)) else {
+        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(truthy) else {
             return false;
         };
         for (k, v) in meta {
@@ -570,7 +582,7 @@ impl Agent {
 
     /// Resumes after a restart; returns whether a previous state existed.
     pub fn load_state(&mut self) -> bool {
-        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(|m| truthy(m)) else { return false };
+        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(truthy) else { return false };
         for (k, v) in meta {
             self.meta.insert(k, v);
         }
@@ -654,7 +666,8 @@ impl Agent {
         }
     }
 
-    fn backoff(&mut self, wait: f64, reason: &str, attempt: u32, status: Option<u16>, detail: &str, layer: &str, max_retries: Option<u32>) -> Result<bool, Stop> {
+    fn backoff(&mut self, failure: &Retry) -> Result<bool, Stop> {
+        let Retry { wait, reason, attempt, status, detail, layer, max_retries } = *failure;
         // An explicitly configured budget caps the waits, not the request time.
         if let Some(budget) = number(self.cfg.get("retry_budget_s")) {
             if !self.cfg.get("retry_budget_s").is_null() && self.retry_waited + wait > budget {
@@ -830,7 +843,7 @@ impl Agent {
                         return Ok(Err(SendError::Status { status, body, retry_after }));
                     }
                     let wait = retry_after.unwrap_or_else(|| retry_delay(attempt));
-                    if !self.backoff(wait, &format!("HTTP {status}"), attempt, Some(status), &error_detail(&body), "request", Some(limit))? {
+                    if !self.backoff(&Retry { wait, reason: &format!("HTTP {status}"), attempt, status: Some(status), detail: &error_detail(&body), layer: "request", max_retries: Some(limit) })? {
                         return Err(self.gave_up(Failure::Model(err), false).into());
                     }
                 }
@@ -847,7 +860,7 @@ impl Agent {
                         return Ok(Err(SendError::Network(net)));
                     }
                     let max = if local { limit.min(2) } else { limit };
-                    if !self.backoff(retry_delay(attempt), &net.problem(), attempt, None, "", "request", Some(max))? {
+                    if !self.backoff(&Retry { wait: retry_delay(attempt), reason: &net.problem(), attempt, status: None, detail: "", layer: "request", max_retries: Some(max) })? {
                         return Err(self.gave_up(Failure::Net(net), false).into());
                     }
                 }
@@ -895,7 +908,7 @@ impl Agent {
                 Err(AuthError::NeedLogin(message)) => return Err(Stop::NeedLogin(message)),
                 Err(AuthError::Failed(message)) => {
                     let reason = format!("sign-in refresh: {message}");
-                    if retries >= limit || !self.backoff(retry_delay(retries), &reason, retries, None, "", "stream", Some(limit))? {
+                    if retries >= limit || !self.backoff(&Retry { wait: retry_delay(retries), reason: &reason, attempt: retries, status: None, detail: "", layer: "stream", max_retries: Some(limit) })? {
                         return Err(self.gave_up(Failure::SignIn(message), false).into());
                     }
                     retries += 1;
@@ -972,7 +985,7 @@ impl Agent {
                         let wait = (CONNECTION_RETRY_DELAY_S * 2f64.powi(connection_retries.min(4) as i32)).min(60.0);
                         let problem = reason.clone();
                         last = Failure::Net(net);
-                        if !self.backoff(wait, &problem, connection_retries, None, &problem, "connection", None)? {
+                        if !self.backoff(&Retry { wait, reason: &problem, attempt: connection_retries, status: None, detail: &problem, layer: "connection", max_retries: None })? {
                             break;
                         }
                         connection_retries += 1;
@@ -991,7 +1004,7 @@ impl Agent {
                 break;
             }
             let wait = retry_after.unwrap_or_else(|| retry_delay(retries));
-            if !self.backoff(wait, &reason, retries, status, &detail, "stream", Some(limit))? {
+            if !self.backoff(&Retry { wait, reason: &reason, attempt: retries, status, detail: &detail, layer: "stream", max_retries: Some(limit) })? {
                 break;
             }
             retries += 1;
@@ -1082,7 +1095,7 @@ impl Agent {
         }
         let before = self.context_tokens();
         let limit = compaction::threshold(&self.cfg, &opts);
-        if !force && limit.map_or(true, |l| before <= l) {
+        if !force && limit.is_none_or(|l| before <= l) {
             return Ok(false);
         }
         let Some(prepared) = compaction::prepare(&self.items, opts.keep_recent_tokens) else { return Ok(false) };
@@ -1278,7 +1291,7 @@ impl Agent {
             let out = fs::File::create(&outfile)?;
             use std::io::Write;
             (&out).write_all(prefix.as_bytes())?;
-            let shell = platform::shell(self.cfg.text("shell").as_deref())
+            let shell = platform::shell(self.cfg.text("shell"))
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
             let mut command = Command::new(&shell.program);
             command
@@ -1348,7 +1361,7 @@ impl Agent {
     // ---- loop ----------------------------------------------------------------------------------------------- //
     pub fn status_line(&self) -> String {
         let m = &self.meta;
-        let cost = if m.get("cost_known").map_or(true, truthy) {
+        let cost = if m.get("cost_known").is_none_or(truthy) {
             format!(" | ${:.2}", m.get("cost_usd").and_then(number).unwrap_or(0.0))
         } else {
             String::new()
@@ -1374,7 +1387,7 @@ impl Agent {
         self.journal("finish", json!({"status": status, "summary": short}));
         self.save_transcript(true);
         self.save_meta();
-        let cost = if self.meta.get("cost_known").map_or(true, truthy) {
+        let cost = if self.meta.get("cost_known").is_none_or(truthy) {
             format!("${:.2}", self.meta.get("cost_usd").and_then(number).unwrap_or(0.0))
         } else {
             "cost unknown".into()

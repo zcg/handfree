@@ -205,13 +205,16 @@ pub fn main(argv: Vec<String>) -> i32 {
     }
 }
 
+/// A subcommand's entry point: the arguments after its name, and the exit code it gives back.
+type Command = fn(&[String]) -> i32;
+
 /// A subcommand and its usage; an empty usage means the command prints its own (`mcp`).
-fn subcommand(name: &str) -> Option<(fn(&[String]) -> i32, String)> {
+fn subcommand(name: &str) -> Option<(Command, String)> {
     let services = || {
         let names: Vec<&str> = std::iter::once("chatgpt").chain(crate::connections::services().map(|s| s.name)).collect();
         format!("[{{{}}}]", names.join(","))
     };
-    let found: (fn(&[String]) -> i32, String) = match name {
+    let found: (Command, String) = match name {
         "login" => (
             account::run_login,
             format!("usage: handfree login [--key-env NAME] [--default] [--new-account] [--port PORT] [--no-browser] {}", services()),

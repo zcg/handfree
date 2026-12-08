@@ -594,7 +594,7 @@ pub fn note(names: &[String], command: &str) -> String {
 pub fn own_command() -> String {
     let Ok(me) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return "handfree".to_string() };
     let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).any(
-        |dir| dir.join("handfree").canonicalize().map_or(false, |found| found == me),
+        |dir| dir.join("handfree").canonicalize().is_ok_and(|found| found == me),
     );
     let shown = me.to_string_lossy();
     if on_path {

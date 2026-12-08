@@ -138,7 +138,7 @@ pub fn image_size(payload: &str) -> Value {
     // is not ASCII and, worse, cuts a multi-byte character in half at the 87_384 mark (a panic).
     let mut out = json!({"kb": b64.chars().count() * 3 / 4 / 1024});
     let mut head_b64: String = b64.chars().take(87_384).collect();
-    while head_b64.len() % 4 != 0 {
+    while !head_b64.len().is_multiple_of(4) {
         head_b64.push('=');
     }
     let Ok(head) = base64::engine::general_purpose::STANDARD.decode(head_b64.as_bytes()) else { return out };
@@ -265,9 +265,9 @@ mod tests {
         let msg = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]});
         let image = json!({"type": "input_image", "image_url": png_url()});
         let viewed = json!({"type": "message", "role": "user", "content": [image, {"type": "input_text", "text": "[shot]"}]});
-        assert_eq!(viewed_images(&[msg.clone()], &[msg.clone(), viewed]).unwrap().len(), 1);
+        assert_eq!(viewed_images(std::slice::from_ref(&msg), &[msg.clone(), viewed]).unwrap().len(), 1);
         let edited = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "bye"}]});
-        assert!(viewed_images(&[msg.clone()], &[edited]).is_none());
+        assert!(viewed_images(std::slice::from_ref(&msg), &[edited]).is_none());
     }
 
     #[test]

@@ -861,7 +861,7 @@ impl Workbench {
                 let owner = controller.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let items: Vec<Value> = lock_guard(&self.terminals)
                     .values()
-                    .filter(|t| t.owner == owner && wanted.map_or(true, |id| id == t.id))
+                    .filter(|t| t.owner == owner && wanted.is_none_or(|id| id == t.id))
                     .map(|t| t.read(after))
                     .collect();
                 Ok(json!({"items": items}))

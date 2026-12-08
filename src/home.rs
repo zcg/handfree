@@ -175,8 +175,6 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     f.write_all(b"\n")
 }
 
-/// An exclusive lock on `path` for as long as the value lives (`flock` on Unix, `LockFileEx` on Windows).
-
 pub fn local_time(seconds: f64) -> LocalTime {
     platform::local_time(seconds)
 }

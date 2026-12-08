@@ -116,7 +116,7 @@ fn ask_trust(cwd: &Path) -> Option<bool> {
     ];
     let answer = if crossterm::terminal::enable_raw_mode().is_ok() {
         let palette = style::palette(style::detect(settings::load_settings().get("theme").and_then(|t| t.as_str()), None));
-        let pick = tui::select(&mut tui::ScreenLog::new(), palette, title.trim(), &rows, &subtitle, 0, false, None, "");
+        let pick = tui::select(&mut tui::ScreenLog::new(), palette, &tui::Question { title: title.trim(), subtitle: &subtitle, rows: &rows, typed: None, keys: "" }, 0, false);
         let _ = crossterm::terminal::disable_raw_mode();
         match pick {
             tui::Pick::Row(0) => session::TrustAnswer::Yes,
@@ -176,7 +176,7 @@ pub fn resume(args: &[String]) -> i32 {
                 } else {
                     "Sessions in this folder, most recently used first."
                 };
-                tui::select(&mut tui::ScreenLog::new(), &palette, "Resume a session", &choices, subtitle, 0, true, None, "")
+                tui::select(&mut tui::ScreenLog::new(), palette, &tui::Question { title: "Resume a session", subtitle, rows: &choices, typed: None, keys: "" }, 0, true)
             };
             let _ = crossterm::terminal::disable_raw_mode();
             match pick {

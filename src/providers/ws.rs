@@ -116,9 +116,9 @@ pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
         msg.push(0);
     }
     msg.extend_from_slice(&bits.to_be_bytes());
-    for block in msg.chunks_exact(64) {
+    for block in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, word) in block.chunks_exact(4).enumerate() {
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..80 {
@@ -227,7 +227,7 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Ws
 /// Opens a proxy tunnel with CONNECT. The tunnel starts right after the proxy's header, and the next read is the
 /// server's handshake answer (the proxy sends nothing else).
 fn tunnel(mut tcp: TcpStream, proxy: &(String, String, u16), target: &str, timeout: Duration) -> Result<TcpStream, WsError> {
-    let authority = format!("{target}");
+    let authority = target.to_string();
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     // http://user:pass@host:port — the userinfo is the only part of the URL used here.
     if let Some(rest) = proxy.1.split_once("://").map(|(_, rest)| rest) {
@@ -573,10 +573,8 @@ fn run_io(mut stream: Stream, outgoing: Receiver<String>, incoming: Sender<Resul
             }
             if fin && matches!(op, 0x1 | 0x2) {
                 let text = String::from_utf8_lossy(&message).into_owned();
-                if opcode == 0x1 {
-                    if incoming.send(Ok(text)).is_err() {
-                        return;
-                    }
+                if opcode == 0x1 && incoming.send(Ok(text)).is_err() {
+                    return;
                 }
                 message.clear();
             }

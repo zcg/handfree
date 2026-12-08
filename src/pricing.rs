@@ -10,8 +10,11 @@ const LONG_CONTEXT_ABOVE: f64 = 272_000.0;
 
 type Rates = (f64, f64, f64, f64);
 
+/// A model's row in the table: its name, its standard rates, and its long-context rates with their threshold.
+type Row = (&'static str, Rates, Option<(Rates, Option<f64>)>);
+
 /// (model, standard rates, long-context rates and their threshold).
-const PRICING: &[(&str, Rates, Option<(Rates, Option<f64>)>)] = &[
+const PRICING: &[Row] = &[
     ("gpt-6.2-astra", (8.0, 0.40, 10.0, 40.0), Some(((16.0, 0.80, 20.0, 60.0), None))),
     ("gpt-6.2-sol", (2.0, 0.10, 2.50, 10.0), Some(((4.0, 0.20, 5.0, 15.0), None))),
     ("gpt-6.1-sol", (2.0, 0.10, 2.50, 10.0), Some(((4.0, 0.20, 5.0, 15.0), None))),

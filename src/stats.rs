@@ -85,7 +85,7 @@ fn freehand(since: f64, by: &mut ByKey) {
         }
         let meta = &s.meta;
         let model = home::read_json(&s.path.join("config.json")).map(|c| c["model"].clone()).unwrap_or(Value::Null);
-        let cost = if meta.get("cost_known").map_or(true, truthy) { Some(config::number(&meta["cost_usd"]).unwrap_or(0.0)) } else { None };
+        let cost = if meta.get("cost_known").is_none_or(truthy) { Some(config::number(&meta["cost_usd"]).unwrap_or(0.0)) } else { None };
         let name = model_name(&model);
         by.entry(format!("Freehand|{name}")).add(Usage {
             session: &s.id,

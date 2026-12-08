@@ -62,6 +62,9 @@ impl std::fmt::Display for RpcError {
 
 type Rpc<T> = Result<T, RpcError>;
 
+/// What a prompt's content blocks come to: its text, and its images as (MIME type, bytes).
+type Prompt = (String, Vec<(String, Vec<u8>)>);
+
 fn invalid_params<T>(message: impl Into<String>) -> Rpc<T> {
     Err(RpcError::new(-32602, message))
 }
@@ -91,7 +94,7 @@ fn image_part(data: &[u8]) -> Option<Value> {
 
 /// The prompt's content blocks as (text, images): each block is text, a resource link, an embedded resource or an
 /// image. An image must be one the agent's APIs accept, with the MIME type the client declared.
-pub fn content(blocks: &Value) -> Rpc<(String, Vec<(String, Vec<u8>)>)> {
+pub fn content(blocks: &Value) -> Rpc<Prompt> {
     let Some(blocks) = blocks.as_array().filter(|b| !b.is_empty()) else {
         return invalid_params("prompt must be a nonempty list of content blocks.");
     };
@@ -544,13 +547,13 @@ impl Conversation {
                 drop(s);
                 if let Some(tool) = tool {
                     // A command that was still running when the turn ended (a cancel, or the turn gave up) failed.
-                    let _ = write.send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": id,
+                    write.send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": id,
                         "update": {"sessionUpdate": "tool_call_update", "toolCallId": tool, "status": "failed",
                                    "content": [{"type": "content", "content": {"type": "text", "text": ""}}]}}}));
                 }
                 if !matches!(status.as_str(), "replied" | "interrupted" | "error") && !summary.is_empty() {
                     // The turn ended for a reason the client has to be told, in the words the person would read.
-                    let _ = write.send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": id,
+                    write.send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": id,
                         "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": summary}}}}));
                 }
                 let deadline = Instant::now() + Duration::from_secs_f64(TURN_JOIN_S);
@@ -1074,7 +1077,7 @@ impl Server {
             if version < 1.0 {
                 return invalid_params("protocolVersion must be a positive integer.");
             }
-            if !params.get("clientCapabilities").map_or(true, Value::is_object) {
+            if !params.get("clientCapabilities").is_none_or(Value::is_object) {
                 return invalid_params("clientCapabilities must be an object.");
             }
             self.initialized = true;

@@ -59,7 +59,8 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, WaitForSingleObject,
 };
 
-type PCWSTR = *const u16;
+/// `PCWSTR`: a pointer to a NUL-terminated UTF-16 string, the way the Win32 calls spell it.
+type Pcwstr = *const u16;
 
 // -- small helpers --------------------------------------------------------------------------------------------- //
 
@@ -101,13 +102,13 @@ fn starts_with(text: &[u16], prefix: &str) -> bool {
 fn full_path(path: &[u16]) -> Option<Vec<u16>> {
     let mut with_nul = path.to_vec();
     with_nul.push(0);
-    let needed = unsafe { GetFullPathNameW(with_nul.as_ptr() as PCWSTR, 0, ptr::null_mut(), ptr::null_mut()) };
+    let needed = unsafe { GetFullPathNameW(with_nul.as_ptr() as Pcwstr, 0, ptr::null_mut(), ptr::null_mut()) };
     if needed == 0 {
         return None;
     }
     let mut buffer = vec![0u16; needed as usize + 1];
     let written = unsafe {
-        GetFullPathNameW(with_nul.as_ptr() as PCWSTR, buffer.len() as u32, buffer.as_mut_ptr(), ptr::null_mut())
+        GetFullPathNameW(with_nul.as_ptr() as Pcwstr, buffer.len() as u32, buffer.as_mut_ptr(), ptr::null_mut())
     } as usize;
     if written == 0 || written >= buffer.len() {
         return None;
@@ -305,14 +306,12 @@ pub fn restrict_to_current_user(path: &Path, directory: bool) -> io::Result<()> 
         let ace_size = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + sid_len;
         let acl_size = std::mem::size_of::<ACL>() + ace_size;
         let mut acl = vec![0u8; acl_size];
-        if InitializeAcl(acl.as_mut_ptr() as *mut ACL, acl_size as u32, ACL_REVISION as u32) == 0 {
-            Err(last_error())
-        } else if AddAccessAllowedAceEx(acl.as_mut_ptr() as *mut ACL, ACL_REVISION, ace_flags, FILE_ALL_ACCESS, sid) == 0 {
-            Err(last_error())
-        } else {
+        if InitializeAcl(acl.as_mut_ptr() as *mut ACL, acl_size as u32, ACL_REVISION) != 0
+            && AddAccessAllowedAceEx(acl.as_mut_ptr() as *mut ACL, ACL_REVISION, ace_flags, FILE_ALL_ACCESS, sid) != 0
+        {
             let name = wide_path(path);
             let status = SetNamedSecurityInfoW(
-                name.as_ptr() as PCWSTR,
+                name.as_ptr() as Pcwstr,
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 ptr::null_mut(),
@@ -325,6 +324,8 @@ pub fn restrict_to_current_user(path: &Path, directory: bool) -> io::Result<()> 
             } else {
                 Err(io::Error::from_raw_os_error(status as i32))
             }
+        } else {
+            Err(last_error())
         }
     };
     unsafe { CloseHandle(token) };
@@ -359,7 +360,7 @@ pub fn is_private_to_current_user(path: &Path) -> bool {
     let mut descriptor: *mut _ = ptr::null_mut();
     let status = unsafe {
         GetNamedSecurityInfoW(
-            name.as_ptr() as PCWSTR,
+            name.as_ptr() as Pcwstr,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
@@ -427,8 +428,7 @@ pub fn os_info() -> (String, String, String) {
     // `RtlGetVersion` rather than `GetVersionExW`: the latter answers 6.2.9200 (Windows 8) on Windows 10 and 11
     // unless the executable carries a compatibility manifest saying otherwise, and this binary has none, so
     // `doctor` and the environment block reported "Windows 6.2.9200" on a 10.0.26340 machine.
-    let mut info = OSVERSIONINFOW::default();
-    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    let mut info = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
     let status = unsafe { RtlGetVersion(&mut info) };
     if status < 0 {
         return ("Windows".into(), "unknown".into(), "x86_64".into());
@@ -489,7 +489,7 @@ pub fn ensure_winsock_environment() -> bool {
         let name = wide(name);
         // SAFETY: both strings are NUL-terminated and outlive the call, and this runs as the first statement of
         // `main`, before any thread exists that could be reading the environment.
-        if unsafe { SetEnvironmentVariableW(name.as_ptr() as PCWSTR, value.as_ptr()) } != 0 {
+        if unsafe { SetEnvironmentVariableW(name.as_ptr() as Pcwstr, value.as_ptr()) } != 0 {
             repaired = true;
         }
     }
@@ -556,7 +556,7 @@ impl PipeListener {
     fn new_instance(&mut self) -> bool {
         let pipe = unsafe {
             CreateNamedPipeW(
-                self.name.as_ptr() as PCWSTR,
+                self.name.as_ptr() as Pcwstr,
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
@@ -678,7 +678,7 @@ impl PipeStream {
         loop {
             let handle = unsafe {
                 CreateFileW(
-                    wide_name.as_ptr() as PCWSTR,
+                    wide_name.as_ptr() as Pcwstr,
                     GENERIC_READ | GENERIC_WRITE,
                     0,
                     ptr::null(),
@@ -772,8 +772,7 @@ impl PipeStream {
         if event.is_null() {
             return Err(last_error());
         }
-        let mut overlapped = OVERLAPPED::default();
-        overlapped.hEvent = event;
+        let mut overlapped = OVERLAPPED { hEvent: event, ..Default::default() };
         let started = op(&mut overlapped);
         let code = raw_error();
         if started == 0 && code != ERROR_IO_PENDING {

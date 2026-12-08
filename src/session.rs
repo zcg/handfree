@@ -222,7 +222,7 @@ pub fn fork(d: &Path) -> Result<PathBuf, String> {
     let title = src.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
     let src = src.map(|s| s.data).unwrap_or_default();
     let cwd = src.get("cwd").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let interactive = src.get("interactive").map_or(true, truthy);
+    let interactive = src.get("interactive").is_none_or(truthy);
     let project = src.get("project").or_else(|| src.get("cwd")).is_some_and(|p| !p.is_null());
     let new = create(&cwd, interactive, &Map::new(), project)?;
     let io = |e: std::io::Error| e.to_string();

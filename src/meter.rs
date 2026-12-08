@@ -145,7 +145,7 @@ impl Rng {
     fn next(&mut self) -> f64 {
         // MT19937 with the reference implementation's default seed, taken from `random.Random(44)`'s output.
         self.step();
-        let bits = ((self.0 >> 5) as u64) << 26 | (self.0 >> 6) & 0x3ffffff;
+        let bits = (self.0 >> 5) << 26 | (self.0 >> 6) & 0x3ffffff;
         (bits as f64) / (1u64 << 53) as f64
     }
 
@@ -298,11 +298,11 @@ pub fn bar(pct: f64, n: usize, p: &Palette, heat: f64, head: f64, trail: f64, gl
         cells.push(Cell { ch: '━', fg: Some(c), bg: None, bold: false });
     }
     if glint > 0.05 {
-        for k in 0..cells.len() {
+        for (k, cell) in cells.iter_mut().enumerate() {
             let g = glint * (1.0 - (k as f64 + 0.5 - ke).abs() / 4.0).max(0.0);
             if g > 0.05 {
-                if let Some(fg) = cells[k].fg.clone() {
-                    cells[k].fg = Some(style::blend(&fg, WHITE, g));
+                if let Some(fg) = cell.fg.clone() {
+                    cell.fg = Some(style::blend(&fg, WHITE, g));
                 }
             }
         }
@@ -350,7 +350,7 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
                 0.12 * ((f - ARM) / (GO - ARM)).clamp(0.0, 1.0)
             } else {
                 (slam.a / pct.max(slam.b).max(0.1) - 1.0) / span
-            }.max(if hit { 0.0 } else { 0.0 });
+            }.max(0.0);
         if !hit && f >= GO {
             heat = heat.max(0.12);
         }

@@ -185,7 +185,7 @@ fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value>
     let options = config.get("model_options").filter(|o| truthy(o)).cloned().unwrap_or_else(|| json!({}));
     let defaults = config.get("model_defaults").filter(|d| truthy(d)).cloned().unwrap_or_else(|| json!({}));
     let mut changed = Map::new();
-    if options.as_object().map_or(true, Map::is_empty) {
+    if options.as_object().is_none_or(Map::is_empty) {
         let window = defaults["context_window"].clone();
         let window = if truthy(&window) { window } else { json!(context_window(model)) };
         changed.insert("context_window".into(), window);

@@ -77,7 +77,7 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
             '*' | '_' => {
                 let mut inner = String::new();
                 let mut closed = false;
-                while let Some(next) = chars.next() {
+                for next in chars.by_ref() {
                     if next == c {
                         closed = true;
                         break;
@@ -109,7 +109,7 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
                 let mut label = String::new();
                 let mut depth = 0usize;
                 let mut closed = false;
-                while let Some(next) = chars.next() {
+                for next in chars.by_ref() {
                     if next == ']' && depth == 0 {
                         closed = true;
                         break;
@@ -459,11 +459,11 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
             let base = Style { italic: true, fg: Some(p.dim.to_string()), ..Style::default() };
             let joined = quoted.join(" ");
             let runs = inline(&joined, &base, p);
-            for (n, row) in wrap(&runs, width, rest, &mark).into_iter().enumerate() {
+            for row in wrap(&runs, width, rest, &mark) {
                 // the quote bar after the thread, before the text
                 let mut l = Line::new();
                 l.add(rest, mark.clone());
-                l.add(if n == 0 { "▌ " } else { "▌ " }, Style::fg(p.rule));
+                l.add("▌ ", Style::fg(p.rule));
                 for (st, part) in row.parts.into_iter().skip(1) {
                     l.parts.push((st, part));
                 }
@@ -549,17 +549,15 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
         rows.pop();
     }
     for row in rows.iter_mut() {
-        loop {
-            let Some((_, part)) = row.parts.last() else { break };
-            let cut = part.trim_end();
-            if cut.len() == part.len() {
+        while let Some((_, part)) = row.parts.last_mut() {
+            let cut = part.trim_end().len();
+            if cut == part.len() {
                 break;
             }
-            if cut.is_empty() {
+            if cut == 0 {
                 row.parts.pop();
             } else {
-                let last = row.parts.len() - 1;
-                row.parts[last].1 = cut.to_string();
+                part.truncate(cut);
                 break;
             }
         }

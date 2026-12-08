@@ -547,12 +547,12 @@ pub fn login(store: &Store, opts: &LoginOptions) -> Result<(Record, bool), AuthE
     let existing_client = existing.as_ref().and_then(|e| text(e, "client_id"));
     let reauth = existing_client.is_some();
     let client_id = existing_client.clone().unwrap_or_else(|| DYNAMIC_CLIENT_ID.to_string());
-    let verifier = URL_SAFE_NO_PAD.encode(&home::random_bytes(32));
-    let state = URL_SAFE_NO_PAD.encode(&home::random_bytes(32));
-    let nonce = URL_SAFE_NO_PAD.encode(&home::random_bytes(32));
+    let verifier = URL_SAFE_NO_PAD.encode(home::random_bytes(32));
+    let state = URL_SAFE_NO_PAD.encode(home::random_bytes(32));
+    let nonce = URL_SAFE_NO_PAD.encode(home::random_bytes(32));
     let callback = Callback::start(&state, opts.port)?;
     let redirect_uri = callback.redirect_uri();
-    let challenge = URL_SAFE_NO_PAD.encode(&Sha256::digest(verifier.as_bytes()));
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let mut params = vec![
         ("client_id", client_id.clone()),
         ("response_type", "code".to_string()),

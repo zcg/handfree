@@ -352,7 +352,7 @@ pub fn body(req: &Request) -> Value {
             if !get(&m, "content") && !get(&m, "tool_calls") && !(send_reasoning && has_reasoning) {
                 continue;
             }
-            if m.get("content").map_or(true, Value::is_null) {
+            if m.get("content").is_none_or(Value::is_null) {
                 m.insert("content".into(), json!(""));
             }
             if send_reasoning && fill_empty && get(&m, "tool_calls") && !m.contains_key("reasoning_content") {

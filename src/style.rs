@@ -260,7 +260,7 @@ pub fn width(text: &str) -> usize {
 /// came out wider than the rest.
 pub fn pad(text: &str, width: usize) -> String {
     let mut out = text.to_string();
-    out.extend(std::iter::repeat(' ').take(width.saturating_sub(self::width(text))));
+    out.extend(std::iter::repeat_n(' ', width.saturating_sub(self::width(text))));
     out
 }
 

@@ -256,7 +256,7 @@ pub fn run_gc(args: &[String]) -> i32 {
         *freed += size;
         actions.push(format!("  {} {label} ({})", if dry { "would remove" } else { "removed" }, fmt_bytes(size)));
         if !dry {
-            let is_dir = fs::symlink_metadata(path).map_or(false, |m| m.is_dir());
+            let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
             if is_dir {
                 let _ = fs::remove_dir_all(path);
             } else {

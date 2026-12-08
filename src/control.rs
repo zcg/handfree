@@ -400,7 +400,7 @@ pub fn service_text(cfg: &Map<String, Value>, auth_kind: &str) -> String {
 }
 
 fn cost_text(meta: &Map<String, Value>, long: bool) -> String {
-    if !meta.get("cost_known").map_or(true, truthy) || !truthy(meta.get("input_tokens").unwrap_or(&Value::Null)) {
+    if !meta.get("cost_known").is_none_or(truthy) || !truthy(meta.get("input_tokens").unwrap_or(&Value::Null)) {
         return String::new();
     }
     let cost = number(meta.get("cost_usd").unwrap_or(&Value::Null)).unwrap_or(0.0);
@@ -435,7 +435,7 @@ fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value>
     let options = config.get("model_options").filter(|o| truthy(o)).cloned().unwrap_or_else(|| json!({}));
     let defaults = config.get("model_defaults").filter(|d| truthy(d)).cloned().unwrap_or_else(|| json!({}));
     let mut changed = Map::new();
-    if options.as_object().map_or(true, Map::is_empty) {
+    if options.as_object().is_none_or(Map::is_empty) {
         let window = defaults["context_window"].clone();
         changed.insert("context_window".into(), if truthy(&window) { window } else { json!(settings::context_window(model)) });
     } else {
@@ -472,7 +472,7 @@ fn fit_effort(effort: &str, efforts: &[String]) -> String {
     let choices: Vec<&String> = efforts.iter().filter(|e| e.as_str() != "none").collect();
     let choices = if choices.is_empty() { efforts.iter().collect::<Vec<_>>() } else { choices };
     let rank = |e: &str| LEVELS.iter().position(|l| *l == e).unwrap_or(0);
-    choices.into_iter().min_by_key(|e| ((rank(e) as i64 - at as i64).abs(), -(rank(e) as i64))).map(|e| e.clone()).unwrap_or_else(|| effort.to_string())
+    choices.into_iter().min_by_key(|e| ((rank(e) as i64 - at as i64).abs(), -(rank(e) as i64))).cloned().unwrap_or_else(|| effort.to_string())
 }
 
 fn efforts_text(offered: &[String]) -> String {
@@ -509,6 +509,15 @@ struct State {
     suggestion_turn: Option<String>,
 }
 
+/// An image on its way to the service: its MIME type, and its bytes.
+type Image = (String, Vec<u8>);
+
+/// A follow-up typed while a turn runs: its text, and its images.
+type Deferred = (String, Vec<Image>);
+
+/// A flag a follower thread waits on, with the condvar that wakes it.
+type StopFlag = Arc<(Mutex<bool>, Condvar)>;
+
 /// The parts of a turn shared with the thread that runs it.
 struct Inner {
     state: State,
@@ -520,7 +529,7 @@ struct Inner {
     queued: Vec<String>,
     waiting: Vec<Value>,
     /// Follow-ups that become their own turn once the running one is over.
-    deferred: Vec<(String, Vec<(String, Vec<u8>)>)>,
+    deferred: Vec<Deferred>,
     pending: Map<String, Value>,
     journal_size: u64,
     closed: bool,
@@ -560,7 +569,7 @@ pub struct Controller {
     /// The next-question suggestion: one paid request per completed turn, cached.
     suggestions: crate::suggestions::Suggestions,
     inner: Mutex<Inner>,
-    tail_stop: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
+    tail_stop: Mutex<Option<StopFlag>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     snaps: SnapCell,
 }
@@ -2008,41 +2017,42 @@ enum Entry {
 /// The journal read as the page's timeline: a rewind takes back everything from the message it went back before.
 fn timeline(d: &Path) -> Vec<Entry> {
     enum Raw {
-        Entry(Entry),
+        Entry(Box<Entry>),
         Rewind(usize),
     }
     let known = known_calls(d);
     let mut raw: Vec<Raw> = vec![];
+    let entry = |e: Entry| Raw::Entry(Box::new(e));
     let mut pending: Option<(String, Map<String, Value>)> = None;
     for ev in export::journal(d) {
         let kind = ev["kind"].as_str().unwrap_or_default();
         if matches!(kind, "user" | "interrupt" | "assistant" | "rewind") {
             if let Some((tool, args)) = pending.take() {
-                raw.push(Raw::Entry(Entry::Tool { kind: tool, args, result: None, stopped: kind == "interrupt" }));
+                raw.push(entry(Entry::Tool { kind: tool, args, result: None, stopped: kind == "interrupt" }));
             }
         }
         match kind {
             "user" => {
                 let text = export::pystr(&ev["text"]);
                 if truthy(&ev["context_only"]) {
-                    raw.push(Raw::Entry(Entry::Shared(text)));
+                    raw.push(entry(Entry::Shared(text)));
                 } else {
-                    raw.push(Raw::Entry(Entry::User { text: export::user_text(&text), queued: truthy(&ev["queued"]), images: crate::config::int_of(&ev["images"]).max(0) as usize, at: ev["ts"].clone() }));
+                    raw.push(entry(Entry::User { text: export::user_text(&text), queued: truthy(&ev["queued"]), images: crate::config::int_of(&ev["images"]).max(0) as usize, at: ev["ts"].clone() }));
                 }
             }
             "assistant" => {
                 let text = export::pystr(&ev["text"]);
                 let whole = (text.chars().count() == 4000).then(|| known.get(&format!("text:{text}")).and_then(Value::as_str).map(str::to_string)).flatten();
-                raw.push(Raw::Entry(Entry::Assistant { text: whole.unwrap_or(text), at: ev["ts"].clone() }));
+                raw.push(entry(Entry::Assistant { text: whole.unwrap_or(text), at: ev["ts"].clone() }));
             }
-            "reasoning" => raw.push(Raw::Entry(Entry::Reasoning { text: export::pystr(&ev["text"]), at: ev["ts"].clone() })),
+            "reasoning" => raw.push(entry(Entry::Reasoning { text: export::pystr(&ev["text"]), at: ev["ts"].clone() })),
             "tool_call" => {
                 if let Some((tool, args)) = pending.take() {
-                    raw.push(Raw::Entry(Entry::Tool { kind: tool, args, result: None, stopped: false }));
+                    raw.push(entry(Entry::Tool { kind: tool, args, result: None, stopped: false }));
                 }
                 let args = export::call_args(ev["args"].as_str().unwrap_or_default(), &known);
                 if ev["tool"] == "finish" {
-                    raw.push(Raw::Entry(Entry::Finish { summary: args.get("summary").map(export::pystr).unwrap_or_default(), at: ev["ts"].clone() }));
+                    raw.push(entry(Entry::Finish { summary: args.get("summary").map(export::pystr).unwrap_or_default(), at: ev["ts"].clone() }));
                 } else {
                     pending = Some((export::pystr(&ev["tool"]), args));
                 }
@@ -2051,32 +2061,32 @@ fn timeline(d: &Path) -> Vec<Entry> {
                 let matches_tool = pending.as_ref().is_some_and(|(tool, _)| *tool == export::pystr(&ev["tool"]));
                 if matches_tool {
                     let (tool, args) = pending.take().unwrap_or_default();
-                    raw.push(Raw::Entry(Entry::Tool { kind: tool, args, result: Some(ev.clone()), stopped: false }));
+                    raw.push(entry(Entry::Tool { kind: tool, args, result: Some(ev.clone()), stopped: false }));
                 }
             }
-            "transcript_edit" => raw.push(Raw::Entry(Entry::Edit(json!({
+            "transcript_edit" => raw.push(entry(Entry::Edit(json!({
                 "you": ev["when"] == "between turns", "before": ev["items_before"], "after": ev["items_after"],
                 "tokens_before": ev["tokens_before"], "tokens_after_est": ev["tokens_after_est"],
                 "images_before": ev["images_before"], "images_after": ev["images_after"], "viewed": ev["viewed"],
             })))),
-            "compaction" | "compaction_failed" => raw.push(Raw::Entry(Entry::Compaction(json!({
+            "compaction" | "compaction_failed" => raw.push(entry(Entry::Compaction(json!({
                 "tokens_before": ev["tokens_before"], "estimated_tokens_after": ev["estimated_tokens_after"], "error": ev["error"],
             })))),
-            "interrupt" => raw.push(Raw::Entry(Entry::Interrupt { at: ev["ts"].clone() })),
+            "interrupt" => raw.push(entry(Entry::Interrupt { at: ev["ts"].clone() })),
             "rewind" => raw.push(Raw::Rewind(crate::config::int_of(&ev["users"]).max(0) as usize)),
-            "refusal" => raw.push(Raw::Entry(Entry::Refusal)),
-            "turn_end" => raw.push(Raw::Entry(Entry::TurnEnd { status: ev["status"].clone(), summary: if ev["summary"].is_null() { json!("") } else { ev["summary"].clone() }, at: ev["ts"].clone() })),
-            "changes" => raw.push(Raw::Entry(Entry::Changes { files: if truthy(&ev["files"]) { ev["files"].clone() } else { json!([]) }, commit: ev["commit"].clone(), to: ev["to"].clone() })),
+            "refusal" => raw.push(entry(Entry::Refusal)),
+            "turn_end" => raw.push(entry(Entry::TurnEnd { status: ev["status"].clone(), summary: if ev["summary"].is_null() { json!("") } else { ev["summary"].clone() }, at: ev["ts"].clone() })),
+            "changes" => raw.push(entry(Entry::Changes { files: if truthy(&ev["files"]) { ev["files"].clone() } else { json!([]) }, commit: ev["commit"].clone(), to: ev["to"].clone() })),
             _ => {}
         }
     }
     if let Some((tool, args)) = pending.take() {
-        raw.push(Raw::Entry(Entry::Tool { kind: tool, args, result: None, stopped: false }));
+        raw.push(entry(Entry::Tool { kind: tool, args, result: None, stopped: false }));
     }
     let mut out: Vec<Entry> = vec![];
     for item in raw {
         match item {
-            Raw::Entry(e) => out.push(e),
+            Raw::Entry(e) => out.push(*e),
             Raw::Rewind(n) => {
                 let starts: Vec<usize> = out.iter().enumerate().filter(|(_, e)| matches!(e, Entry::User { queued: false, .. })).map(|(i, _)| i).collect();
                 out.truncate(starts.get(n).copied().unwrap_or(out.len()));

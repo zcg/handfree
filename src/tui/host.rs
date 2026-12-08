@@ -31,6 +31,10 @@ const CLOSE: &str = " ╰─ ";
 const REST: &str = " │  ";
 const SCROLLBACK_LINES: usize = 5000;
 
+/// What a submission is made of: the text, the images as (label, bytes), the attachment labels to show, the
+/// problems found while reading it.
+type Composed = (String, Vec<(String, Vec<u8>)>, Vec<String>, Vec<String>);
+
 /// What the input area asks the session.
 pub trait Host {
     fn busy(&self) -> bool;
@@ -341,21 +345,21 @@ impl Interactive {
             match kind.as_str() {
                 "text" => {
                     let delta = data.as_str().unwrap_or_default();
-                    for rows in self.reply.push(delta, log.width, BRANCH, REST, &p) {
-                        self.reply_block(log, &p, rows);
+                    for rows in self.reply.push(delta, log.width, BRANCH, REST, p) {
+                        self.reply_block(log, p, rows);
                     }
                 }
                 "tool" => {
-                    self.flush_reply(log, &p);
+                    self.flush_reply(log, p);
                     let name = data["name"].as_str().unwrap_or_default();
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
-                    line.add(&data["shown"].as_str().unwrap_or_default().to_string(), Style::default());
+                    line.add(data["shown"].as_str().unwrap_or_default(), Style::default());
                     Self::print(log, &line);
                     let _ = name;
                 }
                 "result" => {
-                    self.flush_reply(log, &p);
+                    self.flush_reply(log, p);
                     let result = data.as_str().unwrap_or_default();
                     let mut lines = result.trim_end().split('\n');
                     let first = lines.next().unwrap_or_default();
@@ -371,18 +375,18 @@ impl Interactive {
                     }
                 }
                 "retry" => {
-                    self.flush_reply(log, &p);
+                    self.flush_reply(log, p);
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
                     line.add(&format!("retrying: {} (in {}s)", data["reason"].as_str().unwrap_or_default(), pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0))), Style::fg(p.warn));
                     Self::print(log, &line);
                 }
                 "note" => {
-                    self.flush_reply(log, &p);
+                    self.flush_reply(log, p);
                     Self::say(log, p, data.as_str().unwrap_or_default(), "dim");
                 }
                 "compaction" => {
-                    self.flush_reply(log, &p);
+                    self.flush_reply(log, p);
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
                     line.add(&format!("context compacted ({} → {} items)", data["old_items"], data["new_items"]), Style::fg(p.dim));
@@ -401,7 +405,7 @@ impl Interactive {
                             self.queued.remove(i);
                         }
                     }
-                    self.flush_reply(log, &p);
+                    self.flush_reply(log, p);
                     Self::user(log, p, &text, &[]);
                 }
                 "unsent" => {
@@ -428,7 +432,7 @@ impl Interactive {
                     // re-read them, or the context bar and the cost sit at 0 for the whole session.
                     self.agent.reload_meta();
                     self.context_estimate = None;
-                    self.flush_reply(log, &p);
+                    self.flush_reply(log, p);
                     let ok = data["ok"].as_bool().unwrap_or(false);
                     let text = data["text"].as_str().unwrap_or_default().to_string();
                     Self::close_turn(log, p, &text, ok);
@@ -442,7 +446,7 @@ impl Interactive {
                     }
                 }
                 "transcript_edit" => {
-                    self.flush_reply(log, &p);
+                    self.flush_reply(log, p);
                     self.context_edited(log, &data);
                 }
                 _ => {}
@@ -650,7 +654,7 @@ impl Interactive {
 
     /// What the model receives: pasted text expanded, `[Image #n]` and named image files attached. Returns
     /// (text, images as (label, bytes), attachment labels to show, problems).
-    fn compose(&mut self, text: &str) -> (String, Vec<(String, Vec<u8>)>, Vec<String>, Vec<String>) {
+    fn compose(&mut self, text: &str) -> Composed {
         let text = self.expand_pastes(text);
         let mut images = Vec::new();
         let mut labels = Vec::new();
@@ -841,7 +845,7 @@ impl Interactive {
             "/usage" => {
                 let m = &self.agent.meta;
                 let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
-                let cost = if m.get("cost_known").map_or(true, crate::config::truthy) { format!(" · ${:.2}", m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)) } else { String::new() };
+                let cost = if m.get("cost_known").is_none_or(crate::config::truthy) { format!(" · ${:.2}", m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)) } else { String::new() };
                 Self::say(&mut area.log, self.palette(), &format!("in {} (cached {}) · out {}{cost}", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("cached_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64)), "dim");
                 Self::say(&mut area.log, self.palette(), &format!("Your plan's usage page: {}", crate::auth::USAGE_URL), "dim");
             }
@@ -850,7 +854,7 @@ impl Interactive {
             "/effort" => {
                 let levels = ["low", "medium", "high", "xhigh", "max"];
                 let rows: Vec<(String, String)> = levels.iter().map(|l| (l.to_string(), String::new())).collect();
-                if let Pick::Row(i) = super::select(&mut area.log, &p, "Reasoning effort", &rows, "", levels.iter().position(|l| *l == self.agent.cfg.text_or("reasoning_effort", "high")).unwrap_or(2), false, None, "") {
+                if let Pick::Row(i) = super::select(&mut area.log, p, &super::Question { title: "Reasoning effort", subtitle: "", rows: &rows, typed: None, keys: "" }, levels.iter().position(|l| *l == self.agent.cfg.text_or("reasoning_effort", "high")).unwrap_or(2), false) {
                     self.set_config(area, "reasoning_effort", json!(levels[i]));
                 }
             }
@@ -862,7 +866,7 @@ impl Interactive {
             "/theme" => {
                 let names = style::THEMES;
                 let rows: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), String::new())).collect();
-                if let Pick::Row(i) = super::select(&mut area.log, &p, "Colours", &rows, "auto follows the terminal's background", names.iter().position(|n| *n == self.theme_setting.as_str()).unwrap_or(0), false, None, "") {
+                if let Pick::Row(i) = super::select(&mut area.log, p, &super::Question { title: "Colours", subtitle: "auto follows the terminal's background", rows: &rows, typed: None, keys: "" }, names.iter().position(|n| *n == self.theme_setting.as_str()).unwrap_or(0), false) {
                     self.theme_setting = names[i].to_string();
                     self.theme = style::detect(Some(&self.theme_setting), None);
                     let _ = settings::save_setting("theme", json!(names[i]));
@@ -1013,7 +1017,7 @@ impl Interactive {
             })
             .collect();
         let subtitle = if everywhere { "No session in this folder: every folder's, newest first" } else if mixed { "This folder first, then other folders · Esc cancels" } else { "This folder · Esc cancels" };
-        if let Pick::Row(i) = super::select(&mut area.log, &p, "Resume a session", &rows, subtitle, 0, true, None, "") {
+        if let Pick::Row(i) = super::select(&mut area.log, p, &super::Question { title: "Resume a session", subtitle, rows: &rows, typed: None, keys: "" }, 0, true) {
             let chosen = &found[i];
             let name = chosen.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let title = if chosen.title.is_empty() { "untitled".to_string() } else { chosen.title.clone() };
@@ -1174,7 +1178,7 @@ impl Interactive {
             }
             Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
         }
-        let pick = super::select(&mut area.log, &p, "Switch the model", &rows, &subtitle, 0, true, Some(("Use “{}”", "a name the service did not list")), "");
+        let pick = super::select(&mut area.log, p, &super::Question { title: "Switch the model", subtitle: &subtitle, rows: &rows, typed: Some(("Use “{}”", "a name the service did not list")), keys: "" }, 0, true);
         let name = match pick {
             Pick::Row(i) => rows[i].0.clone(),
             Pick::Typed(text) => text,
@@ -1336,7 +1340,7 @@ impl Interactive {
             }
             Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
         }
-        let pick = super::select(&mut area.log, &p, "Model", &rows, &subtitle, 0, true, Some(("Use “{}”", "a name the service did not list")), "");
+        let pick = super::select(&mut area.log, p, &super::Question { title: "Model", subtitle: &subtitle, rows: &rows, typed: Some(("Use “{}”", "a name the service did not list")), keys: "" }, 0, true);
         match pick {
             Pick::Row(i) => Some(rows[i].0.clone()),
             Pick::Typed(text) => Some(text),
@@ -1371,7 +1375,7 @@ impl Interactive {
         }
         let add = rows.len();
         rows.push(("Add a provider…".to_string(), "a name, protocol, address, key and model".to_string()));
-        let pick = super::select(&mut area.log, &p, "Provider", &rows, "Enter picks · a saved connection, or a new one", 0, false, None, "");
+        let pick = super::select(&mut area.log, p, &super::Question { title: "Provider", subtitle: "Enter picks · a saved connection, or a new one", rows: &rows, typed: None, keys: "" }, 0, false);
         match pick {
             Pick::Row(i) if i == add => self.new_provider(area),
             Pick::Row(i) => self.use_connection(area, &items[i]),
@@ -1414,7 +1418,7 @@ impl Interactive {
     fn new_provider(&mut self, area: &mut InputArea) {
         let p = self.palette();
         let name = loop {
-            let Some(name) = super::ask(&mut area.log, &p, "New provider", "A name for this connection", "", false) else { return };
+            let Some(name) = super::ask(&mut area.log, p, "New provider", "A name for this connection", "", false) else { return };
             if name.chars().count() <= 80 {
                 break name;
             }
@@ -1431,7 +1435,7 @@ impl Interactive {
                 (n.to_string(), detail.to_string())
             })
             .collect();
-        let protocol = match super::select(&mut area.log, &p, "Protocol", &protocols, "What the service speaks", 0, false, None, "") {
+        let protocol = match super::select(&mut area.log, p, &super::Question { title: "Protocol", subtitle: "What the service speaks", rows: &protocols, typed: None, keys: "" }, 0, false) {
             Pick::Row(i) => protocols[i].0.clone(),
             _ => return,
         };
@@ -1445,7 +1449,7 @@ impl Interactive {
         let default_base = kind.api_base();
         let base = loop {
             let subtitle = format!("The service's http(s) address{}", if default_base.is_empty() { "" } else { " (leave empty for its default)" });
-            let Some(text) = super::ask(&mut area.log, &p, "API base", &subtitle, default_base, false) else { return };
+            let Some(text) = super::ask(&mut area.log, p, "API base", &subtitle, default_base, false) else { return };
             let base = if text.trim().is_empty() { default_base.to_string() } else { text.trim().to_string() };
             if base.is_empty() {
                 Self::say(&mut area.log, p, "An address is needed for this protocol.", "warn");
@@ -1474,7 +1478,7 @@ impl Interactive {
             } else {
                 format!("The variable the key is read from; empty uses {fallback}")
             };
-            match super::ask(&mut area.log, &p, "Key environment variable", &subtitle, fallback, false) {
+            match super::ask(&mut area.log, p, "Key environment variable", &subtitle, fallback, false) {
                 Some(env) if !env.trim().is_empty() => env.trim().to_string(),
                 _ => fallback.to_string(),
             }
@@ -1489,7 +1493,7 @@ impl Interactive {
             } else {
                 format!("Not found in {env}: paste it to save it, or leave empty to set the variable yourself")
             };
-            key = super::ask(&mut area.log, &p, "API key", &subtitle, "", true);
+            key = super::ask(&mut area.log, p, "API key", &subtitle, "", true);
             token = key.clone();
         }
         let Some(model) = self.choose_model(area, &protocol, &base, token.as_deref(), &[], None) else { return };
@@ -1576,7 +1580,7 @@ impl Interactive {
                 (first, more)
             })
             .collect();
-        let pick = super::select(&mut area.log, self.palette(), "Search what you sent", &rows, "Type to filter · Enter puts it in the input", 0, true, None, "");
+        let pick = super::select(&mut area.log, self.palette(), &super::Question { title: "Search what you sent", subtitle: "Type to filter · Enter puts it in the input", rows: &rows, typed: None, keys: "" }, 0, true);
         match pick {
             Pick::Row(i) => {
                 if !left.trim().is_empty() && left != sent[i] {
@@ -1612,7 +1616,7 @@ impl Interactive {
     fn banner(&mut self, log: &mut ScreenLog) {
         let p = self.palette();
         let drawn = log.width >= style::MARK_WIDTH + 24;
-        let mark = style::mark(&p);
+        let mark = style::mark(p);
         let about = format!("{} · {}", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none"));
         let beside: Vec<Line> = vec![
             {
@@ -1780,7 +1784,7 @@ impl Host for Interactive {
         let tail = format!("  {}", parts.join(" · "));
         let shown = style::fit(&doing, width.saturating_sub(tail.chars().count() + 6).max(12));
         let text = if shown.ends_with('…') { shown } else { format!("{shown}…") };
-        for (ch, colour) in text.chars().zip(meter::shimmer(text.chars().count(), now, &p)) {
+        for (ch, colour) in text.chars().zip(meter::shimmer(text.chars().count(), now, p)) {
             line.push(ch, Style::fg(&colour));
         }
         line.add(&tail, Style::fg(p.dim));
@@ -1812,7 +1816,7 @@ impl Host for Interactive {
 
     fn footer_parts(&self) -> (String, Option<f64>, String) {
         let cost = self.agent.meta.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
-        let tail = if self.agent.meta.get("cost_known").map_or(true, crate::config::truthy) && cost >= 0.01 { format!("${cost:.2}") } else { String::new() };
+        let tail = if self.agent.meta.get("cost_known").is_none_or(crate::config::truthy) && cost >= 0.01 { format!("${cost:.2}") } else { String::new() };
         (format!("{} · {}", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none")), self.context_level(), tail)
     }
 
@@ -2078,7 +2082,7 @@ fn strip_terminal_sequences(text: &str) -> String {
                 }
                 Some('[') => {
                     chars.next();
-                    while let Some(c) = chars.next() {
+                    for c in chars.by_ref() {
                         if ('@'..='~').contains(&c) {
                             break;
                         }

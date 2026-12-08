@@ -83,6 +83,9 @@ pub const TAIL_LINES: usize = 5; // of a running command's output, while it runs
 /// The thread's marks at the start of a log line: left out of what a drag copies.
 pub const GUTTER: [&str; 4] = [" ├─ ", " ╰─ ", " │", " › "];
 
+/// A footer laid out: what sits on the left, what sits on the right, the bar's width, and the label beside it.
+type FooterParts = (Vec<(Style, String)>, Vec<(Style, String)>, usize, String);
+
 // ---- styled text ---------------------------------------------------------------------------------------------- //
 
 /// How a run of text is drawn.
@@ -433,7 +436,9 @@ impl ScreenLog {
     pub fn write(&mut self, text: &str) {
         let parts: Vec<&str> = text.split('\n').collect();
         if let Some(first) = parts.first() {
-            self.lines.last_mut().map(|last| last.push_str(first));
+            if let Some(last) = self.lines.last_mut() {
+                last.push_str(first);
+            }
         }
         for part in &parts[1..] {
             self.lines.push(part.to_string());
@@ -581,7 +586,7 @@ impl ScreenLog {
 
     /// Scroll to the start of your message before (`step` -1) or after (+1) the one at the top of the pane; past
     /// the last one, to the newest output. False when there is none that way.
-    pub fn to_mark(&mut self, step: i32) -> bool {
+    pub fn scroll_to_mark(&mut self, step: i32) -> bool {
         let mut marks = self.marks.clone();
         marks.sort_unstable();
         let top = self.top;
@@ -770,10 +775,8 @@ impl PacketWatch {
         if self.swallow.is_some() {
             self.abort(false);
             true
-        } else if self.candidate.pop().is_some() {
-            true
         } else {
-            false
+            self.candidate.pop().is_some()
         }
     }
 
@@ -1205,11 +1208,11 @@ impl<'a> InputArea<'a> {
             Some(last) if !last.is_whitespace() => before.split_whitespace().next_back().unwrap_or(""),
             _ => "",
         };
-        if word.starts_with('@') {
+        if let Some(rest) = word.strip_prefix('@') {
             // a folder goes in without the space after it, and the menu stays open on what is inside it
             return self
                 .files
-                .matches(&word[1..], 30)
+                .matches(rest, 30)
                 .into_iter()
                 .map(|p| {
                     let folder = p.ends_with('/');
@@ -1753,12 +1756,12 @@ impl<'a> InputArea<'a> {
                 self.text_changed();
             }
             KeyCode::Up if ctrl || alt => {
-                if !self.log.to_mark(-1) {
+                if !self.log.scroll_to_mark(-1) {
                     self.flash("No earlier message of yours", 1.5);
                 }
             }
             KeyCode::Down if ctrl || alt => {
-                self.log.to_mark(1);
+                self.log.scroll_to_mark(1);
             }
             KeyCode::Up if menu => self.menu_at = (self.menu_at + self.menu.len() - 1) % self.menu.len(),
             KeyCode::Char('p') if ctrl && menu => self.menu_at = (self.menu_at + self.menu.len() - 1) % self.menu.len(),
@@ -2133,7 +2136,7 @@ impl<'a> InputArea<'a> {
         let size = |parts: &[(Style, String)]| parts.iter().map(|(_, t)| style::width(t)).sum::<usize>();
         let nominal = if level.is_some() { meter::bar_width(width, self.bar_kind) } else { 0 };
         let dim = Style::fg(p.dim);
-        let build = |n: usize, with_cost: bool, with_hint: bool, with_box: bool| -> (Vec<(Style, String)>, Vec<(Style, String)>, usize, String) {
+        let build = |n: usize, with_cost: bool, with_hint: bool, with_box: bool| -> FooterParts {
             let label = if n > 0 {
                 "context ".to_string()
             } else if level.is_some() {
@@ -2221,7 +2224,7 @@ impl<'a> InputArea<'a> {
         let p = self.host.palette();
         let bottom = self.bottom_rows();
         let log_height = self.height.saturating_sub(bottom);
-        let log = self.log.view(log_height, &p);
+        let log = self.log.view(log_height, p);
         let mut out = std::io::stdout();
         let _ = queue!(out, cursor::Hide, cursor::MoveTo(0, 0));
         // The scrollbar's geometry, from the line count that only grows: a tail still being written cannot move
@@ -2369,10 +2372,24 @@ pub enum Pick {
     None,
 }
 
-/// What a picker draws: the question, what it is about, the rows (the chosen one marked, in the accent, on a
-/// band) and the keys. A short list is read whole: its labels wrap, and details that do not fit beside them go
-/// under them. A long list keeps a row each and cuts what does not fit.
-pub fn picker_body(title: &str, rows: &[(String, String)], shown: &[usize], at: usize, width: usize, subtitle: &str, hint: &str, height: usize) -> Vec<Line> {
+/// What a picker asks: its title, what it is about, the rows to choose from, the text a typed value is offered
+/// under, and the keys it adds to the hint.
+#[derive(Clone, Copy)]
+pub struct Question<'a> {
+    pub title: &'a str,
+    pub subtitle: &'a str,
+    pub rows: &'a [(String, String)],
+    pub typed: Option<(&'a str, &'a str)>,
+    pub keys: &'a str,
+}
+
+/// What a picker draws: the question, which of its rows are shown (the chosen one marked, in the accent, on a
+/// band), and the hint under them. A short list is read whole: its labels wrap, and details that do not fit beside
+/// them go under them. A long list keeps a row each and cuts what does not fit.
+pub fn picker_body(q: &Question, shown: &[usize], at: usize, width: usize, hint: &str, height: usize) -> Vec<Line> {
+    let rows = q.rows;
+    let title = q.title;
+    let subtitle = q.subtitle;
     let p = style::palette("dark");
     let mut out: Vec<Line> = Vec::new();
     let mut line = Line::new();
@@ -2605,50 +2622,32 @@ fn picker_enter(rows: &[(String, String)], filter: &str, typed: Option<(&str, &s
 }
 
 /// The page reads the live cursor and filter, so the key handler's move is what the next frame draws.
-fn picker_frame<'a, 't>(
-    at: &'a std::cell::Cell<usize>,
-    filter: &'a std::cell::RefCell<String>,
-    title: &'a str,
-    rows: &'a [(String, String)],
-    typed: Option<(&'t str, &'t str)>,
-    filterable: bool,
-    subtitle: &'a str,
-    keys: &'a str,
-) -> impl Fn() -> Vec<Line> + 'a
-where
-    't: 'a,
-{
+fn picker_frame<'a>(at: &'a std::cell::Cell<usize>, filter: &'a std::cell::RefCell<String>, q: &'a Question<'a>, filterable: bool) -> impl Fn() -> Vec<Line> + 'a {
     move || {
         let filter = filter.borrow();
         let mut hint = "↑↓ move · enter select · esc cancel".to_string();
-        if !keys.is_empty() {
-            hint.push_str(&format!(" · {keys}"));
+        if !q.keys.is_empty() {
+            hint.push_str(&format!(" · {}", q.keys));
         }
         if filterable {
             hint.push_str(&if filter.is_empty() { " · type to filter".to_string() } else { format!(" · filter: {filter}") });
         }
         let (width, height) = terminal::size().unwrap_or((80, 24));
-        picker_body(title, &every_of(rows, &filter, typed), &shown_of(rows, &filter, typed), at.get(), width as usize, subtitle, &hint, (height as usize).saturating_sub(2).max(4))
+        let shown = shown_of(q.rows, &filter, q.typed);
+        let rows = every_of(q.rows, &filter, q.typed);
+        picker_body(&Question { rows: &rows, ..*q }, &shown, at.get(), width as usize, &hint, (height as usize).saturating_sub(2).max(4))
     }
 }
 
-pub fn select(
-    log: &mut ScreenLog,
-    p: &Palette,
-    title: &str,
-    rows: &[(String, String)],
-    subtitle: &str,
-    initial: usize,
-    filterable: bool,
-    typed: Option<(&str, &str)>,
-    keys: &str,
-) -> Pick {
+pub fn select(log: &mut ScreenLog, p: &Palette, q: &Question, initial: usize, filterable: bool) -> Pick {
+    let rows = q.rows;
+    let typed = q.typed;
     let mut pick = Pick::None;
     let mut done = false;
     let extra = rows.len();
     let at = std::cell::Cell::new(initial.min(rows.len().saturating_sub(1)));
     let filter = std::cell::RefCell::new(String::new());
-    let body = picker_frame(&at, &filter, title, rows, typed, filterable, subtitle, keys);
+    let body = picker_frame(&at, &filter, q, filterable);
     let mut on_key = |key: KeyEvent| -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {

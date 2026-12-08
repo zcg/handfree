@@ -48,9 +48,13 @@ fn require(condition: bool, message: impl Into<String>, status: u16) -> Result<(
     }
 }
 
-static PRS: OnceLock<Mutex<HashMap<(String, String), (Instant, Option<Value>)>>> = OnceLock::new();
+/// The pull requests looked up so far, by (remote, branch): when each was fetched, and what came back (nothing when
+/// the remote has no page for it).
+type PrCache = Mutex<HashMap<(String, String), (Instant, Option<Value>)>>;
 
-fn prs() -> &'static Mutex<HashMap<(String, String), (Instant, Option<Value>)>> {
+static PRS: OnceLock<PrCache> = OnceLock::new();
+
+fn prs() -> &'static PrCache {
     PRS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

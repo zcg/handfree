@@ -25,7 +25,7 @@ fn scratch(label: &str) -> PathBuf {
 fn a_file_lock_excludes_a_second_holder() {
     let dir = scratch("lock");
     let path = dir.join("lock");
-    let first = fs::OpenOptions::new().create(true).read(true).write(true).open(&path).unwrap();
+    let first = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).unwrap();
     assert!(lock_file(&first, false).unwrap(), "the first lock is granted");
 
     let second = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
