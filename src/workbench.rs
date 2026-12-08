@@ -166,7 +166,7 @@ pub fn state_patch(changes: &Value, client: &Value, seq: &Value) -> Result<Value
 /// A path inside `root`: no control characters, nothing that resolves outside it, and (unless `exists` is off)
 /// something that is there.
 pub fn inside(root: &Path, raw: &str, exists: bool) -> Result<PathBuf> {
-    require(!raw.is_empty() || raw == "." && true, "Invalid path.")?;
+    require(!raw.is_empty(), "Invalid path.")?;
     require(!raw.chars().any(|c| (c as u32) < 32), "Invalid path.")?;
     let root = root.canonicalize().map_err(|_| WorkbenchError::new("That path no longer exists.", 404))?;
     let joined = root.join(raw);
