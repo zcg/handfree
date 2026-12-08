@@ -937,6 +937,7 @@ impl Controller {
         match kind {
             "transport_fallback" => {
                 lock(&self.inner).state.steer_off = true;
+                lock(&self.inner).said.clear(); // the fallback streams the whole reply again
                 self.emit(json!({"type": "transport_fallback", "detail": data["detail"]}));
             }
             "model_call" => {
@@ -990,14 +991,6 @@ impl Controller {
                 let mut event = data.clone();
                 if let Some(map) = event.as_object_mut() {
                     map.insert("type".into(), json!("retry"));
-                }
-                self.emit(event);
-            }
-            "transport_fallback" => {
-                lock(&self.inner).said.clear();
-                let mut event = data.clone();
-                if let Some(map) = event.as_object_mut() {
-                    map.insert("type".into(), json!("transport_fallback"));
                 }
                 self.emit(event);
             }

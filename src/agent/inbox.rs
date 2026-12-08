@@ -3,14 +3,15 @@
 //! A text-only message goes into a steerable response the moment it is typed, when one is running; everything else
 //! waits for the model's next step. That is FreeHand's rule: only text steers, because a steer carries text alone.
 
-use crate::providers::ws::SteerFn;
+use crate::providers::SteerSlot;
 use serde_json::Value;
 
 #[derive(Default)]
 pub struct Inbox {
     messages: Vec<(String, Vec<Value>)>,
-    /// Set while a call that can take a message mid-response runs.
-    steer: Option<SteerFn>,
+    /// The agent's slot: it holds the hook while a response that can take a message runs. Shared, so the
+    /// interface sees the hook the moment the call installs it -- the turn owns the agent, not this queue.
+    slot: SteerSlot,
 }
 
 impl Inbox {
@@ -20,7 +21,11 @@ impl Inbox {
 
     /// Queue a message. A text-only one also goes straight into the running response when it can take it.
     pub fn push(&mut self, text: String, images: Vec<Value>) {
-        let steer = if images.is_empty() { self.steer.clone() } else { None };
+        let steer = if images.is_empty() {
+            self.slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            None
+        };
         self.messages.push((text.clone(), images));
         if let Some(steer) = steer {
             // Refused (the connection closed): it stays queued for the next step.
@@ -44,7 +49,8 @@ impl Inbox {
         let Some(at) = self.messages.iter().rposition(|(t, _)| t == text) else {
             return false;
         };
-        if self.steer.is_some() && self.messages[at].1.is_empty() {
+        let taking = self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if taking && self.messages[at].1.is_empty() {
             return false;
         }
         self.messages.remove(at);
@@ -67,19 +73,23 @@ impl Inbox {
         true
     }
 
-    pub fn set_steer(&mut self, steer: Option<SteerFn>) {
-        self.steer = steer;
+    /// The slot the owning agent must use, so a hook installed mid-call reaches this queue.
+    pub fn steer_slot(&self) -> SteerSlot {
+        std::sync::Arc::clone(&self.slot)
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.messages.len()
     }
 
-    /// The typed texts, for what the interface shows.
+    /// The typed texts, for the tests.
+    #[cfg(test)]
     pub fn texts(&self) -> Vec<String> {
         self.messages.iter().map(|(t, _)| t.clone()).collect()
     }
@@ -96,10 +106,10 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         let mut inbox = Inbox::new();
-        inbox.set_steer(Some(Arc::new(move |text: &str| {
+        *inbox.slot.lock().unwrap() = Some(Arc::new(move |text: &str| {
             log.lock().unwrap().push(text.to_string());
             true
-        })));
+        }));
         inbox.push("one".into(), vec![]);
         inbox.push("two".into(), vec![json!({"type": "input_image"})]);
         assert_eq!(&*seen.lock().unwrap(), &["one".to_string()], "only text steers");
@@ -114,7 +124,7 @@ mod tests {
         inbox.push("waiting".into(), vec![]);
         assert!(inbox.unqueue("waiting"));
         inbox.push("live".into(), vec![]);
-        inbox.set_steer(Some(Arc::new(|_: &str| true)));
+        *inbox.slot.lock().unwrap() = Some(Arc::new(|_: &str| true));
         assert!(!inbox.unqueue("live"), "a running response may already have it");
         assert_eq!(inbox.len(), 1);
         assert!(inbox.take_back("live"), "Esc Esc still puts it back in the input");

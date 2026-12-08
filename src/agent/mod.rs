@@ -310,6 +310,9 @@ impl Agent {
 
     /// The interface's inbox, written while a turn runs and shared with the thread that owns this agent.
     pub fn set_inbox(&mut self, inbox: Arc<Mutex<Inbox>>) {
+        // The queue steers a running response through this slot; the call installs its hook there, so both
+        // sides must be the same cell.
+        self.steer_slot = inbox.lock().unwrap_or_else(|e| e.into_inner()).steer_slot();
         self.inbox = Some(inbox);
     }
 

@@ -379,9 +379,6 @@ impl Ws {
         }
     }
 
-    pub fn close(&self) {
-        self.done.store(true, Ordering::Relaxed);
-    }
 }
 
 impl Drop for Ws {

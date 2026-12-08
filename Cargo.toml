@@ -21,7 +21,10 @@ ureq = { version = "2", default-features = false, features = ["tls", "native-cer
 # The Responses API's WebSocket mode: rustls is the same TLS stack and the same ring backend `ureq` already builds,
 # so this adds no new native code to the binary. `tls_config()` in src/providers/ws.rs is the one place a different
 # backend would be chosen.
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+# 0.23.48 deprecates `ring::default_provider` in favour of aws-lc-rs, but ureq builds the ring provider and
+# rustls allows only one process-wide default: switching here would install a second backend under it. Pinned
+# to the last release before that deprecation so the two stay on the same stack.
+rustls = { version = "=0.23.47", default-features = false, features = ["std", "tls12", "ring"] }
 rustls-native-certs = "0.7"
 # The interactive terminal: raw mode, key and mouse events, and ANSI output. Its default features are the
 # windows, events and bracketed-paste ones, which is all the terminal layer needs.
