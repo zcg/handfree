@@ -2145,3 +2145,140 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder under the temporary directory, removed when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Scratch {
+            let dir = std::env::temp_dir().join(format!(
+                "handfree-server-test-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn write(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+
+        /// A workdir that exists and is already canonical, which is what `resolve_linked` hands the check.
+        fn work(&self) -> PathBuf {
+            let path = self.0.join("work");
+            std::fs::create_dir_all(&path).unwrap();
+            path.canonicalize().unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn message(err: &ApiError) -> String {
+        err.payload["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn a_link_inside_the_workdir_resolves_to_the_real_file() {
+        let scratch = Scratch::new("inside");
+        let work = scratch.work();
+        let file = scratch.write("work/notes.md", "hi");
+        let got = resolve_linked_in(&work, std::slice::from_ref(&work), "notes.md").unwrap();
+        assert_eq!(got, file.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn a_link_climbing_out_of_the_workdir_is_refused() {
+        let scratch = Scratch::new("climb");
+        let work = scratch.work();
+        let secret = scratch.write("outside/secret.txt", "not yours");
+        let err = resolve_linked_in(&work, std::slice::from_ref(&work), "../outside/secret.txt").unwrap_err();
+        assert_eq!(err.status, 404);
+        // The file is there and readable; what refuses it is the root check, on the resolved path.
+        assert!(secret.is_file());
+        assert!(message(&err).contains("outside the session's working directory"));
+    }
+
+    #[test]
+    fn an_absolute_link_outside_every_root_is_refused() {
+        let scratch = Scratch::new("absolute");
+        let work = scratch.work();
+        let secret = scratch.write("outside/secret.txt", "not yours");
+        let err = resolve_linked_in(&work, std::slice::from_ref(&work), &secret.to_string_lossy()).unwrap_err();
+        assert_eq!(err.status, 404);
+        assert!(message(&err).contains("outside the session's working directory"));
+    }
+
+    #[test]
+    fn a_link_that_does_not_resolve_is_refused_rather_than_checked_as_written() {
+        let scratch = Scratch::new("missing");
+        let work = scratch.work();
+        let err = resolve_linked_in(&work, std::slice::from_ref(&work), "sub/../missing.md").unwrap_err();
+        assert_eq!(err.status, 404);
+        assert!(message(&err).contains("no longer exists"));
+    }
+
+    #[test]
+    fn a_file_in_the_temporary_directory_is_reachable() {
+        let scratch = Scratch::new("temp");
+        let work = scratch.work();
+        let shot = scratch.write("shot.png", "png");
+        let got = resolve_linked(&work, &scratch.0.join("session"), &shot.to_string_lossy()).unwrap();
+        assert_eq!(got, shot.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn a_file_url_names_the_local_machine_only() {
+        let scratch = Scratch::new("file-url");
+        let work = scratch.work();
+        assert_eq!(resolve_linked_in(&work, std::slice::from_ref(&work), "file://elsewhere/x").unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn a_path_with_a_control_character_is_not_a_path() {
+        let scratch = Scratch::new("control");
+        let work = scratch.work();
+        assert_eq!(resolve_linked_in(&work, std::slice::from_ref(&work), "no	tab").unwrap_err().status, 400);
+        assert_eq!(resolve_linked_in(&work, std::slice::from_ref(&work), "").unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn the_token_comparison_needs_the_whole_secret() {
+        assert!(same_secret("abc", "abc"));
+        assert!(!same_secret("ab", "abc"));
+        assert!(!same_secret("abc", "ab"));
+        assert!(!same_secret("abd", "abc"));
+        assert!(!same_secret("", "abc"));
+        assert!(!same_secret("abc", ""));
+    }
+
+    #[test]
+    fn a_head_line_ends_within_its_limit() {
+        let mut line = std::io::Cursor::new(b"GET / HTTP/1.1
+".to_vec());
+        assert_eq!(read_head_line(&mut line, 64).unwrap().unwrap(), "GET / HTTP/1.1
+");
+        let mut empty = std::io::Cursor::new(Vec::new());
+        assert!(read_head_line(&mut empty, 64).unwrap().is_none());
+        // No newline within the limit: refused, not buffered until one arrives.
+        let mut endless = std::io::Cursor::new(vec![b'a'; 100]);
+        assert!(read_head_line(&mut endless, 64).is_err());
+    }
+
+    #[test]
+    fn a_route_keeps_the_depth_it_is_given() {
+        assert_eq!(route("/api/sessions/x", 3).unwrap(), vec!["api", "sessions", "x"]);
+        assert!(route("/a/b/c/d", 3).is_none());
+        assert!(route("/api/model-icons", 2).is_some());
+    }
+}
