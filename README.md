@@ -2,6 +2,8 @@
 
 **A coding agent in one static binary — the Rust implementation of [`FreeHand`](https://github.com/microsoft/FreeHand).**
 
+English · [简体中文](README.zh-CN.md)
+
 handfree is a from-scratch Rust port of Microsoft's FreeHand agent harness: one loop that sends the
 conversation to a model, runs the shell commands the model asks for, and appends the results. No Python
 runtime, no virtualenv, no service to keep alive. A single release binary — about 6 MB on Windows with the page
@@ -38,17 +40,47 @@ handfree removes the tax and keeps the design:
 
 ## Install
 
+One line, no administrator rights, PATH configured for you:
+
 ```bash
-cargo install --path .
-# or
-cargo build --release && cp target/release/handfree ~/.local/bin/
+# Linux and macOS
+curl -fsSL https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.sh | sh
 ```
 
-Static Linux builds, no OpenSSL:
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.ps1 | iex
+```
+
+Open a new terminal afterwards and `handfree` is on your PATH. The scripts pick the archive for your machine,
+check its SHA-256 against the published `SHA256SUMS`, install under your user profile — `~/.local/bin` on Linux
+and macOS, a `handfree` folder under `%LOCALAPPDATA%` on Windows — and add that directory to your shell profile
+or user PATH inside one marked block, so running them again cannot duplicate it.
+
+| | |
+|---|---|
+| `HANDFREE_VERSION=v0.1.0` | install a specific release instead of the latest |
+| `HANDFREE_PREFIX=…` | install somewhere else; the binary goes in `<prefix>/bin` |
+| `HANDFREE_REPO=…` | install from a fork |
+| `HANDFREE_NO_PATH=1` | leave your shell profile alone |
+
+Prebuilt archives, one per platform:
+
+| Platform | Asset |
+|---|---|
+| Linux x64 | `handfree-<version>-linux-x64.tar.gz` |
+| Linux arm64 | `handfree-<version>-linux-arm64.tar.gz` |
+| macOS Intel | `handfree-<version>-macos-x64.tar.gz` |
+| macOS Apple silicon | `handfree-<version>-macos-arm64.tar.gz` |
+| Windows x64 | `handfree-<version>-windows-x64.zip` |
+| Windows arm64 | `handfree-<version>-windows-arm64.zip` |
+
+### From source
 
 ```bash
-cargo zigbuild --release --target x86_64-unknown-linux-musl
-cargo zigbuild --release --target aarch64-unknown-linux-musl
+cargo install --path .                 # into ~/.cargo/bin
+cargo build --release                  # or just build it and copy target/release/handfree
+cargo zigbuild --release --target x86_64-unknown-linux-musl   # static, no OpenSSL
 ```
 
 ## First five minutes

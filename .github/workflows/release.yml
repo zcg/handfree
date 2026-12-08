@@ -1,0 +1,108 @@
+name: release
+
+# Tag a commit `v0.1.1` and this builds every platform, publishes one GitHub release with the six
+# archives and a SHA256SUMS file. `workflow_dispatch` builds the same artifacts without publishing,
+# which is how to check a runner change before tagging.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # One name per artifact: `handfree-<version>-<name>.zip|tar.gz`.
+  BIN: handfree
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest,  target: x86_64-pc-windows-msvc,  name: windows-x64 }
+          # windows-11-arm is GitHub's native Arm64 Windows runner. If it is not available to the
+          # repository yet, drop this entry: the other five cover every platform the installers
+          # offer, and Arm64 Windows is the one that needs a native toolchain.
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, name: windows-arm64 }
+          # 22.04 for x64: the oldest still-supported glibc, so the binary runs on more distros.
+          - { os: ubuntu-22.04,    target: x86_64-unknown-linux-gnu, name: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, name: linux-arm64 }
+          # macos-13 is the last Intel image; macos-14 is Apple silicon.
+          - { os: macos-13,        target: x86_64-apple-darwin,     name: macos-x64 }
+          - { os: macos-14,        target: aarch64-apple-darwin,    name: macos-arm64 }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          [ -z "$version" ] && version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          out="$BIN-$version-${{ matrix.name }}.zip"
+          cp "target/${{ matrix.target }}/release/handfree.exe" handfree.exe
+          tar -a -c -f "$out" handfree.exe
+          rm handfree.exe
+          echo "ASSET=$out" >> "$GITHUB_ENV"
+
+      - name: Package (macOS and Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          [ -z "$version" ] && version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          out="$BIN-$version-${{ matrix.name }}.tar.gz"
+          cp "target/${{ matrix.target }}/release/handfree" handfree
+          chmod +x handfree
+          tar czf "$out" handfree
+          rm handfree
+          echo "ASSET=$out" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

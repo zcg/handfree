@@ -206,10 +206,10 @@ mod tests {
     }
 
     #[test]
-    fn freehand_home_wins_and_handfree_home_is_the_fallback() {
-        assert_eq!(picked(&[("FREEHAND_HOME", "/a"), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/a")));
-        assert_eq!(picked(&[("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
-        assert_eq!(picked(&[("FREEHAND_HOME", ""), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
+    fn handfree_home_wins_and_freehand_home_is_the_fallback() {
+        assert_eq!(picked(&[("FREEHAND_HOME", "/a"), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
+        assert_eq!(picked(&[("FREEHAND_HOME", "/a")]), Some(PathBuf::from("/a")));
+        assert_eq!(picked(&[("HANDFREE_HOME", ""), ("FREEHAND_HOME", "/a")]), Some(PathBuf::from("/a")));
         assert_eq!(picked(&[]), None);
     }
 

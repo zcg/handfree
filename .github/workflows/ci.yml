@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: Build
+        run: cargo build --locked --all-targets
+
+      # The crate has kept zero warnings by hand; a new one fails here rather than in someone's console.
+      - name: No warnings
+        shell: bash
+        run: |
+          cargo build --locked --all-targets --message-format short 2>&1 | tee build.log
+          ! grep -E "^(src|error|warning)" build.log
+
+      - name: Unit tests
+        run: cargo test --locked --bin handfree
+
+      - name: Session, auth and MCP suites
+        run: |
+          cargo test --locked --test sessions
+          cargo test --locked --test auth
+          cargo test --locked --test mcp_cli
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
