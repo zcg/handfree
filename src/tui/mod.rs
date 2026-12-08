@@ -507,8 +507,29 @@ pub fn thumb(total: usize, shown: usize, offset: usize) -> (usize, usize) {
     (at, len)
 }
 
+/// One logical source line rendered as rows at `width`. The raw source is kept when it fits, so widening can
+/// restore it byte for byte; only a line wider than the pane is split, with each run's style carried over.
+fn rendered_source(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let line = parse_ansi(text);
+    if line.width() <= width {
+        return vec![text.to_string()];
+    }
+    let rows = line.wrap_cells(width);
+    if rows.is_empty() {
+        vec![String::new()]
+    } else {
+        rows.into_iter().map(|row| row.ansi()).collect()
+    }
+}
+
 pub struct ScreenLog {
     pub lines: Vec<String>,
+    /// The logical source line each rendered row came from. `lines` is a wrapping of `sources`; this is how a
+    /// resize, a mark or a selection finds the text again.
+    row_source: Vec<usize>,
+    /// The text as printed, before wrapping: one entry per logical line.
+    pub sources: Vec<String>,
     /// Lines scrolled back from the newest.
     pub offset: usize,
     /// The most lines `count()` has held: the scrollbar is measured from this, so a line still being written
@@ -526,7 +547,7 @@ pub struct ScreenLog {
     pub query: String,
     /// The match moved to last.
     pub found: Option<Pos>,
-    /// The lines your messages start on.
+    /// The logical source lines your messages start on (not rendered rows).
     pub marks: Vec<usize>,
     pressed: (Instant, Pos),
     copied: Option<String>,
@@ -536,6 +557,8 @@ impl ScreenLog {
     pub fn new() -> ScreenLog {
         ScreenLog {
             lines: vec![String::new()],
+            row_source: vec![0],
+            sources: vec![String::new()],
             offset: 0,
             total: 0,
             page: 10,
@@ -556,44 +579,58 @@ impl ScreenLog {
         self.copied.take()
     }
 
-    /// Re-wrap rows longer than a new pane width. Widening leaves rows alone: their unwrapped text is not stored,
-    /// and joining arbitrary neighbouring rows would put unrelated output together.
+    /// Rebuild the rendered rows from `sources` at a new width, in both directions. The unwrapped text is
+    /// authoritative, so widening restores a line that narrowing had split.
     pub fn rewrap(&mut self, width: usize) {
         let width = width.max(1);
         if width == self.width {
             return;
         }
-        let old_marks = self.marks.clone();
-        let mut marks = Vec::new();
-        let mut out = Vec::with_capacity(self.lines.len());
-        for (n, raw) in self.lines.drain(..).enumerate() {
-            if old_marks.contains(&n) {
-                marks.push(out.len());
-            }
-            let line = parse_ansi(&raw);
-            if line.width() <= width {
-                out.push(raw);
-            } else {
-                out.extend(line.wrap_cells(width).into_iter().map(|row| row.ansi()));
+        let old_sel = self
+            .sel
+            .map(|(a, b)| (self.logical_pos(a), self.logical_pos(b)));
+        let old_found = self.found.map(|p| self.logical_pos(p));
+        self.lines.clear();
+        self.row_source.clear();
+        if self.sources.is_empty() {
+            self.sources.push(String::new());
+        }
+        for (source, text) in self.sources.iter().enumerate() {
+            for row in rendered_source(text, width) {
+                self.lines.push(row);
+                self.row_source.push(source);
             }
         }
-        self.lines = out;
-        self.marks = marks;
         self.width = width;
         self.total = self.total.max(self.count());
-        self.sel = None;
-        self.found = None;
+        self.sel = old_sel.and_then(|(a, b)| Some((self.rendered_pos(a)?, self.rendered_pos(b)?)));
+        self.found = old_found.and_then(|p| self.rendered_pos(p));
     }
 
     pub fn write(&mut self, text: &str) {
+        if self.sources.is_empty() {
+            self.sources.push(String::new());
+            self.lines.push(String::new());
+            self.row_source.push(0);
+        }
         let parts: Vec<&str> = text.split('\n').collect();
-        if let Some(first) = parts.first()
-            && let Some(last) = self.lines.last_mut()
-        {
-            last.push_str(first);
+        let first_source = self.sources.len() - 1;
+        if let Some(first) = parts.first() {
+            self.sources[first_source].push_str(first);
         }
         for part in &parts[1..] {
-            self.lines.push(part.to_string());
+            self.sources.push(part.to_string());
+        }
+        // The changed source is the last one, so its old rows are the suffix of the rendered rows.
+        while self.row_source.last() == Some(&first_source) {
+            self.lines.pop();
+            self.row_source.pop();
+        }
+        for source in first_source..self.sources.len() {
+            for row in rendered_source(&self.sources[source], self.width) {
+                self.lines.push(row);
+                self.row_source.push(source);
+            }
         }
         if self.offset > 0 {
             // reading earlier output: keep it where it is
@@ -602,9 +639,45 @@ impl ScreenLog {
         self.total = self.total.max(self.count());
     }
 
-    /// The line the next print starts on.
+    /// The logical line the next print starts on.
     pub fn mark(&self) -> usize {
-        self.lines.len() - 1
+        self.sources.len() - 1
+    }
+
+    /// The first rendered row of a logical source line.
+    fn row_start(&self, source: usize) -> Option<usize> {
+        self.row_source.iter().position(|s| *s == source)
+    }
+
+    /// A rendered (row, cell) position as (logical line, cell): what survives a re-wrap.
+    fn logical_pos(&self, (row, col): Pos) -> (usize, usize) {
+        let source = self
+            .row_source
+            .get(row)
+            .copied()
+            .unwrap_or(self.sources.len().saturating_sub(1));
+        let mut start = 0;
+        for previous in 0..row.min(self.lines.len()) {
+            if self.row_source.get(previous) == Some(&source) {
+                start += parse_ansi(&self.lines[previous]).width();
+            }
+        }
+        (source, start + col)
+    }
+
+    /// The rendered (row, cell) position of a (logical line, cell) after a re-wrap.
+    fn rendered_pos(&self, (source, cell): (usize, usize)) -> Option<Pos> {
+        let mut row = self.row_start(source)?;
+        let mut left = cell;
+        loop {
+            let width = parse_ansi(&self.lines[row]).width();
+            let ends = row + 1 >= self.lines.len() || self.row_source[row + 1] != source;
+            if left <= width || ends {
+                return Some((row, left.min(width)));
+            }
+            left -= width;
+            row += 1;
+        }
     }
 
     pub fn scroll(&mut self, lines: isize) {
@@ -778,7 +851,11 @@ impl ScreenLog {
     /// Scroll to the start of your message before (`step` -1) or after (+1) the one at the top of the pane; past
     /// the last one, to the newest output. False when there is none that way.
     pub fn scroll_to_mark(&mut self, step: i32) -> bool {
-        let mut marks = self.marks.clone();
+        let mut marks: Vec<usize> = self
+            .marks
+            .iter()
+            .filter_map(|source| self.row_start(*source))
+            .collect();
         marks.sort_unstable();
         let top = self.top;
         let ahead: Vec<usize> = if step < 0 {

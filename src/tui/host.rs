@@ -283,7 +283,7 @@ impl Interactive {
             line.add(&format!("[{label}]"), Style::fg(p.dim));
         }
         Self::print(log, &line);
-        log.marks.push(log.mark() - 1);
+        log.marks.push(log.mark().saturating_sub(1));
     }
 
     fn close_turn(log: &mut ScreenLog, p: &style::Palette, text: &str, ok: bool) {
