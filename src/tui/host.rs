@@ -185,7 +185,7 @@ impl Interactive {
         let mut text = String::new();
         for (st, part) in &line.parts {
             text.push_str(&st.ansi());
-            text.push_str(part);
+            text.push_str(part.replace("\r\n", "\n").trim_end_matches('\r'));
             text.push_str("\x1b[0m");
         }
         text.push('\n');
@@ -1064,25 +1064,26 @@ impl Host for Interactive {
         if let Some((name, shown)) = &live.tool {
             if name == "bash" {
                 let mut row = Line::new();
-                row.add(&format!("\n{PIPE}  "), Style::fg(p.rule));
+                row.add(&format!("{PIPE}  "), Style::fg(p.rule));
                 row.add("$ ", Style::fg(p.shell));
                 row.add(&style::fit(shown, width.saturating_sub(8).max(12)), Style::default());
-                out[0].parts.extend(row.parts);
+                out.push(row);
             }
         }
         for text in &self.queued {
             let mut row = Line::new();
-            row.add(&format!("\n{PIPE}  "), Style::fg(p.rule));
+            row.add(&format!("{PIPE}  "), Style::fg(p.rule));
             row.add("↳ ", Style::fg(p.accent));
             row.add(&style::fit(text.lines().next().unwrap_or_default(), width.saturating_sub(24).max(12)), Style::fg(p.dim));
             row.add(" · at the next step", Style::fg(p.dim));
-            out[0].parts.extend(row.parts);
+            out.push(row);
         }
         out
     }
 
     fn activity_rows(&self) -> usize {
-        1 + self.queued.len() + usize::from(self.live.lock().unwrap().tool.is_some())
+        let bash = self.live.lock().unwrap().tool.as_ref().is_some_and(|(name, _)| name == "bash");
+        1 + self.queued.len() + usize::from(bash)
     }
 
     fn footer_parts(&self) -> (String, Option<f64>, String) {

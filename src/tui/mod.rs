@@ -998,6 +998,8 @@ pub struct InputArea<'a> {
     pub bar_kind: Kind,
     pub width: usize,
     pub height: usize,
+    /// Where the scrollbar is being dragged, if it is: the row inside the thumb the pointer took hold of.
+    bar_grab: Option<usize>,
     /// What the key that ended the read returned.
     done: Option<Read>,
 }
@@ -1033,6 +1035,7 @@ impl<'a> InputArea<'a> {
             bar_kind: Kind::Wide,
             width: 80,
             height: 24,
+            bar_grab: None,
             done: None,
         }
     }
@@ -1229,6 +1232,68 @@ impl<'a> InputArea<'a> {
         }
     }
 
+    /// The scrollbar's thumb as drawn: (first row of the thumb, how many rows it is, rows of the pane).
+    fn bar_thumb(&self) -> (usize, usize, usize) {
+        let total = self.log.count();
+        let shown = self.log.height.min(total);
+        let (at, len) = thumb(total, shown, self.log.offset);
+        (at, len, shown)
+    }
+
+    /// Whether (row, col) is the scrollbar: its two rightmost columns while the log is long enough to have one.
+    /// The bar is drawn in the last column; the one beside it is part of the grab area, so it can be hit.
+    fn bar_hit(&self, row: usize, col: usize) -> bool {
+        let (_, len, shown) = self.bar_thumb();
+        self.width >= 2 && len > 0 && row < shown && col + 2 >= self.width
+    }
+
+    /// The offset that puts the thumb's first row at `at`.
+    fn bar_offset(&self, at: usize) -> usize {
+        let (_, len, shown) = self.bar_thumb();
+        let most = self.log.count().saturating_sub(shown);
+        let track = shown.saturating_sub(len);
+        if track == 0 || most == 0 {
+            return 0;
+        }
+        most.saturating_sub(at.min(track) * most / track)
+    }
+
+    /// Move the thumb so that `row` is the row `grab` inside it; past either end it stops at that end.
+    fn bar_to(&mut self, row: usize, grab: usize) {
+        let (_, len, shown) = self.bar_thumb();
+        let at = row.saturating_sub(grab).min(shown.saturating_sub(len));
+        self.log.offset = self.bar_offset(at);
+    }
+
+    /// A press on the scrollbar: takes hold of the thumb, or moves it to where the track was clicked. False when
+    /// the press is not on the bar, which is then the start of a selection.
+    fn bar_press(&mut self, row: usize, col: usize) -> bool {
+        if !self.bar_hit(row, col) {
+            return false;
+        }
+        self.log.sel = None;
+        let (at, len, _) = self.bar_thumb();
+        if row >= at && row < at + len {
+            self.bar_grab = Some(row - at);
+        } else {
+            self.bar_grab = Some(len / 2);
+            self.bar_to(row, len / 2);
+        }
+        true
+    }
+
+    /// A drag with the thumb held: the view follows the pointer. False when it is text, not the bar, dragged.
+    fn bar_drag(&mut self, row: usize) -> bool {
+        let Some(grab) = self.bar_grab else { return false };
+        self.bar_to(row, grab);
+        true
+    }
+
+    /// The button released: a bar drag is over. False when it was a selection that ended.
+    fn bar_release(&mut self) -> bool {
+        self.bar_grab.take().is_some()
+    }
+
     /// The wheel over the input block: one notch is one history entry, older for a notch up, as ↑ and ↓ are. With
     /// the `/` or `@` menu open it moves through the menu instead, which is the other list the input shows.
     /// One wheel notch at screen row `row`: the log when the pointer is over it, the input's history when it is
@@ -1294,9 +1359,23 @@ impl<'a> InputArea<'a> {
                     MouseEventKind::ScrollDown if over_log => self.log.scroll(-3),
                     MouseEventKind::ScrollUp => self.wheel_at(row, col, true),
                     MouseEventKind::ScrollDown => self.wheel_at(row, col, false),
-                    MouseEventKind::Down(MouseButton::Left) if over_log => self.log.press(row, col),
-                    MouseEventKind::Drag(MouseButton::Left) if over_log => self.log.drag(row, col),
-                    MouseEventKind::Up(_) => self.log.release(),
+                    // The scrollbar wins on its columns: a press on the thumb holds it, a press on the track puts
+                    // it there by its middle. Anywhere else the press and drag are a selection.
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if !self.bar_press(row, col) && over_log {
+                            self.log.press(row, col);
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        if !self.bar_drag(row) && over_log {
+                            self.log.drag(row, col);
+                        }
+                    }
+                    MouseEventKind::Up(_) => {
+                        if !self.bar_release() {
+                            self.log.release();
+                        }
+                    }
                     _ => return false,
                 }
                 true
