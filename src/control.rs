@@ -1496,9 +1496,12 @@ impl Controller {
                     inner.interrupted_event = Some(json!({"type": "turn_end", "status": "interrupted", "summary": "",
                         "not_sent": pending, "give_back": give_back, "returned_images": returned_images, "kept": kept.is_some()}));
                 }
-                // Never block stop on an unfinished snapshot, and skip diffing when no tool ran in this turn.
+                // Never block stop on an unfinished snapshot: the same whole-tree commit the end of a replied
+                // turn does, on a thread of its own. Skipped when no tool ran, since then nothing changed.
                 if lock(&self.inner).turn_tools > 0 {
-                    self.report_changes(commit.as_deref());
+                    let me = Arc::clone(self);
+                    let snap = commit.clone();
+                    std::thread::spawn(move || me.report_changes(snap.as_deref()));
                 }
                 false
             }
