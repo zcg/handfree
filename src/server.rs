@@ -268,6 +268,15 @@ fn linked_file(controller: &Controller, raw: &str) -> Api<PathBuf> {
     resolve_linked(&controller.workdir(), &controller.dir, raw)
 }
 
+/// What a reply link is told when it resolves outside every root, and when a path inside one is not there.
+fn outside() -> ApiError {
+    ApiError::new(404, "This file is outside the session's working directory, its Git worktrees, and the session or temporary directories.")
+}
+
+fn missing() -> ApiError {
+    ApiError::new(404, "This file no longer exists, or is not a regular file.")
+}
+
 /// The roots a reply may reach: the workdir, the session's own directory and the temporary directory, which is
 /// where a screenshot the model just took lives.
 fn resolve_linked(workdir: &Path, session_dir: &Path, raw: &str) -> Api<PathBuf> {
@@ -324,12 +333,19 @@ fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBu
     // path still carrying `..` passes `starts_with(workdir)` while pointing outside it. canonicalize is what turns
     // the path the model wrote into the path the system would open, and a link that no longer resolves is not a
     // file to read either way.
+    let within = |path: &Path| -> bool {
+        roots.iter().any(|r| path == r || path.starts_with(r)) || workbench::in_related_worktree(workdir, path)
+    };
     let path = match path.canonicalize() {
         Ok(path) => path,
-        Err(_) => return Err(ApiError::new(404, "This file no longer exists, or is not a regular file.")),
+        Err(_) => {
+            // Nothing to resolve, so the written path is what is judged: a model that guessed a path is told it has
+            // no business there, not that a file it was never allowed to name has vanished.
+            return Err(if within(&path) { missing() } else { outside() });
+        }
     };
-    if !roots.iter().any(|r| path == *r || path.starts_with(r)) && !workbench::in_related_worktree(workdir, &path) {
-        return Err(ApiError::new(404, "This file is outside the session's working directory, its Git worktrees, and the session or temporary directories."));
+    if !within(&path) {
+        return Err(outside());
     }
     if !path.is_file() {
         return Err(ApiError::new(404, "This file no longer exists, or is not a regular file."));
