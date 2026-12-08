@@ -300,7 +300,14 @@ fn linked_file(controller: &Controller, raw: &str) -> Api<PathBuf> {
     ];
     let path = workbench::expand_user(&raw);
     let path = if path.is_absolute() { path } else { workdir.join(path) };
-    let path = path.canonicalize().unwrap_or(path);
+    // Resolve before checking, and refuse what cannot be resolved: the root test below is textual, so a literal
+    // path still carrying `..` passes `starts_with(workdir)` while pointing outside it. canonicalize is what turns
+    // the path the model wrote into the path the system would open, and a link that no longer resolves is not a
+    // file to read either way.
+    let path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(_) => return Err(ApiError::new(404, "This file no longer exists, or is not a regular file.")),
+    };
     if !roots.iter().any(|r| path == *r || path.starts_with(r)) && !workbench::in_related_worktree(&workdir, &path) {
         return Err(ApiError::new(404, "This file is outside the session's working directory, its Git worktrees, and the session or temporary directories."));
     }
