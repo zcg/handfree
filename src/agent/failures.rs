@@ -7,11 +7,23 @@ use std::sync::OnceLock;
 
 /// Error codes that retrying cannot fix (ChatGPT sign-in errors, quota exhaustion, bad requests).
 pub const NON_RETRYABLE_CODES: [&str; 18] = [
-    "subscription_sharing_usage_limit_exceeded", "subscription_sharing_user_not_eligible",
-    "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported",
-    "subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context",
-    "insufficient_quota", "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
-    "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded", "model_not_found",
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_user_not_eligible",
+    "subscription_sharing_unsupported_capability",
+    "subscription_sharing_route_not_supported",
+    "subscription_sharing_invalid_user",
+    "chatpass_v2_scope_not_authorized",
+    "chatpass_v2_invalid_authorization_context",
+    "insufficient_quota",
+    "quota_exceeded",
+    "usage_limit_reached",
+    "billing_hard_limit_reached",
+    "invalid_api_key",
+    "authentication_error",
+    "permission_error",
+    "invalid_request_error",
+    "context_length_exceeded",
+    "model_not_found",
     "content_policy_violation",
 ];
 pub const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
@@ -27,7 +39,12 @@ pub fn error_code(body: &str) -> Option<String> {
     let obj = data.as_object()?;
     match obj.get("error") {
         Some(Value::Object(err)) => {
-            let pick = |k: &str| err.get(k).filter(|v| crate::config::truthy(v)).and_then(Value::as_str).map(str::to_string);
+            let pick = |k: &str| {
+                err.get(k)
+                    .filter(|v| crate::config::truthy(v))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
             pick("code").or_else(|| pick("type"))
         }
         Some(Value::String(s)) => Some(s.clone()),
@@ -47,7 +64,12 @@ pub struct ModelError {
 impl ModelError {
     pub fn new(status: u16, body: impl Into<String>) -> ModelError {
         let body = body.into();
-        ModelError { status, code: error_code(&body), body, retried_s: 0.0 }
+        ModelError {
+            status,
+            code: error_code(&body),
+            body,
+            retried_s: 0.0,
+        }
     }
 }
 
@@ -119,12 +141,19 @@ pub fn error_detail(body: &str) -> String {
         data = list.first().cloned();
     }
     if let Some(Value::Object(obj)) = &data {
-        let inner = obj.get("error").cloned().unwrap_or_else(|| Value::Object(obj.clone()));
+        let inner = obj
+            .get("error")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(obj.clone()));
         match &inner {
             Value::String(s) => return innermost(s),
             Value::Object(inner) => {
                 for key in ["message", "detail", "error_description"] {
-                    if let Some(s) = inner.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    if let Some(s) = inner
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
                         return innermost(s);
                     }
                 }
@@ -163,15 +192,34 @@ fn innermost(message: &str) -> String {
 }
 
 /// Who answered, what it means, the service's own message, and what to do.
-pub fn failure_text(err: &ModelError, api_base: &str, model: &str, chatgpt: bool, api_key_env: &str, login_hint: &str) -> String {
+pub fn failure_text(
+    err: &ModelError,
+    api_base: &str,
+    model: &str,
+    chatgpt: bool,
+    api_key_env: &str,
+    login_hint: &str,
+) -> String {
     let host = host_of(api_base);
-    let host = if host.is_empty() { "the service".to_string() } else { host };
-    let mut detail = if err.status != 0 { error_detail(&err.body) } else { err.body.clone() };
+    let host = if host.is_empty() {
+        "the service".to_string()
+    } else {
+        host
+    };
+    let mut detail = if err.status != 0 {
+        error_detail(&err.body)
+    } else {
+        err.body.clone()
+    };
     static LINK: OnceLock<Regex> = OnceLock::new();
     if !(detail.ends_with(['.', '!', '?']) || re(&LINK, r"https?://\S+$").is_match(&detail)) {
         detail.push('.');
     }
-    let retried = if err.retried_s != 0.0 { format!(", still after retrying for {:.0}s", err.retried_s) } else { String::new() };
+    let retried = if err.retried_s != 0.0 {
+        format!(", still after retrying for {:.0}s", err.retried_s)
+    } else {
+        String::new()
+    };
     let status = err.status;
     match status {
         0 => format!("No answer from {host}{retried}: {detail}"),
@@ -181,16 +229,24 @@ pub fn failure_text(err: &ModelError, api_base: &str, model: &str, chatgpt: bool
             } else {
                 format!("Check the key in ${api_key_env}, or save a new one with {login_hint}.")
             };
-            let what = if chatgpt { "ChatGPT sign-in" } else { "API key" };
+            let what = if chatgpt {
+                "ChatGPT sign-in"
+            } else {
+                "API key"
+            };
             format!("{host} did not accept the {what} (HTTP 401): {detail} {fix}")
         }
         _ if status == 402 || err.code.as_deref() == Some("insufficient_quota") => {
             format!("{host} says the account has no credit or quota left (HTTP {status}): {detail}")
         }
         403 => format!("{host} refused the request (HTTP 403): {detail}"),
-        404 => format!("{host} does not know the model {model} or the address (HTTP 404): {detail} Pick another model with /model, or check api_base."),
+        404 => format!(
+            "{host} does not know the model {model} or the address (HTTP 404): {detail} Pick another model with /model, or check api_base."
+        ),
         413 => format!("The request is too large for {host} (HTTP 413): {detail}"),
-        429 => format!("{host} is limiting requests from this account (HTTP 429){retried}: {detail}"),
+        429 => {
+            format!("{host} is limiting requests from this account (HTTP 429){retried}: {detail}")
+        }
         s if s >= 500 => format!("{host} is failing (HTTP {status}){retried}: {detail}"),
         200 => format!("{host} sent a reply that could not be read{retried}: {detail}"),
         _ => format!("{host} answered HTTP {status}: {detail}"),
@@ -203,17 +259,29 @@ mod tests {
 
     #[test]
     fn detail_digs_out_the_services_message() {
-        assert_eq!(error_detail(r#"{"error": {"message": "bad key"}}"#), "bad key");
+        assert_eq!(
+            error_detail(r#"{"error": {"message": "bad key"}}"#),
+            "bad key"
+        );
         assert_eq!(error_detail(r#"[{"error": {"message": "g"}}]"#), "g");
-        assert_eq!(error_detail("<html><title> Bad Gateway </title></html>"), "Bad Gateway");
+        assert_eq!(
+            error_detail("<html><title> Bad Gateway </title></html>"),
+            "Bad Gateway"
+        );
         assert_eq!(error_detail(""), "no details");
         let wrapped = r#"{"error": {"message": "litellm.APIError: {\"error\": {\"message\": \"You have exceeded your monthly quota\"}} model group failed"}}"#;
-        assert_eq!(error_detail(wrapped), "You have exceeded your monthly quota");
+        assert_eq!(
+            error_detail(wrapped),
+            "You have exceeded your monthly quota"
+        );
     }
 
     #[test]
     fn codes_come_from_code_or_type() {
-        assert_eq!(error_code(r#"{"error": {"type": "rate_limit_error"}}"#).as_deref(), Some("rate_limit_error"));
+        assert_eq!(
+            error_code(r#"{"error": {"type": "rate_limit_error"}}"#).as_deref(),
+            Some("rate_limit_error")
+        );
         assert_eq!(error_code(r#"{"error": "x"}"#).as_deref(), Some("x"));
         assert_eq!(error_code("nope"), None);
     }
@@ -221,8 +289,18 @@ mod tests {
     #[test]
     fn failure_text_says_what_to_do() {
         let err = ModelError::new(401, r#"{"error": {"message": "Incorrect API key"}}"#);
-        let text = failure_text(&err, "https://api.openai.com/v1", "m", false, "OPENAI_API_KEY", "`freehand login`");
-        assert_eq!(text, "api.openai.com did not accept the API key (HTTP 401): Incorrect API key. Check the key in $OPENAI_API_KEY, or save a new one with `freehand login`.");
+        let text = failure_text(
+            &err,
+            "https://api.openai.com/v1",
+            "m",
+            false,
+            "OPENAI_API_KEY",
+            "`freehand login`",
+        );
+        assert_eq!(
+            text,
+            "api.openai.com did not accept the API key (HTTP 401): Incorrect API key. Check the key in $OPENAI_API_KEY, or save a new one with `freehand login`."
+        );
     }
 
     #[test]

@@ -3,9 +3,9 @@
 use crate::cliargs;
 use crate::config::Config;
 use crate::home;
+use crate::platform;
 use crate::pyjson;
 use crate::settings;
-use crate::platform;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,14 +19,18 @@ const TRASHED_AT: &str = ".trashed-at";
 
 /// Every byte under `path` (the file itself, or everything below a directory), as FreeHand's `_dir_bytes` counts it.
 pub fn dir_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::metadata(path) else { return 0 };
+    let Ok(meta) = fs::metadata(path) else {
+        return 0;
+    };
     if meta.is_file() {
         return meta.len();
     }
     let mut total = 0;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
@@ -44,7 +48,11 @@ pub fn fmt_bytes(n: u64) -> String {
     let mut n = n as f64;
     for unit in ["B", "KB", "MB", "GB"] {
         if n < 1024.0 || unit == "GB" {
-            return if unit == "B" { format!("{} B", n as u64) } else { format!("{n:.1} {unit}") };
+            return if unit == "B" {
+                format!("{} B", n as u64)
+            } else {
+                format!("{n:.1} {unit}")
+            };
         }
         n /= 1024.0;
     }
@@ -53,7 +61,12 @@ pub fn fmt_bytes(n: u64) -> String {
 
 /// The directory entries of `path`, in the order Python's `sorted(iterdir())` gives them.
 fn sorted_entries(path: &Path) -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let mut entries: Vec<PathBuf> = fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
     entries.sort();
     entries
 }
@@ -62,7 +75,11 @@ fn sorted_entries(path: &Path) -> Vec<PathBuf> {
 fn rotated_logs(home: &Path) -> Vec<PathBuf> {
     sorted_entries(home)
         .into_iter()
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("web.log.") && n.len() > "web.log.".len()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("web.log.") && n.len() > "web.log.".len())
+        })
         .collect()
 }
 
@@ -74,12 +91,20 @@ fn rotated_logs(home: &Path) -> Vec<PathBuf> {
 /// and the file that says which tool put it there is looked for beside it.
 fn update_command(exe: &Path) -> Option<Vec<String>> {
     let resolved = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
-    if !resolved.components().any(|c| c.as_os_str() == "site-packages") {
+    if !resolved
+        .components()
+        .any(|c| c.as_os_str() == "site-packages")
+    {
         return None;
     }
     let prefix = resolved.parent().unwrap_or(Path::new("."));
     if prefix.join("uv-receipt.toml").exists() {
-        return Some(vec!["uv".into(), "tool".into(), "upgrade".into(), DIST.into()]);
+        return Some(vec![
+            "uv".into(),
+            "tool".into(),
+            "upgrade".into(),
+            DIST.into(),
+        ]);
     }
     if prefix.join("pipx_metadata.json").exists() {
         return Some(vec!["pipx".into(), "upgrade".into(), DIST.into()]);
@@ -87,7 +112,15 @@ fn update_command(exe: &Path) -> Option<Vec<String>> {
     // pip keeps an installation from a Git URL whose version has not changed, which is most new commits, so it is
     // told to reinstall. The interpreter to run pip with is the one that owns this installation.
     let python = python_beside(prefix);
-    Some(vec![python, "-m".into(), "pip".into(), "install".into(), "--upgrade".into(), "--force-reinstall".into(), SOURCE.into()])
+    Some(vec![
+        python,
+        "-m".into(),
+        "pip".into(),
+        "install".into(),
+        "--upgrade".into(),
+        "--force-reinstall".into(),
+        SOURCE.into(),
+    ])
 }
 
 /// FreeHand runs `sys.executable -m pip`: the interpreter of the environment the package is installed in, which on
@@ -95,24 +128,37 @@ fn update_command(exe: &Path) -> Option<Vec<String>> {
 /// differs: `$FREEHAND_PYTHON` names it, else `python` on the PATH.
 fn python_beside(prefix: &Path) -> String {
     if let Ok(named) = std::env::var("FREEHAND_PYTHON")
-        && !named.is_empty() {
-            return named;
-        }
+        && !named.is_empty()
+    {
+        return named;
+    }
     if cfg!(unix)
-        && let Some(bin) = prefix.parent().and_then(Path::parent).and_then(|env| env.file_name()).map(|n| n.to_string_lossy().into_owned())
-            && (bin == "bin" || bin == "Scripts")
-                && let Some(env) = prefix.parent().and_then(Path::parent).and_then(Path::parent) {
-                    let candidate = env.join("bin").join("python3");
-                    if candidate.is_file() {
-                        return candidate.display().to_string();
-                    }
-                }
+        && let Some(bin) = prefix
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|env| env.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+        && (bin == "bin" || bin == "Scripts")
+        && let Some(env) = prefix
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+    {
+        let candidate = env.join("bin").join("python3");
+        if candidate.is_file() {
+            return candidate.display().to_string();
+        }
+    }
     "python".to_string()
 }
 
 /// A doctor row: the mark, the label padded to 16 columns, the detail.
 fn row(mark: &str, label: &str, detail: &str) -> String {
-    let padded = if label.chars().count() >= 16 { label.to_string() } else { format!("{label:<16}") };
+    let padded = if label.chars().count() >= 16 {
+        label.to_string()
+    } else {
+        format!("{label:<16}")
+    };
     format!("  {mark} {padded} {detail}")
 }
 
@@ -135,7 +181,11 @@ pub fn run_doctor(args: &[String]) -> i32 {
     }
     let mut ok = true;
     let mut lines: Vec<String> = vec![];
-    lines.push(format!("handfree {} doctor ({})", crate::cli::VERSION, platform_name()));
+    lines.push(format!(
+        "handfree {} doctor ({})",
+        crate::cli::VERSION,
+        platform_name()
+    ));
     // 1. Git (needed for /undo snapshots and @file indexing)
     match platform::which("git") {
         Some(git_bin) => {
@@ -166,8 +216,16 @@ pub fn run_doctor(args: &[String]) -> i32 {
     let configured = cfg.text("shell");
     match platform::shell(configured) {
         Ok(shell) => {
-            let source = if configured.is_some() { "configured" } else { "platform default" };
-            lines.push(row("✓", "shell", &format!("{} ({source}, {})", shell.program.display(), shell.label)));
+            let source = if configured.is_some() {
+                "configured"
+            } else {
+                "platform default"
+            };
+            lines.push(row(
+                "✓",
+                "shell",
+                &format!("{} ({source}, {})", shell.program.display(), shell.label),
+            ));
         }
         Err(problem) => {
             ok = false;
@@ -181,7 +239,11 @@ pub fn run_doctor(args: &[String]) -> i32 {
     lines.push(row(
         if prob.is_none() { "✓" } else { "✗" },
         "credentials",
-        if prob.is_none() { "configured" } else { "not configured — run `handfree login` or set an API key" },
+        if prob.is_none() {
+            "configured"
+        } else {
+            "not configured — run `handfree login` or set an API key"
+        },
     ));
     let home = home::home();
     for fname in ["auth.json", "web.json"] {
@@ -195,15 +257,31 @@ pub fn run_doctor(args: &[String]) -> i32 {
             ok = false;
         }
         // Python prints `oct(mode)`, which carries the `0o` prefix: `mode 0o600`, not `mode 600`.
-        let shown = if safe { format!("mode 0o{mode:o}") } else { format!("mode 0o{mode:o} (too open; run `chmod 600 {}`)", fp.display()) };
+        let shown = if safe {
+            format!("mode 0o{mode:o}")
+        } else {
+            format!(
+                "mode 0o{mode:o} (too open; run `chmod 600 {}`)",
+                fp.display()
+            )
+        };
         lines.push(row(if safe { "✓" } else { "✗" }, fname, &shown));
     }
     // 4. Proxy & tools
     let proxies: Vec<String> = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]
         .iter()
-        .filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| format!("{k}={v}")))
+        .filter_map(|k| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("{k}={v}"))
+        })
         .collect();
-    let proxy = if proxies.is_empty() { "none".to_string() } else { proxies.join(", ") };
+    let proxy = if proxies.is_empty() {
+        "none".to_string()
+    } else {
+        proxies.join(", ")
+    };
     lines.push(row("✓", "proxy", &proxy));
     let editor = std::env::var("VISUAL")
         .ok()
@@ -213,17 +291,42 @@ pub fn run_doctor(args: &[String]) -> i32 {
     let clip = if cfg!(target_os = "macos") {
         "osascript".to_string()
     } else {
-        platform::which("wl-paste").or_else(|| platform::which("xclip")).map_or_else(|| "none".to_string(), |p| p.display().to_string())
+        platform::which("wl-paste")
+            .or_else(|| platform::which("xclip"))
+            .map_or_else(|| "none".to_string(), |p| p.display().to_string())
     };
-    let node = if platform::which("node").is_some() { "yes" } else { "no" };
-    lines.push(row("✓", "tools", &format!("editor={editor}, clipboard={clip}, node={node}")));
+    let node = if platform::which("node").is_some() {
+        "yes"
+    } else {
+        "no"
+    };
+    lines.push(row(
+        "✓",
+        "tools",
+        &format!("editor={editor}, clipboard={clip}, node={node}"),
+    ));
     // 5. Disk usage under ~/.freehand
-    let sizes: Vec<(&str, u64)> = ["sessions", "trace", "snapshots", "trash", "web.log"].iter().map(|name| (*name, dir_bytes(&home.join(name)))).collect();
+    let sizes: Vec<(&str, u64)> = ["sessions", "trace", "snapshots", "trash", "web.log"]
+        .iter()
+        .map(|name| (*name, dir_bytes(&home.join(name))))
+        .collect();
     let total: u64 = sizes.iter().map(|(_, v)| *v).sum();
-    let parts: Vec<String> = sizes.iter().filter(|(_, v)| *v > 0).map(|(k, v)| format!("{k} {}", fmt_bytes(*v))).collect();
-    let detail = if parts.is_empty() { "0 B (empty)".to_string() } else { format!("{} ({})", fmt_bytes(total), parts.join(", ")) };
+    let parts: Vec<String> = sizes
+        .iter()
+        .filter(|(_, v)| *v > 0)
+        .map(|(k, v)| format!("{k} {}", fmt_bytes(*v)))
+        .collect();
+    let detail = if parts.is_empty() {
+        "0 B (empty)".to_string()
+    } else {
+        format!("{} ({})", fmt_bytes(total), parts.join(", "))
+    };
     let over = total as f64 > 1e9;
-    lines.push(row(if over { "!" } else { "✓" }, "disk", &format!("{detail}{}", if over { " — run `handfree gc`" } else { "" })));
+    lines.push(row(
+        if over { "!" } else { "✓" },
+        "disk",
+        &format!("{detail}{}", if over { " — run `handfree gc`" } else { "" }),
+    ));
     for line in &lines {
         println!("{line}");
     }
@@ -236,8 +339,16 @@ pub fn run_gc(args: &[String]) -> i32 {
         Ok(p) => p,
         Err(code) => return code,
     };
-    let days = match parsed.value("--days").map(|d| d.parse::<f64>().map_err(|_| d.to_string())) {
-        Some(Err(text)) => return cliargs::usage_error("gc", &format!("argument --days: invalid float value: '{text}'")),
+    let days = match parsed
+        .value("--days")
+        .map(|d| d.parse::<f64>().map_err(|_| d.to_string()))
+    {
+        Some(Err(text)) => {
+            return cliargs::usage_error(
+                "gc",
+                &format!("argument --days: invalid float value: '{text}'"),
+            );
+        }
         Some(Ok(d)) => d,
         None => 30.0,
     };
@@ -250,7 +361,11 @@ pub fn run_gc(args: &[String]) -> i32 {
     fn remove(path: &Path, label: &str, dry: bool, freed: &mut u64, actions: &mut Vec<String>) {
         let size = dir_bytes(path);
         *freed += size;
-        actions.push(format!("  {} {label} ({})", if dry { "would remove" } else { "removed" }, fmt_bytes(size)));
+        actions.push(format!(
+            "  {} {label} ({})",
+            if dry { "would remove" } else { "removed" },
+            fmt_bytes(size)
+        ));
         if !dry {
             let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
             if is_dir {
@@ -266,28 +381,48 @@ pub fn run_gc(args: &[String]) -> i32 {
     let mut trashed_ids: Vec<String> = vec![];
     if trash.is_dir() {
         for entry in sorted_entries(&trash) {
-            let Some(name) = entry.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
-            let trashed_at = match home::mtime(&entry.join(TRASHED_AT)).or_else(|| home::mtime(&entry)) {
-                Some(t) => t,
-                None => continue,
+            let Some(name) = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                continue;
             };
+            let trashed_at =
+                match home::mtime(&entry.join(TRASHED_AT)).or_else(|| home::mtime(&entry)) {
+                    Some(t) => t,
+                    None => continue,
+                };
             if trashed_at < cutoff {
-                remove(&entry, &format!("trash/{name}"), dry, &mut freed, &mut actions);
+                remove(
+                    &entry,
+                    &format!("trash/{name}"),
+                    dry,
+                    &mut freed,
+                    &mut actions,
+                );
             } else {
                 // A session in the trash can still be moved back, so its trace stays with it. A name clash in
                 // the trash adds "-<unix time>" to the session's name.
                 trashed_ids.push(name.clone());
                 if let Some((head, tail)) = name.rsplit_once('-')
-                    && !head.is_empty() && tail.len() == 10 && tail.chars().all(|c| c.is_ascii_digit()) {
-                        trashed_ids.push(head.to_string());
-                    }
+                    && !head.is_empty()
+                    && tail.len() == 10
+                    && tail.chars().all(|c| c.is_ascii_digit())
+                {
+                    trashed_ids.push(head.to_string());
+                }
             }
         }
     }
     // 2. Orphaned traces (session deleted)
     let sess_dir = home::sessions_dir();
     let mut known_ids: Vec<String> = if sess_dir.is_dir() {
-        sorted_entries(&sess_dir).into_iter().filter(|p| p.is_dir()).filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string)).collect()
+        sorted_entries(&sess_dir)
+            .into_iter()
+            .filter(|p| p.is_dir())
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect()
     } else {
         vec![]
     };
@@ -295,16 +430,34 @@ pub fn run_gc(args: &[String]) -> i32 {
     let trace_root = home.join("trace");
     if trace_root.is_dir() {
         for entry in sorted_entries(&trace_root) {
-            let Some(name) = entry.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+            let Some(name) = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
             if entry.is_dir() && !known_ids.contains(&name) {
-                remove(&entry, &format!("trace/{name} (orphaned)"), dry, &mut freed, &mut actions);
+                remove(
+                    &entry,
+                    &format!("trace/{name} (orphaned)"),
+                    dry,
+                    &mut freed,
+                    &mut actions,
+                );
             }
         }
     }
     // 3. Large tool outputs in sessions older than --days
     if sess_dir.is_dir() {
         for entry in sorted_entries(&sess_dir) {
-            let Some(name) = entry.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+            let Some(name) = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
             let out_dir = entry.join("log").join("outputs");
             if !out_dir.is_dir() {
                 continue;
@@ -314,9 +467,17 @@ pub fn run_gc(args: &[String]) -> i32 {
                 Some(t) => t,
                 None => continue,
             };
-            let has_files = fs::read_dir(&out_dir).map(|mut r| r.next().is_some()).unwrap_or(false);
+            let has_files = fs::read_dir(&out_dir)
+                .map(|mut r| r.next().is_some())
+                .unwrap_or(false);
             if mtime < cutoff && has_files {
-                remove(&out_dir, &format!("sessions/{name}/log/outputs"), dry, &mut freed, &mut actions);
+                remove(
+                    &out_dir,
+                    &format!("sessions/{name}/log/outputs"),
+                    dry,
+                    &mut freed,
+                    &mut actions,
+                );
             }
         }
     }
@@ -327,13 +488,31 @@ pub fn run_gc(args: &[String]) -> i32 {
             if !repo.is_dir() {
                 continue;
             }
-            let Some(name) = repo.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+            let Some(name) = repo
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
             let wf = repo.join("workdir");
             if wf.is_file() {
-                let target = fs::read_to_string(&wf).unwrap_or_default().trim().to_string();
+                let target = fs::read_to_string(&wf)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 // An unmounted drive looks like a deleted project, so the repo also has to be old.
-                if !target.is_empty() && !Path::new(&target).exists() && home::mtime(&repo).is_some_and(|t| t < cutoff) {
-                    remove(&repo, &format!("snapshots/{name} (missing workdir)"), dry, &mut freed, &mut actions);
+                if !target.is_empty()
+                    && !Path::new(&target).exists()
+                    && home::mtime(&repo).is_some_and(|t| t < cutoff)
+                {
+                    remove(
+                        &repo,
+                        &format!("snapshots/{name} (missing workdir)"),
+                        dry,
+                        &mut freed,
+                        &mut actions,
+                    );
                     continue;
                 }
             }
@@ -350,15 +529,26 @@ pub fn run_gc(args: &[String]) -> i32 {
     }
     // 5. Rotated web.log.*
     for old_log in rotated_logs(&home) {
-        let name = old_log.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        let name = old_log
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
         remove(&old_log, &name, dry, &mut freed, &mut actions);
     }
 
     if !actions.is_empty() {
         println!("{}", actions.join("\n"));
-        println!("{} {}.", if dry { "Would free" } else { "Freed" }, fmt_bytes(freed));
+        println!(
+            "{} {}.",
+            if dry { "Would free" } else { "Freed" },
+            fmt_bytes(freed)
+        );
     } else {
-        println!("Nothing to clean (threshold: {} days).", pyjson::fmt_g(days));
+        println!(
+            "Nothing to clean (threshold: {} days).",
+            pyjson::fmt_g(days)
+        );
     }
     0
 }
@@ -371,13 +561,24 @@ pub fn run_update(args: &[String]) -> i32 {
     let exe = std::env::current_exe().unwrap_or_default();
     let Some(cmd) = update_command(&exe) else {
         // Where the checkout is: the directory that holds `target/<profile>/`.
-        let root = exe.parent().and_then(Path::parent).and_then(Path::parent).map(|p| p.display().to_string()).unwrap_or_else(|| ".".to_string());
-        println!("handfree {} runs from a source checkout at {root}; update it with git pull.", crate::cli::VERSION);
+        let root = exe
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        println!(
+            "handfree {} runs from a source checkout at {root}; update it with git pull.",
+            crate::cli::VERSION
+        );
         return 0;
     };
     let program = &cmd[0];
     if platform::which(program).is_none() && !Path::new(program).is_absolute() {
-        eprintln!("handfree was installed with {program}, which is not on PATH. Run: {}", cmd.join(" "));
+        eprintln!(
+            "handfree was installed with {program}, which is not on PATH. Run: {}",
+            cmd.join(" ")
+        );
         return 1;
     }
     println!("handfree {}: {}", crate::cli::VERSION, cmd.join(" "));
@@ -389,4 +590,3 @@ pub fn run_update(args: &[String]) -> i32 {
         }
     }
 }
-

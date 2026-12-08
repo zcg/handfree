@@ -1,8 +1,8 @@
 //! `handfree sessions list|export|rm`.
 use crate::cliargs;
 use crate::export;
-use crate::{config, home, pyjson};
 use crate::session;
+use crate::{config, home, pyjson};
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -11,11 +11,20 @@ fn confirm(prompt: &str) -> bool {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line).is_ok_and(|n| n > 0) && line.trim().eq_ignore_ascii_case("y")
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .is_ok_and(|n| n > 0)
+        && line.trim().eq_ignore_ascii_case("y")
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let parsed = match cliargs::parse("sessions", args, &["--limit", "--output|-o"], &["--all", "--html", "--yes|-y"]) {
+    let parsed = match cliargs::parse(
+        "sessions",
+        args,
+        &["--limit", "--output|-o"],
+        &["--all", "--html", "--yes|-y"],
+    ) {
         Ok(p) => p,
         Err(code) => return code,
     };
@@ -23,25 +32,52 @@ pub fn run(args: &[String]) -> i32 {
     if let Err(code) = cliargs::choice("sessions", "action", action, &["list", "export", "rm"]) {
         return code;
     }
-    let limit = match parsed.value("--limit").map(|l| l.parse::<i64>().map_err(|_| l)) {
-        Some(Err(l)) => return cliargs::usage_error("sessions", &format!("argument --limit: invalid int value: '{l}'")),
+    let limit = match parsed
+        .value("--limit")
+        .map(|l| l.parse::<i64>().map_err(|_| l))
+    {
+        Some(Err(l)) => {
+            return cliargs::usage_error(
+                "sessions",
+                &format!("argument --limit: invalid int value: '{l}'"),
+            );
+        }
         Some(Ok(l)) => l,
         None => 30,
     };
     if parsed.positional.len() > 2 {
-        return cliargs::usage_error("sessions", &format!("unrecognized arguments: {}", parsed.positional[2..].join(" ")));
+        return cliargs::usage_error(
+            "sessions",
+            &format!(
+                "unrecognized arguments: {}",
+                parsed.positional[2..].join(" ")
+            ),
+        );
     }
     if action == "rm" || action == "export" {
         let id = parsed.positional.get(1).filter(|s| !s.is_empty());
         let Some(dir) = id.and_then(|id| session::find(id)) else {
-            eprintln!("No single session matches {} (see `handfree sessions`).", id.map_or("None".to_string(), |i| pyjson::py_repr(i)));
+            eprintln!(
+                "No single session matches {} (see `handfree sessions`).",
+                id.map_or("None".to_string(), |i| pyjson::py_repr(i))
+            );
             return 1;
         };
-        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if action == "export" {
             let output = parsed.value("--output");
-            let page = parsed.flag("--html") || output.is_some_and(|o| o.to_lowercase().ends_with(".html") || o.to_lowercase().ends_with(".htm"));
-            let text = if page { export::export_html(&dir) } else { export::export_markdown(&dir) };
+            let page = parsed.flag("--html")
+                || output.is_some_and(|o| {
+                    o.to_lowercase().ends_with(".html") || o.to_lowercase().ends_with(".htm")
+                });
+            let text = if page {
+                export::export_html(&dir)
+            } else {
+                export::export_markdown(&dir)
+            };
             match output {
                 Some(path) => {
                     if let Err(e) = fs::write(path, &text) {
@@ -54,7 +90,10 @@ pub fn run(args: &[String]) -> i32 {
             }
             return 0;
         }
-        let title = session::info(&dir).map(|s| s.title).filter(|t| !t.is_empty()).unwrap_or_else(|| "untitled".to_string());
+        let title = session::info(&dir)
+            .map(|s| s.title)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "untitled".to_string());
         if !parsed.flag("--yes") && !confirm(&format!("Delete session {name} ({title})? [y/N] ")) {
             return 1;
         }
@@ -67,17 +106,42 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
     let all = parsed.flag("--all");
-    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let rows: Vec<_> = session::all_sessions()
         .into_iter()
-        .filter(|r| all || r.cwd().is_some_and(|recorded| session::same_path(Path::new(recorded), Path::new(&cwd))))
+        .filter(|r| {
+            all || r
+                .cwd()
+                .is_some_and(|recorded| session::same_path(Path::new(recorded), Path::new(&cwd)))
+        })
         .collect();
-    let shown = if limit < 0 { rows.len().saturating_sub(limit.unsigned_abs() as usize) } else { (limit as usize).min(rows.len()) };
+    let shown = if limit < 0 {
+        rows.len().saturating_sub(limit.unsigned_abs() as usize)
+    } else {
+        (limit as usize).min(rows.len())
+    };
     for r in &rows[..shown] {
         let when = home::local_time(r.updated).minutes();
-        let place = if all { format!("  {}", r.data.get("cwd").map_or("None".to_string(), export::pystr)) } else { String::new() };
-        let title = if r.title.is_empty() { "(untitled)".to_string() } else { r.title.chars().take(60).collect() };
-        let calls = if r.meta["model_calls"].is_null() { "0".to_string() } else { export::pystr(&r.meta["model_calls"]) };
+        let place = if all {
+            format!(
+                "  {}",
+                r.data.get("cwd").map_or("None".to_string(), export::pystr)
+            )
+        } else {
+            String::new()
+        };
+        let title = if r.title.is_empty() {
+            "(untitled)".to_string()
+        } else {
+            r.title.chars().take(60).collect()
+        };
+        let calls = if r.meta["model_calls"].is_null() {
+            "0".to_string()
+        } else {
+            export::pystr(&r.meta["model_calls"])
+        };
         println!(
             "{}  {when}  {calls:>4} calls  {:>6.2}M in  {title}{place}",
             r.id,
@@ -85,7 +149,14 @@ pub fn run(args: &[String]) -> i32 {
         );
     }
     if rows.is_empty() {
-        println!("{}", if all { "No sessions yet." } else { "No sessions here yet." });
+        println!(
+            "{}",
+            if all {
+                "No sessions yet."
+            } else {
+                "No sessions here yet."
+            }
+        );
     }
     0
 }

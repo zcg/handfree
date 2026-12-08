@@ -8,7 +8,7 @@
 //! `markdown.code` for code, underline accent for a link and dim for its address, italic dim for a block quote,
 //! `markdown.hr` for a rule, and `markdown.table.border` / `markdown.table.header` for a table.
 
-use super::{style, Line, Style};
+use super::{Line, Style, style};
 use crate::style::Palette;
 
 /// One inline run: text and how it is drawn. Inline code, links and emphasis are kept as runs so that a style
@@ -26,7 +26,10 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
     let mut chars = text.chars().peekable();
     let flush = |out: &mut Vec<Run>, plain: &mut String| {
         if !plain.is_empty() {
-            out.push(Run { text: std::mem::take(plain), style: base.clone() });
+            out.push(Run {
+                text: std::mem::take(plain),
+                style: base.clone(),
+            });
         }
     };
     while let Some(c) = chars.next() {
@@ -45,7 +48,13 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
                     plain.push('`');
                 } else {
                     flush(&mut out, &mut plain);
-                    out.push(Run { text: code, style: Style { fg: Some(p.code.to_string()), ..base.clone() } });
+                    out.push(Run {
+                        text: code,
+                        style: Style {
+                            fg: Some(p.code.to_string()),
+                            ..base.clone()
+                        },
+                    });
                 }
             }
             // `**bold**` and `__bold__`
@@ -64,7 +73,10 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
                 }
                 if closed {
                     flush(&mut out, &mut plain);
-                    let bold = Style { bold: true, ..base.clone() };
+                    let bold = Style {
+                        bold: true,
+                        ..base.clone()
+                    };
                     for run in inline(&inner, &bold, p) {
                         out.push(run);
                     }
@@ -86,7 +98,10 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
                 }
                 if closed && !inner.is_empty() {
                     flush(&mut out, &mut plain);
-                    let italic = Style { italic: true, ..base.clone() };
+                    let italic = Style {
+                        italic: true,
+                        ..base.clone()
+                    };
                     for run in inline(&inner, &italic, p) {
                         out.push(run);
                     }
@@ -137,14 +152,28 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
                 if linked {
                     flush(&mut out, &mut plain);
                     if !label.is_empty() {
-                        let link = Style { underline: true, fg: Some(p.accent.to_string()), ..base.clone() };
+                        let link = Style {
+                            underline: true,
+                            fg: Some(p.accent.to_string()),
+                            ..base.clone()
+                        };
                         for run in inline(&label, &link, p) {
                             out.push(run);
                         }
                     }
                     if !url.is_empty() {
-                        let shown = if label.is_empty() { url.clone() } else { format!(" ({url})") };
-                        out.push(Run { text: shown, style: Style { fg: Some(p.dim.to_string()), ..base.clone() } });
+                        let shown = if label.is_empty() {
+                            url.clone()
+                        } else {
+                            format!(" ({url})")
+                        };
+                        out.push(Run {
+                            text: shown,
+                            style: Style {
+                                fg: Some(p.dim.to_string()),
+                                ..base.clone()
+                            },
+                        });
                     }
                 } else {
                     plain.push(c);
@@ -169,7 +198,10 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
                 }
                 if closed {
                     flush(&mut out, &mut plain);
-                    out.push(Run { text: inner, style: base.clone() });
+                    out.push(Run {
+                        text: inner,
+                        style: base.clone(),
+                    });
                 } else {
                     plain.push_str("~~");
                     plain.push_str(&inner);
@@ -263,11 +295,12 @@ fn wrap(runs: &[Run], width: usize, indent: &str, mark: &Style) -> Vec<Line> {
     rows
 }
 
-
 /// The table as FreeHand draws it: `rich.Table(box=SQUARE, show_lines=True)`, the header centred and bold, the
 /// borders in `markdown.table.border`.
 fn table(header: &[String], body: &[Vec<String>], width: usize, p: &Palette) -> Vec<Line> {
-    let cols = header.len().max(body.iter().map(Vec::len).max().unwrap_or(0));
+    let cols = header
+        .len()
+        .max(body.iter().map(Vec::len).max().unwrap_or(0));
     if cols == 0 {
         return Vec::new();
     }
@@ -276,14 +309,23 @@ fn table(header: &[String], body: &[Vec<String>], width: usize, p: &Palette) -> 
     let mut widths: Vec<usize> = (0..cols)
         .map(|i| {
             let head = style::width(&cell(header, i));
-            let body_max = body.iter().map(|r| style::width(&cell(r, i))).max().unwrap_or(0);
+            let body_max = body
+                .iter()
+                .map(|r| style::width(&cell(r, i)))
+                .max()
+                .unwrap_or(0);
             head.max(body_max)
         })
         .collect();
     let borders = (cols + 1) * 3 + 1;
     let room = width.saturating_sub(borders).max(cols * 3);
     while widths.iter().sum::<usize>() > room {
-        let widest = widths.iter().enumerate().max_by_key(|(_, w)| **w).map(|(i, _)| i).unwrap_or(0);
+        let widest = widths
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| **w)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
         if widths[widest] <= 3 {
             break;
         }
@@ -301,7 +343,16 @@ fn table(header: &[String], body: &[Vec<String>], width: usize, p: &Palette) -> 
     };
     let mut rows = vec![rule("┌", "┬", "┐")];
     if !header.is_empty() {
-        rows.extend(table_row(header, &widths, &border, &Style { bold: true, ..Style::default() }, true));
+        rows.extend(table_row(
+            header,
+            &widths,
+            &border,
+            &Style {
+                bold: true,
+                ..Style::default()
+            },
+            true,
+        ));
         rows.push(rule("├", "┼", "┤"));
     }
     for (n, row) in body.iter().enumerate() {
@@ -315,7 +366,13 @@ fn table(header: &[String], body: &[Vec<String>], width: usize, p: &Palette) -> 
 }
 
 /// One table row, each cell wrapped to its column and padded to it.
-fn table_row(cells: &[String], widths: &[usize], border: &Style, text: &Style, centre: bool) -> Vec<Line> {
+fn table_row(
+    cells: &[String],
+    widths: &[usize],
+    border: &Style,
+    text: &Style,
+    centre: bool,
+) -> Vec<Line> {
     let wrapped: Vec<Vec<String>> = widths
         .iter()
         .enumerate()
@@ -342,7 +399,11 @@ fn table_row(cells: &[String], widths: &[usize], border: &Style, text: &Style, c
             let text_line = wrapped[i].get(line).cloned().unwrap_or_default();
             let used = style::width(&text_line);
             let pad = w.saturating_sub(used);
-            let (before, after) = if centre { (pad / 2, pad - pad / 2) } else { (0, pad) };
+            let (before, after) = if centre {
+                (pad / 2, pad - pad / 2)
+            } else {
+                (0, pad)
+            };
             row.add(" ", border.clone());
             row.add(&" ".repeat(before), text.clone());
             row.add(&text_line, text.clone());
@@ -412,14 +473,24 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
             let title = hashes.trim_start_matches('#').trim();
             if !title.is_empty() {
                 flush_para(&mut para, &mut rows);
-                let base = Style { bold: true, italic: level == 1, underline: level == 1, ..Style::default() };
+                let base = Style {
+                    bold: true,
+                    italic: level == 1,
+                    underline: level == 1,
+                    ..Style::default()
+                };
                 rows.extend(wrap(&inline(title, &base, p), width, rest, &mark));
                 i += 1;
                 continue;
             }
         }
         // a horizontal rule: `---`, drawn as FreeHand draws it (`markdown.hr`)
-        if trimmed.len() >= 3 && (trimmed.chars().all(|c| c == '-') || trimmed.chars().all(|c| c == '*') || trimmed.chars().all(|c| c == '_')) && !trimmed.contains(' ') {
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-')
+                || trimmed.chars().all(|c| c == '*')
+                || trimmed.chars().all(|c| c == '_'))
+            && !trimmed.contains(' ')
+        {
             flush_para(&mut para, &mut rows);
             let mut l = Line::new();
             l.add(rest, mark.clone());
@@ -453,10 +524,20 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
             flush_para(&mut para, &mut rows);
             let mut quoted: Vec<String> = Vec::new();
             while i < lines.len() && lines[i].trim().starts_with('>') {
-                quoted.push(lines[i].trim().trim_start_matches('>').trim_start().to_string());
+                quoted.push(
+                    lines[i]
+                        .trim()
+                        .trim_start_matches('>')
+                        .trim_start()
+                        .to_string(),
+                );
                 i += 1;
             }
-            let base = Style { italic: true, fg: Some(p.dim.to_string()), ..Style::default() };
+            let base = Style {
+                italic: true,
+                fg: Some(p.dim.to_string()),
+                ..Style::default()
+            };
             let joined = quoted.join(" ");
             let runs = inline(&joined, &base, p);
             for row in wrap(&runs, width, rest, &mark) {
@@ -485,11 +566,17 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
                     }
                     break;
                 }
-                let Some((m, _)) = list_marker(lines[n]) else { break };
+                let Some((m, _)) = list_marker(lines[n]) else {
+                    break;
+                };
                 let body = lines[n].trim()[m.len()..].trim_start().to_string();
                 items.push((m, body));
                 n += 1;
-                while n < lines.len() && list_marker(lines[n]).is_none() && !lines[n].trim().is_empty() && lines[n].starts_with(' ') {
+                while n < lines.len()
+                    && list_marker(lines[n]).is_none()
+                    && !lines[n].trim().is_empty()
+                    && lines[n].starts_with(' ')
+                {
                     let last = items.last_mut().expect("an item");
                     last.1.push(' ');
                     last.1.push_str(lines[n].trim());
@@ -508,7 +595,9 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
                 let hang = " ".repeat(style::width(&marker_text));
                 let base = Style::default();
                 let runs = inline(&body, &base, p);
-                let room = width.saturating_sub(style::width(rest) + style::width(&marker_text)).max(8);
+                let room = width
+                    .saturating_sub(style::width(rest) + style::width(&marker_text))
+                    .max(8);
                 // the first row carries the marker, the others the same room without it
                 let mut wrapped: Vec<Line> = Vec::new();
                 let mut first_row = true;
@@ -565,12 +654,13 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
 
     // the first row carries the reply's branch instead of the thread
     if let Some(first_row) = rows.first_mut()
-        && let Some((st, part)) = first_row.parts.first_mut() {
-            if part == rest {
-                *part = first.to_string();
-            }
-            let _ = st;
+        && let Some((st, part)) = first_row.parts.first_mut()
+    {
+        if part == rest {
+            *part = first.to_string();
         }
+        let _ = st;
+    }
     rows
 }
 
@@ -583,10 +673,11 @@ fn table_cells(line: &str) -> Vec<String> {
 /// `|---|---|` or `|:--|--:|` — the line that says a table's columns.
 fn is_table_rule(line: &str) -> bool {
     let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
-    !inner.is_empty() && inner.split('|').all(|c| {
-        let c = c.trim();
-        !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')
-    })
+    !inner.is_empty()
+        && inner.split('|').all(|c| {
+            let c = c.trim();
+            !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')
+        })
 }
 
 /// The list marker a line starts with — `- `, `* `, `+ `, `1. `, `1) ` — and how far in it is.
@@ -622,16 +713,37 @@ pub struct Stream {
 
 impl Stream {
     pub fn new() -> Stream {
-        Stream { lines: Vec::new(), partial: String::new(), fence: None, started: false }
+        Stream {
+            lines: Vec::new(),
+            partial: String::new(),
+            fence: None,
+            started: false,
+        }
     }
 
     /// Feed a delta; returns the blocks that are now complete, as rows.
-    pub fn push(&mut self, delta: &str, width: usize, first: &str, rest: &str, p: &Palette) -> Vec<Vec<Line>> {
+    pub fn push(
+        &mut self,
+        delta: &str,
+        width: usize,
+        first: &str,
+        rest: &str,
+        p: &Palette,
+    ) -> Vec<Vec<Line>> {
         self.partial.push_str(delta);
         let mut out: Vec<Vec<Line>> = Vec::new();
         while let Some(at) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=at).collect();
-            self.emit(line.trim_end_matches('\n').trim_end_matches('\r').to_string(), width, first, rest, p, &mut out);
+            self.emit(
+                line.trim_end_matches('\n')
+                    .trim_end_matches('\r')
+                    .to_string(),
+                width,
+                first,
+                rest,
+                p,
+                &mut out,
+            );
         }
         out
     }
@@ -641,13 +753,28 @@ impl Stream {
         let mut out: Vec<Vec<Line>> = Vec::new();
         if !self.partial.is_empty() {
             let line = std::mem::take(&mut self.partial);
-            self.emit(line.trim_end_matches('\r').to_string(), width, first, rest, p, &mut out);
+            self.emit(
+                line.trim_end_matches('\r').to_string(),
+                width,
+                first,
+                rest,
+                p,
+                &mut out,
+            );
         }
         self.flush(width, first, rest, p, &mut out);
         out
     }
 
-    fn emit(&mut self, line: String, width: usize, first: &str, rest: &str, p: &Palette, out: &mut Vec<Vec<Line>>) {
+    fn emit(
+        &mut self,
+        line: String,
+        width: usize,
+        first: &str,
+        rest: &str,
+        p: &Palette,
+        out: &mut Vec<Vec<Line>>,
+    ) {
         let stripped = line.trim();
         // inside a fence every line is code, until the closing one
         if let Some(fence) = self.fence.clone() {
@@ -669,14 +796,27 @@ impl Stream {
         }
     }
 
-    fn flush(&mut self, width: usize, first: &str, rest: &str, p: &Palette, out: &mut Vec<Vec<Line>>) {
+    fn flush(
+        &mut self,
+        width: usize,
+        first: &str,
+        rest: &str,
+        p: &Palette,
+        out: &mut Vec<Vec<Line>>,
+    ) {
         if self.lines.is_empty() {
             return;
         }
         let text = self.lines.join("\n");
         self.lines.clear();
         self.fence = None;
-        let rows = block(&text, width, if self.started { rest } else { first }, rest, p);
+        let rows = block(
+            &text,
+            width,
+            if self.started { rest } else { first },
+            rest,
+            p,
+        );
         if rows.is_empty() {
             return;
         }

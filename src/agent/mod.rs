@@ -16,21 +16,23 @@ pub mod inbox;
 pub mod transcript;
 
 use crate::auth::{self, AuthError};
-use crate::calltrace::{trace_dir, Trace};
+use crate::calltrace::{Trace, trace_dir};
 use crate::cancel;
 use crate::compaction;
-use crate::config::{number, truthy, Config};
-use crate::home::{self, append_line, local_time, now, read_json, sha256_hex, write_json, FileLock};
+use crate::config::{Config, number, truthy};
+use crate::home::{
+    self, FileLock, append_line, local_time, now, read_json, sha256_hex, write_json,
+};
 use crate::hooks::SessionHooks;
+use crate::platform;
 use crate::pricing;
 use crate::progress;
-use crate::providers::{self, http::NetError, Exchange, ProviderKind, Request, SendError};
-use crate::platform;
+use crate::providers::{self, Exchange, ProviderKind, Request, SendError, http::NetError};
 use crate::pyjson;
 use crate::shellenv;
-use failures::{error_detail, failure_text, image_input_error, ModelError, USAGE_LIMIT_CODE};
+use failures::{ModelError, USAGE_LIMIT_CODE, error_detail, failure_text, image_input_error};
 pub use inbox::Inbox;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -51,7 +53,8 @@ const RETRY_DELAY_S: f64 = 0.2;
 const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
 const LOCAL_REFUSED_TRIES: u32 = 3;
 const WHOLE_OUTPUT_BYTES: u64 = 4_000_000;
-pub const NO_RESULT: &str = "[harness] this tool call has no result: the agent process stopped before it returned";
+pub const NO_RESULT: &str =
+    "[harness] this tool call has no result: the agent process stopped before it returned";
 
 /// What ends a turn early.
 #[derive(Debug)]
@@ -78,7 +81,10 @@ pub struct Outcome {
 
 impl Outcome {
     fn new(status: &str, summary: impl Into<String>) -> Outcome {
-        Outcome { status: status.to_string(), summary: summary.into() }
+        Outcome {
+            status: status.to_string(),
+            summary: summary.into(),
+        }
     }
 }
 
@@ -117,14 +123,16 @@ impl Exchange for Wire {
             return Ok(());
         }
         if kind == "response.reasoning_summary_text.delta" {
-            self.summary.push_str(data["delta"].as_str().unwrap_or_default());
+            self.summary
+                .push_str(data["delta"].as_str().unwrap_or_default());
         } else if kind == "response.reasoning_summary_part.done" && !self.summary.is_empty() {
             let summary = std::mem::take(&mut self.summary);
             let mut fields = Map::new();
             fields.insert("text".into(), json!(summary));
             self.trace.note(self.req, "summary", fields);
             // A failed attempt's thoughts must not reappear after reloading the conversation.
-            self.pending_summaries.push(summary.chars().take(20000).collect());
+            self.pending_summaries
+                .push(summary.chars().take(20000).collect());
         }
         self.observe("stream", json!({"event": kind, "data": data}));
         Ok(())
@@ -214,7 +222,9 @@ fn add_float(meta: &mut Map<String, Value>, key: &str, x: f64) {
 }
 
 fn retry_delay(attempt: u32) -> f64 {
-    let jitter = 0.9 + 0.2 * (u32::from_str_radix(&home::random_hex(4), 16).unwrap_or(0) as f64 / u32::MAX as f64);
+    let jitter = 0.9
+        + 0.2
+            * (u32::from_str_radix(&home::random_hex(4), 16).unwrap_or(0) as f64 / u32::MAX as f64);
     RETRY_DELAY_S * 2f64.powi(attempt.min(32) as i32) * jitter
 }
 
@@ -317,7 +327,10 @@ impl Agent {
         if let Value::Object(fields) = fields {
             rec.extend(fields);
         }
-        let _ = append_line(&self.log_dir.join("journal.jsonl"), &pyjson::unicode(&Value::Object(rec)));
+        let _ = append_line(
+            &self.log_dir.join("journal.jsonl"),
+            &pyjson::unicode(&Value::Object(rec)),
+        );
     }
 
     /// The interface's inbox, written while a turn runs and shared with the thread that owns this agent.
@@ -335,15 +348,18 @@ impl Agent {
 
     /// What the person queued while this turn ran, in delivery order; taken once.
     fn take_pending(&mut self) -> Vec<(String, Vec<Value>)> {
-        self.inbox
-            .as_ref()
-            .map_or_else(Vec::new, |inbox| inbox.lock().unwrap_or_else(|e| e.into_inner()).take())
+        self.inbox.as_ref().map_or_else(Vec::new, |inbox| {
+            inbox.lock().unwrap_or_else(|e| e.into_inner()).take()
+        })
     }
 
     /// Interactive, between turns: something the person shares without asking for a turn (`!command`'s output).
     pub fn add_user_context(&mut self, text: &str) {
         self.load_transcript_if_edited("between turns");
-        self.items.push(self.provider.user(vec![json!({"type": "input_text", "text": text})]));
+        self.items.push(
+            self.provider
+                .user(vec![json!({"type": "input_text", "text": text})]),
+        );
         self.journal("user", json!({"text": text, "context_only": true}));
         self.save_transcript(true);
     }
@@ -357,7 +373,10 @@ impl Agent {
             }
         }
         for text in texts {
-            self.journal("user", json!({"text": text, "queued": true, "steered": true}));
+            self.journal(
+                "user",
+                json!({"text": text, "queued": true, "steered": true}),
+            );
             self.observe("delivered", json!({"text": text, "steered": true}));
         }
     }
@@ -374,7 +393,10 @@ impl Agent {
             let mut parts = vec![json!({"type": "input_text", "text": text.clone()})];
             parts.extend(images.iter().cloned());
             self.items.push(self.provider.user(parts));
-            self.journal("user", json!({"text": text.clone(), "queued": true, "images": images.len()}));
+            self.journal(
+                "user",
+                json!({"text": text.clone(), "queued": true, "images": images.len()}),
+            );
             self.observe("delivered", json!({"text": text, "images": images.len()}));
         }
         self.save_transcript(true);
@@ -384,7 +406,9 @@ impl Agent {
         let p = self.h.join("config.json");
         let raw = match fs::read(&p) {
             Ok(raw) => raw,
-            Err(_) => write_json(&p, &Value::Object(crate::config::default_config())).unwrap_or_default(),
+            Err(_) => {
+                write_json(&p, &Value::Object(crate::config::default_config())).unwrap_or_default()
+            }
         };
         let parsed: Result<Map<String, Value>, String> = String::from_utf8(raw)
             .map_err(|e| e.to_string())
@@ -395,7 +419,10 @@ impl Agent {
             })
             .and_then(|data| {
                 compaction::validate(data.get("compaction").unwrap_or(&Value::Null))?;
-                if data.get("progress_updates").is_some_and(|v| !v.is_boolean()) {
+                if data
+                    .get("progress_updates")
+                    .is_some_and(|v| !v.is_boolean())
+                {
                     return Err("progress_updates must be true or false".into());
                 }
                 Ok(data)
@@ -421,7 +448,10 @@ impl Agent {
         // the shell the commands really run in.
         let shell = platform::shell_name(self.cfg.text("shell"));
         self.prompt = String::from_utf8_lossy(&raw)
-            .replace("{transcript_path}", &self.h.join("transcript.json").display().to_string())
+            .replace(
+                "{transcript_path}",
+                &self.h.join("transcript.json").display().to_string(),
+            )
             .replace("{image_part}", self.provider.image_part())
             .replace("{shell}", &shell);
         if self.cfg.get("progress_updates") == &Value::Bool(true) {
@@ -462,7 +492,10 @@ impl Agent {
         if details.is_none() {
             let refused = resp["output"].as_array().is_some_and(|out| {
                 out.iter().any(|item| {
-                    item["type"] == "message" && item["content"].as_array().is_some_and(|c| c.iter().any(|p| p["type"] == "refusal"))
+                    item["type"] == "message"
+                        && item["content"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(|p| p["type"] == "refusal"))
                 })
             });
             if refused {
@@ -472,15 +505,24 @@ impl Agent {
         let details = details?;
         let category = details.get("category").filter(|c| truthy(c)).cloned();
         let blocks = resp["output"].as_array().map_or(0, Vec::len);
-        self.journal("refusal", json!({"details": details, "discarded_blocks": blocks}));
+        self.journal(
+            "refusal",
+            json!({"details": details, "discarded_blocks": blocks}),
+        );
         let mut fields = Map::new();
         fields.insert("category".into(), category.clone().unwrap_or(Value::Null));
         fields.insert("discarded_blocks".into(), json!(blocks));
         let req = self.wire.req;
         self.wire.trace.note(req, "refusal", fields);
-        let cat = category.as_ref().map(|c| c.as_str().map_or_else(|| pyjson::default(c), str::to_string));
+        let cat = category.as_ref().map(|c| {
+            c.as_str()
+                .map_or_else(|| pyjson::default(c), str::to_string)
+        });
         let model = self.cfg.model();
-        self.log(&format!("classifier refusal [{}] on {model}: stopped", cat.as_deref().unwrap_or("unknown")));
+        self.log(&format!(
+            "classifier refusal [{}] on {model}: stopped",
+            cat.as_deref().unwrap_or("unknown")
+        ));
         Some(format!(
             "the model's safety classifier declined this turn{}; nothing from that response was kept or run",
             cat.map(|c| format!(" ({c})")).unwrap_or_default()
@@ -488,13 +530,15 @@ impl Agent {
     }
 
     pub fn save_transcript(&mut self, good: bool) {
-        self.meta.insert("transcript_edit_pending".into(), json!(self.edited_pending));
+        self.meta
+            .insert("transcript_edit_pending".into(), json!(self.edited_pending));
         let path = self.h.join("transcript.json");
         let raw = write_json(&path, &json!({"items": self.items})).unwrap_or_default();
         self.saved_bytes = raw.len();
         self.transcript_sha = sha256_hex(&raw);
         self.saved_len = self.items.len();
-        self.meta.insert("transcript_sha".into(), json!(self.transcript_sha));
+        self.meta
+            .insert("transcript_sha".into(), json!(self.transcript_sha));
         // An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good && !self.edited_pending {
             let _ = fs::copy(&path, self.state_dir.join("transcript.last_good.json"));
@@ -504,17 +548,27 @@ impl Agent {
     /// Adopts an edited transcript.json. Items appended since the file was written (this turn's output, when the
     /// edit happened mid-turn through bash) are kept after the edited items.
     pub fn load_transcript_if_edited(&mut self, when: &str) {
-        let Ok(raw) = fs::read(self.h.join("transcript.json")) else { return };
+        let Ok(raw) = fs::read(self.h.join("transcript.json")) else {
+            return;
+        };
         let sha = sha256_hex(&raw);
         if sha == self.transcript_sha {
             return;
         }
-        let tail: Vec<Value> = self.items.get(self.saved_len..).map(<[Value]>::to_vec).unwrap_or_default();
+        let tail: Vec<Value> = self
+            .items
+            .get(self.saved_len..)
+            .map(<[Value]>::to_vec)
+            .unwrap_or_default();
         let parsed = String::from_utf8(raw.clone())
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| pyjson::decode_error(&t)))
             .and_then(|data| {
-                let items = if data.is_object() { data.get("items").cloned().ok_or("'items'")? } else { data };
+                let items = if data.is_object() {
+                    data.get("items").cloned().ok_or("'items'")?
+                } else {
+                    data
+                };
                 match items {
                     Value::Array(list) if list.iter().all(Value::is_object) => Ok(list),
                     _ => Err("expected {\"items\": [ {...}, ... ]}".to_string()),
@@ -540,13 +594,25 @@ impl Agent {
         let kept = if tail.is_empty() {
             String::new()
         } else {
-            format!("; the {} items of the current turn were appended after them", tail.len())
+            format!(
+                "; the {} items of the current turn were appended after them",
+                tail.len()
+            )
         };
-        self.notes.push(format!("[harness] loaded your edited transcript.json ({before} -> {after_len} items{kept})."));
-        let t0 = self.context_est.filter(|t| *t != 0).unwrap_or_else(|| self.meta.get("last_context_tokens").map_or(0, int));
+        self.notes.push(format!(
+            "[harness] loaded your edited transcript.json ({before} -> {after_len} items{kept})."
+        ));
+        let t0 = self
+            .context_est
+            .filter(|t| *t != 0)
+            .unwrap_or_else(|| self.meta.get("last_context_tokens").map_or(0, int));
         let (t1, i0, i1) = transcript::estimate_tokens(t0, &old, &items);
         self.context_est = t1;
-        let viewed = if when != "between turns" { transcript::viewed_images(&old, &items) } else { None };
+        let viewed = if when != "between turns" {
+            transcript::viewed_images(&old, &items)
+        } else {
+            None
+        };
         let t0v = if t0 != 0 { json!(t0) } else { Value::Null };
         self.journal(
             "transcript_edit",
@@ -565,7 +631,8 @@ impl Agent {
     /// Re-read the counters another `Agent` on this session wrote (the turn runs one of its own), leaving the
     /// transcript alone: the footer's context and cost come from here, so they must not freeze at session open.
     pub fn reload_meta(&mut self) -> bool {
-        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(truthy) else {
+        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(truthy)
+        else {
             return false;
         };
         for (k, v) in meta {
@@ -576,13 +643,20 @@ impl Agent {
 
     pub fn save_meta(&mut self) {
         let t0 = self.meta.get("t0").and_then(number).unwrap_or_else(now);
-        self.meta.insert("elapsed_s".into(), json!(pyjson::round(now() - t0, 1)));
-        let _ = write_json(&self.state_dir.join("meta.json"), &Value::Object(self.meta.clone()));
+        self.meta
+            .insert("elapsed_s".into(), json!(pyjson::round(now() - t0, 1)));
+        let _ = write_json(
+            &self.state_dir.join("meta.json"),
+            &Value::Object(self.meta.clone()),
+        );
     }
 
     /// Resumes after a restart; returns whether a previous state existed.
     pub fn load_state(&mut self) -> bool {
-        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(truthy) else { return false };
+        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(truthy)
+        else {
+            return false;
+        };
         for (k, v) in meta {
             self.meta.insert(k, v);
         }
@@ -590,14 +664,19 @@ impl Agent {
         self.edited_pending = self.meta.get("transcript_edit_pending").is_some_and(truthy);
         let p = self.h.join("transcript.json");
         if let Ok(raw) = fs::read(&p) {
-            match serde_json::from_slice::<Value>(&raw).ok().and_then(|d| d["items"].as_array().cloned()) {
+            match serde_json::from_slice::<Value>(&raw)
+                .ok()
+                .and_then(|d| d["items"].as_array().cloned())
+            {
                 Some(items) => {
                     self.items = items;
                     self.transcript_sha = sha256_hex(&raw);
                 }
                 None => {
                     let good = read_json(&self.state_dir.join("transcript.last_good.json"));
-                    self.items = good.and_then(|g| g["items"].as_array().cloned()).unwrap_or_default();
+                    self.items = good
+                        .and_then(|g| g["items"].as_array().cloned())
+                        .unwrap_or_default();
                     self.transcript_sha = String::new();
                 }
             }
@@ -618,13 +697,20 @@ impl Agent {
             return mode == "chatgpt";
         }
         let default = ProviderKind::Responses;
-        if self.cfg.text_or("api_base", default.api_base()).trim_end_matches('/') != default.api_base() {
+        if self
+            .cfg
+            .text_or("api_base", default.api_base())
+            .trim_end_matches('/')
+            != default.api_base()
+        {
             return false;
         }
         if let Some(env) = self.cfg.text("api_key_env")
-            && env != default.api_key_env() && auth::api_key(env).is_some() {
-                return false;
-            }
+            && env != default.api_key_env()
+            && auth::api_key(env).is_some()
+        {
+            return false;
+        }
         auth::Store::new().has_login()
     }
 
@@ -637,20 +723,33 @@ impl Agent {
         let mode = self.cfg.text_or("auth", "auto");
         if mode == "auto" || mode == "api_key" {
             let kind = ProviderKind::of(&self.cfg).unwrap_or(ProviderKind::Responses);
-            let env = self.cfg.text("api_key_env").unwrap_or(kind.api_key_env()).to_string();
+            let env = self
+                .cfg
+                .text("api_key_env")
+                .unwrap_or(kind.api_key_env())
+                .to_string();
             return auth::api_key(&env);
         }
         None
     }
 
     /// The secret for the next call and which credential it is: "chatgpt", "api_key" or "none".
-    fn credentials(&self, force_refresh: bool) -> Result<(Option<String>, &'static str), AuthError> {
+    fn credentials(
+        &self,
+        force_refresh: bool,
+    ) -> Result<(Option<String>, &'static str), AuthError> {
         if self.plan_signs() {
-            return auth::Store::new().access_token(force_refresh).map(|t| (Some(t), "chatgpt"));
+            return auth::Store::new()
+                .access_token(force_refresh)
+                .map(|t| (Some(t), "chatgpt"));
         }
         let mode = self.cfg.text_or("auth", "auto");
         if mode == "auto" || mode == "api_key" {
-            let env = self.cfg.text("api_key_env").unwrap_or(self.provider.api_key_env()).to_string();
+            let env = self
+                .cfg
+                .text("api_key_env")
+                .unwrap_or(self.provider.api_key_env())
+                .to_string();
             if let Some(key) = auth::api_key(&env) {
                 return Ok((Some(key), "api_key"));
             }
@@ -661,18 +760,34 @@ impl Agent {
     fn retry_limit(&self, key: &str, default: u32) -> u32 {
         match self.cfg.get(key) {
             Value::Null => default,
-            v => number(v).map_or(default as f64, |n| n.trunc()).clamp(0.0, 100.0) as u32,
+            v => number(v)
+                .map_or(default as f64, |n| n.trunc())
+                .clamp(0.0, 100.0) as u32,
         }
     }
 
     fn backoff(&mut self, failure: &Retry) -> Result<bool, Stop> {
-        let Retry { wait, reason, attempt, status, detail, layer, max_retries } = *failure;
+        let Retry {
+            wait,
+            reason,
+            attempt,
+            status,
+            detail,
+            layer,
+            max_retries,
+        } = *failure;
         // An explicitly configured budget caps the waits, not the request time.
         if let Some(budget) = number(self.cfg.get("retry_budget_s"))
-            && !self.cfg.get("retry_budget_s").is_null() && self.retry_waited + wait > budget {
-                return Ok(false);
-            }
-        self.log(&format!("model call failed ({reason}); retrying in {}s ({layer} retry {})", pyjson::fmt_g(wait), attempt + 1));
+            && !self.cfg.get("retry_budget_s").is_null()
+            && self.retry_waited + wait > budget
+        {
+            return Ok(false);
+        }
+        self.log(&format!(
+            "model call failed ({reason}); retrying in {}s ({layer} retry {})",
+            pyjson::fmt_g(wait),
+            attempt + 1
+        ));
         let detail: String = detail.chars().take(2000).collect();
         self.observe(
             "retry",
@@ -702,7 +817,12 @@ impl Agent {
         self.wire.summary.clear();
         self.wire.pending_summaries.clear();
         let tools = self.tools();
-        let session_id = self.meta.get("session_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let session_id = self
+            .meta
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let result = match self.summary_request.as_mut() {
             Some(s) => {
                 let req = Request {
@@ -724,11 +844,21 @@ impl Agent {
         match result {
             Err(err) => {
                 let (kind, status, code, error) = match &err {
-                    SendError::Status { status, body, .. } => ("HTTPStatusError", json!(status), Value::Null, body.clone()),
-                    SendError::StreamFailure { code, body, .. } => ("StreamFailure", Value::Null, json!(code), body.clone()),
-                    SendError::Interrupted(m) => ("StreamInterrupted", Value::Null, Value::Null, m.clone()),
-                    SendError::Network(net) => ("URLError", Value::Null, Value::Null, net.detail.clone()),
-                    SendError::Unparseable(m) => ("JSONDecodeError", Value::Null, Value::Null, m.clone()),
+                    SendError::Status { status, body, .. } => {
+                        ("HTTPStatusError", json!(status), Value::Null, body.clone())
+                    }
+                    SendError::StreamFailure { code, body, .. } => {
+                        ("StreamFailure", Value::Null, json!(code), body.clone())
+                    }
+                    SendError::Interrupted(m) => {
+                        ("StreamInterrupted", Value::Null, Value::Null, m.clone())
+                    }
+                    SendError::Network(net) => {
+                        ("URLError", Value::Null, Value::Null, net.detail.clone())
+                    }
+                    SendError::Unparseable(m) => {
+                        ("JSONDecodeError", Value::Null, Value::Null, m.clone())
+                    }
                     SendError::Fatal(m) => ("URLError", Value::Null, Value::Null, m.clone()),
                     SendError::WsFallback(m) => ("URLError", Value::Null, Value::Null, m.clone()),
                     SendError::Cancelled => ("Cancelled", Value::Null, Value::Null, String::new()),
@@ -766,7 +896,13 @@ impl Agent {
 
     /// One call of the conversation: over the WebSocket mode when it is worth it, else (or after it is refused) over
     /// HTTP with server-sent events.
-    fn send_main(&mut self, token: Option<&str>, chatgpt: bool, tools: &Value, session_id: &str) -> Result<Value, SendError> {
+    fn send_main(
+        &mut self,
+        token: Option<&str>,
+        chatgpt: bool,
+        tools: &Value,
+        session_id: &str,
+    ) -> Result<Value, SendError> {
         if self.can_steer() {
             let (url, headers, body) = {
                 let req = Request {
@@ -783,7 +919,14 @@ impl Agent {
                 providers::responses::request_parts(&req, chatgpt)
             };
             self.wire.sending(&body, "input", None);
-            match providers::responses::send_ws(&self.cfg, &url, &headers, &body, &mut self.wire, &self.steer_slot) {
+            match providers::responses::send_ws(
+                &self.cfg,
+                &url,
+                &headers,
+                &body,
+                &mut self.wire,
+                &self.steer_slot,
+            ) {
                 Err(SendError::WsFallback(detail)) => self.fallback_http(&detail),
                 other => return other,
             }
@@ -827,7 +970,11 @@ impl Agent {
     }
 
     /// One request, retried at the request layer: 5xx without advice and connections that fail before a reply.
-    fn send_request(&mut self, token: Option<&str>, chatgpt: bool) -> Result<Result<Value, SendError>, Stop> {
+    fn send_request(
+        &mut self,
+        token: Option<&str>,
+        chatgpt: bool,
+    ) -> Result<Result<Value, SendError>, Stop> {
         let limit = self.retry_limit("request_max_retries", 4);
         let mut attempt = 0;
         loop {
@@ -835,22 +982,41 @@ impl Agent {
                 return Err(Stop::Cancelled);
             }
             match self.send_once(token, chatgpt) {
-                Err(SendError::Status { status, body, retry_after }) if status >= 500 => {
+                Err(SendError::Status {
+                    status,
+                    body,
+                    retry_after,
+                }) if status >= 500 => {
                     let err = ModelError::new(status, body.clone());
                     if failures::non_retryable(err.code.as_deref()) || attempt == limit {
-                        return Ok(Err(SendError::Status { status, body, retry_after }));
+                        return Ok(Err(SendError::Status {
+                            status,
+                            body,
+                            retry_after,
+                        }));
                     }
                     let wait = retry_after.unwrap_or_else(|| retry_delay(attempt));
-                    if !self.backoff(&Retry { wait, reason: &format!("HTTP {status}"), attempt, status: Some(status), detail: &error_detail(&body), layer: "request", max_retries: Some(limit) })? {
+                    if !self.backoff(&Retry {
+                        wait,
+                        reason: &format!("HTTP {status}"),
+                        attempt,
+                        status: Some(status),
+                        detail: &error_detail(&body),
+                        layer: "request",
+                        max_retries: Some(limit),
+                    })? {
                         return Err(self.gave_up(Failure::Model(err), false).into());
                     }
                 }
-                Err(SendError::Fatal(message)) => return Err(Stop::Model(ModelError::new(0, message))),
+                Err(SendError::Fatal(message)) => {
+                    return Err(Stop::Model(ModelError::new(0, message)));
+                }
                 Err(SendError::Network(net)) => {
                     if cancel::requested() {
                         return Err(Stop::Cancelled);
                     }
-                    let local = net.kind == providers::http::NetKind::Refused && failures::local_address(&self.api_base());
+                    let local = net.kind == providers::http::NetKind::Refused
+                        && failures::local_address(&self.api_base());
                     if local && attempt >= LOCAL_REFUSED_TRIES - 1 {
                         return Err(self.gave_up(Failure::Net(net), true).into());
                     }
@@ -858,7 +1024,15 @@ impl Agent {
                         return Ok(Err(SendError::Network(net)));
                     }
                     let max = if local { limit.min(2) } else { limit };
-                    if !self.backoff(&Retry { wait: retry_delay(attempt), reason: &net.problem(), attempt, status: None, detail: "", layer: "request", max_retries: Some(max) })? {
+                    if !self.backoff(&Retry {
+                        wait: retry_delay(attempt),
+                        reason: &net.problem(),
+                        attempt,
+                        status: None,
+                        detail: "",
+                        layer: "request",
+                        max_retries: Some(max),
+                    })? {
                         return Err(self.gave_up(Failure::Net(net), false).into());
                     }
                 }
@@ -877,16 +1051,22 @@ impl Agent {
                 let base = self.api_base();
                 let rest = base.split_once("://").map_or(base.as_str(), |(_, r)| r);
                 let netloc = rest.split('/').next().unwrap_or("");
-                ModelError::new(0, format!(
-                    "nothing is listening at {netloc} (the connection was refused). That address is on this machine: start the server there (a gateway such as LiteLLM, or Ollama), or point api_base at the right port. Not retried for longer, because waiting does not start a server"
-                ))
+                ModelError::new(
+                    0,
+                    format!(
+                        "nothing is listening at {netloc} (the connection was refused). That address is on this machine: start the server there (a gateway such as LiteLLM, or Ollama), or point api_base at the right port. Not retried for longer, because waiting does not start a server"
+                    ),
+                )
             }
             Failure::Net(net) => ModelError::new(0, net.problem()),
             Failure::Interrupted => ModelError::new(0, interrupted_problem()),
             Failure::SignIn(message) => ModelError::new(0, message),
         };
         err.retried_s = self.retry_waited;
-        self.log(&format!("model call failed after retrying for {:.0}s: {err}", self.retry_waited));
+        self.log(&format!(
+            "model call failed after retrying for {:.0}s: {err}",
+            self.retry_waited
+        ));
         err
     }
 
@@ -906,7 +1086,17 @@ impl Agent {
                 Err(AuthError::NeedLogin(message)) => return Err(Stop::NeedLogin(message)),
                 Err(AuthError::Failed(message)) => {
                     let reason = format!("sign-in refresh: {message}");
-                    if retries >= limit || !self.backoff(&Retry { wait: retry_delay(retries), reason: &reason, attempt: retries, status: None, detail: "", layer: "stream", max_retries: Some(limit) })? {
+                    if retries >= limit
+                        || !self.backoff(&Retry {
+                            wait: retry_delay(retries),
+                            reason: &reason,
+                            attempt: retries,
+                            status: None,
+                            detail: "",
+                            layer: "stream",
+                            max_retries: Some(limit),
+                        })?
+                    {
                         return Err(self.gave_up(Failure::SignIn(message), false).into());
                     }
                     retries += 1;
@@ -915,13 +1105,17 @@ impl Agent {
             };
             force_refresh = false;
             self.meta.insert("auth".into(), json!(kind));
-            let (mut retry_after, mut status, mut detail): (Option<f64>, Option<u16>, String) = (None, None, String::new());
+            let (mut retry_after, mut status, mut detail): (Option<f64>, Option<u16>, String) =
+                (None, None, String::new());
             let reason: String;
             match self.send_request(token.as_deref(), kind == "chatgpt")? {
                 Ok(resp) => return Ok(resp),
                 Err(SendError::Unparseable(e)) => {
                     unreadable += 1;
-                    let err = ModelError::new(200, format!("the API returned a response that could not be parsed ({e})"));
+                    let err = ModelError::new(
+                        200,
+                        format!("the API returned a response that could not be parsed ({e})"),
+                    );
                     if unreadable > 1 {
                         return Err(err.into());
                     }
@@ -929,7 +1123,11 @@ impl Agent {
                     reason = "the response could not be read".into();
                     status = Some(200);
                 }
-                Err(SendError::Status { status: code, body, retry_after: after }) => {
+                Err(SendError::Status {
+                    status: code,
+                    body,
+                    retry_after: after,
+                }) => {
                     let err = ModelError::new(code, body.clone());
                     if code == 401 && kind == "chatgpt" && !refreshed {
                         refreshed = true;
@@ -940,7 +1138,10 @@ impl Agent {
                         return Err(err.into());
                     }
                     // HTTP 5xx has already used its request retries; only server advice permits another batch.
-                    let rate_limit = matches!(err.code.as_deref(), Some("rate_limit_exceeded" | "rate_limit_error"));
+                    let rate_limit = matches!(
+                        err.code.as_deref(),
+                        Some("rate_limit_exceeded" | "rate_limit_error")
+                    );
                     let retryable = matches!(code, 408 | 409)
                         || (code == 429 && rate_limit)
                         || ((code == 429 || code >= 500) && after.is_some());
@@ -953,12 +1154,27 @@ impl Agent {
                     reason = format!("HTTP {code}");
                     detail = error_detail(&body);
                 }
-                Err(SendError::StreamFailure { code, body, retry_after: after }) => {
-                    let err = ModelError::new(if code.as_deref() == Some(USAGE_LIMIT_CODE) { 429 } else { 200 }, body.clone());
+                Err(SendError::StreamFailure {
+                    code,
+                    body,
+                    retry_after: after,
+                }) => {
+                    let err = ModelError::new(
+                        if code.as_deref() == Some(USAGE_LIMIT_CODE) {
+                            429
+                        } else {
+                            200
+                        },
+                        body.clone(),
+                    );
                     if failures::non_retryable(code.as_deref()) || image_input_error(&body) {
                         return Err(err.into());
                     }
-                    if matches!(code.as_deref(), Some("server_overloaded" | "policy_capacity_unavailable")) && after.is_none() {
+                    if matches!(
+                        code.as_deref(),
+                        Some("server_overloaded" | "policy_capacity_unavailable")
+                    ) && after.is_none()
+                    {
                         return Err(err.into());
                     }
                     retry_after = after;
@@ -974,16 +1190,28 @@ impl Agent {
                 }
                 Err(SendError::Network(net)) => {
                     reason = net.problem();
-                    if net.kind == providers::http::NetKind::Refused && failures::local_address(&self.api_base()) {
+                    if net.kind == providers::http::NetKind::Refused
+                        && failures::local_address(&self.api_base())
+                    {
                         return Err(self.gave_up(Failure::Net(net), true).into());
                     }
                     // A lost network can come back without a new turn; timeouts keep the bounded stream budget.
                     let unbounded = self.cfg.flag("unbounded_connection_retries", true);
                     if net.connection_failure() && unbounded {
-                        let wait = (CONNECTION_RETRY_DELAY_S * 2f64.powi(connection_retries.min(4) as i32)).min(60.0);
+                        let wait = (CONNECTION_RETRY_DELAY_S
+                            * 2f64.powi(connection_retries.min(4) as i32))
+                        .min(60.0);
                         let problem = reason.clone();
                         last = Failure::Net(net);
-                        if !self.backoff(&Retry { wait, reason: &problem, attempt: connection_retries, status: None, detail: &problem, layer: "connection", max_retries: None })? {
+                        if !self.backoff(&Retry {
+                            wait,
+                            reason: &problem,
+                            attempt: connection_retries,
+                            status: None,
+                            detail: &problem,
+                            layer: "connection",
+                            max_retries: None,
+                        })? {
                             break;
                         }
                         connection_retries += 1;
@@ -1002,7 +1230,15 @@ impl Agent {
                 break;
             }
             let wait = retry_after.unwrap_or_else(|| retry_delay(retries));
-            if !self.backoff(&Retry { wait, reason: &reason, attempt: retries, status, detail: &detail, layer: "stream", max_retries: Some(limit) })? {
+            if !self.backoff(&Retry {
+                wait,
+                reason: &reason,
+                attempt: retries,
+                status,
+                detail: &detail,
+                layer: "stream",
+                max_retries: Some(limit),
+            })? {
                 break;
             }
             retries += 1;
@@ -1011,9 +1247,20 @@ impl Agent {
     }
 
     pub fn failure_text(&self, err: &ModelError) -> String {
-        let env = self.cfg.text("api_key_env").unwrap_or(self.provider.api_key_env()).to_string();
+        let env = self
+            .cfg
+            .text("api_key_env")
+            .unwrap_or(self.provider.api_key_env())
+            .to_string();
         let chatgpt = self.meta.get("auth").and_then(Value::as_str) == Some("chatgpt");
-        failure_text(err, &self.api_base(), &self.cfg.model(), chatgpt, &env, &self.login_hint)
+        failure_text(
+            err,
+            &self.api_base(),
+            &self.cfg.model(),
+            chatgpt,
+            &env,
+            &self.login_hint,
+        )
     }
 
     fn account(&mut self, resp: &Value) {
@@ -1046,7 +1293,10 @@ impl Agent {
         m.insert("last_context_tokens".into(), json!(inp));
         let latency = resp["_latency_s"].as_f64().unwrap_or(0.0);
         let total_latency = m.get("model_latency_s").and_then(number).unwrap_or(0.0) + latency;
-        m.insert("model_latency_s".into(), json!(pyjson::round(total_latency, 1)));
+        m.insert(
+            "model_latency_s".into(),
+            json!(pyjson::round(total_latency, 1)),
+        );
         self.context_est = None;
         let mut fields = Map::new();
         fields.insert("request".into(), json!(self.wire.req));
@@ -1062,7 +1312,14 @@ impl Agent {
             ("cache_write_tokens", json!(written)),
             ("output_tokens", json!(out)),
             ("reasoning_tokens", json!(reasoning)),
-            ("cost_usd", if has_cost { json!(pyjson::round(cost, 6)) } else { Value::Null }),
+            (
+                "cost_usd",
+                if has_cost {
+                    json!(pyjson::round(cost, 6))
+                } else {
+                    Value::Null
+                },
+            ),
             ("latency_s", json!(pyjson::round(latency, 1))),
             ("incomplete", resp["incomplete_details"].clone()),
         ] {
@@ -1081,8 +1338,18 @@ impl Agent {
     }
 
     fn context_tokens(&self) -> i64 {
-        let baseline = self.meta.get("compaction_usage").cloned().unwrap_or(Value::Null);
-        compaction::context_tokens(&baseline, &self.items, &self.request_fingerprint(), &self.prompt, &self.tools())
+        let baseline = self
+            .meta
+            .get("compaction_usage")
+            .cloned()
+            .unwrap_or(Value::Null);
+        compaction::context_tokens(
+            &baseline,
+            &self.items,
+            &self.request_fingerprint(),
+            &self.prompt,
+            &self.tools(),
+        )
     }
 
     /// Replaces older context with a summary when it passes the threshold (or, forced, after an overflow).
@@ -1096,17 +1363,26 @@ impl Agent {
         if !force && limit.is_none_or(|l| before <= l) {
             return Ok(false);
         }
-        let Some(prepared) = compaction::prepare(&self.items, opts.keep_recent_tokens) else { return Ok(false) };
+        let Some(prepared) = compaction::prepare(&self.items, opts.keep_recent_tokens) else {
+            return Ok(false);
+        };
         if cancel::requested() {
             return Err(Stop::Cancelled);
         }
         let original = self.items.clone();
         let original_cfg = self.cfg.clone();
-        let last_context = self.meta.get("last_context_tokens").cloned().unwrap_or(json!(0));
+        let last_context = self
+            .meta
+            .get("last_context_tokens")
+            .cloned()
+            .unwrap_or(json!(0));
         let context_est = self.context_est;
         let original_sha = self.transcript_sha.clone();
         let reason = if force { "overflow" } else { "threshold" };
-        self.observe("compaction_start", json!({"tokens_before": before, "reason": reason}));
+        self.observe(
+            "compaction_start",
+            json!({"tokens_before": before, "reason": reason}),
+        );
         self.wire.compacting = true;
         let result = self.summarize(&prepared, &original_cfg, &last_context, context_est);
         self.wire.compacting = false;
@@ -1134,20 +1410,34 @@ impl Agent {
         let text = format!("{}{summary}{}", compaction::PREFIX, compaction::SUFFIX);
         let mut replacement = vec![self.provider.user_text(&text)];
         replacement.extend(prepared.kept.iter().cloned());
-        if summary.is_empty() || compaction::estimate_items(&replacement) >= compaction::estimate_items(&original) {
-            self.compaction_event("compaction_failed", json!({"error": "the summary would not reduce the context"}));
+        if summary.is_empty()
+            || compaction::estimate_items(&replacement) >= compaction::estimate_items(&original)
+        {
+            self.compaction_event(
+                "compaction_failed",
+                json!({"error": "the summary would not reduce the context"}),
+            );
             return Ok(false);
         }
         // A concurrent transcript edit wins over the summary of the old version.
         self.load_transcript_if_edited("before the call");
         if self.transcript_sha != original_sha {
-            self.compaction_event("compaction_failed", json!({"error": "the transcript changed while summarizing; kept the edit"}));
+            self.compaction_event(
+                "compaction_failed",
+                json!({"error": "the transcript changed while summarizing; kept the edit"}),
+            );
             return Ok(false);
         }
-        let archive = self.out_dir.join(format!("compaction-{:04}-{}.json", self.turn(), &home::uuid4_hex()[..8]));
+        let archive = self.out_dir.join(format!(
+            "compaction-{:04}-{}.json",
+            self.turn(),
+            &home::uuid4_hex()[..8]
+        ));
         let _ = write_json(&archive, &json!({"items": original}));
         let turn = self.turn();
-        self.wire.trace.edit(turn, "compaction", &original, &replacement);
+        self.wire
+            .trace
+            .edit(turn, "compaction", &original, &replacement);
         let new_items = replacement.len();
         self.items = replacement;
         self.request_ends.clear();
@@ -1164,7 +1454,13 @@ impl Agent {
         Ok(true)
     }
 
-    fn summarize(&mut self, prepared: &compaction::Prepared, original_cfg: &Config, last_context: &Value, context_est: Option<i64>) -> Result<String, SummaryFailure> {
+    fn summarize(
+        &mut self,
+        prepared: &compaction::Prepared,
+        original_cfg: &Config,
+        last_context: &Value,
+        context_est: Option<i64>,
+    ) -> Result<String, SummaryFailure> {
         let mut tasks = vec![(prepared.history.clone(), prepared.previous.clone(), false)];
         if !prepared.prefix.is_empty() {
             tasks.push((prepared.prefix.clone(), String::new(), true));
@@ -1176,17 +1472,40 @@ impl Agent {
             }
             let content = compaction::prompt(&messages, self.provider, &previous, split);
             let items = vec![self.provider.user_text(&content)];
-            let mut cap = original_cfg.number("max_output_tokens").map_or(16384, |n| n as i64);
+            let mut cap = original_cfg
+                .number("max_output_tokens")
+                .map_or(16384, |n| n as i64);
             if let Some(window) = original_cfg.number("context_window") {
-                cap = cap.min(window as i64 - compaction::estimate_items(&items) - compaction::estimate(&json!(compaction::SYSTEM)) - 1024);
+                cap = cap.min(
+                    window as i64
+                        - compaction::estimate_items(&items)
+                        - compaction::estimate(&json!(compaction::SYSTEM))
+                        - 1024,
+                );
             }
             if cap < 256 {
-                return Err(SummaryFailure::Unusable("not enough context space to generate a summary".into()));
+                return Err(SummaryFailure::Unusable(
+                    "not enough context space to generate a summary".into(),
+                ));
             }
-            let mut extra = original_cfg.get("request_extra").as_object().cloned().unwrap_or_default();
+            let mut extra = original_cfg
+                .get("request_extra")
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
             for key in [
-                "tools", "tool_choice", "parallel_tool_calls", "messages", "input", "system", "instructions", "max_tokens",
-                "max_completion_tokens", "max_output_tokens", "response_format", "text",
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "messages",
+                "input",
+                "system",
+                "instructions",
+                "max_tokens",
+                "max_completion_tokens",
+                "max_output_tokens",
+                "response_format",
+                "text",
             ] {
                 extra.shift_remove(key);
             }
@@ -1195,21 +1514,45 @@ impl Agent {
             cfg.set("mid_turn_steering", json!("off"));
             cfg.set("parallel_tool_calls", json!(true));
             cfg.set("request_extra", Value::Object(extra));
-            self.summary_request = Some(SummaryRequest { cfg, items, request_ends: Vec::new(), prompt: compaction::SYSTEM.into() });
+            self.summary_request = Some(SummaryRequest {
+                cfg,
+                items,
+                request_ends: Vec::new(),
+                prompt: compaction::SYSTEM.into(),
+            });
             let resp = self.call_model().map_err(SummaryFailure::Stop)?;
             self.account(&resp);
-            self.meta.insert("last_context_tokens".into(), last_context.clone());
+            self.meta
+                .insert("last_context_tokens".into(), last_context.clone());
             self.context_est = context_est;
             let digest = self.provider.digest(&resp, false);
             let refused = truthy(&resp["refusal"])
                 || resp["stop_reason"] == "refusal"
                 || resp["output"].as_array().is_some_and(|out| {
-                    out.iter().any(|item| item["content"].as_array().is_some_and(|c| c.iter().any(|p| p["type"] == "refusal")))
+                    out.iter().any(|item| {
+                        item["content"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(|p| p["type"] == "refusal"))
+                    })
                 });
-            if resp["status"] != "completed" || !digest.calls.is_empty() || digest.text.trim().is_empty() || refused {
-                return Err(SummaryFailure::Unusable("the summary was empty, incomplete, refused, or contained tool calls".into()));
+            if resp["status"] != "completed"
+                || !digest.calls.is_empty()
+                || digest.text.trim().is_empty()
+                || refused
+            {
+                return Err(SummaryFailure::Unusable(
+                    "the summary was empty, incomplete, refused, or contained tool calls".into(),
+                ));
             }
-            parts.push(format!("{}{}", if split { "## Current Task (Early Messages)\n" } else { "" }, digest.text.trim()));
+            parts.push(format!(
+                "{}{}",
+                if split {
+                    "## Current Task (Early Messages)\n"
+                } else {
+                    ""
+                },
+                digest.text.trim()
+            ));
         }
         Ok(parts.join("\n\n"))
     }
@@ -1225,15 +1568,34 @@ impl Agent {
         cfg.set("reasoning_effort", json!("low"));
         cfg.set("status_line", json!(false));
         cfg.set("progress_updates", json!(false));
-        let mut extra = cfg.get("request_extra").as_object().cloned().unwrap_or_default();
+        let mut extra = cfg
+            .get("request_extra")
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
         for key in [
-            "tools", "tool_choice", "parallel_tool_calls", "messages", "input", "system", "instructions", "max_tokens",
-            "max_completion_tokens", "max_output_tokens", "response_format", "text",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "messages",
+            "input",
+            "system",
+            "instructions",
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "response_format",
+            "text",
         ] {
             extra.shift_remove(key);
         }
         cfg.set("request_extra", Value::Object(extra));
-        self.summary_request = Some(SummaryRequest { cfg, items, request_ends: Vec::new(), prompt: prompt.to_string() });
+        self.summary_request = Some(SummaryRequest {
+            cfg,
+            items,
+            request_ends: Vec::new(),
+            prompt: prompt.to_string(),
+        });
         let answer = self.call_model();
         self.summary_request = None;
         let resp = answer.map_err(|e| format!("{e:?}"))?;
@@ -1261,12 +1623,19 @@ impl Agent {
         } else {
             args["timeout_s"].clone()
         };
-        let Some(timeout) = number(&raw_timeout).filter(|t| t.is_finite()).map(|t| t.trunc() as i64) else {
+        let Some(timeout) = number(&raw_timeout)
+            .filter(|t| t.is_finite())
+            .map(|t| t.trunc() as i64)
+        else {
             let shown: String = pyjson::default(&raw_timeout).chars().take(200).collect();
-            return Ok(format!("bash: timeout_s must be a number of seconds, got {shown}; the command was not run"));
+            return Ok(format!(
+                "bash: timeout_s must be a number of seconds, got {shown}; the command was not run"
+            ));
         };
         if !(1..=86400).contains(&timeout) {
-            return Ok(format!("bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"));
+            return Ok(format!(
+                "bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+            ));
         }
         // The workdir a session runs its commands in: config.json's `workdir`, else the directory the session
         // was started in (FreeHand's `/app` default is the container image's working directory, which is where a
@@ -1277,7 +1646,10 @@ impl Agent {
         };
         let _ = fs::create_dir_all(&cwd);
         let outfile = self.out_path(k);
-        let mut env = shellenv::filter_env(std::env::vars().collect(), self.cfg.get("shell_environment_policy"));
+        let mut env = shellenv::filter_env(
+            std::env::vars().collect(),
+            self.cfg.get("shell_environment_policy"),
+        );
         env.insert("FREEHAND_SESSION".into(), self.h.display().to_string());
         if let Some(blocked) = self.hooks.as_ref().and_then(|h| h.pre_bash(&cmd)) {
             return Ok(format!("bash: blocked by hook: {blocked}"));
@@ -1311,7 +1683,10 @@ impl Agent {
                 if cancel::requested() {
                     platform::kill_tree(&child);
                     child.wait()?;
-                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "cancelled",
+                    ));
                 }
                 if Instant::now() >= deadline {
                     // The child leads its own process group (Unix) or tree (Windows), so this reaches
@@ -1333,25 +1708,46 @@ impl Agent {
         }
         let raw = read_output(&outfile).unwrap_or_default();
         let text = String::from_utf8_lossy(&raw).into_owned();
-        let text = text.strip_prefix(prefix.as_str()).map(str::to_string).unwrap_or(text);
+        let text = text
+            .strip_prefix(prefix.as_str())
+            .map(str::to_string)
+            .unwrap_or(text);
         add_int(&mut self.meta, "bash_calls", 1);
         self.journal(
             "tool_result",
             json!({"tool": "bash", "exit_code": rc, "killed": killed, "duration_s": pyjson::round(dur, 1),
                    "chars": text.chars().count(), "output": outfile.display().to_string()}),
         );
-        let max = self.cfg.number("tool_output_max_chars").map_or(40000, |n| n as i64).max(0) as usize;
+        let max = self
+            .cfg
+            .number("tool_output_max_chars")
+            .map_or(40000, |n| n as i64)
+            .max(0) as usize;
         let shown = transcript::truncate_middle(&text, max, Some(&outfile.display().to_string()));
-        let tail = if killed { format!("[killed after {timeout}s timeout]") } else { format!("[exit {rc}, {dur:.1}s]") };
-        Ok(if shown.trim().is_empty() { tail } else { format!("{}\n{tail}", shown.trim_end_matches('\n')) })
+        let tail = if killed {
+            format!("[killed after {timeout}s timeout]")
+        } else {
+            format!("[exit {rc}, {dur:.1}s]")
+        };
+        Ok(if shown.trim().is_empty() {
+            tail
+        } else {
+            format!("{}\n{tail}", shown.trim_end_matches('\n'))
+        })
     }
 
     /// Holds the session's advisory lock, so two processes cannot run turns in one session at once.
     fn session_lock(&self) -> Result<FileLock, String> {
-        let name = self.h.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = self
+            .h
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         match FileLock::acquire(&self.state_dir.join("session.lock"), false) {
             Ok(Some(lock)) => Ok(lock),
-            Ok(None) => Err(format!("session {name} is already running in another Freehand process")),
+            Ok(None) => Err(format!(
+                "session {name} is already running in another Freehand process"
+            )),
             Err(e) => Err(format!("cannot lock session {name}: {e}")),
         }
     }
@@ -1360,11 +1756,18 @@ impl Agent {
     pub fn status_line(&self) -> String {
         let m = &self.meta;
         let cost = if m.get("cost_known").is_none_or(truthy) {
-            format!(" | ${:.2}", m.get("cost_usd").and_then(number).unwrap_or(0.0))
+            format!(
+                " | ${:.2}",
+                m.get("cost_usd").and_then(number).unwrap_or(0.0)
+            )
         } else {
             String::new()
         };
-        let window = self.cfg.number("context_window").map(|w| format!(" / {}", pyjson::commas(w as i64))).unwrap_or_default();
+        let window = self
+            .cfg
+            .number("context_window")
+            .map(|w| format!(" / {}", pyjson::commas(w as i64)))
+            .unwrap_or_default();
         let get = |k: &str| pyjson::commas(m.get(k).map_or(0, int));
         let elapsed = (now() - m.get("t0").and_then(number).unwrap_or_else(now)) / 60.0;
         format!(
@@ -1380,13 +1783,19 @@ impl Agent {
     pub fn finish(&mut self, status: &str, summary: &str) {
         self.meta.insert("status".into(), json!(status));
         self.meta.insert("finish_summary".into(), json!(summary));
-        let _ = fs::write(self.log_dir.join("result.md"), format!("# {status}\n\n{summary}\n"));
+        let _ = fs::write(
+            self.log_dir.join("result.md"),
+            format!("# {status}\n\n{summary}\n"),
+        );
         let short: String = summary.chars().take(2000).collect();
         self.journal("finish", json!({"status": status, "summary": short}));
         self.save_transcript(true);
         self.save_meta();
         let cost = if self.meta.get("cost_known").is_none_or(truthy) {
-            format!("${:.2}", self.meta.get("cost_usd").and_then(number).unwrap_or(0.0))
+            format!(
+                "${:.2}",
+                self.meta.get("cost_usd").and_then(number).unwrap_or(0.0)
+            )
         } else {
             "cost unknown".into()
         };
@@ -1400,7 +1809,10 @@ impl Agent {
         self.load_config();
         self.provider = ProviderKind::of(&self.cfg)?;
         self.load_prompt();
-        self.meta.insert("src_hash".into(), json!(format!("handfree-{}", env!("CARGO_PKG_VERSION"))));
+        self.meta.insert(
+            "src_hash".into(),
+            json!(format!("handfree-{}", env!("CARGO_PKG_VERSION"))),
+        );
         if resumed {
             self.repair_tool_pairs();
         }
@@ -1409,10 +1821,15 @@ impl Agent {
 
     /// Headless: works on task.md until the model replies without a tool call or a stop condition is reached.
     pub fn run(&mut self) -> Result<i32, Stop> {
-        let _lock = self.session_lock().map_err(|e| Stop::Model(ModelError::new(0, e)))?;
-        let resumed = self.start().map_err(|e| Stop::Model(ModelError::new(0, e)))?;
+        let _lock = self
+            .session_lock()
+            .map_err(|e| Stop::Model(ModelError::new(0, e)))?;
+        let resumed = self
+            .start()
+            .map_err(|e| Stop::Model(ModelError::new(0, e)))?;
         if !resumed {
-            let task = fs::read_to_string(self.h.join("task.md")).unwrap_or_else(|_| "No task given.".into());
+            let task = fs::read_to_string(self.h.join("task.md"))
+                .unwrap_or_else(|_| "No task given.".into());
             self.items = vec![self.provider.user_text(&task)];
             self.save_transcript(true);
             let line = format!(
@@ -1423,12 +1840,22 @@ impl Agent {
             );
             self.log(&line);
         } else {
-            let line = format!("resumed at turn {} ({} items)", self.turn(), self.items.len());
+            let line = format!(
+                "resumed at turn {} ({} items)",
+                self.turn(),
+                self.items.len()
+            );
             self.log(&line);
         }
         let outcome = self.run_turn(false)?;
         self.finish(&outcome.status, &outcome.summary);
-        Ok(if matches!(outcome.status.as_str(), "error" | "stopped_usage_limit") { 1 } else { 0 })
+        Ok(
+            if matches!(outcome.status.as_str(), "error" | "stopped_usage_limit") {
+                1
+            } else {
+                0
+            },
+        )
     }
 
     /// Adds the person's message and runs one turn (the next message of a resumed session).
@@ -1439,7 +1866,9 @@ impl Agent {
     /// `submit` with the person's images, each already in the transcript's own part format (an `input_image`): the
     /// text comes first and the images after it, as the APIs take a message.
     pub fn submit_with_images(&mut self, text: &str, images: &[Value]) -> Result<Outcome, Stop> {
-        let _lock = self.session_lock().map_err(|e| Stop::Model(ModelError::new(0, e)))?;
+        let _lock = self
+            .session_lock()
+            .map_err(|e| Stop::Model(ModelError::new(0, e)))?;
         if cancel::requested() {
             return Err(Stop::Cancelled);
         }
@@ -1454,10 +1883,27 @@ impl Agent {
         self.save_transcript(true);
         let outcome = self.run_turn(true)?;
         let done = matches!(outcome.status.as_str(), "replied" | "done");
-        self.meta.insert("status".into(), json!(if done { "idle" } else { outcome.status.as_str() }));
-        self.meta.insert("finish_summary".into(), if done { Value::Null } else { json!(outcome.summary) });
+        self.meta.insert(
+            "status".into(),
+            json!(if done {
+                "idle"
+            } else {
+                outcome.status.as_str()
+            }),
+        );
+        self.meta.insert(
+            "finish_summary".into(),
+            if done {
+                Value::Null
+            } else {
+                json!(outcome.summary)
+            },
+        );
         if outcome.status == "error" {
-            self.journal("turn_end", json!({"status": outcome.status, "summary": outcome.summary}));
+            self.journal(
+                "turn_end",
+                json!({"status": outcome.status, "summary": outcome.summary}),
+            );
         }
         self.save_meta();
         Ok(outcome)
@@ -1467,7 +1913,12 @@ impl Agent {
     /// the transcript is converted first, earlier reasoning is left out (it only verifies for the model that wrote
     /// it), and the model is told. The callers persist the flat settings; this keeps the agent's config and the
     /// transcript in step, as FreeHand's `switch_api` does.
-    pub fn switch_api(&mut self, model: &str, provider: &str, settings: &Map<String, Value>) -> Result<(), String> {
+    pub fn switch_api(
+        &mut self,
+        model: &str,
+        provider: &str,
+        settings: &Map<String, Value>,
+    ) -> Result<(), String> {
         let dst = ProviderKind::parse(Some(provider))?;
         self.load_transcript_if_edited("between turns");
         let src = self.provider;
@@ -1497,8 +1948,11 @@ impl Agent {
 
     /// Takes up what another process did with this session since this one last saved it.
     pub(crate) fn sync(&mut self) -> bool {
-        let theirs = read_json(&self.state_dir.join("meta.json")).and_then(|m| m["transcript_sha"].as_str().map(str::to_string));
-        let Some(theirs) = theirs.filter(|t| !t.is_empty() && *t != self.transcript_sha) else { return false };
+        let theirs = read_json(&self.state_dir.join("meta.json"))
+            .and_then(|m| m["transcript_sha"].as_str().map(str::to_string));
+        let Some(theirs) = theirs.filter(|t| !t.is_empty() && *t != self.transcript_sha) else {
+            return false;
+        };
         match fs::read(self.h.join("transcript.json")) {
             Ok(raw) if sha256_hex(&raw) == theirs => {}
             _ => return false,
@@ -1511,10 +1965,13 @@ impl Agent {
     /// The person stopped the turn: close tool calls left without a result so the transcript stays valid.
     pub fn interrupted(&mut self) {
         for call_id in self.provider.open_calls(&self.items) {
-            let result = self.provider.tool_result(&call_id, "[interrupted by the user before this finished]");
+            let result = self
+                .provider
+                .tool_result(&call_id, "[interrupted by the user before this finished]");
             self.items.push(result);
         }
-        self.notes.push("[harness] the user interrupted your previous turn.".into());
+        self.notes
+            .push("[harness] the user interrupted your previous turn.".into());
         self.journal("interrupt", json!({}));
         self.meta.insert("status".into(), json!("idle"));
         cancel::clear();
@@ -1523,9 +1980,18 @@ impl Agent {
     }
 
     fn context_full(&self) -> Outcome {
-        let window = self.cfg.number("context_window").map(|w| format!(" of {}", pyjson::commas(w as i64))).unwrap_or_default();
+        let window = self
+            .cfg
+            .number("context_window")
+            .map(|w| format!(" of {}", pyjson::commas(w as i64)))
+            .unwrap_or_default();
         let last = pyjson::commas(self.meta.get("last_context_tokens").map_or(0, int));
-        Outcome::new("context_full", format!("the context no longer fits the model's window{window} tokens (last request: {last} tokens before this turn)"))
+        Outcome::new(
+            "context_full",
+            format!(
+                "the context no longer fits the model's window{window} tokens (last request: {last} tokens before this turn)"
+            ),
+        )
     }
 
     fn max_cost_reached(&self) -> Option<Outcome> {
@@ -1541,7 +2007,11 @@ impl Agent {
     }
 
     /// What to do about a failed call: repair the transcript and go on, or end the turn.
-    fn recover(&mut self, err: ModelError, overflow_compacted: &mut bool) -> Result<Option<Outcome>, Stop> {
+    fn recover(
+        &mut self,
+        err: ModelError,
+        overflow_compacted: &mut bool,
+    ) -> Result<Option<Outcome>, Stop> {
         let body = err.body.clone();
         let clipped = |n: usize| body.chars().take(n).collect::<String>();
         // An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
@@ -1558,7 +2028,9 @@ impl Agent {
         }
         let last_good = self.state_dir.join("transcript.last_good.json");
         if err.status == 400 && last_good.exists() && self.edited_pending {
-            let good = read_json(&last_good).and_then(|g| g["items"].as_array().cloned()).unwrap_or_default();
+            let good = read_json(&last_good)
+                .and_then(|g| g["items"].as_array().cloned())
+                .unwrap_or_default();
             self.items = good;
             let note = format!(
                 "[harness] the API rejected your edited transcript (HTTP 400); the last accepted transcript was restored. Error: {}",
@@ -1574,7 +2046,8 @@ impl Agent {
         if err.status == 400 && failures::unpaired(&body) && self.repair_tool_pairs() > 0 {
             return Ok(None);
         }
-        let image_rejected = (err.status == 400 && failures::mentions_images(&body)) || (err.status == 200 && image_input_error(&body));
+        let image_rejected = (err.status == 400 && failures::mentions_images(&body))
+            || (err.status == 200 && image_input_error(&body));
         if image_rejected && self.provider.strip_images(&mut self.items) > 0 {
             // A rejected image poisons every later request, crash resumes included: drop the attachments and go on.
             if err.status == 400 {
@@ -1589,9 +2062,15 @@ impl Agent {
             self.save_meta();
             return Ok(None);
         }
-        if err.status == 400 && failures::mentions_reasoning(&body) && self.provider.strip_reasoning(&mut self.items) > 0 {
+        if err.status == 400
+            && failures::mentions_reasoning(&body)
+            && self.provider.strip_reasoning(&mut self.items) > 0
+        {
             // Encrypted reasoning only verifies for the model that produced it.
-            let note = format!("[harness] the API rejected earlier reasoning items (HTTP 400), so they were removed from your transcript. Error: {}", clipped(1000));
+            let note = format!(
+                "[harness] the API rejected earlier reasoning items (HTTP 400), so they were removed from your transcript. Error: {}",
+                clipped(1000)
+            );
             self.append_note(&note);
             self.journal("reasoning_strip", json!({"error": clipped(1000)}));
             self.save_transcript(true);
@@ -1601,7 +2080,10 @@ impl Agent {
         if err.code.as_deref() == Some(USAGE_LIMIT_CODE) {
             return Ok(Some(Outcome::new(
                 "stopped_usage_limit",
-                format!("Usage limit reached on your ChatGPT plan (or on Freehand's share of it). Manage usage: {}", failures::USAGE_URL),
+                format!(
+                    "Usage limit reached on your ChatGPT plan (or on Freehand's share of it). Manage usage: {}",
+                    failures::USAGE_URL
+                ),
             )));
         }
         if err.code.as_deref() == Some("context_length_exceeded") || failures::context_full(&body) {
@@ -1614,16 +2096,23 @@ impl Agent {
     /// "replied" interactive) or a stop condition.
     pub fn run_turn(&mut self, interactive: bool) -> Result<Outcome, Stop> {
         let mut empty_replies = 0;
-        let mut progress = (self.cfg.get("progress_updates") == &Value::Bool(true)).then(progress::Reminder::new);
+        let mut progress =
+            (self.cfg.get("progress_updates") == &Value::Bool(true)).then(progress::Reminder::new);
         let mut overflow_compacted = false;
         loop {
-            let max_turns = self.cfg.number("max_turns").map_or(1_000_000_000, |n| n as i64);
+            let max_turns = self
+                .cfg
+                .number("max_turns")
+                .map_or(1_000_000_000, |n| n as i64);
             if self.turn() >= max_turns {
                 let shown = match self.cfg.get("max_turns") {
                     Value::String(s) => s.clone(),
                     other => pyjson::default(other),
                 };
-                return Ok(Outcome::new("stopped_max_turns", format!("max_turns={shown} reached")));
+                return Ok(Outcome::new(
+                    "stopped_max_turns",
+                    format!("max_turns={shown} reached"),
+                ));
             }
             if let Some(stop) = self.max_cost_reached() {
                 return Ok(stop);
@@ -1670,12 +2159,19 @@ impl Agent {
                 self.account(&earlier);
             }
             if let Some(steered) = resp["_steered"].as_array() {
-                let texts: Vec<String> = steered.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                let texts: Vec<String> = steered
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
                 self.steered(&texts);
             }
             overflow_compacted = false;
             if let Some(mut checkpoint) = checkpoint {
-                checkpoint["tokens"] = self.meta.get("last_context_tokens").cloned().unwrap_or(json!(0));
+                checkpoint["tokens"] = self
+                    .meta
+                    .get("last_context_tokens")
+                    .cloned()
+                    .unwrap_or(json!(0));
                 self.meta.insert("compaction_usage".into(), checkpoint);
             }
             if let Some(refused) = self.handle_refusal(&resp) {
@@ -1689,7 +2185,8 @@ impl Agent {
             if digest.calls.is_empty() && digest.text.trim().is_empty() && !incomplete {
                 // A completed request can still hold no answer. Retry without adding empty assistant turns or notes.
                 empty_replies += 1;
-                self.items.extend(digest.items.into_iter().filter(|it| it["role"] == "user"));
+                self.items
+                    .extend(digest.items.into_iter().filter(|it| it["role"] == "user"));
                 self.save_transcript(true);
                 self.save_meta();
                 if empty_replies >= 3 {
@@ -1718,13 +2215,19 @@ impl Agent {
             }
             self.items.extend(digest.items);
             if incomplete {
-                self.notes.push(format!("[harness] the model response was cut off: {}", pyjson::default(&resp["incomplete_details"])));
+                self.notes.push(format!(
+                    "[harness] the model response was cut off: {}",
+                    pyjson::default(&resp["incomplete_details"])
+                ));
             }
             if !digest.text.is_empty() {
                 self.journal("assistant", json!({"text": digest.text}));
             }
             if truthy(&resp["input_transformations"]) {
-                self.journal("input_transformations", json!({"entries": resp["input_transformations"]}));
+                self.journal(
+                    "input_transformations",
+                    json!({"entries": resp["input_transformations"]}),
+                );
             }
             let calls = digest.calls.len();
             for (k, call) in digest.calls.iter().enumerate() {
@@ -1733,18 +2236,38 @@ impl Agent {
                 }
                 let k = k + 1;
                 let name = call.name();
-                let raw_args = if call.arguments.is_empty() { "{}" } else { &call.arguments };
+                let raw_args = if call.arguments.is_empty() {
+                    "{}"
+                } else {
+                    &call.arguments
+                };
                 let (args, mut result) = match serde_json::from_str::<Value>(raw_args) {
                     Ok(args) => {
-                        let invalid = call.invalid.clone().or_else(|| transcript::invalid_arguments(&name, &args));
+                        let invalid = call
+                            .invalid
+                            .clone()
+                            .or_else(|| transcript::invalid_arguments(&name, &args));
                         (args, invalid)
                     }
-                    Err(_) => (json!({}), Some(format!("{name}: arguments are not valid JSON ({})", pyjson::decode_error(raw_args)))),
+                    Err(_) => (
+                        json!({}),
+                        Some(format!(
+                            "{name}: arguments are not valid JSON ({})",
+                            pyjson::decode_error(raw_args)
+                        )),
+                    ),
                 };
                 add_int(&mut self.meta, "tool_calls", 1);
-                self.journal("tool_call", json!({"tool": call.name, "args": pyjson::unicode(&args)}));
-                let output = (name == "bash" && result.is_none()).then(|| self.out_path(k).display().to_string());
-                self.observe("tool_start", json!({"name": call.name, "args": args, "output": output}));
+                self.journal(
+                    "tool_call",
+                    json!({"tool": call.name, "args": pyjson::unicode(&args)}),
+                );
+                let output = (name == "bash" && result.is_none())
+                    .then(|| self.out_path(k).display().to_string());
+                self.observe(
+                    "tool_start",
+                    json!({"name": call.name, "args": args, "output": output}),
+                );
                 if result.is_none() {
                     result = Some(if name == "bash" {
                         match self.tool_bash(&args, k) {
@@ -1753,7 +2276,10 @@ impl Agent {
                             Err(BashError::Io(e)) => {
                                 let text = format!("{name}: the tool call failed (OSError: {e})");
                                 let clipped: String = text.chars().take(3000).collect();
-                                self.journal("tool_error", json!({"tool": call.name, "error": clipped}));
+                                self.journal(
+                                    "tool_error",
+                                    json!({"tool": call.name, "error": clipped}),
+                                );
                                 text
                             }
                         }
@@ -1764,7 +2290,10 @@ impl Agent {
                 let result = result.unwrap_or_default();
                 let item = self.provider.tool_result(&call.call_id, &result);
                 self.items.push(item);
-                self.observe("tool_end", json!({"name": call.name, "args": args, "result": result}));
+                self.observe(
+                    "tool_end",
+                    json!({"name": call.name, "args": args, "result": result}),
+                );
             }
             self.load_transcript_if_edited("mid-turn");
             self.flush_notes();
@@ -1774,11 +2303,18 @@ impl Agent {
             }
             self.save_transcript(true);
             self.save_meta();
-            let line = format!("{} | {calls} tool calls | {} items", &self.status_line()[10..], self.items.len());
+            let line = format!(
+                "{} | {calls} tool calls | {} items",
+                &self.status_line()[10..],
+                self.items.len()
+            );
             self.log(&line);
             // A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if calls == 0 && !incomplete {
-                return Ok(Outcome::new(if interactive { "replied" } else { "done" }, digest.text));
+                return Ok(Outcome::new(
+                    if interactive { "replied" } else { "done" },
+                    digest.text,
+                ));
             }
         }
     }
@@ -1788,7 +2324,10 @@ impl Agent {
         self.log(&format!("crash:\n{reason}"));
         self.meta.insert("status".into(), json!("error"));
         add_int(&mut self.meta, "crashes", 1);
-        self.meta.insert("finish_summary".into(), json!("harness process crashed; see .state/last_error.txt"));
+        self.meta.insert(
+            "finish_summary".into(),
+            json!("harness process crashed; see .state/last_error.txt"),
+        );
         self.save_transcript(false);
         self.save_meta();
         let _ = fs::write(self.state_dir.join("last_error.txt"), reason);
@@ -1825,7 +2364,14 @@ fn read_output(path: &Path) -> std::io::Result<Vec<u8>> {
     }
     let half = WHOLE_OUTPUT_BYTES / 2;
     Read::by_ref(&mut file).take(half).read_to_end(&mut raw)?;
-    raw.extend_from_slice(format!("\n…[{} bytes omitted here; full output: {}]…\n", size - WHOLE_OUTPUT_BYTES, path.display()).as_bytes());
+    raw.extend_from_slice(
+        format!(
+            "\n…[{} bytes omitted here; full output: {}]…\n",
+            size - WHOLE_OUTPUT_BYTES,
+            path.display()
+        )
+        .as_bytes(),
+    );
     file.seek(SeekFrom::Start(size - half))?;
     file.read_to_end(&mut raw)?;
     Ok(raw)

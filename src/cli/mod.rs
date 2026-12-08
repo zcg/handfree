@@ -73,7 +73,10 @@ struct Refusal {
 
 impl Refusal {
     fn usage(message: String) -> Self {
-        Self { message, show_usage: true }
+        Self {
+            message,
+            show_usage: true,
+        }
     }
 
     fn report(&self) {
@@ -86,7 +89,10 @@ impl Refusal {
 
     /// A word that reads as a command: the usage would bury the line that names the real thing.
     fn not_a_task(message: String) -> Self {
-        Self { message, show_usage: false }
+        Self {
+            message,
+            show_usage: false,
+        }
     }
 }
 
@@ -104,7 +110,9 @@ fn parse_run(argv: &[String]) -> Result<RunArgs, Refusal> {
                 return Ok(v);
             }
             *i += 1;
-            argv.get(*i).cloned().ok_or_else(|| Refusal::usage(format!("argument {name}: expected one argument")))
+            argv.get(*i)
+                .cloned()
+                .ok_or_else(|| Refusal::usage(format!("argument {name}: expected one argument")))
         };
         match name {
             "-p" | "--print" => args.task = Some(value(&mut i)?),
@@ -125,23 +133,33 @@ fn parse_run(argv: &[String]) -> Result<RunArgs, Refusal> {
             "--effort" => {
                 let v = value(&mut i)?;
                 if !EFFORTS.contains(&v.as_str()) {
-                    return Err(Refusal::usage(format!("argument --effort: invalid choice: '{v}' (choose from {})", EFFORTS.join(", "))));
+                    return Err(Refusal::usage(format!(
+                        "argument --effort: invalid choice: '{v}' (choose from {})",
+                        EFFORTS.join(", ")
+                    )));
                 }
                 args.effort = Some(v);
             }
             "--provider" => {
                 let v = value(&mut i)?;
                 if !PROVIDERS.contains(&v.as_str()) {
-                    return Err(Refusal::usage(format!("argument --provider: invalid choice: '{v}' (choose from {})", PROVIDERS.join(", "))));
+                    return Err(Refusal::usage(format!(
+                        "argument --provider: invalid choice: '{v}' (choose from {})",
+                        PROVIDERS.join(", ")
+                    )));
                 }
                 args.provider = Some(v);
             }
             "--api-base" => args.api_base = Some(value(&mut i)?),
             "--api-key-env" => args.api_key_env = Some(value(&mut i)?),
-            other if other.starts_with('-') => return Err(Refusal::usage(format!("unrecognized arguments: {other}"))),
+            other if other.starts_with('-') => {
+                return Err(Refusal::usage(format!("unrecognized arguments: {other}")));
+            }
             other => {
                 if args.task.is_some() {
-                    return Err(Refusal::usage(format!("give the task once: after -p, or as '{other}' without -p")));
+                    return Err(Refusal::usage(format!(
+                        "give the task once: after -p, or as '{other}' without -p"
+                    )));
                 }
                 if let Some(message) = crate::cliargs::command_word_refusal(other) {
                     return Err(Refusal::not_a_task(message));
@@ -166,7 +184,9 @@ pub fn main(argv: Vec<String>) -> i32 {
             return 0;
         }
         Some("runtime") if argv[1..].iter().any(|a| a == "-h" || a == "--help") => {
-            println!("usage: handfree runtime   (runs the session in $FREEHAND_SESSION, default /freehand)");
+            println!(
+                "usage: handfree runtime   (runs the session in $FREEHAND_SESSION, default /freehand)"
+            );
             return 0;
         }
         Some("runtime") => return runtime(),
@@ -194,8 +214,12 @@ pub fn main(argv: Vec<String>) -> i32 {
             return 2;
         }
     };
-    if args.provider.as_deref() == Some("openai-chat") && !(args.api_base.is_some() && args.model.is_some()) {
-        eprintln!("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).");
+    if args.provider.as_deref() == Some("openai-chat")
+        && !(args.api_base.is_some() && args.model.is_some())
+    {
+        eprintln!(
+            "--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY)."
+        );
         return 2;
     }
     match args.task.clone() {
@@ -210,7 +234,9 @@ type Command = fn(&[String]) -> i32;
 /// A subcommand and its usage; an empty usage means the command prints its own (`mcp`).
 fn subcommand(name: &str) -> Option<(Command, String)> {
     let services = || {
-        let names: Vec<&str> = std::iter::once("chatgpt").chain(crate::connections::services().map(|s| s.name)).collect();
+        let names: Vec<&str> = std::iter::once("chatgpt")
+            .chain(crate::connections::services().map(|s| s.name))
+            .collect();
         format!("[{{{}}}]", names.join(","))
     };
     let found: (Command, String) = match name {
@@ -264,7 +290,10 @@ Serves the interface on 127.0.0.1 only, behind the token in the address it print
 /// $FREEHAND_SESSION (default /freehand), laid out by whoever started it (prompt.md, config.json, task.md).
 fn runtime() -> i32 {
     crate::cancel::install_sigint();
-    let root = std::env::var("FREEHAND_SESSION").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/freehand".into());
+    let root = std::env::var("FREEHAND_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/freehand".into());
     let mut agent = match crate::agent::Agent::open(std::path::Path::new(&root)) {
         Ok(agent) => agent,
         Err(e) => {
@@ -296,39 +325,87 @@ mod tests {
 
     #[test]
     fn resume_takes_an_optional_id() {
-        assert_eq!(parse(&["--resume", "-p", "x"]).unwrap().resume.as_deref(), Some(""));
-        assert_eq!(parse(&["--resume", "2026", "-p", "x"]).unwrap().resume.as_deref(), Some("2026"));
-        assert_eq!(parse(&["--resume=ab", "-p", "x"]).unwrap().resume.as_deref(), Some("ab"));
+        assert_eq!(
+            parse(&["--resume", "-p", "x"]).unwrap().resume.as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            parse(&["--resume", "2026", "-p", "x"])
+                .unwrap()
+                .resume
+                .as_deref(),
+            Some("2026")
+        );
+        assert_eq!(
+            parse(&["--resume=ab", "-p", "x"])
+                .unwrap()
+                .resume
+                .as_deref(),
+            Some("ab")
+        );
     }
 
     #[test]
     fn choices_are_checked() {
         assert!(parse(&["--effort", "huge"]).is_err());
         assert!(parse(&["--provider", "x"]).is_err());
-        assert_eq!(parse(&["--provider", "anthropic", "-p", "t"]).unwrap().provider.as_deref(), Some("anthropic"));
+        assert_eq!(
+            parse(&["--provider", "anthropic", "-p", "t"])
+                .unwrap()
+                .provider
+                .as_deref(),
+            Some("anthropic")
+        );
     }
 
     #[test]
     fn a_reserved_word_is_not_a_task() {
-        for word in ["fork", "export", "undo", "copy", "context", "diff", "new", "list", "help"] {
+        for word in [
+            "fork", "export", "undo", "copy", "context", "diff", "new", "list", "help",
+        ] {
             let refused = parse(&[word]).unwrap_err();
             assert!(!refused.show_usage, "{word}");
-            assert!(refused.message.starts_with(&format!("`{word}` is not a command.")), "{word}: {}", refused.message);
-            assert!(refused.message.contains("handfree -p "), "{word}: {}", refused.message);
+            assert!(
+                refused
+                    .message
+                    .starts_with(&format!("`{word}` is not a command.")),
+                "{word}: {}",
+                refused.message
+            );
+            assert!(
+                refused.message.contains("handfree -p "),
+                "{word}: {}",
+                refused.message
+            );
         }
         assert!(crate::cliargs::command_word_refusal("resume").is_none());
     }
 
     #[test]
     fn print_takes_a_reserved_word_as_the_task() {
-        assert_eq!(parse(&["-p", "resume"]).unwrap().task.as_deref(), Some("resume"));
-        assert_eq!(parse(&["--print", "fork"]).unwrap().task.as_deref(), Some("fork"));
-        assert_eq!(parse(&["--print=diff"]).unwrap().task.as_deref(), Some("diff"));
+        assert_eq!(
+            parse(&["-p", "resume"]).unwrap().task.as_deref(),
+            Some("resume")
+        );
+        assert_eq!(
+            parse(&["--print", "fork"]).unwrap().task.as_deref(),
+            Some("fork")
+        );
+        assert_eq!(
+            parse(&["--print=diff"]).unwrap().task.as_deref(),
+            Some("diff")
+        );
     }
 
     #[test]
     fn a_sentence_that_starts_with_a_reserved_word_is_a_task() {
-        assert_eq!(parse(&["fork the download"]).unwrap().task.as_deref(), Some("fork the download"));
-        assert_eq!(parse(&["fix the login bug"]).unwrap().task.as_deref(), Some("fix the login bug"));
+        assert_eq!(
+            parse(&["fork the download"]).unwrap().task.as_deref(),
+            Some("fork the download")
+        );
+        assert_eq!(
+            parse(&["fix the login bug"]).unwrap().task.as_deref(),
+            Some("fix the login bug")
+        );
     }
 }

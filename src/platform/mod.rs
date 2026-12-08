@@ -23,9 +23,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 
+mod clipboard;
 #[cfg(windows)]
 mod win;
-mod clipboard;
 pub use clipboard::{read_clipboard_image, read_clipboard_text};
 #[cfg(all(windows, test))]
 mod win_tests;
@@ -40,9 +40,10 @@ pub fn user_home() -> PathBuf {
     let candidates = ["USERPROFILE", "HOME"];
     for var in candidates {
         if let Ok(dir) = std::env::var(var)
-            && !dir.is_empty() {
-                return PathBuf::from(dir);
-            }
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir);
+        }
     }
     #[cfg(unix)]
     return PathBuf::from("/root");
@@ -62,7 +63,11 @@ pub fn which(name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     if Path::new(name).extension().is_none() {
         let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-        names.extend(exts.split(';').filter(|e| !e.is_empty()).map(|e| format!("{name}{}", e.to_lowercase())));
+        names.extend(
+            exts.split(';')
+                .filter(|e| !e.is_empty())
+                .map(|e| format!("{name}{}", e.to_lowercase())),
+        );
     }
     for dir in std::env::split_paths(&path) {
         if dir.as_os_str().is_empty() {
@@ -115,7 +120,9 @@ pub fn shell(configured: Option<&str>) -> Result<Shell, String> {
         }
         return match which(name) {
             Some(program) => Ok(shell_for(name, program)),
-            None => Err(format!("the shell {name} is not on the PATH; the command was not run")),
+            None => Err(format!(
+                "the shell {name} is not on the PATH; the command was not run"
+            )),
         };
     }
     for name in default_shells() {
@@ -147,22 +154,41 @@ fn shell_for(name: &str, program: PathBuf) -> Shell {
         .unwrap_or_else(|| name.to_lowercase());
     let base = base.trim_end_matches(".exe").to_string();
     match base.as_str() {
-        "bash" | "sh" | "zsh" | "dash" | "ksh" => Shell { program, args: vec!["-lc".into()], label: format!("{base} -lc") },
+        "bash" | "sh" | "zsh" | "dash" | "ksh" => Shell {
+            program,
+            args: vec!["-lc".into()],
+            label: format!("{base} -lc"),
+        },
         "pwsh" | "powershell" => Shell {
             program,
             // -NoProfile: a profile would change what a command does depending on who runs it. -NonInteractive: a
             // command must never stop to ask a question no one can answer.
-            args: vec!["-NoLogo".into(), "-NoProfile".into(), "-NonInteractive".into(), "-Command".into()],
+            args: vec![
+                "-NoLogo".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+            ],
             label: format!("{base} -NoProfile -Command"),
         },
-        "cmd" => Shell { program, args: vec!["/d".into(), "/s".into(), "/c".into()], label: "cmd /c".into() },
-        other => Shell { program, args: vec!["-c".into()], label: format!("{other} -c") },
+        "cmd" => Shell {
+            program,
+            args: vec!["/d".into(), "/s".into(), "/c".into()],
+            label: "cmd /c".into(),
+        },
+        other => Shell {
+            program,
+            args: vec!["-c".into()],
+            label: format!("{other} -c"),
+        },
     }
 }
 
 /// The label of the shell a session would use, for the first message's environment block.
 pub fn shell_label(configured: Option<&str>) -> String {
-    shell(configured).map(|s| s.label).unwrap_or_else(|_| "no shell on the PATH".to_string())
+    shell(configured)
+        .map(|s| s.label)
+        .unwrap_or_else(|_| "no shell on the PATH".to_string())
 }
 
 /// How a command that should keep running is started in this shell, for the tool description.
@@ -171,7 +197,9 @@ pub fn shell_label(configured: Option<&str>) -> String {
 /// PowerShell it fails. A POSIX shell keeps the wording FreeHand uses, so nothing changes there.
 pub fn background_hint(configured: Option<&str>) -> &'static str {
     match shell_family(configured) {
-        Family::PowerShell => "Start-Process -NoNewWindow -RedirectStandardOutput LOG -RedirectStandardError ERR CMD",
+        Family::PowerShell => {
+            "Start-Process -NoNewWindow -RedirectStandardOutput LOG -RedirectStandardError ERR CMD"
+        }
         Family::Cmd => "start /b CMD > LOG 2>&1",
         _ => "nohup CMD > LOG 2>&1 &",
     }
@@ -211,7 +239,11 @@ pub fn shell_name(configured: Option<&str>) -> String {
         Family::Cmd => "cmd".to_string(),
         Family::Posix => shell(configured)
             .map(|s| {
-                let base = s.program.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let base = s
+                    .program
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
                 base.trim_end_matches(".exe").to_string()
             })
             .unwrap_or_else(|_| "bash".to_string()),
@@ -244,7 +276,9 @@ pub fn file_mode(path: &Path) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0)
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0)
     }
     #[cfg(windows)]
     {
@@ -260,7 +294,10 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
         // Created with 0700 rather than chmod'ed afterwards, as FreeHand does (`DirBuilder.mode(0o700)`): a
         // directory born with the umask's mode is one another user can walk `~/.freehand/mcp` through until the
         // chmod lands. The chmod still runs, for a directory that already existed with a wider mode.
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
         restrict_to_current_user(path, true)
     }
     #[cfg(windows)]
@@ -401,18 +438,49 @@ pub fn open_with_default(target: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = std::ffi::OsStr::new(target).encode_wide().chain(std::iter::once(0)).collect();
-        let handle = unsafe { win::ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        let wide: Vec<u16> = std::ffi::OsStr::new(target)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            win::ShellExecuteW(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
         // ShellExecuteW returns an instance handle on success and an error code (32 or less) on failure.
-        if handle as isize > 32 { Ok(()) } else { Err(io::Error::other(format!("the system could not open {target} (code {})", handle as isize))) }
+        if handle as isize > 32 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "the system could not open {target} (code {})",
+                handle as isize
+            )))
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("/usr/bin/open").arg(target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_| ())
+        Command::new("/usr/bin/open")
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().map(|_| ())
+        Command::new("xdg-open")
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
     }
 }
 
@@ -420,9 +488,10 @@ pub fn open_with_default(target: &str) -> io::Result<()> {
 pub fn user_name() -> String {
     for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
         if let Ok(name) = std::env::var(var)
-            && !name.is_empty() {
-                return name;
-            }
+            && !name.is_empty()
+        {
+            return name;
+        }
     }
     #[cfg(unix)]
     {
@@ -430,7 +499,9 @@ pub fn user_name() -> String {
         if pw.is_null() {
             return "the current user".into();
         }
-        unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_string_lossy().into_owned()
+        unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
+            .to_string_lossy()
+            .into_owned()
     }
     #[cfg(windows)]
     {
@@ -457,9 +528,13 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
             return buf;
         }
     }
-    let mut state = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0u64, |d| d.as_nanos() as u64);
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_nanos() as u64);
     for byte in buf.iter_mut() {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         *byte = (state >> 33) as u8;
     }
     buf
@@ -586,7 +661,13 @@ impl FileLock {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let open = || fs::OpenOptions::new().create(true).append(true).read(true).open(path);
+        let open = || {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(path)
+        };
         let file = match open() {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -619,7 +700,11 @@ impl Drop for FileLock {
 #[cfg(unix)]
 fn lock_file(file: &fs::File, wait: bool) -> io::Result<bool> {
     use std::os::unix::io::AsRawFd;
-    let flags = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+    let flags = if wait {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_EX | libc::LOCK_NB
+    };
     if unsafe { libc::flock(file.as_raw_fd(), flags) } != 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
@@ -705,7 +790,15 @@ pub fn local_time(seconds: f64) -> LocalTime {
         }
         Err(_) => {
             let (year, month, day, hour, minute, second) = civil_from_unix(whole);
-            LocalTime { year, month, day, hour, minute, second, gmtoff: 0 }
+            LocalTime {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                gmtoff: 0,
+            }
         }
     }
 }
@@ -713,7 +806,10 @@ pub fn local_time(seconds: f64) -> LocalTime {
 impl LocalTime {
     /// `%Y%m%d-%H%M%S`
     pub fn compact(&self) -> String {
-        format!("{:04}{:02}{:02}-{:02}{:02}{:02}", self.year, self.month, self.day, self.hour, self.minute, self.second)
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
     }
 
     /// `%H:%M:%S`, as FreeHand stamps a harness log line; `iso` needs the seconds.
@@ -735,7 +831,13 @@ impl LocalTime {
     pub fn iso(&self) -> String {
         let sign = if self.gmtoff < 0 { '-' } else { '+' };
         let off = self.gmtoff.abs();
-        format!("{}T{}{sign}{:02}{:02}", self.date(), self.clock(), off / 3600, off % 3600 / 60)
+        format!(
+            "{}T{}{sign}{:02}{:02}",
+            self.date(),
+            self.clock(),
+            off / 3600,
+            off % 3600 / 60
+        )
     }
 }
 
@@ -754,7 +856,14 @@ fn civil_from_unix(seconds: i64) -> (i32, u32, u32, u32, u32, u32) {
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = (if month <= 2 { y + 1 } else { y }) as i32;
-    (year, month, day, (rest / 3_600) as u32, (rest % 3_600 / 60) as u32, (rest % 60) as u32)
+    (
+        year,
+        month,
+        day,
+        (rest / 3_600) as u32,
+        (rest % 3_600 / 60) as u32,
+        (rest % 60) as u32,
+    )
 }
 
 // ---- the OS as the model is told about it ------------------------------------------------------------------- //
@@ -767,8 +876,16 @@ pub fn os_info() -> (String, String, String) {
         if unsafe { libc::uname(&mut info) } != 0 {
             return ("Linux".into(), String::new(), String::new());
         }
-        let field = |chars: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(chars.as_ptr()) }.to_string_lossy().into_owned();
-        (field(&info.sysname), field(&info.release), field(&info.machine))
+        let field = |chars: &[libc::c_char]| {
+            unsafe { std::ffi::CStr::from_ptr(chars.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        (
+            field(&info.sysname),
+            field(&info.release),
+            field(&info.machine),
+        )
     }
     #[cfg(windows)]
     {
@@ -811,7 +928,12 @@ impl SocketAddr {
         match self {
             #[cfg(unix)]
             SocketAddr::Unix(path) => {
-                format!("{}.lock", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                format!(
+                    "{}.lock",
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )
             }
             #[cfg(windows)]
             SocketAddr::Pipe(name) => {
@@ -852,7 +974,10 @@ pub fn daemon_addr(short: &str, sig: &str) -> SocketAddr {
         } else {
             path
         };
-        let _ = std::fs::write(root.join(format!("{short}-{sig}.addr")), socket.to_string_lossy().as_bytes());
+        let _ = std::fs::write(
+            root.join(format!("{short}-{sig}.addr")),
+            socket.to_string_lossy().as_bytes(),
+        );
         SocketAddr::Unix(socket)
     }
     #[cfg(windows)]
@@ -904,7 +1029,6 @@ impl Stream {
     pub fn write_all(&mut self, data: &[u8]) {
         self.0.write_all(data);
     }
-
 }
 
 /// Connects to a daemon listening at `addr`.
@@ -941,7 +1065,11 @@ mod imp {
             // The listener is non-blocking, so an empty poll is `WouldBlock` at once. Wait `poll` here, as the
             // Windows listener does: both callers `continue` on `None` without sleeping, so returning immediately
             // would spin a core for as long as the daemon or the ACP broker lives.
-            if accepted.as_ref().err().is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) {
+            if accepted
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            {
                 std::thread::sleep(poll);
             }
             let (conn, _) = accepted.ok()?;
@@ -987,7 +1115,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     //! On Windows the same two types are named pipes.
-    use super::{win, SocketAddr};
+    use super::{SocketAddr, win};
     use std::time::Duration;
 
     pub struct Listener(win::PipeListener);
@@ -1046,7 +1174,10 @@ mod tests {
         .filter(|(c, ..)| cfg!(windows) || matches!(c, Some("bash") | Some("sh")))
         {
             assert_eq!(shell_family(configured), family, "{configured:?}");
-            assert!(background_hint(configured).contains(background), "{configured:?}");
+            assert!(
+                background_hint(configured).contains(background),
+                "{configured:?}"
+            );
         }
         assert_eq!(shell_label(Some("bash")), "bash -lc");
         assert_eq!(shell_name(Some("bash")), "bash");
@@ -1075,7 +1206,15 @@ mod tests {
     /// line: the seconds are part of both, and `iso` is built from `clock`. They were dropped once.
     #[test]
     fn a_timestamp_keeps_its_seconds() {
-        let t = LocalTime { year: 2026, month: 12, day: 8, hour: 9, minute: 5, second: 7, gmtoff: 3600 };
+        let t = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 8,
+            hour: 9,
+            minute: 5,
+            second: 7,
+            gmtoff: 3600,
+        };
         assert_eq!(t.clock(), "09:05:07");
         assert_eq!(t.iso(), "2026-12-08T09:05:07+0100");
         assert_eq!(t.minutes(), "2026-12-08 09:05");
@@ -1085,6 +1224,9 @@ mod tests {
     #[test]
     fn an_unknown_shell_is_an_error_rather_than_a_fallback() {
         assert!(shell(Some("no-such-shell-anywhere")).is_err());
-        assert_eq!(shell_label(Some("no-such-shell-anywhere")), "no shell on the PATH");
+        assert_eq!(
+            shell_label(Some("no-such-shell-anywhere")),
+            "no shell on the PATH"
+        );
     }
 }

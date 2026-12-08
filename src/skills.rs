@@ -31,12 +31,18 @@ pub fn front_matter(text: &str) -> HashMap<String, String> {
             out.insert(key.clone(), joined.trim().to_string());
             continue;
         }
-        let Some((name, value)) = line.split_once(':') else { continue };
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
         if name.trim().is_empty() || name.trim_start().starts_with('#') {
             continue;
         }
         let value = value.trim();
-        let stored = if matches!(value, ">" | "|" | ">-" | "|-") { "" } else { value.trim_matches(['"', '\'']) };
+        let stored = if matches!(value, ">" | "|" | ">-" | "|-") {
+            ""
+        } else {
+            value.trim_matches(['"', '\''])
+        };
         out.insert(name.trim().to_string(), stored.to_string());
         key = Some(name.trim().to_string());
     }
@@ -79,13 +85,23 @@ pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
             let file = dir.join("SKILL.md");
             let Ok(bytes) = fs::read(&file) else { continue };
             let meta = front_matter(&char_prefix(&String::from_utf8_lossy(&bytes), 8000));
-            let name = meta.get("name").filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| {
-                dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-            });
+            let name = meta
+                .get("name")
+                .filter(|n| !n.is_empty())
+                .cloned()
+                .unwrap_or_else(|| {
+                    dir.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
             let description = meta.get("description").map_or(String::new(), |d| {
                 char_prefix(&d.split_whitespace().collect::<Vec<_>>().join(" "), 500)
             });
-            let skill = Skill { name, description, path: file };
+            let skill = Skill {
+                name,
+                description,
+                path: file,
+            };
             match found.iter_mut().find(|s| s.name == skill.name) {
                 Some(slot) => *slot = skill,
                 None => found.push(skill),
@@ -101,8 +117,10 @@ pub fn block(cwd: &Path, project: bool) -> Option<String> {
     if listed.is_empty() {
         return None;
     }
-    let rows: Vec<String> =
-        listed.iter().map(|s| format!("- {}: {} ({})", s.name, s.description, s.path.display())).collect();
+    let rows: Vec<String> = listed
+        .iter()
+        .map(|s| format!("- {}: {} ({})", s.name, s.description, s.path.display()))
+        .collect();
     Some(format!(
         "<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a file when your \
          task matches its description.\n{}\n</skills>",
@@ -116,10 +134,17 @@ pub fn run(_args: &[String]) -> i32 {
     let trusted = trust(&cwd) == Some(true);
     let found = skills(&cwd, trusted);
     for skill in &found {
-        println!("{}  {}\n    {}", skill.name, char_prefix(&skill.description, 100), skill.path.display());
+        println!(
+            "{}  {}\n    {}",
+            skill.name,
+            char_prefix(&skill.description, 100),
+            skill.path.display()
+        );
     }
     if found.is_empty() {
-        println!("No skills. A skill is a directory with a SKILL.md that opens with `name:` and `description:`, in:");
+        println!(
+            "No skills. A skill is a directory with a SKILL.md that opens with `name:` and `description:`, in:"
+        );
         for dir in skill_dirs(&cwd, trusted) {
             println!("  {}", dir.display());
         }
@@ -147,7 +172,10 @@ mod tests {
 
     #[test]
     fn a_colon_inside_a_value_stays_in_the_value() {
-        assert_eq!(front_matter("---\ndescription: use when: asked\n---")["description"], "use when: asked");
+        assert_eq!(
+            front_matter("---\ndescription: use when: asked\n---")["description"],
+            "use when: asked"
+        );
     }
 
     #[test]
@@ -159,11 +187,26 @@ mod tests {
             fs::create_dir_all(root.join("deploy")).unwrap();
             fs::write(root.join("deploy/SKILL.md"), text).unwrap();
         };
-        write(scratch.dir.join("home/skills"), "---\nname: deploy\ndescription: mine\n---");
-        write(cwd.join(".agents/skills"), "---\ndescription:   the   project's\n   way\n---");
-        let path = cwd.canonicalize().unwrap_or(cwd.clone()).join(".agents/skills/deploy/SKILL.md");
+        write(
+            scratch.dir.join("home/skills"),
+            "---\nname: deploy\ndescription: mine\n---",
+        );
+        write(
+            cwd.join(".agents/skills"),
+            "---\ndescription:   the   project's\n   way\n---",
+        );
+        let path = cwd
+            .canonicalize()
+            .unwrap_or(cwd.clone())
+            .join(".agents/skills/deploy/SKILL.md");
         let text = block(&cwd, true).unwrap();
-        assert!(text.ends_with(&format!("- deploy: the project's way ({})\n</skills>", path.display())), "{text}");
+        assert!(
+            text.ends_with(&format!(
+                "- deploy: the project's way ({})\n</skills>",
+                path.display()
+            )),
+            "{text}"
+        );
         assert!(block(&cwd, false).unwrap().contains("- deploy: mine ("));
     }
 }

@@ -84,15 +84,20 @@ fn replace_in_value(value: &mut serde_json::Value, home: &str) {
         // re-encode. A string that is not JSON is replaced as it stands.
         serde_json::Value::String(text) if text.contains("@HOME@") => {
             if let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(text)
-                && (inner.is_object() || inner.is_array()) {
-                    replace_in_value(&mut inner, home);
-                    *text = serde_json::to_string(&inner).unwrap();
-                    return;
-                }
+                && (inner.is_object() || inner.is_array())
+            {
+                replace_in_value(&mut inner, home);
+                *text = serde_json::to_string(&inner).unwrap();
+                return;
+            }
             *text = text.replace("@HOME@", home);
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| replace_in_value(item, home)),
-        serde_json::Value::Object(fields) => fields.iter_mut().for_each(|(_, field)| replace_in_value(field, home)),
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| replace_in_value(item, home)),
+        serde_json::Value::Object(fields) => fields
+            .iter_mut()
+            .for_each(|(_, field)| replace_in_value(field, home)),
         _ => {}
     }
 }
@@ -103,10 +108,17 @@ fn fixture(label: &str) -> Scratch {
     let home = scratch.home();
     copy_tree(&fixture_root().join("fixtures").join("home"), &home);
     substitute_home(&home.join("sessions"), home.to_str().unwrap());
-    let mut ids: Vec<_> = std::fs::read_dir(home.join("sessions")).unwrap().flatten().map(|e| e.path()).collect();
+    let mut ids: Vec<_> = std::fs::read_dir(home.join("sessions"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
     ids.sort();
     for (i, dir) in ids.iter().enumerate() {
-        for file in [dir.join(".state").join("meta.json"), dir.join("session.json")] {
+        for file in [
+            dir.join(".state").join("meta.json"),
+            dir.join("session.json"),
+        ] {
             if file.exists() {
                 set_mtime(&file, 1_790_000_000 + 1000 * i as i64);
             }
@@ -119,7 +131,10 @@ fn fixture(label: &str) -> Scratch {
 /// Normalises what legitimately differs from the Python tool: the home path, the program name in messages, and the
 /// export footer's version and time.
 fn normalise(text: &str, home: &Path) -> String {
-    let mut text = text.replace(home.to_str().unwrap(), "@HOME@").replace("`handfree sessions`", "`freehand sessions`").replace("handfree trace ID", "freehand trace ID");
+    let mut text = text
+        .replace(home.to_str().unwrap(), "@HOME@")
+        .replace("`handfree sessions`", "`freehand sessions`")
+        .replace("handfree trace ID", "freehand trace ID");
     // On Windows the home is printed with backslashes and the fixtures record it with forward slashes, so both
     // spellings are folded onto the `@HOME@` the goldens carry. A path inside JSON output carries its backslashes
     // escaped, which is a third and fourth spelling of the same directory.
@@ -127,7 +142,12 @@ fn normalise(text: &str, home: &Path) -> String {
     let slashed = raw.replace('\\', "/");
     let escaped = raw.replace('\\', "\\\\");
     let escaped_slashed = slashed.replace('/', "\\/");
-    for spelling in [raw, slashed.as_str(), escaped.as_str(), escaped_slashed.as_str()] {
+    for spelling in [
+        raw,
+        slashed.as_str(),
+        escaped.as_str(),
+        escaped_slashed.as_str(),
+    ] {
         text = text.replace(spelling, "@HOME@");
     }
     // The goldens are checked out with CRLF (`core.autocrlf=true`) while the program writes LF. Fold both onto LF so
@@ -141,18 +161,31 @@ fn normalise(text: &str, home: &Path) -> String {
 }
 
 fn golden(name: &str) -> String {
-    let text = std::fs::read_to_string(fixture_root().join("golden").join(format!("{name}.txt"))).unwrap_or_else(|_| panic!("missing golden {name}"));
+    let text = std::fs::read_to_string(fixture_root().join("golden").join(format!("{name}.txt")))
+        .unwrap_or_else(|_| panic!("missing golden {name}"));
     text.replace("\r\n", "\n")
 }
 
 fn check(scratch: &Scratch, name: &str, args: &[&str]) {
     let home = scratch.home();
-    let command = handfree_command(scratch, args, &[("HOME", scratch.0.join("empty-home").to_str().unwrap())]).current_dir(home.join("work")).output().unwrap();
-    let combined = String::from_utf8_lossy(&command.stdout).into_owned() + &String::from_utf8_lossy(&command.stderr);
+    let command = handfree_command(
+        scratch,
+        args,
+        &[("HOME", scratch.0.join("empty-home").to_str().unwrap())],
+    )
+    .current_dir(home.join("work"))
+    .output()
+    .unwrap();
+    let combined = String::from_utf8_lossy(&command.stdout).into_owned()
+        + &String::from_utf8_lossy(&command.stderr);
     let got = normalise(&combined, &home);
     let want = golden(name);
     if got != want {
-        let first = got.lines().zip(want.lines()).position(|(a, b)| a != b).unwrap_or(got.lines().count().min(want.lines().count()));
+        let first = got
+            .lines()
+            .zip(want.lines())
+            .position(|(a, b)| a != b)
+            .unwrap_or(got.lines().count().min(want.lines().count()));
         panic!(
             "{name}: output differs from what freehand printed, first at line {}\n  handfree:     {:?}\n  freehand: {:?}",
             first + 1,
@@ -163,7 +196,12 @@ fn check(scratch: &Scratch, name: &str, args: &[&str]) {
 }
 
 fn ids(dir: &str) -> Vec<String> {
-    let mut found: Vec<String> = std::fs::read_dir(fixture_root().join("fixtures").join("home").join(dir)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut found: Vec<String> =
+        std::fs::read_dir(fixture_root().join("fixtures").join("home").join(dir))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
     found.sort();
     found
 }
@@ -173,7 +211,11 @@ fn session_lists_match_freehand() {
     let s = fixture("lists");
     check(&s, "sessions-all", &["sessions", "list", "--all"]);
     check(&s, "sessions-here", &["sessions"]);
-    check(&s, "sessions-limit", &["sessions", "list", "--all", "--limit", "2"]);
+    check(
+        &s,
+        "sessions-limit",
+        &["sessions", "list", "--all", "--limit", "2"],
+    );
 }
 
 #[test]
@@ -188,7 +230,11 @@ fn markdown_exports_match_freehand() {
 fn html_exports_match_freehand() {
     let s = fixture("html");
     for id in ids("sessions") {
-        check(&s, &format!("export-html-{id}"), &["sessions", "export", &id, "--html"]);
+        check(
+            &s,
+            &format!("export-html-{id}"),
+            &["sessions", "export", &id, "--html"],
+        );
     }
 }
 
@@ -197,10 +243,22 @@ fn traces_list_verify_and_rebuild_requests_like_freehand() {
     let s = fixture("trace");
     for id in ids("trace") {
         check(&s, &format!("trace-{id}"), &["trace", &id]);
-        check(&s, &format!("trace-verify-{id}"), &["trace", &id, "--verify"]);
-        check(&s, &format!("trace-request-1-{id}"), &["trace", &id, "--request", "1"]);
+        check(
+            &s,
+            &format!("trace-verify-{id}"),
+            &["trace", &id, "--verify"],
+        );
+        check(
+            &s,
+            &format!("trace-request-1-{id}"),
+            &["trace", &id, "--request", "1"],
+        );
     }
-    check(&s, "trace-missing-request", &["trace", "20261203-194749", "--request", "99"]);
+    check(
+        &s,
+        "trace-missing-request",
+        &["trace", "20261203-194749", "--request", "99"],
+    );
     check(&s, "trace-no-match", &["trace", "nope"]);
 }
 
@@ -208,7 +266,11 @@ fn traces_list_verify_and_rebuild_requests_like_freehand() {
 fn token_use_matches_freehand() {
     let s = fixture("stats");
     check(&s, "stats", &["stats", "--days", "100000"]);
-    check(&s, "stats-by-model", &["stats", "--days", "100000", "--by-model"]);
+    check(
+        &s,
+        "stats-by-model",
+        &["stats", "--days", "100000", "--by-model"],
+    );
 }
 
 #[test]
@@ -217,7 +279,11 @@ fn a_tampered_trace_fails_verification() {
     let id = &ids("trace")[0];
     let blobs = s.home().join("trace").join(id).join("blobs.jsonl");
     let text = std::fs::read_to_string(&blobs).unwrap();
-    std::fs::write(&blobs, text.replacen("\"role\":\"user\"", "\"role\":\"usex\"", 1)).unwrap();
+    std::fs::write(
+        &blobs,
+        text.replacen("\"role\":\"user\"", "\"role\":\"usex\"", 1),
+    )
+    .unwrap();
     let out = handfree(&s, &["trace", id, "--verify"], &[], "");
     assert_eq!(out.code, 1);
     assert!(out.stdout.contains("; these do not: "), "{}", out.stdout);
@@ -228,9 +294,24 @@ fn trace_request_writes_a_file_and_flags_a_hash_mismatch() {
     let s = fixture("tracefile");
     let id = &ids("trace")[0];
     let target = s.0.join("request.json");
-    let out = handfree(&s, &["trace", id, "--request", "2", "-o", target.to_str().unwrap()], &[], "");
+    let out = handfree(
+        &s,
+        &[
+            "trace",
+            id,
+            "--request",
+            "2",
+            "-o",
+            target.to_str().unwrap(),
+        ],
+        &[],
+        "",
+    );
     assert_eq!(out.code, 0);
-    assert_eq!(out.stdout, format!("Request 2 written to {}\n", target.display()));
+    assert_eq!(
+        out.stdout,
+        format!("Request 2 written to {}\n", target.display())
+    );
     let body = read_json(&target);
     assert!(body["input"].is_array());
 }
@@ -239,12 +320,42 @@ fn trace_request_writes_a_file_and_flags_a_hash_mismatch() {
 fn exports_go_to_a_file_and_the_extension_picks_the_format() {
     let s = fixture("exportfile");
     let page = s.0.join("out.HTML");
-    let out = handfree(&s, &["sessions", "export", "20261201", "-o", page.to_str().unwrap()], &[], "");
+    let out = handfree(
+        &s,
+        &[
+            "sessions",
+            "export",
+            "20261201",
+            "-o",
+            page.to_str().unwrap(),
+        ],
+        &[],
+        "",
+    );
     assert_eq!(out.stdout, format!("Exported to {}\n", page.display()));
-    assert!(std::fs::read_to_string(&page).unwrap().starts_with("<!doctype html>"));
+    assert!(
+        std::fs::read_to_string(&page)
+            .unwrap()
+            .starts_with("<!doctype html>")
+    );
     let notes = s.0.join("out.md");
-    handfree(&s, &["sessions", "export", "20261201", "-o", notes.to_str().unwrap()], &[], "");
-    assert!(std::fs::read_to_string(&notes).unwrap().starts_with("# Fixture <session> & more\n"));
+    handfree(
+        &s,
+        &[
+            "sessions",
+            "export",
+            "20261201",
+            "-o",
+            notes.to_str().unwrap(),
+        ],
+        &[],
+        "",
+    );
+    assert!(
+        std::fs::read_to_string(&notes)
+            .unwrap()
+            .starts_with("# Fixture <session> & more\n")
+    );
 }
 
 #[test]
@@ -253,11 +364,18 @@ fn removing_a_session_removes_its_trace_and_asks_first() {
     let id = ids("trace")[0].clone();
     let declined = handfree(&s, &["sessions", "rm", &id], &[], "n\n");
     assert_eq!(declined.code, 1);
-    assert!(declined.stdout.starts_with(&format!("Delete session {id} (")) && declined.stdout.ends_with("? [y/N] "));
+    assert!(
+        declined
+            .stdout
+            .starts_with(&format!("Delete session {id} ("))
+            && declined.stdout.ends_with("? [y/N] ")
+    );
     assert!(s.home().join("sessions").join(&id).exists());
     let done = handfree(&s, &["sessions", "rm", &id[..15], "-y"], &[], "");
     assert_eq!(done.stdout, format!("Deleted {id}\n"));
-    assert!(!s.home().join("sessions").join(&id).exists() && !s.home().join("trace").join(&id).exists());
+    assert!(
+        !s.home().join("sessions").join(&id).exists() && !s.home().join("trace").join(&id).exists()
+    );
 }
 
 #[test]
@@ -265,11 +383,12 @@ fn an_ambiguous_or_unknown_session_prefix_is_refused() {
     let s = fixture("prefix");
     let out = handfree(&s, &["sessions", "export", "2026"], &[], "");
     assert_eq!(out.code, 1);
-    assert_eq!(out.stderr, "No single session matches '2026' (see `handfree sessions`).\n");
-    assert_eq!(handfree(&s, &["sessions", "rm"], &[], "").stderr, "No single session matches None (see `handfree sessions`).\n");
+    assert_eq!(
+        out.stderr,
+        "No single session matches '2026' (see `handfree sessions`).\n"
+    );
+    assert_eq!(
+        handfree(&s, &["sessions", "rm"], &[], "").stderr,
+        "No single session matches None (see `handfree sessions`).\n"
+    );
 }
-
-
-
-
-

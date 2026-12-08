@@ -3,8 +3,8 @@
 use crate::config::truthy;
 use crate::home;
 use crate::providers::ProviderKind;
-use crate::settings::{self, connection_config, CONNECTION_SETTINGS, PROVIDER_SETTINGS};
-use serde_json::{json, Map, Value};
+use crate::settings::{self, CONNECTION_SETTINGS, PROVIDER_SETTINGS, connection_config};
+use serde_json::{Map, Value, json};
 
 #[path = "services_table.rs"]
 mod services_table;
@@ -19,7 +19,18 @@ pub struct Service {
 }
 
 pub fn services() -> impl Iterator<Item = Service> {
-    services_table::SERVICES.iter().map(|&(name, label, provider, api_key_env, api_base, model)| Service { name, label, provider, api_key_env, api_base, model })
+    services_table::SERVICES
+        .iter()
+        .map(
+            |&(name, label, provider, api_key_env, api_base, model)| Service {
+                name,
+                label,
+                provider,
+                api_key_env,
+                api_base,
+                model,
+            },
+        )
 }
 
 pub fn service(name: &str) -> Option<Service> {
@@ -36,7 +47,12 @@ pub(crate) struct Identity {
 }
 
 pub(crate) fn text_or(config: &Map<String, Value>, key: &str, default: &str) -> String {
-    config.get(key).filter(|v| truthy(v)).and_then(Value::as_str).unwrap_or(default).to_string()
+    config
+        .get(key)
+        .filter(|v| truthy(v))
+        .and_then(Value::as_str)
+        .unwrap_or(default)
+        .to_string()
 }
 
 /// What a connection *is*, for deciding whether two configs name the same service: the provider, the address, the
@@ -45,12 +61,22 @@ pub(crate) fn text_or(config: &Map<String, Value>, key: &str, default: &str) -> 
 pub(crate) fn identity(config: &Map<String, Value>) -> Result<Identity, String> {
     let name = text_or(config, "provider", ProviderKind::Responses.name());
     let kind = ProviderKind::parse(Some(&name))?;
-    let base = text_or(config, "api_base", kind.api_base()).trim_end_matches('/').to_string();
+    let base = text_or(config, "api_base", kind.api_base())
+        .trim_end_matches('/')
+        .to_string();
     let mut mode = text_or(config, "auth", "auto");
-    if mode == "auto" && (kind != ProviderKind::Responses || base != kind.api_base().trim_end_matches('/')) {
+    if mode == "auto"
+        && (kind != ProviderKind::Responses || base != kind.api_base().trim_end_matches('/'))
+    {
         mode = "api_key".to_string();
     }
-    Ok(Identity { env: text_or(config, "api_key_env", kind.api_key_env()), name, base, mode, gateway: config.get("gateway").cloned().unwrap_or(Value::Null) })
+    Ok(Identity {
+        env: text_or(config, "api_key_env", kind.api_key_env()),
+        name,
+        base,
+        mode,
+        gateway: config.get("gateway").cloned().unwrap_or(Value::Null),
+    })
 }
 
 fn label(config: &Map<String, Value>) -> Result<String, String> {
@@ -75,18 +101,32 @@ fn materialize(settings: &Map<String, Value>) -> Result<Map<String, Value>, Stri
     let mut data = settings.clone();
     let profiles = data.entry("connections").or_insert_with(|| json!({}));
     let shaped = profiles.as_object().is_some_and(|p| {
-        p.len() <= 100 && p.values().all(|v| v.get("name").is_some_and(Value::is_string) && v.get("config").is_some_and(Value::is_object))
+        p.len() <= 100
+            && p.values().all(|v| {
+                v.get("name").is_some_and(Value::is_string)
+                    && v.get("config").is_some_and(Value::is_object)
+            })
     });
     if !shaped {
         return Err("Invalid connection profiles.".to_string());
     }
     let known = |data: &Map<String, Value>, cid: &str| data["connections"].get(cid).is_some();
-    let active = data.get("active_connection").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string);
+    let active = data
+        .get("active_connection")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
     if !active.as_ref().is_some_and(|c| known(&data, c)) {
         if data["connections"].as_object().map_or(0, Map::len) >= 100 {
-            return Err("Choose an active connection in config.json before adding another.".to_string());
+            return Err(
+                "Choose an active connection in config.json before adding another.".to_string(),
+            );
         }
-        let cid = if known(&data, "current") { home::uuid4_hex()[..12].to_string() } else { "current".to_string() };
+        let cid = if known(&data, "current") {
+            home::uuid4_hex()[..12].to_string()
+        } else {
+            "current".to_string()
+        };
         let config = connection_config(&data);
         let profile = json!({"name": label(&config)?, "config": config});
         data["connections"][&cid] = profile;
@@ -104,23 +144,45 @@ fn activate(data: &mut Map<String, Value>, cid: &str) {
     if let Some(config) = data["connections"][cid]["config"].as_object().cloned() {
         data.extend(config);
     }
-    data.entry("provider").or_insert_with(|| json!(ProviderKind::Responses.name()));
+    data.entry("provider")
+        .or_insert_with(|| json!(ProviderKind::Responses.name()));
     data.insert("active_connection".into(), json!(cid));
 }
 
 /// Switches new sessions to provider `name` (with preset keys such as `api_base`, `api_key_env`, `model`). Earlier
 /// connections are kept as profiles. Returns the settings that no longer apply, for the notice.
-fn switch_provider(settings: &Map<String, Value>, name: &str, extra: &Map<String, Value>) -> Result<(Map<String, Value>, Vec<String>), String> {
+fn switch_provider(
+    settings: &Map<String, Value>,
+    name: &str,
+    extra: &Map<String, Value>,
+) -> Result<(Map<String, Value>, Vec<String>), String> {
     let mut data = materialize(settings)?;
     let mut config = Map::new();
     config.insert("provider".into(), json!(name));
-    config.extend(extra.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())));
+    config.extend(
+        extra
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
     let changed = identity(&config)? != identity(&connection_config(&data))?;
-    let dropped: Vec<String> =
-        if changed { PROVIDER_SETTINGS.iter().filter(|k| data.contains_key(**k) && !extra.contains_key(**k)).map(|k| k.to_string()).collect() } else { vec![] };
+    let dropped: Vec<String> = if changed {
+        PROVIDER_SETTINGS
+            .iter()
+            .filter(|k| data.contains_key(**k) && !extra.contains_key(**k))
+            .map(|k| k.to_string())
+            .collect()
+    } else {
+        vec![]
+    };
     let mut found = None;
     for (cid, profile) in data["connections"].as_object().into_iter().flatten() {
-        if identity(profile["config"].as_object().ok_or("Invalid connection profiles.")?)? == identity(&config)? {
+        if identity(
+            profile["config"]
+                .as_object()
+                .ok_or("Invalid connection profiles.")?,
+        )? == identity(&config)?
+        {
             found = Some(cid.clone());
             break;
         }
@@ -139,9 +201,11 @@ fn switch_provider(settings: &Map<String, Value>, name: &str, extra: &Map<String
 }
 
 pub fn set_default_provider(name: &str, extra: &Map<String, Value>) -> Result<Vec<String>, String> {
-    let _lock = settings::lock().map_err(|e| format!("cannot lock {}: {e}", home::home().display()))?;
+    let _lock =
+        settings::lock().map_err(|e| format!("cannot lock {}: {e}", home::home().display()))?;
     let (updated, dropped) = switch_provider(&settings::read_settings()?, name, extra)?;
-    settings::write_settings(&updated).map_err(|e| format!("cannot write {}: {e}", settings::settings_path().display()))?;
+    settings::write_settings(&updated)
+        .map_err(|e| format!("cannot write {}: {e}", settings::settings_path().display()))?;
     Ok(dropped)
 }
 
@@ -157,7 +221,11 @@ pub struct WorkbenchError {
 
 impl WorkbenchError {
     pub fn new(message: impl Into<String>, status: u16) -> WorkbenchError {
-        WorkbenchError { message: message.into(), status, code: "workbench" }
+        WorkbenchError {
+            message: message.into(),
+            status,
+            code: "workbench",
+        }
     }
 }
 
@@ -211,18 +279,29 @@ fn endpoint(value: &Value) -> Result<String, WorkbenchError> {
     let host = host.to_lowercase(); // and it lower-cases the host name
     // A query or a fragment must be empty, so a trailing `?` is still no query.
     let (before_fragment, fragment) = text.split_once('#').unwrap_or((text, ""));
-    let query = before_fragment.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let ok = matches!(scheme.as_str(), "http" | "https") && !host.is_empty() && !credentials && query.is_empty() && fragment.is_empty();
+    let query = before_fragment
+        .split_once('?')
+        .map(|(_, q)| q)
+        .unwrap_or("");
+    let ok = matches!(scheme.as_str(), "http" | "https")
+        && !host.is_empty()
+        && !credentials
+        && query.is_empty()
+        && fragment.is_empty();
     if !ok {
         return Err(WorkbenchError::new(ENDPOINT_SHAPE, 400));
     }
     if scheme != "https" && !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
-        return Err(WorkbenchError::new("Remote endpoints must use HTTPS. HTTP is allowed only on loopback.", 400));
+        return Err(WorkbenchError::new(
+            "Remote endpoints must use HTTPS. HTTP is allowed only on loopback.",
+            400,
+        ));
     }
     Ok(text.trim_end_matches('/').to_string())
 }
 
-const ENDPOINT_SHAPE: &str = "Use an http(s) endpoint without credentials, query parameters or fragments.";
+const ENDPOINT_SHAPE: &str =
+    "Use an http(s) endpoint without credentials, query parameters or fragments.";
 
 fn is_env_name(text: &str) -> bool {
     let mut chars = text.chars();
@@ -249,7 +328,12 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchErr
                 let Some(gw) = value.as_object() else {
                     return Err(WorkbenchError::new(GATEWAY_SHAPE, 400));
                 };
-                if !gw.keys().all(|k| matches!(k.as_str(), "api_base" | "api_key_env" | "accounts" | "anthropic_api_base")) {
+                if !gw.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "api_base" | "api_key_env" | "accounts" | "anthropic_api_base"
+                    )
+                }) {
                     return Err(WorkbenchError::new(GATEWAY_SHAPE, 400));
                 }
                 endpoint(gw.get("api_base").unwrap_or(&Value::Null))?;
@@ -259,26 +343,55 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchErr
                 let accounts = gw.get("accounts").cloned().unwrap_or_else(|| json!({}));
                 // `all(isinstance(k, str) and isinstance(v, str) ...)`: a key of a JSON object is a string already,
                 // and an empty prefix is not something Freehand refuses.
-                let accounts_ok = accounts.as_object().is_some_and(|a| a.len() <= 100 && a.values().all(Value::is_string));
-                require(accounts_ok, "Gateway accounts must map model prefixes to account names.", 400)?;
-                let key_env = gw.get("api_key_env").and_then(Value::as_str).unwrap_or("OPENAI_API_KEY");
-                require(is_env_name(key_env), "Choose the environment variable containing the gateway key.", 400)?;
+                let accounts_ok = accounts
+                    .as_object()
+                    .is_some_and(|a| a.len() <= 100 && a.values().all(Value::is_string));
+                require(
+                    accounts_ok,
+                    "Gateway accounts must map model prefixes to account names.",
+                    400,
+                )?;
+                let key_env = gw
+                    .get("api_key_env")
+                    .and_then(Value::as_str)
+                    .unwrap_or("OPENAI_API_KEY");
+                require(
+                    is_env_name(key_env),
+                    "Choose the environment variable containing the gateway key.",
+                    400,
+                )?;
             }
             "provider" => {
                 // `value in providers.PROVIDERS`: a name, and one of them. ProviderKind::parse would take a missing
                 // or empty name as the Responses API.
-                require(crate::providers::NAMES.contains(&value.as_str().unwrap_or_default()), "Unknown provider.", 400)?;
+                require(
+                    crate::providers::NAMES.contains(&value.as_str().unwrap_or_default()),
+                    "Unknown provider.",
+                    400,
+                )?;
             }
             "auth" => {
-                let known = value.as_str().is_some_and(|v| matches!(v, "auto" | "chatgpt" | "api_key" | "google" | "none"));
+                let known = value.as_str().is_some_and(|v| {
+                    matches!(v, "auto" | "chatgpt" | "api_key" | "google" | "none")
+                });
                 require(known, "Unknown authentication method.", 400)?;
             }
             "api_key_env" => {
-                require(value.as_str().is_some_and(is_env_name), "Choose the environment variable containing the API key.", 400)?;
+                require(
+                    value.as_str().is_some_and(is_env_name),
+                    "Choose the environment variable containing the API key.",
+                    400,
+                )?;
             }
             "service_tier" => {
-                let ok = value.as_str().is_some_and(|v| !v.is_empty() && v.chars().count() <= 100 && !v.chars().any(char::is_whitespace));
-                require(ok, "Service tier must be a nonempty name, or null to leave it unspecified.", 400)?;
+                let ok = value.as_str().is_some_and(|v| {
+                    !v.is_empty() && v.chars().count() <= 100 && !v.chars().any(char::is_whitespace)
+                });
+                require(
+                    ok,
+                    "Service tier must be a nonempty name, or null to leave it unspecified.",
+                    400,
+                )?;
             }
             "context_window" | "max_output_tokens" => {
                 let ok = is_int(value) && (1..=100_000_000).contains(&value.as_i64().unwrap_or(0));
@@ -286,12 +399,23 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchErr
             }
             "model_options" => {
                 let Some(options) = value.as_object().filter(|o| o.len() <= 200) else {
-                    return Err(WorkbenchError::new("Model options must be an object of model IDs.", 400));
+                    return Err(WorkbenchError::new(
+                        "Model options must be an object of model IDs.",
+                        400,
+                    ));
                 };
-                let allowed = ["context_window", "max_output_tokens", "reasoning_effort", "request_extra", "service_tier"];
+                let allowed = [
+                    "context_window",
+                    "max_output_tokens",
+                    "reasoning_effort",
+                    "request_extra",
+                    "service_tier",
+                ];
                 for (model, mine) in options {
                     let shaped = (1..=1000).contains(&model.chars().count())
-                        && mine.as_object().is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())));
+                        && mine
+                            .as_object()
+                            .is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())));
                     require(shaped, "Invalid model options.", 400)?;
                     if let Some(mine) = mine.as_object() {
                         validate_advanced(mine)?;
@@ -299,10 +423,15 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchErr
                 }
             }
             "request_extra" | "shell_environment_policy" => {
-                require(value.is_object(), &format!("{key} must be a JSON object."), 400)?;
+                require(
+                    value.is_object(),
+                    &format!("{key} must be a JSON object."),
+                    400,
+                )?;
             }
             "bash_timeout_s" | "retry_budget_s" => {
-                let ok = value.is_number() && (1.0..=86400.0).contains(&value.as_f64().unwrap_or(0.0));
+                let ok =
+                    value.is_number() && (1.0..=86400.0).contains(&value.as_f64().unwrap_or(0.0));
                 require(ok, &format!("{key} must be 1\u{2013}86400 seconds."), 400)?;
             }
             "request_max_retries" | "stream_max_retries" => {
@@ -311,47 +440,100 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchErr
             }
             "stream_idle_timeout_ms" => {
                 let ok = is_int(value) && (1..=86_400_000).contains(&value.as_i64().unwrap_or(0));
-                require(ok, "stream_idle_timeout_ms must be 1\u{2013}86400000 milliseconds.", 400)?;
+                require(
+                    ok,
+                    "stream_idle_timeout_ms must be 1\u{2013}86400000 milliseconds.",
+                    400,
+                )?;
             }
             "unbounded_connection_retries" => {
-                require(value.is_boolean(), "unbounded_connection_retries must be true or false.", 400)?;
+                require(
+                    value.is_boolean(),
+                    "unbounded_connection_retries must be true or false.",
+                    400,
+                )?;
             }
             other => {
-                require(value.as_str().is_some_and(|v| v.chars().count() <= 1000), &format!("Invalid {other}."), 400)?;
+                require(
+                    value.as_str().is_some_and(|v| v.chars().count() <= 1000),
+                    &format!("Invalid {other}."),
+                    400,
+                )?;
             }
         }
     }
     Ok(())
 }
 
-const GATEWAY_SHAPE: &str = "Gateway uses api_base, api_key_env, accounts and optional anthropic_api_base.";
+const GATEWAY_SHAPE: &str =
+    "Gateway uses api_base, api_key_env, accounts and optional anthropic_api_base.";
 
 /// `connections.validate`: a connection's configuration as it may be saved, with the defaults it must have.
 pub fn validate(config: &Value) -> Result<Map<String, Value>, WorkbenchError> {
     let Some(given) = config.as_object() else {
         return Err(WorkbenchError::new("Unknown connection setting.", 400));
     };
-    require(given.keys().all(|k| CONNECTION_SETTINGS.contains(&k.as_str())), "Unknown connection setting.", 400)?;
-    require(crate::pyjson::default(config).chars().count() <= 100_000, "Connection is too large.", 400)?;
+    require(
+        given
+            .keys()
+            .all(|k| CONNECTION_SETTINGS.contains(&k.as_str())),
+        "Unknown connection setting.",
+        400,
+    )?;
+    require(
+        crate::pyjson::default(config).chars().count() <= 100_000,
+        "Connection is too large.",
+        400,
+    )?;
     validate_advanced(given)?;
-    let mut config: Map<String, Value> = given.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
-    config.entry("provider".to_string()).or_insert_with(|| json!(ProviderKind::Responses.name()));
-    let provider = config["provider"].as_str().unwrap_or(ProviderKind::Responses.name()).to_string();
+    let mut config: Map<String, Value> = given
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    config
+        .entry("provider".to_string())
+        .or_insert_with(|| json!(ProviderKind::Responses.name()));
+    let provider = config["provider"]
+        .as_str()
+        .unwrap_or(ProviderKind::Responses.name())
+        .to_string();
     let kind = ProviderKind::parse(Some(&provider)).map_err(|e| WorkbenchError::new(e, 400))?;
     let auth = config.get("auth").and_then(Value::as_str).unwrap_or("auto");
-    require(!(auth == "none" && kind == ProviderKind::Anthropic), "Anthropic Messages currently requires an API key; use an API-key connection.", 400)?;
+    require(
+        !(auth == "none" && kind == ProviderKind::Anthropic),
+        "Anthropic Messages currently requires an API key; use an API-key connection.",
+        400,
+    )?;
     if auth == "google" {
         // Vertex AI signs requests with the Google Cloud sign-in, which handfree does not have: a connection that
         // could never sign its requests is refused rather than saved.
-        return Err(WorkbenchError::new("The Google Cloud sign-in is not part of handfree; use an API key.", 400));
+        return Err(WorkbenchError::new(
+            "The Google Cloud sign-in is not part of handfree; use an API key.",
+            400,
+        ));
     }
     if auth == "chatgpt" {
-        let base = config.get("api_base").and_then(Value::as_str).unwrap_or("https://api.openai.com/v1").trim_end_matches('/');
-        let ok = kind == ProviderKind::Responses && !config.get("gateway").is_some_and(truthy) && base == "https://api.openai.com/v1";
-        require(ok, "ChatGPT sign-in requires the official OpenAI Responses endpoint.", 400)?;
+        let base = config
+            .get("api_base")
+            .and_then(Value::as_str)
+            .unwrap_or("https://api.openai.com/v1")
+            .trim_end_matches('/');
+        let ok = kind == ProviderKind::Responses
+            && !config.get("gateway").is_some_and(truthy)
+            && base == "https://api.openai.com/v1";
+        require(
+            ok,
+            "ChatGPT sign-in requires the official OpenAI Responses endpoint.",
+            400,
+        )?;
     }
     if let Some(base) = config.get("api_base").filter(|b| truthy(b)) {
-        require(!base.as_str().unwrap_or_default().contains('{'), "Fill in the region, resource or project in the service's address.", 400)?;
+        require(
+            !base.as_str().unwrap_or_default().contains('{'),
+            "Fill in the region, resource or project in the service's address.",
+            400,
+        )?;
         config.insert("api_base".into(), json!(endpoint(base)?));
     }
     Ok(config)
@@ -374,16 +556,35 @@ pub fn clean_models(models: &Value) -> Result<Vec<String>, WorkbenchError> {
             continue;
         }
         let len = name.chars().count();
-        require(len <= 1000, &format!("Each model ID is 1-1000 characters (got {len})."), 400)?;
-        require(!name.chars().any(|c| (c as u32) < 32 || c as u32 == 127), "Each model ID must be a single line without control characters.", 400)?;
+        require(
+            len <= 1000,
+            &format!("Each model ID is 1-1000 characters (got {len})."),
+            400,
+        )?;
+        require(
+            !name.chars().any(|c| (c as u32) < 32 || c as u32 == 127),
+            "Each model ID must be a single line without control characters.",
+            400,
+        )?;
         if !clean.iter().any(|seen| seen == name) {
             clean.push(name.to_string());
         }
     }
-    require(clean.len() <= 1000, &format!("models is a list of up to 1000 model IDs (got {}).", clean.len()), 400)?;
+    require(
+        clean.len() <= 1000,
+        &format!(
+            "models is a list of up to 1000 model IDs (got {}).",
+            clean.len()
+        ),
+        400,
+    )?;
     let encoded = crate::pyjson::default(&json!(clean));
     let size = encoded.chars().count();
-    require(size <= 100_000, &format!("models is a list whose JSON is up to 100000 characters (got {size})."), 400)?;
+    require(
+        size <= 100_000,
+        &format!("models is a list whose JSON is up to 100000 characters (got {size})."),
+        400,
+    )?;
     Ok(clean)
 }
 
@@ -396,7 +597,11 @@ pub fn saved_models(cfg: &Map<String, Value>) -> Option<Vec<String>> {
     let profiles = all.get("connections")?;
     let profile = profiles.get(cid)?;
     let models = profile.get("models")?.as_array()?;
-    if models.is_empty() || !models.iter().all(|m| m.as_str().is_some_and(|m| !m.is_empty())) {
+    if models.is_empty()
+        || !models
+            .iter()
+            .all(|m| m.as_str().is_some_and(|m| !m.is_empty()))
+    {
         return None;
     }
     let config = profile.get("config")?.as_object()?;
@@ -406,12 +611,18 @@ pub fn saved_models(cfg: &Map<String, Value>) -> Option<Vec<String>> {
     if !cfg.get("gateway").is_some_and(truthy) && identity(cfg).ok()? != identity(config).ok()? {
         return None;
     }
-    Some(models.iter().filter_map(|m| m.as_str().map(str::to_string)).collect())
+    Some(
+        models
+            .iter()
+            .filter_map(|m| m.as_str().map(str::to_string))
+            .collect(),
+    )
 }
 
 /// `connections.credential`: what signs a connection's requests, and whether it is there.
 pub fn credential(config: &Map<String, Value>) -> Value {
-    let kind = ProviderKind::parse(config.get("provider").and_then(Value::as_str)).unwrap_or(ProviderKind::Responses);
+    let kind = ProviderKind::parse(config.get("provider").and_then(Value::as_str))
+        .unwrap_or(ProviderKind::Responses);
     let mode = text_or(config, "auth", "auto");
     let env = config
         .get("gateway")
@@ -421,12 +632,18 @@ pub fn credential(config: &Map<String, Value>) -> Value {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| kind.api_key_env().to_string());
-    let saved = crate::auth::Store::new().api_keys().into_iter().any(|(name, _)| name == env);
+    let saved = crate::auth::Store::new()
+        .api_keys()
+        .into_iter()
+        .any(|(name, _)| name == env);
     let source = if mode == "none" {
         "none"
-    } else if kind == ProviderKind::Responses && matches!(mode.as_str(), "auto" | "chatgpt")
+    } else if kind == ProviderKind::Responses
+        && matches!(mode.as_str(), "auto" | "chatgpt")
         && text_or(config, "api_base", kind.api_base()).trim_end_matches('/') == kind.api_base()
-        && !config.get("api_key_env").is_some_and(|e| e.as_str() != Some(kind.api_key_env()) && crate::auth::api_key(&env).is_some())
+        && !config.get("api_key_env").is_some_and(|e| {
+            e.as_str() != Some(kind.api_key_env()) && crate::auth::api_key(&env).is_some()
+        })
         && crate::auth::Store::new().has_login()
     {
         "sign-in"
@@ -448,8 +665,15 @@ pub fn overview() -> Result<Value, WorkbenchError> {
     let mut items = vec![];
     for (cid, profile) in data["connections"].as_object().into_iter().flatten() {
         let config = profile.get("config").cloned().unwrap_or_else(|| json!({}));
-        let provider = config.get("provider").and_then(Value::as_str).unwrap_or(ProviderKind::Responses.name());
-        let models = profile.get("models").filter(|m| m.is_array()).cloned().unwrap_or(Value::Null);
+        let provider = config
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(ProviderKind::Responses.name());
+        let models = profile
+            .get("models")
+            .filter(|m| m.is_array())
+            .cloned()
+            .unwrap_or(Value::Null);
         items.push(json!({
             "id": cid, "name": profile.get("name").cloned().unwrap_or(Value::Null), "config": config,
             "credential": credential(config.as_object().unwrap_or(&Map::new())),
@@ -495,17 +719,32 @@ pub struct Mutation {
 }
 
 fn is_connection_id(cid: &str) -> bool {
-    !cid.is_empty() && cid.chars().count() <= 80 && cid.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !cid.is_empty()
+        && cid.chars().count() <= 80
+        && cid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// `connections.mutate`: one change to the saved connections, under config.json's lock: `save` a profile (new or
 /// edited, with an optional key), `activate` one, replace its `models`, or `delete` it.
 pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> {
-    let operation = request.get("operation").and_then(Value::as_str).unwrap_or("save");
-    require(matches!(operation, "save" | "activate" | "delete" | "models"), "Unknown connection operation.", 400)?;
+    let operation = request
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("save");
+    require(
+        matches!(operation, "save" | "activate" | "delete" | "models"),
+        "Unknown connection operation.",
+        400,
+    )?;
     for flag in ["default", "remove_key", "confirm"] {
         if let Some(value) = request.get(flag) {
-            require(value.is_boolean(), &format!("{flag} must be true or false."), 400)?;
+            require(
+                value.is_boolean(),
+                &format!("{flag} must be true or false."),
+                400,
+            )?;
         }
     }
     let mut cid = match request.get("id") {
@@ -513,14 +752,22 @@ pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> 
         Some(Value::String(id)) if is_connection_id(id) => Some(id.clone()),
         Some(_) => return Err(WorkbenchError::new("Invalid connection ID.", 400)),
     };
-    let mut config = if operation == "save" { Some(validate(request.get("config").unwrap_or(&Value::Null))?) } else { None };
+    let mut config = if operation == "save" {
+        Some(validate(request.get("config").unwrap_or(&Value::Null))?)
+    } else {
+        None
+    };
     let mut name = String::new();
     let mut key: Option<&str> = None;
     if operation == "save" {
         let given = request.get("name").and_then(Value::as_str);
         let trimmed = given.map(str::trim).unwrap_or("");
         let len = trimmed.chars().count();
-        require(given.is_some() && len > 0 && len <= 80, "Name the connection (1\u{2013}80 characters).", 400)?;
+        require(
+            given.is_some() && len > 0 && len <= 80,
+            "Name the connection (1\u{2013}80 characters).",
+            400,
+        )?;
         name = trimmed.to_string();
         match request.get("key") {
             None | Some(Value::Null) => {}
@@ -531,52 +778,97 @@ pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> 
             }
             Some(_) => return Err(WorkbenchError::new("Invalid API key.", 400)),
         }
-        let remove_key = request.get("remove_key").is_some_and(|v| v == &Value::Bool(true));
-        require(!(key.is_some() && remove_key), "Choose either replacing or removing the key.", 400)?;
+        let remove_key = request
+            .get("remove_key")
+            .is_some_and(|v| v == &Value::Bool(true));
+        require(
+            !(key.is_some() && remove_key),
+            "Choose either replacing or removing the key.",
+            400,
+        )?;
     }
-    let models = if operation == "models" { Some(clean_models(request.get("models").unwrap_or(&Value::Null))?) } else { None };
+    let models = if operation == "models" {
+        Some(clean_models(request.get("models").unwrap_or(&Value::Null))?)
+    } else {
+        None
+    };
     if operation == "models" {
         require(cid.is_some(), "Choose a connection.", 400)?;
     }
     let mut check_required = false;
-    let _lock = settings::lock().map_err(|e| WorkbenchError::new(format!("config.lock cannot be opened ({e})."), 500))?;
-    let mut data = materialize(&settings::read_settings().map_err(|e| WorkbenchError::new(e, 400))?)
-        .map_err(|e| WorkbenchError::new(e, 400))?;
-    let active = data.get("active_connection").and_then(Value::as_str).unwrap_or("").to_string();
+    let _lock = settings::lock()
+        .map_err(|e| WorkbenchError::new(format!("config.lock cannot be opened ({e})."), 500))?;
+    let mut data =
+        materialize(&settings::read_settings().map_err(|e| WorkbenchError::new(e, 400))?)
+            .map_err(|e| WorkbenchError::new(e, 400))?;
+    let active = data
+        .get("active_connection")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if let Some(id) = &cid {
-        require(data["connections"].get(id).is_some(), "Connection not found.", 404)?;
+        require(
+            data["connections"].get(id).is_some(),
+            "Connection not found.",
+            404,
+        )?;
     }
     match operation {
         "save" => {
             let mut config = config.take().unwrap_or_default();
-            let provider = config["provider"].as_str().unwrap_or(ProviderKind::Responses.name()).to_string();
+            let provider = config["provider"]
+                .as_str()
+                .unwrap_or(ProviderKind::Responses.name())
+                .to_string();
             let is_default = request.get("default") == Some(&Value::Bool(true));
             if cid.as_deref() == Some(active.as_str()) || is_default {
-                let has_model = config.get("model").is_some_and(truthy) || default_model_of(&provider).is_string();
-                require(has_model, "Choose a default model before using this connection for new conversations.", 400)?;
+                let has_model = config.get("model").is_some_and(truthy)
+                    || default_model_of(&provider).is_string();
+                require(
+                    has_model,
+                    "Choose a default model before using this connection for new conversations.",
+                    400,
+                )?;
             }
             let count = data["connections"].as_object().map_or(0, Map::len);
-            require(cid.is_some() || count < 100, "At most 100 connections may be saved.", 400)?;
-            let id = cid.clone().unwrap_or_else(|| home::uuid4_hex()[..12].to_string());
+            require(
+                cid.is_some() || count < 100,
+                "At most 100 connections may be saved.",
+                400,
+            )?;
+            let id = cid
+                .clone()
+                .unwrap_or_else(|| home::uuid4_hex()[..12].to_string());
             // A custom connection gets a variable of its own, so its key cannot be mistaken for another service's.
             if !config.get("api_key_env").is_some_and(truthy)
                 && !config.get("gateway").is_some_and(truthy)
                 && id != "current"
                 && config.get("auth").and_then(Value::as_str) != Some("google")
             {
-                config.insert("api_key_env".into(), json!(format!("FREEHAND_CONNECTION_{}_API_KEY", id.to_uppercase())));
+                config.insert(
+                    "api_key_env".into(),
+                    json!(format!("FREEHAND_CONNECTION_{}_API_KEY", id.to_uppercase())),
+                );
             }
             let previous = data["connections"].get(&id).cloned();
             let same = previous
                 .as_ref()
                 .and_then(|p| p.get("config"))
                 .and_then(Value::as_object)
-                .is_some_and(|old| identity(old).ok() == identity(&config).ok() && identity(old).is_ok());
+                .is_some_and(|old| {
+                    identity(old).ok() == identity(&config).ok() && identity(old).is_ok()
+                });
             check_required = previous.is_none()
                 || !same
                 || key.is_some()
-                || request.get("remove_key").is_some_and(|v| v == &Value::Bool(true));
-            if key.is_some() || request.get("remove_key").is_some_and(|v| v == &Value::Bool(true)) {
+                || request
+                    .get("remove_key")
+                    .is_some_and(|v| v == &Value::Bool(true));
+            if key.is_some()
+                || request
+                    .get("remove_key")
+                    .is_some_and(|v| v == &Value::Bool(true))
+            {
                 let env = config
                     .get("gateway")
                     .and_then(|g| g.get("api_key_env"))
@@ -584,7 +876,12 @@ pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> 
                     .or_else(|| config.get("api_key_env").filter(|v| truthy(v)))
                     .and_then(Value::as_str)
                     .map(str::to_string)
-                    .unwrap_or_else(|| ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses).api_key_env().to_string());
+                    .unwrap_or_else(|| {
+                        ProviderKind::parse(Some(&provider))
+                            .unwrap_or(ProviderKind::Responses)
+                            .api_key_env()
+                            .to_string()
+                    });
                 crate::auth::Store::new()
                     .set_api_key(&env, key.map(str::trim))
                     .map_err(|e| WorkbenchError::new(e, 500))?;
@@ -599,7 +896,11 @@ pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> 
             profile.insert("name".into(), json!(name));
             profile.insert("config".into(), Value::Object(config));
             // A rename or a model save keeps a saved list; any other hand-edited value is dropped here.
-            if let Some(saved) = previous.as_ref().and_then(|p| p.get("models")).filter(|m| m.is_array() && truthy(m)) {
+            if let Some(saved) = previous
+                .as_ref()
+                .and_then(|p| p.get("models"))
+                .filter(|m| m.is_array() && truthy(m))
+            {
                 profile.insert("models".into(), saved.clone());
             }
             data["connections"][&id] = Value::Object(profile);
@@ -609,24 +910,44 @@ pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> 
             }
         }
         "activate" => {
-            let id = cid.clone().ok_or_else(|| WorkbenchError::new("Choose a connection.", 400))?;
-            let mut stored = data["connections"][&id]["config"].as_object().cloned().unwrap_or_default();
+            let id = cid
+                .clone()
+                .ok_or_else(|| WorkbenchError::new("Choose a connection.", 400))?;
+            let mut stored = data["connections"][&id]["config"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
             if let Some(model) = request.get("model").filter(|m| !m.is_null()) {
                 // A pick from the grouped picker for a connection without a default model: only the model is set on
                 // the stored profile, never a config snapshot from the client (edits made elsewhere survive).
                 let picked = model.as_str().map(str::trim).unwrap_or("");
                 let len = picked.chars().count();
-                require(model.is_string() && len > 0 && len <= 200, "Choose a model (1\u{2013}200 characters).", 400)?;
+                require(
+                    model.is_string() && len > 0 && len <= 200,
+                    "Choose a model (1\u{2013}200 characters).",
+                    400,
+                )?;
                 stored.insert("model".into(), json!(picked));
                 data["connections"][&id]["config"] = Value::Object(stored.clone());
             }
-            let provider = stored.get("provider").and_then(Value::as_str).unwrap_or(ProviderKind::Responses.name()).to_string();
-            let has_model = stored.get("model").is_some_and(truthy) || default_model_of(&provider).is_string();
-            require(has_model, "Choose a default model before using this connection for new conversations.", 400)?;
+            let provider = stored
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or(ProviderKind::Responses.name())
+                .to_string();
+            let has_model =
+                stored.get("model").is_some_and(truthy) || default_model_of(&provider).is_string();
+            require(
+                has_model,
+                "Choose a default model before using this connection for new conversations.",
+                400,
+            )?;
             activate(&mut data, &id);
         }
         "models" => {
-            let id = cid.clone().ok_or_else(|| WorkbenchError::new("Choose a connection.", 400))?;
+            let id = cid
+                .clone()
+                .ok_or_else(|| WorkbenchError::new("Choose a connection.", 400))?;
             // Saving none removes the key: with a list and without one are the only two states.
             match models.unwrap_or_default() {
                 listed if !listed.is_empty() => data["connections"][&id]["models"] = json!(listed),
@@ -638,9 +959,22 @@ pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> 
             }
         }
         _ => {
-            let id = cid.clone().ok_or_else(|| WorkbenchError::new("Choose another default connection before deleting this one.", 409))?;
-            require(id != active, "Choose another default connection before deleting this one.", 409)?;
-            require(request.get("confirm") == Some(&Value::Bool(true)), "Confirm connection removal.", 400)?;
+            let id = cid.clone().ok_or_else(|| {
+                WorkbenchError::new(
+                    "Choose another default connection before deleting this one.",
+                    409,
+                )
+            })?;
+            require(
+                id != active,
+                "Choose another default connection before deleting this one.",
+                409,
+            )?;
+            require(
+                request.get("confirm") == Some(&Value::Bool(true)),
+                "Confirm connection removal.",
+                400,
+            )?;
             if let Some(profiles) = data["connections"].as_object_mut() {
                 profiles.shift_remove(&id);
             }
@@ -653,5 +987,8 @@ pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> 
             500,
         )
     })?;
-    Ok(Mutation { id: cid.unwrap_or_default(), check_required })
+    Ok(Mutation {
+        id: cid.unwrap_or_default(),
+        check_required,
+    })
 }

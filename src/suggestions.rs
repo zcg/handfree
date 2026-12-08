@@ -5,7 +5,7 @@
 
 use crate::config::Config;
 use crate::export::Entry;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -32,7 +32,10 @@ impl Suggestions {
         } else {
             saved
         };
-        Suggestions { path, saved: Mutex::new(saved) }
+        Suggestions {
+            path,
+            saved: Mutex::new(saved),
+        }
     }
 
     fn save(&self, value: Value) {
@@ -92,7 +95,10 @@ impl Suggestions {
         cfg.set("request_extra", json!({}));
         cfg.set("parallel_tool_calls", json!(true));
         cfg.set("mid_turn_steering", json!("off"));
-        let _ = std::fs::write(root.join("config.json"), crate::pyjson::indented(&Value::Object(cfg.0.clone())));
+        let _ = std::fs::write(
+            root.join("config.json"),
+            crate::pyjson::indented(&Value::Object(cfg.0.clone())),
+        );
         let _ = std::fs::write(root.join("prompt.md"), PROMPT);
         let mut agent = match crate::agent::Agent::open(&root) {
             Ok(agent) => agent,
@@ -102,7 +108,10 @@ impl Suggestions {
             }
         };
         agent.log_to_stderr = false;
-        let reply = agent.start().map_err(|_| ()).and_then(|_| agent.one_shot(PROMPT, text).map_err(|_| ()));
+        let reply = agent
+            .start()
+            .map_err(|_| ())
+            .and_then(|_| agent.one_shot(PROMPT, text).map_err(|_| ()));
         drop(agent);
         let _ = std::fs::remove_dir_all(&dir);
         match reply {
@@ -126,7 +135,9 @@ fn context(entries: &[Entry]) -> String {
         .iter()
         .filter_map(|e| match e {
             Entry::User { text, .. } => Some(json!({"role": "user", "text": tail(text, 3000)})),
-            Entry::Assistant { text } => Some(json!({"role": "assistant", "text": tail(text, 3000)})),
+            Entry::Assistant { text } => {
+                Some(json!({"role": "assistant", "text": tail(text, 3000)}))
+            }
             _ => None,
         })
         .collect();
@@ -134,7 +145,10 @@ fn context(entries: &[Entry]) -> String {
         recent.drain(..recent.len() - 8);
     }
     while recent.len() > 1
-        && crate::pyjson::compact(&Value::Array(recent.clone())).chars().count() > MAX_CONTEXT_CHARS
+        && crate::pyjson::compact(&Value::Array(recent.clone()))
+            .chars()
+            .count()
+            > MAX_CONTEXT_CHARS
     {
         recent.remove(0);
     }
@@ -147,7 +161,9 @@ fn tail(text: &str, limit: usize) -> String {
 }
 
 fn clean(text: &str) -> String {
-    let text = text.trim().trim_matches(|c| matches!(c, '"' | '“' | '”' | '「' | '」'));
+    let text = text
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '“' | '”' | '「' | '」'));
     if text.chars().count() > MAX_TEXT_CHARS
         || text.contains('\n')
         || text.starts_with("```")
@@ -165,7 +181,11 @@ mod tests {
     use super::*;
 
     fn user(text: &str) -> Entry {
-        Entry::User { text: text.into(), queued: false, images: 0 }
+        Entry::User {
+            text: text.into(),
+            queued: false,
+            images: 0,
+        }
     }
 
     #[test]
@@ -180,8 +200,14 @@ mod tests {
     fn context_holds_only_recent_conversation_text() {
         let mut entries = vec![
             user("first"),
-            Entry::Tool(crate::export::ToolEntry { kind: "bash".into(), args: serde_json::Map::new(), result: None }),
-            Entry::Assistant { text: "an answer".into() },
+            Entry::Tool(crate::export::ToolEntry {
+                kind: "bash".into(),
+                args: serde_json::Map::new(),
+                result: None,
+            }),
+            Entry::Assistant {
+                text: "an answer".into(),
+            },
         ];
         for n in 0..12 {
             entries.push(user(&format!("m{n}")));

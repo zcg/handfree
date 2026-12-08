@@ -19,7 +19,7 @@ use crate::pyjson;
 use crate::session;
 use crate::settings;
 use crate::workbench::{self, HubApi, Workbench, WorkbenchError};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -46,7 +46,11 @@ const TYPES: [(&str, &str); 4] = [
 /// machine that compiled it, and a release is compiled on a runner whose paths are not on your disk.
 macro_rules! page {
     ($name:literal, $kind:literal) => {
-        ($name, $kind, include_bytes!(concat!("web/", $name)).as_slice())
+        (
+            $name,
+            $kind,
+            include_bytes!(concat!("web/", $name)).as_slice(),
+        )
     };
 }
 
@@ -80,8 +84,16 @@ impl Assets {
     fn load() -> Assets {
         let mut files = HashMap::new();
         for (name, kind, data) in PAGE_FILES {
-            let path = if name == "index.html" { "/".to_string() } else { format!("/{name}") };
-            let kind = TYPES.iter().find(|(ext, _)| *ext == kind).map(|(_, t)| *t).unwrap_or("application/octet-stream");
+            let path = if name == "index.html" {
+                "/".to_string()
+            } else {
+                format!("/{name}")
+            };
+            let kind = TYPES
+                .iter()
+                .find(|(ext, _)| *ext == kind)
+                .map(|(_, t)| *t)
+                .unwrap_or("application/octet-stream");
             files.insert(path, (kind, data));
         }
         Assets { files }
@@ -95,7 +107,12 @@ impl Assets {
 /// The page with the chosen theme already on it: the opening animation and the first paint come before the
 /// script that asks for the settings, and would otherwise be in the system's colours.
 fn themed(page: &[u8]) -> Vec<u8> {
-    let theme = settings::load_settings().get("web_theme").and_then(Value::as_str).filter(|t| !t.is_empty()).unwrap_or("dark").to_string();
+    let theme = settings::load_settings()
+        .get("web_theme")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("dark")
+        .to_string();
     if !matches!(theme.as_str(), "light" | "dark") {
         return page.to_vec();
     }
@@ -139,8 +156,8 @@ const PREVIEW_MAX: u64 = 30_000_000;
 
 /// The page's own slash commands: a command file or skill of the same name does not take their place.
 const PAGE_COMMANDS: [&str; 17] = [
-    "new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp", "skills",
-    "login", "settings", "help", "pin", "archive",
+    "new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy",
+    "mcp", "skills", "login", "settings", "help", "pin", "archive",
 ];
 
 /// What the page may change in config.json, and the values each takes (null: back to the default).
@@ -155,15 +172,18 @@ fn setting_choices(key: &str) -> Option<Vec<Value>> {
     Some(choices.to_vec())
 }
 
-const PREVIEW_FILES: [&str; 10] = ["pdf", "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "heic"];
+const PREVIEW_FILES: [&str; 10] = [
+    "pdf", "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "heic",
+];
 const OPEN_FILES: [&str; 24] = [
-    "pdf", "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "heic", "txt", "md", "csv", "tsv", "json", "log",
-    "rtf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "svg",
+    "pdf", "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "heic", "txt", "md", "csv",
+    "tsv", "json", "log", "rtf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "svg",
 ];
 const EDITOR_FILES: [&str; 46] = [
-    "txt", "md", "markdown", "json", "jsonl", "log", "csv", "tsv", "yaml", "yml", "toml", "ini", "cfg", "xml", "svg",
-    "css", "scss", "less", "js", "mjs", "cjs", "jsx", "ts", "tsx", "py", "pyi", "rb", "go", "rs", "java", "c", "h",
-    "cpp", "hpp", "cs", "swift", "kt", "sh", "bash", "zsh", "sql", "r", "vue", "svelte", "html", "htm",
+    "txt", "md", "markdown", "json", "jsonl", "log", "csv", "tsv", "yaml", "yml", "toml", "ini",
+    "cfg", "xml", "svg", "css", "scss", "less", "js", "mjs", "cjs", "jsx", "ts", "tsx", "py",
+    "pyi", "rb", "go", "rs", "java", "c", "h", "cpp", "hpp", "cs", "swift", "kt", "sh", "bash",
+    "zsh", "sql", "r", "vue", "svelte", "html", "htm",
 ];
 
 /// An error the page is told about: its status and its JSON payload.
@@ -175,11 +195,17 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn new(status: u16, message: &str) -> ApiError {
-        ApiError { status, payload: json!({"error": message, "code": "error"}) }
+        ApiError {
+            status,
+            payload: json!({"error": message, "code": "error"}),
+        }
     }
 
     pub fn coded(status: u16, message: &str, code: &str) -> ApiError {
-        ApiError { status, payload: json!({"error": message, "code": code}) }
+        ApiError {
+            status,
+            payload: json!({"error": message, "code": code}),
+        }
     }
 
     pub fn with(status: u16, message: &str, code: &str, extra: &[(&str, Value)]) -> ApiError {
@@ -197,7 +223,10 @@ type Api<T> = std::result::Result<T, ApiError>;
 
 impl From<WorkbenchError> for ApiError {
     fn from(e: WorkbenchError) -> ApiError {
-        ApiError { status: e.status, payload: json!({"error": e.message, "code": e.code}) }
+        ApiError {
+            status: e.status,
+            payload: json!({"error": e.message, "code": e.code}),
+        }
     }
 }
 
@@ -209,7 +238,10 @@ impl From<String> for ApiError {
 
 impl From<ControlError> for ApiError {
     fn from(e: ControlError) -> ApiError {
-        ApiError { status: 409, payload: json!({"error": e.message, "code": "refused", "detail": e.detail}) }
+        ApiError {
+            status: 409,
+            payload: json!({"error": e.message, "code": "refused", "detail": e.detail}),
+        }
     }
 }
 
@@ -223,8 +255,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Whether a name is one of the images kept with a session (`0001.png`): four digits and a known extension.
 fn is_picture(name: &str) -> bool {
-    let Some((stem, ext)) = name.split_once('.') else { return false };
-    stem.len() == 4 && stem.chars().all(|c| c.is_ascii_digit()) && matches!(ext, "png" | "jpg" | "gif" | "webp")
+    let Some((stem, ext)) = name.split_once('.') else {
+        return false;
+    };
+    stem.len() == 4
+        && stem.chars().all(|c| c.is_ascii_digit())
+        && matches!(ext, "png" | "jpg" | "gif" | "webp")
 }
 
 fn percent_decode(text: &str) -> String {
@@ -249,7 +285,10 @@ fn percent_decode(text: &str) -> String {
 fn percent_encode(text: &str, keep: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) || keep.as_bytes().contains(&byte) {
+        if byte.is_ascii_alphanumeric()
+            || b"-_.~".contains(&byte)
+            || keep.as_bytes().contains(&byte)
+        {
             out.push(byte as char);
         } else {
             out.push_str(&format!("%{byte:02X}"));
@@ -270,7 +309,10 @@ fn linked_file(controller: &Controller, raw: &str) -> Api<PathBuf> {
 
 /// What a reply link is told when it resolves outside every root, and when a path inside one is not there.
 fn outside() -> ApiError {
-    ApiError::new(404, "This file is outside the session's working directory, its Git worktrees, and the session or temporary directories.")
+    ApiError::new(
+        404,
+        "This file is outside the session's working directory, its Git worktrees, and the session or temporary directories.",
+    )
 }
 
 fn missing() -> ApiError {
@@ -280,11 +322,17 @@ fn missing() -> ApiError {
 /// The roots a reply may reach: the workdir, the session's own directory and the temporary directory, which is
 /// where a screenshot the model just took lives.
 fn resolve_linked(workdir: &Path, session_dir: &Path, raw: &str) -> Api<PathBuf> {
-    let workdir = workdir.canonicalize().unwrap_or_else(|_| workdir.to_path_buf());
+    let workdir = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
     let roots = [
         workdir.clone(),
-        session_dir.canonicalize().unwrap_or_else(|_| session_dir.to_path_buf()),
-        std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir()),
+        session_dir
+            .canonicalize()
+            .unwrap_or_else(|_| session_dir.to_path_buf()),
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir()),
         PathBuf::from("/tmp"),
     ];
     resolve_linked_in(&workdir, &roots, raw)
@@ -310,15 +358,29 @@ fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBu
         }
         raw = path;
         let bytes = raw.as_bytes();
-        if cfg!(windows) && bytes.len() >= 4 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' && bytes[3] == b'/' {
+        if cfg!(windows)
+            && bytes.len() >= 4
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && bytes[3] == b'/'
+        {
             raw = raw[1..].to_string();
         }
     } else if let Some(colon) = raw.find(':') {
         let scheme = &raw[..colon];
-        let drive = cfg!(windows) && scheme.len() == 1 && scheme.chars().all(|c| c.is_ascii_alphabetic()) && raw[colon + 1..].starts_with(['/', '\\']);
+        let drive = cfg!(windows)
+            && scheme.len() == 1
+            && scheme.chars().all(|c| c.is_ascii_alphabetic())
+            && raw[colon + 1..].starts_with(['/', '\\']);
         let looks_like_scheme = !scheme.is_empty()
-            && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+            && scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
         if looks_like_scheme && !drive {
             return Err(bad());
         }
@@ -328,13 +390,18 @@ fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBu
         return Err(bad());
     }
     let path = workbench::expand_user(&raw);
-    let path = if path.is_absolute() { path } else { workdir.join(path) };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        workdir.join(path)
+    };
     // Resolve before checking, and refuse what cannot be resolved: the root test below is textual, so a literal
     // path still carrying `..` passes `starts_with(workdir)` while pointing outside it. canonicalize is what turns
     // the path the model wrote into the path the system would open, and a link that no longer resolves is not a
     // file to read either way.
     let within = |path: &Path| -> bool {
-        roots.iter().any(|r| path == r || path.starts_with(r)) || workbench::in_related_worktree(workdir, path)
+        roots.iter().any(|r| path == r || path.starts_with(r))
+            || workbench::in_related_worktree(workdir, path)
     };
     let path = match path.canonicalize() {
         Ok(path) => path,
@@ -348,13 +415,18 @@ fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBu
         return Err(outside());
     }
     if !path.is_file() {
-        return Err(ApiError::new(404, "This file no longer exists, or is not a regular file."));
+        return Err(ApiError::new(
+            404,
+            "This file no longer exists, or is not a regular file.",
+        ));
     }
     Ok(path)
 }
 
 fn suffix_of(path: &Path) -> String {
-    path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
 }
 
 /// The executable bit is not meaningful on Windows; the extension allowlist still applies there.
@@ -384,46 +456,116 @@ fn file_preview(path: &Path) -> Api<Value> {
         out
     };
     let image = matches!(suffix.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
-    if matches!(suffix.as_str(), "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "zip") {
-        return Err(ApiError::with(415, "This document type has no inline preview. Download it or open it with an app instead.", "error", &[("file", info)]));
+    if matches!(
+        suffix.as_str(),
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "zip"
+    ) {
+        return Err(ApiError::with(
+            415,
+            "This document type has no inline preview. Download it or open it with an app instead.",
+            "error",
+            &[("file", info)],
+        ));
     }
     if suffix == "pdf" {
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if size > PREVIEW_MAX {
-            return Err(ApiError::with(413, "PDF preview is limited to 30 MB. Use Download or Open in app.", "error", &[("file", info)]));
+            return Err(ApiError::with(
+                413,
+                "PDF preview is limited to 30 MB. Use Download or Open in app.",
+                "error",
+                &[("file", info)],
+            ));
         }
         let mut head = [0u8; 5];
-        let ok = fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok_and(|_| head.starts_with(b"%PDF-"));
+        let ok = fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut head))
+            .is_ok_and(|_| head.starts_with(b"%PDF-"));
         if !ok {
-            return Err(ApiError::with(415, "This file does not look like a PDF.", "error", &[("file", info)]));
+            return Err(ApiError::with(
+                415,
+                "This file does not look like a PDF.",
+                "error",
+                &[("file", info)],
+            ));
         }
         return Ok(with(json!({"kind": "pdf", "size": size})));
     }
-    let limit = if image { IMAGE_MAX as u64 } else { TEXT_PREVIEW_MAX };
-    let size = fs::metadata(path).map(|m| m.len()).map_err(|_| ApiError::with(404, "This file could not be found or read.", "error", &[("file", info.clone())]))?;
+    let limit = if image {
+        IMAGE_MAX as u64
+    } else {
+        TEXT_PREVIEW_MAX
+    };
+    let size = fs::metadata(path).map(|m| m.len()).map_err(|_| {
+        ApiError::with(
+            404,
+            "This file could not be found or read.",
+            "error",
+            &[("file", info.clone())],
+        )
+    })?;
     if size > limit {
-        return Err(ApiError::with(413, &format!("This file is too large to preview (limit {} MB). Download it or open it with an app instead.", limit / 1_000_000), "error", &[("file", info)]));
+        return Err(ApiError::with(
+            413,
+            &format!(
+                "This file is too large to preview (limit {} MB). Download it or open it with an app instead.",
+                limit / 1_000_000
+            ),
+            "error",
+            &[("file", info)],
+        ));
     }
     if image {
         return Ok(with(json!({"kind": "image", "size": size})));
     }
-    let data = fs::read(path).map_err(|_| ApiError::with(404, "This file could not be found or read.", "error", &[("file", info.clone())]))?;
+    let data = fs::read(path).map_err(|_| {
+        ApiError::with(
+            404,
+            "This file could not be found or read.",
+            "error",
+            &[("file", info.clone())],
+        )
+    })?;
     if data.len() as u64 > limit {
-        return Err(ApiError::with(413, "This file grew beyond the preview limit. Download it instead.", "error", &[("file", info)]));
+        return Err(ApiError::with(
+            413,
+            "This file grew beyond the preview limit. Download it instead.",
+            "error",
+            &[("file", info)],
+        ));
     }
     let text = match String::from_utf8(data.clone()) {
         Ok(text) => text,
-        Err(_) => return Err(ApiError::with(415, "This is a binary file or not UTF-8 text. Download it or open it with an app instead.", "error", &[("file", info)])),
+        Err(_) => {
+            return Err(ApiError::with(
+                415,
+                "This is a binary file or not UTF-8 text. Download it or open it with an app instead.",
+                "error",
+                &[("file", info)],
+            ));
+        }
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
-    if text.chars().any(|c| (c as u32) < 32 && !matches!(c, '\n' | '\r' | '\t' | '\u{c}')) {
-        return Err(ApiError::with(415, "This is a binary file or not UTF-8 text. Download it or open it with an app instead.", "error", &[("file", info)]));
+    if text
+        .chars()
+        .any(|c| (c as u32) < 32 && !matches!(c, '\n' | '\r' | '\t' | '\u{c}'))
+    {
+        return Err(ApiError::with(
+            415,
+            "This is a binary file or not UTF-8 text. Download it or open it with an app instead.",
+            "error",
+            &[("file", info)],
+        ));
     }
     if matches!(suffix.as_str(), "csv" | "tsv") {
         let (rows, cut) = workbench::csv_rows(&text, if suffix == "tsv" { '\t' } else { ',' });
-        return Ok(with(json!({"kind": "csv", "size": data.len(), "rows": rows, "cut": cut})));
+        return Ok(with(
+            json!({"kind": "csv", "size": data.len(), "rows": rows, "cut": cut}),
+        ));
     }
-    Ok(with(json!({"kind": if matches!(suffix.as_str(), "html" | "htm") { "html" } else { "text" }, "size": data.len(), "text": text})))
+    Ok(with(
+        json!({"kind": if matches!(suffix.as_str(), "html" | "htm") { "html" } else { "text" }, "size": data.len(), "text": text}),
+    ))
 }
 
 fn linked_file_action(path: &Path, action: &str, browser_url: &str, editor: &str) -> Api<()> {
@@ -432,19 +574,42 @@ fn linked_file_action(path: &Path, action: &str, browser_url: &str, editor: &str
         return Err(ApiError::new(400, "Unknown file action."));
     }
     if action == "open" && !truthy(&info["can_open"]) {
-        return Err(ApiError::new(415, "This type of file is not opened automatically. Use Show in folder or Download instead."));
+        return Err(ApiError::new(
+            415,
+            "This type of file is not opened automatically. Use Show in folder or Download instead.",
+        ));
     }
     if action == "preview" && !truthy(&info["can_preview"]) {
-        return Err(ApiError::new(415, "Preview is available for PDFs and images on macOS."));
+        return Err(ApiError::new(
+            415,
+            "Preview is available for PDFs and images on macOS.",
+        ));
     }
     if action == "browser" && (!truthy(&info["can_browse"]) || browser_url.is_empty()) {
-        return Err(ApiError::new(415, "Open in browser is available for HTML pages."));
+        return Err(ApiError::new(
+            415,
+            "Open in browser is available for HTML pages.",
+        ));
     }
-    if action == "editor" && (!truthy(&info["can_edit"]) || !matches!(editor, "code" | "cursor" | "windsurf" | "zed")) {
-        return Err(ApiError::new(415, "Choose a supported editor and a text or code file."));
+    if action == "editor"
+        && (!truthy(&info["can_edit"]) || !matches!(editor, "code" | "cursor" | "windsurf" | "zed"))
+    {
+        return Err(ApiError::new(
+            415,
+            "Choose a supported editor and a text or code file.",
+        ));
     }
-    let target = if action == "browser" { browser_url.to_string() } else { path.display().to_string() };
-    let refuse = || ApiError::new(409, "The system could not open this file. Use Download or Copy path instead.");
+    let target = if action == "browser" {
+        browser_url.to_string()
+    } else {
+        path.display().to_string()
+    };
+    let refuse = || {
+        ApiError::new(
+            409,
+            "The system could not open this file. Use Download or Copy path instead.",
+        )
+    };
     if cfg!(windows) && matches!(action, "open" | "browser") {
         return platform::open_with_default(&target).map_err(|_| refuse());
     }
@@ -462,18 +627,33 @@ fn linked_file_action(path: &Path, action: &str, browser_url: &str, editor: &str
     } else if cfg!(windows) {
         vec!["explorer.exe".into(), "/select,".into(), target]
     } else {
-        let shown = if action == "reveal" { path.parent().map(|p| p.display().to_string()).unwrap_or(target) } else { target };
+        let shown = if action == "reveal" {
+            path.parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or(target)
+        } else {
+            target
+        };
         vec!["xdg-open".into(), shown]
     };
     // Paths are absolute, separate argv entries: spaces, quotes and shell syntax are just filename characters.
     let mut command = std::process::Command::new(&args[0]);
-    command.args(&args[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    command
+        .args(&args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     let mut child = command.spawn().map_err(|_| refuse())?;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) => return Err(ApiError::new(409, "The system could not open this file. Check that a suitable application is installed.")),
+            Ok(Some(_)) => {
+                return Err(ApiError::new(
+                    409,
+                    "The system could not open this file. Check that a suitable application is installed.",
+                ));
+            }
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 return Err(refuse());
@@ -526,7 +706,11 @@ impl HubApi for HubShared {
 
     fn list_project(&self, path: &str, listed: bool) -> workbench::Result<String> {
         hub_list_project(path, listed).map_err(|e| {
-            WorkbenchError::coded(e.payload["error"].as_str().unwrap_or_default().to_string(), e.status, e.payload["code"].as_str().unwrap_or("error"))
+            WorkbenchError::coded(
+                e.payload["error"].as_str().unwrap_or_default().to_string(),
+                e.status,
+                e.payload["code"].as_str().unwrap_or("error"),
+            )
         })
     }
 
@@ -577,24 +761,34 @@ impl Hub {
         lock(self.controllers()).values().any(|c| c.busy())
     }
 
-
     fn folder(&self, raw: Option<&Value>) -> Api<PathBuf> {
         let path = match raw.filter(|v| truthy(v)) {
             Some(v) => workbench::expand_user(&crate::export::pystr(v)),
             None => self.cwd.clone(),
         };
         if !path.exists() {
-            return Err(ApiError::new(400, &format!("{} does not exist.", path.display())));
+            return Err(ApiError::new(
+                400,
+                &format!("{} does not exist.", path.display()),
+            ));
         }
         if !path.is_dir() {
-            return Err(ApiError::new(400, &format!("{} is not a folder.", path.display())));
+            return Err(ApiError::new(
+                400,
+                &format!("{} is not a folder.", path.display()),
+            ));
         }
         Ok(path.canonicalize().unwrap_or(path))
     }
 
     /// An explicit No project selection is different from omitting cwd (the server's launch folder).
     fn location(&self, data: &Value) -> Api<Option<PathBuf>> {
-        if matches!(data.get("no_project"), Some(Value::Bool(true)) | Some(Value::String(_))) && data.get("no_project").is_some_and(|v| v == &json!(true) || v == &json!("1"))
+        if matches!(
+            data.get("no_project"),
+            Some(Value::Bool(true)) | Some(Value::String(_))
+        ) && data
+            .get("no_project")
+            .is_some_and(|v| v == &json!(true) || v == &json!("1"))
             || data.get("project").is_some_and(Value::is_null)
         {
             return Ok(None);
@@ -607,10 +801,17 @@ impl Hub {
             return Ok(Arc::clone(found));
         }
         let d = home::sessions_dir().join(sid);
-        if sid.contains('/') || sid.contains('\\') || sid == "." || sid == ".." || !d.join("session.json").is_file() {
+        if sid.contains('/')
+            || sid.contains('\\')
+            || sid == "."
+            || sid == ".."
+            || !d.join("session.json").is_file()
+        {
             return Err(ApiError::new(404, "No such session."));
         }
-        let cwd = session::info(&d).and_then(|s| s.cwd().map(PathBuf::from)).unwrap_or_else(|| self.cwd.clone());
+        let cwd = session::info(&d)
+            .and_then(|s| s.cwd().map(PathBuf::from))
+            .unwrap_or_else(|| self.cwd.clone());
         // The map is not held while a session is opened: that reads its files and starts its watcher.
         let controller = Controller::open(&d, &cwd)?;
         let mut controllers = lock(self.controllers());
@@ -625,7 +826,19 @@ impl Hub {
     fn listed_sessions(&self) -> Vec<session::SessionInfo> {
         let mut found = session::all_sessions();
         let known: HashSet<String> = found.iter().map(|s| s.id.clone()).collect();
-        let starting: Vec<Arc<Controller>> = lock(self.controllers()).values().filter(|c| c.busy() && !known.contains(&c.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).cloned().collect();
+        let starting: Vec<Arc<Controller>> = lock(self.controllers())
+            .values()
+            .filter(|c| {
+                c.busy()
+                    && !known.contains(
+                        &c.dir
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    )
+            })
+            .cloned()
+            .collect();
         for c in starting {
             if let Some(mut s) = session::info(&c.dir) {
                 if c.asked_at() != 0.0 {
@@ -640,7 +853,11 @@ impl Hub {
 
     fn row(&self, s: &session::SessionInfo) -> Value {
         let c = lock(self.controllers()).get(&s.id).cloned();
-        let folder = s.data.get("project").or_else(|| s.data.get("cwd")).and_then(Value::as_str);
+        let folder = s
+            .data
+            .get("project")
+            .or_else(|| s.data.get("cwd"))
+            .and_then(Value::as_str);
         json!({
             "id": s.id, "title": s.title, "updated": s.updated, "asked": s.asked,
             "project": folder.map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())).unwrap_or_else(|| "No project".into()),
@@ -654,11 +871,36 @@ impl Hub {
 
     fn overview(&self, cwd: Option<&Path>, limit: usize, every: &[Value]) -> Api<Value> {
         let found = self.listed_sessions();
-        let projects = hub_projects(self.controllers(), &self.cwd, 1_000_000, every, Some(&found));
-        let listed: HashSet<String> = projects.iter().filter_map(|p| p["path"].as_str().map(str::to_string)).collect();
-        let loose: Vec<&session::SessionInfo> = found.iter().filter(|s| s.interactive() && s.data.get("project").or_else(|| s.data.get("cwd")).is_none_or(Value::is_null)).collect();
-        let archived = loose.iter().filter(|s| truthy(s.data.get("archived").unwrap_or(&Value::Null))).count();
-        let mut rows: Vec<Value> = loose.iter().filter(|s| !truthy(s.data.get("archived").unwrap_or(&Value::Null))).map(|s| self.row(s)).collect();
+        let projects = hub_projects(
+            self.controllers(),
+            &self.cwd,
+            1_000_000,
+            every,
+            Some(&found),
+        );
+        let listed: HashSet<String> = projects
+            .iter()
+            .filter_map(|p| p["path"].as_str().map(str::to_string))
+            .collect();
+        let loose: Vec<&session::SessionInfo> = found
+            .iter()
+            .filter(|s| {
+                s.interactive()
+                    && s.data
+                        .get("project")
+                        .or_else(|| s.data.get("cwd"))
+                        .is_none_or(Value::is_null)
+            })
+            .collect();
+        let archived = loose
+            .iter()
+            .filter(|s| truthy(s.data.get("archived").unwrap_or(&Value::Null)))
+            .count();
+        let mut rows: Vec<Value> = loose
+            .iter()
+            .filter(|s| !truthy(s.data.get("archived").unwrap_or(&Value::Null)))
+            .map(|s| self.row(s))
+            .collect();
         rows.sort_by_key(|r| !truthy(&r["pinned"]));
         let all = every.iter().any(Value::is_null);
         let no_project = json!({"path": Value::Null, "name": "No project", "missing": false,
@@ -666,18 +908,36 @@ impl Hub {
                                 "count": rows.len(), "archived": archived});
         let pinned: Vec<Value> = found
             .iter()
-            .filter(|s| s.interactive() && truthy(s.data.get("pinned").unwrap_or(&Value::Null)) && !truthy(s.data.get("archived").unwrap_or(&Value::Null)))
-            .filter(|s| s.data.get("project").or_else(|| s.data.get("cwd")).and_then(Value::as_str).is_none_or(|p| listed.contains(p)))
+            .filter(|s| {
+                s.interactive()
+                    && truthy(s.data.get("pinned").unwrap_or(&Value::Null))
+                    && !truthy(s.data.get("archived").unwrap_or(&Value::Null))
+            })
+            .filter(|s| {
+                s.data
+                    .get("project")
+                    .or_else(|| s.data.get("cwd"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|p| listed.contains(p))
+            })
             .map(|s| self.row(s))
             .collect();
         let total = projects.len();
         let projects: Vec<Value> = projects.into_iter().take(limit.max(1)).collect();
         let rows = match cwd {
-            Some(cwd) => projects.iter().find(|p| p["path"].as_str() == Some(&cwd.display().to_string())).and_then(|p| p["sessions"].as_array().cloned()).unwrap_or_default(),
-            None => no_project["sessions"].as_array().cloned().unwrap_or_default(),
+            Some(cwd) => projects
+                .iter()
+                .find(|p| p["path"].as_str() == Some(&cwd.display().to_string()))
+                .and_then(|p| p["sessions"].as_array().cloned())
+                .unwrap_or_default(),
+            None => no_project["sessions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
         };
         let settings = settings::load_settings();
-        let fresh = settings::new_config(cwd.unwrap_or(&self.cwd), true, &Map::new()).map_err(ApiError::from)?;
+        let fresh = settings::new_config(cwd.unwrap_or(&self.cwd), true, &Map::new())
+            .map_err(ApiError::from)?;
         Ok(json!({
             "version": crate::cli::VERSION, "message_modes": ["steer", "queue"],
             "cwd": cwd.map(|c| c.display().to_string()), "no_project": no_project,
@@ -699,7 +959,9 @@ impl Hub {
     fn flag(&self, sid: &str, name: &str, on: bool) -> Api<()> {
         let c = self.controller(sid)?;
         let path = c.dir.join("session.json");
-        let mut data = home::read_json(&path).and_then(|v| v.as_object().cloned()).ok_or_else(|| ApiError::new(404, "No such session."))?;
+        let mut data = home::read_json(&path)
+            .and_then(|v| v.as_object().cloned())
+            .ok_or_else(|| ApiError::new(404, "No such session."))?;
         if on {
             data.insert(name.to_string(), json!(true));
         } else {
@@ -708,7 +970,8 @@ impl Hub {
         if name == "archived" && on {
             data.shift_remove("pinned"); // an archived session is out of the list, pins too
         }
-        home::atomic_write_json(&path, &Value::Object(data)).map_err(|e| ApiError::new(409, &e.to_string()))?;
+        home::atomic_write_json(&path, &Value::Object(data))
+            .map_err(|e| ApiError::new(409, &e.to_string()))?;
         c.emit(json!({"type": "flags", "state": c.state()})); // the other tabs
         Ok(())
     }
@@ -726,20 +989,37 @@ impl Hub {
             }
             let title = s.title.clone();
             let mut line = String::new();
-            let project = self.row(&s)["project"].as_str().unwrap_or_default().to_string();
-            if !title.to_lowercase().contains(&needle) && !project.to_lowercase().contains(&needle) {
-                let Ok(raw) = fs::read_to_string(s.path.join("log").join("journal.jsonl")) else { continue };
+            let project = self.row(&s)["project"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if !title.to_lowercase().contains(&needle) && !project.to_lowercase().contains(&needle)
+            {
+                let Ok(raw) = fs::read_to_string(s.path.join("log").join("journal.jsonl")) else {
+                    continue;
+                };
                 if !raw.to_lowercase().contains(&needle) {
                     continue; // most sessions are passed over without parsing
                 }
                 let said: Vec<String> = timeline_texts(&s.path);
-                let Some(found) = said.iter().flat_map(|t| t.lines()).find(|l| l.to_lowercase().contains(&needle)) else { continue };
+                let Some(found) = said
+                    .iter()
+                    .flat_map(|t| t.lines())
+                    .find(|l| l.to_lowercase().contains(&needle))
+                else {
+                    continue;
+                };
                 let lower = found.to_lowercase();
                 let at = lower.find(&needle).unwrap_or(0);
                 let chars: Vec<char> = found.chars().collect();
                 let start = at.saturating_sub(40);
                 let prefix = if at > 40 { "…" } else { "" };
-                line = format!("{prefix}{}", chars[start..(at + 80).min(chars.len())].iter().collect::<String>());
+                line = format!(
+                    "{prefix}{}",
+                    chars[start..(at + 80).min(chars.len())]
+                        .iter()
+                        .collect::<String>()
+                );
             }
             let mut row = self.row(&s);
             row["line"] = json!(line);
@@ -756,27 +1036,53 @@ impl Hub {
         if needle.is_empty() {
             return vec![];
         }
-        hub_projects(self.controllers(), cwd.unwrap_or(&self.cwd), 1_000_000, &[], None)
-            .into_iter()
-            .filter(|p| p["name"].as_str().unwrap_or_default().to_lowercase().contains(&needle) && !truthy(&p["missing"]))
-            .take(10)
-            .map(|p| json!({"path": p["path"], "name": p["name"], "count": p["count"]}))
-            .collect()
+        hub_projects(
+            self.controllers(),
+            cwd.unwrap_or(&self.cwd),
+            1_000_000,
+            &[],
+            None,
+        )
+        .into_iter()
+        .filter(|p| {
+            p["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase()
+                .contains(&needle)
+                && !truthy(&p["missing"])
+        })
+        .take(10)
+        .map(|p| json!({"path": p["path"], "name": p["name"], "count": p["count"]}))
+        .collect()
     }
 
     /// Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one.
     fn files(&self, cwd: &Path, q: &str) -> Vec<String> {
         let mut names: Option<Vec<String>> = None;
         if let Ok(out) = std::process::Command::new("git")
-            .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+            .args([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ])
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
-            && out.status.success() {
-                names = Some(String::from_utf8_lossy(&out.stdout).split('\0').filter(|n| !n.is_empty()).map(str::to_string).collect());
-            }
+            && out.status.success()
+        {
+            names = Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .split('\0')
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
         let names = names.unwrap_or_else(|| {
             let mut all = vec![];
             let mut stack = vec![cwd.to_path_buf()];
@@ -785,11 +1091,17 @@ impl Hub {
                     let path = entry.path();
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if path.is_dir() {
-                        if !name.starts_with('.') && name != "node_modules" && name != "__pycache__" {
+                        if !name.starts_with('.') && name != "node_modules" && name != "__pycache__"
+                        {
                             stack.push(path);
                         }
                     } else {
-                        all.push(path.strip_prefix(cwd).unwrap_or(&path).display().to_string());
+                        all.push(
+                            path.strip_prefix(cwd)
+                                .unwrap_or(&path)
+                                .display()
+                                .to_string(),
+                        );
                         if all.len() > FILES_MAX {
                             return all;
                         }
@@ -799,9 +1111,16 @@ impl Hub {
             all
         });
         let q = q.to_lowercase();
-        let mut hits: Vec<String> = names.into_iter().take(FILES_MAX).filter(|n| n.to_lowercase().contains(&q)).collect();
+        let mut hits: Vec<String> = names
+            .into_iter()
+            .take(FILES_MAX)
+            .filter(|n| n.to_lowercase().contains(&q))
+            .collect();
         hits.sort_by_key(|n| {
-            let base = Path::new(n).file_name().map(|b| b.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let base = Path::new(n)
+                .file_name()
+                .map(|b| b.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
             (!base.contains(&q), !base.starts_with(&q), n.len())
         });
         hits.truncate(30);
@@ -811,11 +1130,16 @@ impl Hub {
     fn commands(&self, cwd: Option<&Path>, c: Option<&Controller>) -> Vec<Value> {
         let (folder, project) = match c {
             Some(c) => (c.cwd.clone(), c.workdir() != c.cwd && true),
-            None => (cwd.map(Path::to_path_buf).unwrap_or_else(home::home), cwd.is_some_and(|c| settings::trust(c) == Some(true))),
+            None => (
+                cwd.map(Path::to_path_buf).unwrap_or_else(home::home),
+                cwd.is_some_and(|c| settings::trust(c) == Some(true)),
+            ),
         };
         let _ = project;
         let project = match c {
-            Some(c) => crate::config::truthy(&home::read_json(&c.dir.join("config.json")).unwrap_or(json!({}))["project_instructions"]),
+            Some(c) => crate::config::truthy(
+                &home::read_json(&c.dir.join("config.json")).unwrap_or(json!({}))["project_instructions"],
+            ),
             None => cwd.is_some_and(|c| settings::trust(c) == Some(true)),
         };
         crate::usercommands::available(&folder, project, &PAGE_COMMANDS)
@@ -828,20 +1152,32 @@ impl Hub {
         if !text.trim_start().starts_with('/') {
             return text.to_string();
         }
-        let project = truthy(&home::read_json(&c.dir.join("config.json")).unwrap_or(json!({}))["project_instructions"]);
-        crate::usercommands::expand(&c.cwd, text, project, &PAGE_COMMANDS).unwrap_or_else(|| text.to_string())
+        let project = truthy(
+            &home::read_json(&c.dir.join("config.json")).unwrap_or(json!({}))["project_instructions"],
+        );
+        crate::usercommands::expand(&c.cwd, text, project, &PAGE_COMMANDS)
+            .unwrap_or_else(|| text.to_string())
     }
 
     /// Images kept with the session, by name, to send again (a message tried again or edited).
     fn pictures(&self, c: &Controller, names: Option<&Value>) -> Api<Vec<(String, Vec<u8>)>> {
         let mut found = vec![];
-        for name in names.and_then(Value::as_array).into_iter().flatten().take(IMAGES_MAX) {
+        for name in names
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(IMAGES_MAX)
+        {
             let name = crate::export::pystr(name);
             let path = c.dir.join("images").join(&name);
             if !is_picture(&name) || !path.is_file() {
-                return Err(ApiError::new(404, "An image of that message is no longer there."));
+                return Err(ApiError::new(
+                    404,
+                    "An image of that message is no longer there.",
+                ));
             }
-            let data = fs::read(&path).map_err(|_| ApiError::new(404, "An image of that message is no longer there."))?;
+            let data = fs::read(&path)
+                .map_err(|_| ApiError::new(404, "An image of that message is no longer there."))?;
             found.push((name, data));
         }
         Ok(found)
@@ -852,25 +1188,54 @@ impl Hub {
     /// (code "needs_trust").
     fn create(&self, cwd: Option<&Path>, worktree: Option<&Value>) -> Api<Arc<Controller>> {
         if Workbench::config_problem().is_some() {
-            return Err(ApiError::new(409, "Fix the invalid configuration in Service health before starting a conversation."));
+            return Err(ApiError::new(
+                409,
+                "Fix the invalid configuration in Service health before starting a conversation.",
+            ));
         }
         if let Some(cwd) = cwd
-            && settings::trust(cwd).is_none() {
-                return Err(ApiError::with(409, "Do you trust the files in this folder?", "needs_trust", &[("project", json!(settings::project_key(cwd)))]));
-            }
-        if worktree.is_some_and(truthy) {
-            return Err(ApiError::coded(501, "Git worktrees are not part of handfree.", "unsupported"));
+            && settings::trust(cwd).is_none()
+        {
+            return Err(ApiError::with(
+                409,
+                "Do you trust the files in this folder?",
+                "needs_trust",
+                &[("project", json!(settings::project_key(cwd)))],
+            ));
         }
-        let d = session::create(cwd.unwrap_or(&self.cwd), true, &Map::new(), cwd.is_some()).map_err(ApiError::from)?;
-        let hidden = settings::load_settings().get("web_projects").and_then(|p| p.get("hidden")).and_then(Value::as_array).is_some_and(|h| h.iter().any(|p| p.as_str() == cwd.map(|c| c.display().to_string()).as_deref()));
-        if hidden
-            && let Some(cwd) = cwd {
-                let _ = hub_list_project(&cwd.display().to_string(), true);
-            }
-        let info = session::info(&d).ok_or_else(|| ApiError::new(409, "The session could not be created."))?;
-        let cwd = info.cwd().map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
+        if worktree.is_some_and(truthy) {
+            return Err(ApiError::coded(
+                501,
+                "Git worktrees are not part of handfree.",
+                "unsupported",
+            ));
+        }
+        let d = session::create(cwd.unwrap_or(&self.cwd), true, &Map::new(), cwd.is_some())
+            .map_err(ApiError::from)?;
+        let hidden = settings::load_settings()
+            .get("web_projects")
+            .and_then(|p| p.get("hidden"))
+            .and_then(Value::as_array)
+            .is_some_and(|h| {
+                h.iter()
+                    .any(|p| p.as_str() == cwd.map(|c| c.display().to_string()).as_deref())
+            });
+        if hidden && let Some(cwd) = cwd {
+            let _ = hub_list_project(&cwd.display().to_string(), true);
+        }
+        let info = session::info(&d)
+            .ok_or_else(|| ApiError::new(409, "The session could not be created."))?;
+        let cwd = info
+            .cwd()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.cwd.clone());
         let controller = Controller::open(&d, &cwd)?;
-        lock(self.controllers()).insert(d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), Arc::clone(&controller));
+        lock(self.controllers()).insert(
+            d.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            Arc::clone(&controller),
+        );
         Ok(controller)
     }
 
@@ -879,11 +1244,17 @@ impl Hub {
         let c = self.controller(sid)?;
         c.idle()?;
         if c.locked_elsewhere(c.busy()) {
-            return Err(ApiError::new(409, "This session is working in another process. Stop it before deleting it."));
+            return Err(ApiError::new(
+                409,
+                "This session is working in another process. Stop it before deleting it.",
+            ));
         }
         let owned = self.workbench.owned_terminals(sid);
         if owned.iter().any(|t| t.running()) {
-            return Err(ApiError::new(409, "Close this conversation's integrated terminals before deleting it."));
+            return Err(ApiError::new(
+                409,
+                "Close this conversation's integrated terminals before deleting it.",
+            ));
         }
         for terminal in owned {
             self.workbench.forget_terminal(&terminal.id);
@@ -892,7 +1263,12 @@ impl Hub {
         c.close();
         lock(self.controllers()).remove(sid);
         // Its directory is moved to trash/ under FreeHand's home, not deleted.
-        crate::session::trash(&c.dir).map_err(|e| ApiError::new(409, &format!("The session could not be moved to Trash ({e}).")))?;
+        crate::session::trash(&c.dir).map_err(|e| {
+            ApiError::new(
+                409,
+                &format!("The session could not be moved to Trash ({e})."),
+            )
+        })?;
         Ok(())
     }
 
@@ -928,14 +1304,31 @@ impl Hub {
         if truthy(s.get("gateway").unwrap_or(&Value::Null)) {
             return Value::Null;
         }
-        let name = s.get("provider").and_then(Value::as_str).unwrap_or("openai-responses");
-        let Ok(kind) = crate::providers::ProviderKind::parse(Some(name)) else { return Value::Null };
+        let name = s
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("openai-responses");
+        let Ok(kind) = crate::providers::ProviderKind::parse(Some(name)) else {
+            return Value::Null;
+        };
         let own = kind.api_base().trim_end_matches('/');
-        let base = s.get("api_base").and_then(Value::as_str).unwrap_or(own).trim_end_matches('/').to_string();
+        let base = s
+            .get("api_base")
+            .and_then(Value::as_str)
+            .unwrap_or(own)
+            .trim_end_matches('/')
+            .to_string();
         if name == "openai-responses" && base == own {
-            return json!(if crate::auth::Store::new().has_login() { "chatgpt" } else { "openai" });
+            return json!(if crate::auth::Store::new().has_login() {
+                "chatgpt"
+            } else {
+                "openai"
+            });
         }
-        crate::connections::services().find(|svc| svc.provider == name && svc.api_base.trim_end_matches('/') == base).map(|svc| json!(svc.name)).unwrap_or(Value::Null)
+        crate::connections::services()
+            .find(|svc| svc.provider == name && svc.api_base.trim_end_matches('/') == base)
+            .map(|svc| json!(svc.name))
+            .unwrap_or(Value::Null)
     }
 
     /// An API key typed into the page: kept in auth.json like `handfree login <service>` keeps it.
@@ -947,9 +1340,18 @@ impl Hub {
             return Err(ApiError::new(400, "No key was given."));
         }
         let store = crate::auth::Store::new();
-        let others = store.has_login() || crate::auth::api_key(spec.api_key_env).is_some() || crate::connections::services().any(|s| crate::auth::api_key(s.api_key_env).is_some());
-        let preset = if make_default || !others { Some(self.preset(service)?) } else { None };
-        store.set_api_key(spec.api_key_env, Some(key.trim())).map_err(|e| ApiError::new(409, &e))?;
+        let others = store.has_login()
+            || crate::auth::api_key(spec.api_key_env).is_some()
+            || crate::connections::services()
+                .any(|s| crate::auth::api_key(s.api_key_env).is_some());
+        let preset = if make_default || !others {
+            Some(self.preset(service)?)
+        } else {
+            None
+        };
+        store
+            .set_api_key(spec.api_key_env, Some(key.trim()))
+            .map_err(|e| ApiError::new(409, &e))?;
         if let Some(preset) = preset {
             let _ = crate::connections::set_default_provider(spec.provider, &preset);
         }
@@ -967,7 +1369,10 @@ impl Hub {
             }
             other => {
                 let Some(spec) = crate::connections::service(other) else {
-                    return Err(ApiError::new(400, &format!("Unknown service {}.", pyjson::py_repr(other))));
+                    return Err(ApiError::new(
+                        400,
+                        &format!("Unknown service {}.", pyjson::py_repr(other)),
+                    ));
                 };
                 if !spec.api_base.is_empty() {
                     preset.insert("api_base".into(), json!(spec.api_base));
@@ -984,19 +1389,25 @@ impl Hub {
             "chatgpt" => ("openai-responses", self.preset("chatgpt")?),
             other => {
                 let Some(spec) = crate::connections::service(other) else {
-                    return Err(ApiError::new(400, &format!("Unknown service {}.", pyjson::py_repr(other))));
+                    return Err(ApiError::new(
+                        400,
+                        &format!("Unknown service {}.", pyjson::py_repr(other)),
+                    ));
                 };
                 (spec.provider, self.preset(other)?)
             }
         };
-        crate::connections::set_default_provider(provider, &preset).map_err(|e| ApiError::new(409, &e))?;
+        crate::connections::set_default_provider(provider, &preset)
+            .map_err(|e| ApiError::new(409, &e))?;
         Ok(())
     }
 
     fn sign_out(&self, service: &str) -> Api<()> {
         let store = crate::auth::Store::new();
         if let Some(spec) = crate::connections::service(service) {
-            store.set_api_key(spec.api_key_env, None).map_err(|e| ApiError::new(409, &e))?;
+            store
+                .set_api_key(spec.api_key_env, None)
+                .map_err(|e| ApiError::new(409, &e))?;
         } else if service == "chatgpt" {
             crate::auth::logout(&store).map_err(|e| ApiError::new(409, &e))?;
         } else {
@@ -1054,9 +1465,11 @@ impl Hub {
     fn preview_url(self: &Arc<Self>, path: &Path) -> String {
         let mut url = lock(&self.preview_url).clone();
         if url.is_none() {
-            let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return String::new() };
+            let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+                return String::new();
+            };
             let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-        let me = Arc::clone(self);
+            let me = Arc::clone(self);
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let me = Arc::clone(&me);
@@ -1074,20 +1487,30 @@ impl Hub {
             None => {
                 let grant = token_urlsafe(24);
                 if previews.len() >= 128
-                    && let Some(first) = previews.keys().next().cloned() {
-                        previews.remove(&first);
-                    }
+                    && let Some(first) = previews.keys().next().cloned()
+                {
+                    previews.remove(&first);
+                }
                 previews.insert(grant.clone(), root);
                 grant
             }
         };
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         format!("{base}/{grant}/{}", percent_encode(&name, ""))
     }
 }
 
 fn setting_keys() -> [&'static str; 5] {
-    ["show_thinking", "web_theme", "notify", "progress_updates", "next_question"]
+    [
+        "show_thinking",
+        "web_theme",
+        "notify",
+        "progress_updates",
+        "next_question",
+    ]
 }
 
 /// Every credential handfree could use; never the credentials themselves.
@@ -1095,13 +1518,21 @@ fn credentials() -> Vec<Value> {
     let store = crate::auth::Store::new();
     let acct = store.active().unwrap_or_default();
     let signed_in = truthy(acct.get("refresh_token").unwrap_or(&Value::Null));
-    let mut rows = vec![json!({"id": "chatgpt", "label": "ChatGPT", "name": "ChatGPT", "present": signed_in,
+    let mut rows = vec![
+        json!({"id": "chatgpt", "label": "ChatGPT", "name": "ChatGPT", "present": signed_in,
                               "source": if signed_in { "sign-in" } else { "" },
                               "detail": if signed_in { crate::export::pystr(acct.get("email").or_else(|| acct.get("plan")).unwrap_or(&json!(""))) } else { String::new() },
-                              "primary": true})];
+                              "primary": true}),
+    ];
     for spec in crate::connections::services() {
         let env = spec.api_key_env;
-        let source = if std::env::var(env).is_ok_and(|v| !v.is_empty()) { "environment" } else if store.api_keys().iter().any(|(k, _)| k == env) { "saved" } else { "" };
+        let source = if std::env::var(env).is_ok_and(|v| !v.is_empty()) {
+            "environment"
+        } else if store.api_keys().iter().any(|(k, _)| k == env) {
+            "saved"
+        } else {
+            ""
+        };
         rows.push(json!({"id": spec.name, "label": format!("{} API key", spec.label), "name": spec.label, "present": !source.is_empty(),
                          "source": source, "detail": env, "provider": spec.provider, "primary": matches!(spec.name, "openai" | "anthropic")}));
     }
@@ -1109,17 +1540,43 @@ fn credentials() -> Vec<Value> {
 }
 
 /// The sidebar's projects, each a folder with its sessions.
-fn hub_projects(controllers: &Mutex<HashMap<String, Arc<Controller>>>, cwd: &Path, limit: usize, every: &[Value], found: Option<&[session::SessionInfo]>) -> Vec<Value> {
-    let saved = settings::load_settings().get("web_projects").cloned().unwrap_or(json!({}));
+fn hub_projects(
+    controllers: &Mutex<HashMap<String, Arc<Controller>>>,
+    cwd: &Path,
+    limit: usize,
+    every: &[Value],
+    found: Option<&[session::SessionInfo]>,
+) -> Vec<Value> {
+    let saved = settings::load_settings()
+        .get("web_projects")
+        .cloned()
+        .unwrap_or(json!({}));
     let mut rows: Vec<(String, Vec<Value>)> = vec![];
     let mut archived: HashMap<String, usize> = HashMap::new();
     let found: Vec<session::SessionInfo> = match found {
-        Some(f) => f.iter().map(|s| session::SessionInfo { id: s.id.clone(), path: s.path.clone(), data: s.data.clone(), meta: s.meta.clone(), turns: s.turns, updated: s.updated, asked: s.asked, has_messages: s.has_messages, title: s.title.clone() }).collect(),
+        Some(f) => f
+            .iter()
+            .map(|s| session::SessionInfo {
+                id: s.id.clone(),
+                path: s.path.clone(),
+                data: s.data.clone(),
+                meta: s.meta.clone(),
+                turns: s.turns,
+                updated: s.updated,
+                asked: s.asked,
+                has_messages: s.has_messages,
+                title: s.title.clone(),
+            })
+            .collect(),
         None => session::all_sessions(),
     };
     let row_of = |s: &session::SessionInfo| -> Value {
         let c = lock(controllers).get(&s.id).cloned();
-        let folder = s.data.get("project").or_else(|| s.data.get("cwd")).and_then(Value::as_str);
+        let folder = s
+            .data
+            .get("project")
+            .or_else(|| s.data.get("cwd"))
+            .and_then(Value::as_str);
         json!({
             "id": s.id, "title": s.title, "updated": s.updated, "asked": s.asked,
             "project": folder.map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())).unwrap_or_else(|| "No project".into()),
@@ -1130,7 +1587,11 @@ fn hub_projects(controllers: &Mutex<HashMap<String, Arc<Controller>>>, cwd: &Pat
         })
     };
     for s in &found {
-        let folder = s.data.get("project").or_else(|| s.data.get("cwd")).and_then(Value::as_str);
+        let folder = s
+            .data
+            .get("project")
+            .or_else(|| s.data.get("cwd"))
+            .and_then(Value::as_str);
         if !s.interactive() {
             continue;
         }
@@ -1152,21 +1613,56 @@ fn hub_projects(controllers: &Mutex<HashMap<String, Arc<Controller>>>, cwd: &Pat
     }
     let mut fresh: Vec<String> = vec![];
     let mut candidates: Vec<String> = vec![cwd.display().to_string()];
-    candidates.extend(saved.get("added").and_then(Value::as_array).into_iter().flatten().rev().filter_map(Value::as_str).map(str::to_string));
+    candidates.extend(
+        saved
+            .get("added")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter_map(Value::as_str)
+            .map(str::to_string),
+    );
     for p in candidates {
-        if !rows.iter().any(|(known, _)| *known == p) && !fresh.contains(&p) && Path::new(&p).is_dir() {
+        if !rows.iter().any(|(known, _)| *known == p)
+            && !fresh.contains(&p)
+            && Path::new(&p).is_dir()
+        {
             fresh.push(p);
         }
     }
-    let hidden: HashSet<String> = saved.get("hidden").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+    let hidden: HashSet<String> = saved
+        .get("hidden")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
     let here = cwd.display().to_string();
     let hidden: HashSet<String> = hidden.into_iter().filter(|h| *h != here).collect();
-    let every: HashSet<String> = every.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    let every: HashSet<String> = every
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
     let mut shown: Vec<String> = rows.iter().map(|(p, _)| p.clone()).collect();
     shown.extend(fresh.into_iter().filter(|p| !hidden.contains(p)));
     shown.retain(|p| !hidden.contains(p));
-    let names: Vec<String> = shown.iter().map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone())).collect();
-    let twice: HashSet<String> = names.iter().filter(|n| names.iter().filter(|m| *m == *n).count() > 1).cloned().collect();
+    let names: Vec<String> = shown
+        .iter()
+        .map(|p| {
+            Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.clone())
+        })
+        .collect();
+    let twice: HashSet<String> = names
+        .iter()
+        .filter(|n| names.iter().filter(|m| *m == *n).count() > 1)
+        .cloned()
+        .collect();
     shown
         .into_iter()
         .zip(names)
@@ -1189,10 +1685,16 @@ fn hub_list_project(raw: &str, listed: bool) -> Api<String> {
     let path = if listed {
         let p = PathBuf::from(raw);
         if !p.exists() {
-            return Err(ApiError::new(400, &format!("{} does not exist.", p.display())));
+            return Err(ApiError::new(
+                400,
+                &format!("{} does not exist.", p.display()),
+            ));
         }
         if !p.is_dir() {
-            return Err(ApiError::new(400, &format!("{} is not a folder.", p.display())));
+            return Err(ApiError::new(
+                400,
+                &format!("{} is not a folder.", p.display()),
+            ));
         }
         p.canonicalize().unwrap_or(p).display().to_string()
     } else {
@@ -1201,16 +1703,51 @@ fn hub_list_project(raw: &str, listed: bool) -> Api<String> {
     if path.is_empty() {
         return Err(ApiError::new(400, "Which folder?"));
     }
-    let saved = settings::load_settings().get("web_projects").cloned().unwrap_or(json!({}));
-    let added: Vec<String> = saved.get("added").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|p| *p != path).map(str::to_string).collect();
-    let hidden: Vec<String> = saved.get("hidden").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|p| *p != path).map(str::to_string).collect();
+    let saved = settings::load_settings()
+        .get("web_projects")
+        .cloned()
+        .unwrap_or(json!({}));
+    let added: Vec<String> = saved
+        .get("added")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|p| *p != path)
+        .map(str::to_string)
+        .collect();
+    let hidden: Vec<String> = saved
+        .get("hidden")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|p| *p != path)
+        .map(str::to_string)
+        .collect();
     let mut next = Map::new();
     if listed {
-        next.insert("added".into(), json!(added.into_iter().chain(std::iter::once(path.clone())).collect::<Vec<_>>()));
+        next.insert(
+            "added".into(),
+            json!(
+                added
+                    .into_iter()
+                    .chain(std::iter::once(path.clone()))
+                    .collect::<Vec<_>>()
+            ),
+        );
         next.insert("hidden".into(), json!(hidden));
     } else {
         next.insert("added".into(), json!(added));
-        next.insert("hidden".into(), json!(hidden.into_iter().chain(std::iter::once(path.clone())).collect::<Vec<_>>()));
+        next.insert(
+            "hidden".into(),
+            json!(
+                hidden
+                    .into_iter()
+                    .chain(std::iter::once(path.clone()))
+                    .collect::<Vec<_>>()
+            ),
+        );
     }
     settings::save_setting("web_projects", Value::Object(next)).map_err(ApiError::from)?;
     Ok(path)
@@ -1228,7 +1765,10 @@ fn timeline_texts(dir: &Path) -> Vec<String> {
 }
 
 fn token_urlsafe(bytes: usize) -> String {
-    base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, home::random_bytes(bytes))
+    base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        home::random_bytes(bytes),
+    )
 }
 
 /// A model list for the browser: the connection's saved list when it has one, with the reasoning efforts each
@@ -1237,16 +1777,25 @@ fn models_reply(cfg: &Map<String, Value>) -> Api<Value> {
     let config = crate::config::Config(cfg.clone());
     let mut models = crate::connections::saved_models(cfg).unwrap_or_default();
     // The model a connection is set to is one it offers, even when no list was saved for it.
-    if let Some(current) = cfg.get("model").and_then(Value::as_str).filter(|m| !m.is_empty())
-        && !models.iter().any(|m| m == current) {
-            models.push(current.to_string());
-        }
+    if let Some(current) = cfg
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        && !models.iter().any(|m| m == current)
+    {
+        models.push(current.to_string());
+    }
     let mut efforts = Map::new();
     for name in &models {
-        efforts.insert(name.clone(), json!(control::model_efforts(&config, Some(name))));
+        efforts.insert(
+            name.clone(),
+            json!(control::model_efforts(&config, Some(name))),
+        );
     }
-    Ok(json!({"models": models, "current": cfg.get("model").cloned().unwrap_or(Value::Null),
-               "models_scope": Value::Null, "efforts": efforts}))
+    Ok(
+        json!({"models": models, "current": cfg.get("model").cloned().unwrap_or(Value::Null),
+               "models_scope": Value::Null, "efforts": efforts}),
+    )
 }
 
 /// What a panic carried, as text. Never shown as the message: the technical detail is kept apart.
@@ -1286,15 +1835,28 @@ struct Response {
 
 impl Response {
     fn new(status: u16, kind: &str, body: Vec<u8>) -> Response {
-        Response { status, kind: kind.to_string(), body, headers: vec![] }
+        Response {
+            status,
+            kind: kind.to_string(),
+            body,
+            headers: vec![],
+        }
     }
 
     fn json(payload: &Value, status: u16) -> Response {
-        Response::new(status, "application/json; charset=utf-8", pyjson::unicode(payload).into_bytes())
+        Response::new(
+            status,
+            "application/json; charset=utf-8",
+            pyjson::unicode(payload).into_bytes(),
+        )
     }
 
     fn text(status: u16, body: &str) -> Response {
-        Response::new(status, "text/plain; charset=utf-8", body.as_bytes().to_vec())
+        Response::new(
+            status,
+            "text/plain; charset=utf-8",
+            body.as_bytes().to_vec(),
+        )
     }
 
     fn header(mut self, name: &str, value: &str) -> Response {
@@ -1339,39 +1901,76 @@ struct Server {
 
 impl Server {
     fn own_origin(&self) -> [String; 2] {
-        [format!("http://127.0.0.1:{}", self.port), format!("http://localhost:{}", self.port)]
+        [
+            format!("http://127.0.0.1:{}", self.port),
+            format!("http://localhost:{}", self.port),
+        ]
     }
 
     /// The three checks that keep the API to the person who started it.
     fn allowed(&self, request: &Request, changing: bool) -> bool {
-        let host = request.headers.get("host").map(String::as_str).unwrap_or_default();
-        if !self.own_origin().iter().any(|o| o == &format!("http://{host}")) {
+        let host = request
+            .headers
+            .get("host")
+            .map(String::as_str)
+            .unwrap_or_default();
+        if !self
+            .own_origin()
+            .iter()
+            .any(|o| o == &format!("http://{host}"))
+        {
             return false;
         }
         if let Some(origin) = request.headers.get("origin")
-            && !self.own_origin().contains(origin) {
-                return false;
-            }
-        if changing && request.headers.get("content-type").map(|c| c.split(';').next().unwrap_or("").trim()).unwrap_or_default() != "application/json" {
+            && !self.own_origin().contains(origin)
+        {
+            return false;
+        }
+        if changing
+            && request
+                .headers
+                .get("content-type")
+                .map(|c| c.split(';').next().unwrap_or("").trim())
+                .unwrap_or_default()
+                != "application/json"
+        {
             return false; // a plain form posted from another page cannot be JSON
         }
         let cookie = cookie_name(self.port);
         let mut given = String::new();
-        for part in request.headers.get("cookie").map(String::as_str).unwrap_or_default().split(';') {
+        for part in request
+            .headers
+            .get("cookie")
+            .map(String::as_str)
+            .unwrap_or_default()
+            .split(';')
+        {
             let (name, value) = part.trim().split_once('=').unwrap_or((part.trim(), ""));
             if name == cookie {
                 given = value.to_string();
             }
         }
-        if let Some(bearer) = request.headers.get("authorization").filter(|b| b.starts_with("Bearer ")) {
+        if let Some(bearer) = request
+            .headers
+            .get("authorization")
+            .filter(|b| b.starts_with("Bearer "))
+        {
             given = bearer[7..].to_string();
         }
         same_secret(&given, &self.hub.token)
     }
 
     fn reply(&self, stream: &mut TcpStream, response: Response, close: bool) {
-        let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason(response.status));
-        head.push_str(&format!("Server: handfree\r\nContent-Type: {}\r\nContent-Length: {}\r\n", response.kind, response.body.len()));
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\n",
+            response.status,
+            reason(response.status)
+        );
+        head.push_str(&format!(
+            "Server: handfree\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+            response.kind,
+            response.body.len()
+        ));
         head.push_str("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n");
         if close {
             head.push_str("Connection: close\r\n");
@@ -1396,12 +1995,33 @@ impl Server {
     fn get(&self, stream: &mut TcpStream, request: Request) {
         if request.path == "/" && request.query.contains_key("token") {
             // The address `handfree web` opened: keep the token, drop it.
-            let ok = same_secret(request.query.get("token").map(String::as_str).unwrap_or_default(), &self.hub.token);
-            let host = request.headers.get("host").map(String::as_str).unwrap_or_default();
-            let ok = ok && self.own_origin().iter().any(|o| o == &format!("http://{host}"));
-            let cookie = format!("{}={}; HttpOnly; SameSite=Strict; Path=/", cookie_name(self.port), self.hub.token);
+            let ok = same_secret(
+                request
+                    .query
+                    .get("token")
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+                &self.hub.token,
+            );
+            let host = request
+                .headers
+                .get("host")
+                .map(String::as_str)
+                .unwrap_or_default();
+            let ok = ok
+                && self
+                    .own_origin()
+                    .iter()
+                    .any(|o| o == &format!("http://{host}"));
+            let cookie = format!(
+                "{}={}; HttpOnly; SameSite=Strict; Path=/",
+                cookie_name(self.port),
+                self.hub.token
+            );
             let response = if ok {
-                Response::text(303, "").header("Location", "/").header("Set-Cookie", &cookie)
+                Response::text(303, "")
+                    .header("Location", "/")
+                    .header("Set-Cookie", &cookie)
             } else {
                 Response::text(403, "This link is not valid for the running server.\n")
             };
@@ -1413,7 +2033,11 @@ impl Server {
             return;
         }
         if let Some((kind, data)) = self.assets.get(&request.path) {
-            let data: Vec<u8> = if request.path == "/" { themed(data) } else { data.to_vec() };
+            let data: Vec<u8> = if request.path == "/" {
+                themed(data)
+            } else {
+                data.to_vec()
+            };
             let response = Response::new(200, kind, data).header(
                 "Content-Security-Policy",
                 "default-src 'self'; img-src 'self' data: blob: https://www.google.com https://*.gstatic.com; frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'",
@@ -1423,18 +2047,28 @@ impl Server {
         }
         // `route` yields an empty list for a path it does not split, so the parts are checked before they are
         // indexed: `/` took p[0] of nothing and took the whole server down with it.
-        if let Some(parts) = route(&request.path, 5).filter(|p| p.len() >= 4 && p[0] == "api" && p[1] == "sessions" && p[3] == "events") {
+        if let Some(parts) = route(&request.path, 5)
+            .filter(|p| p.len() >= 4 && p[0] == "api" && p[1] == "sessions" && p[3] == "events")
+        {
             match self.hub.controller(parts[2]) {
                 Ok(controller) => {
-                    let raw = request.headers.get("last-event-id").cloned().or_else(|| request.query.get("after").cloned());
-                    let after = raw.filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())).and_then(|r| r.parse::<i64>().ok());
+                    let raw = request
+                        .headers
+                        .get("last-event-id")
+                        .cloned()
+                        .or_else(|| request.query.get("after").cloned());
+                    let after = raw
+                        .filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+                        .and_then(|r| r.parse::<i64>().ok());
                     self.events(stream, &controller, after);
                 }
                 Err(e) => self.reply(stream, Response::json(&e.payload, e.status), true),
             }
             return;
         }
-        let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route_get(&request))) {
+        let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.route_get(&request)
+        })) {
             Ok(Ok(response)) => response,
             Ok(Err(e)) => Response::json(&e.payload, e.status),
             Err(panic) => Response::json(&unexpected(&panic_text(panic)), 500),
@@ -1446,11 +2080,18 @@ impl Server {
         let hub = &self.hub;
         let parts = route(&request.path, 5);
         let q = &request.query;
-        let Some(parts) = parts else { return Err(ApiError::new(404, "Not found.")) };
+        let Some(parts) = parts else {
+            return Err(ApiError::new(404, "Not found."));
+        };
         let body = match parts.as_slice() {
             ["api", "workbench", "bootstrap.js"] => {
-                let values = pyjson::default(&Value::Object(workbench::state_read())).replace('<', "\\u003c");
-                return Ok(Response::new(200, "text/javascript; charset=utf-8", format!("window.freehandSavedState={values};").into_bytes()));
+                let values = pyjson::default(&Value::Object(workbench::state_read()))
+                    .replace('<', "\\u003c");
+                return Ok(Response::new(
+                    200,
+                    "text/javascript; charset=utf-8",
+                    format!("window.freehandSavedState={values};").into_bytes(),
+                ));
             }
             ["api", "workbench", action] => {
                 let query = Value::Object(q.iter().map(|(k, v)| (k.clone(), json!(v))).collect());
@@ -1458,12 +2099,16 @@ impl Server {
             }
             ["api", "sessions", sid, "pdf"] => {
                 let controller = hub.controller(sid)?;
-                let file = linked_file(&controller, q.get("path").map(String::as_str).unwrap_or_default())?;
+                let file = linked_file(
+                    &controller,
+                    q.get("path").map(String::as_str).unwrap_or_default(),
+                )?;
                 let info = file_preview(&file)?;
                 if info["kind"] != "pdf" {
                     return Err(ApiError::new(415, "Not a PDF."));
                 }
-                let body = fs::read(&file).map_err(|_| ApiError::new(404, "This file could not be found or read."))?;
+                let body = fs::read(&file)
+                    .map_err(|_| ApiError::new(404, "This file could not be found or read."))?;
                 if body.len() as u64 > PREVIEW_MAX {
                     return Err(ApiError::new(413, "PDF is too large."));
                 }
@@ -1471,10 +2116,24 @@ impl Server {
                     .header("Content-Disposition", "inline")
                     .header("Content-Security-Policy", "sandbox; frame-ancestors 'self'"));
             }
-            ["api", "ping"] => json!({"build": lock(&hub.build).clone(), "version": crate::cli::VERSION, "busy": hub.busy() || self.workbench.terminals_running(), "pid": std::process::id()}),
+            ["api", "ping"] => {
+                json!({"build": lock(&hub.build).clone(), "version": crate::cli::VERSION, "busy": hub.busy() || self.workbench.terminals_running(), "pid": std::process::id()})
+            }
             ["api", "state"] => {
-                let limit = q.get("projects").filter(|p| p.chars().all(|c| c.is_ascii_digit())).and_then(|p| p.parse::<usize>().ok()).unwrap_or(MAX_LISTED);
-                let mut every: Vec<Value> = q.get("all").map(|a| a.split('\n').filter(|p| !p.is_empty()).map(|p| json!(p)).collect()).unwrap_or_default();
+                let limit = q
+                    .get("projects")
+                    .filter(|p| p.chars().all(|c| c.is_ascii_digit()))
+                    .and_then(|p| p.parse::<usize>().ok())
+                    .unwrap_or(MAX_LISTED);
+                let mut every: Vec<Value> = q
+                    .get("all")
+                    .map(|a| {
+                        a.split('\n')
+                            .filter(|p| !p.is_empty())
+                            .map(|p| json!(p))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if q.get("all_no_project").map(String::as_str) == Some("1") {
                     every.push(Value::Null);
                 }
@@ -1487,26 +2146,46 @@ impl Server {
                 let cfg = match q.get("connection").filter(|c| !c.is_empty()) {
                     Some(cid) => {
                         let all = settings::load_settings();
-                        let mut cfg = all.get("connections").and_then(|c| c.get(cid.as_str())).and_then(|p| p.get("config"))
-                            .and_then(Value::as_object).cloned().unwrap_or_default();
+                        let mut cfg = all
+                            .get("connections")
+                            .and_then(|c| c.get(cid.as_str()))
+                            .and_then(|p| p.get("config"))
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
                         // The profile's saved list is found by its own connection ID, which a profile carries only as its key.
                         cfg.insert("connection_id".into(), json!(cid));
                         cfg
                     }
-                    None => settings::new_config(hub.location(&query)?.as_deref().unwrap_or(&hub.cwd), true, &Map::new()).map_err(ApiError::from)?,
+                    None => settings::new_config(
+                        hub.location(&query)?.as_deref().unwrap_or(&hub.cwd),
+                        true,
+                        &Map::new(),
+                    )
+                    .map_err(ApiError::from)?,
                 };
                 models_reply(&cfg)?
             }
-            ["api", "model-icons", name] if name.ends_with(".svg") => return Err(ApiError::new(404, "No such icon.")),
+            ["api", "model-icons", name] if name.ends_with(".svg") => {
+                return Err(ApiError::new(404, "No such icon."));
+            }
             ["api", "archived"] => {
-                let project = if q.get("no_project").map(String::as_str) == Some("1") { Value::Null } else { json!(q.get("path").cloned().unwrap_or_default()) };
+                let project = if q.get("no_project").map(String::as_str) == Some("1") {
+                    Value::Null
+                } else {
+                    json!(q.get("path").cloned().unwrap_or_default())
+                };
                 json!({"hits": session::all_sessions().iter().filter(|s| truthy(s.data.get("archived").unwrap_or(&Value::Null)) && s.interactive() && s.data.get("project").or_else(|| s.data.get("cwd")).cloned().unwrap_or(Value::Null) == project).map(|s| hub.row(s)).collect::<Vec<_>>()})
             }
             ["api", "commands"] => {
                 let sid = q.get("session").cloned().unwrap_or_default();
                 let query = Value::Object(q.iter().map(|(k, v)| (k.clone(), json!(v))).collect());
                 let location = hub.location(&query)?;
-                let controller = if sid.is_empty() { None } else { Some(hub.controller(&sid)?) };
+                let controller = if sid.is_empty() {
+                    None
+                } else {
+                    Some(hub.controller(&sid)?)
+                };
                 json!({"commands": hub.commands(location.as_deref(), controller.as_deref())})
             }
             ["api", "settings"] => {
@@ -1514,7 +2193,13 @@ impl Server {
                 hub.settings(hub.location(&query)?.as_deref())?
             }
             ["api", "search"] => {
-                let needle: String = q.get("q").cloned().unwrap_or_default().chars().take(200).collect();
+                let needle: String = q
+                    .get("q")
+                    .cloned()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(200)
+                    .collect();
                 let query = Value::Object(q.iter().map(|(k, v)| (k.clone(), json!(v))).collect());
                 json!({"hits": hub.search(&needle, 40), "projects": hub.found_projects(&needle, hub.location(&query)?.as_deref())})
             }
@@ -1525,16 +2210,27 @@ impl Server {
             }
             ["api", "mcp", name, "tools"] => {
                 let servers = crate::mcp::servers(&settings::load_settings());
-                let Some((_, spec)) = servers.iter().find(|(n, _)| n == name) else { return Err(ApiError::new(404, "No such MCP server.")) };
-                let mut client = crate::mcp::open_client(name, spec, Duration::from_secs(30)).map_err(|e| ApiError::new(502, &format!("{name}: {e}")))?;
-                let tools = client.tools().map_err(|e| ApiError::new(502, &format!("{name}: {e}")))?;
+                let Some((_, spec)) = servers.iter().find(|(n, _)| n == name) else {
+                    return Err(ApiError::new(404, "No such MCP server."));
+                };
+                let mut client = crate::mcp::open_client(name, spec, Duration::from_secs(30))
+                    .map_err(|e| ApiError::new(502, &format!("{name}: {e}")))?;
+                let tools = client
+                    .tools()
+                    .map_err(|e| ApiError::new(502, &format!("{name}: {e}")))?;
                 json!({"tools": tools.iter().map(|t| json!({"name": t["name"], "description": t.get("description").and_then(Value::as_str).unwrap_or_default().trim().chars().take(400).collect::<String>()})).collect::<Vec<_>>()})
             }
             ["api", "sessions", sid] => {
                 let c = hub.controller(sid)?;
                 json!({"state": c.state(), "history": control::history(&c.dir)})
             }
-            ["api", "sessions", sid, folder @ ("images" | "queued-images"), name] => {
+            [
+                "api",
+                "sessions",
+                sid,
+                folder @ ("images" | "queued-images"),
+                name,
+            ] => {
                 if !is_picture(name) {
                     return Err(ApiError::new(404, "No such image."));
                 }
@@ -1553,15 +2249,27 @@ impl Server {
                     Some("gif") => "image/gif",
                     _ => "image/webp",
                 };
-                return Ok(Response::new(200, kind, data).header("Cache-Control", "private, max-age=86400"));
+                return Ok(Response::new(200, kind, data)
+                    .header("Cache-Control", "private, max-age=86400"));
             }
             ["api", "sessions", sid, "file"] => {
-                let (data, kind) = hub.controller(sid)?.image_file(q.get("path").map(String::as_str).unwrap_or_default()).map_err(|(status, message)| ApiError::new(status, &message))?;
+                let (data, kind) = hub
+                    .controller(sid)?
+                    .image_file(q.get("path").map(String::as_str).unwrap_or_default())
+                    .map_err(|(status, message)| ApiError::new(status, &message))?;
                 return Ok(Response::new(200, kind, data).header("Cache-Control", "no-store"));
             }
-            ["api", "sessions", sid, action @ ("file-info" | "file-preview" | "download")] => {
+            [
+                "api",
+                "sessions",
+                sid,
+                action @ ("file-info" | "file-preview" | "download"),
+            ] => {
                 let controller = hub.controller(sid)?;
-                let path = linked_file(&controller, q.get("path").map(String::as_str).unwrap_or_default())?;
+                let path = linked_file(
+                    &controller,
+                    q.get("path").map(String::as_str).unwrap_or_default(),
+                )?;
                 match *action {
                     "file-info" => linked_file_info(&path),
                     "file-preview" => {
@@ -1573,17 +2281,37 @@ impl Server {
                     }
                     _ => {
                         if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > DOWNLOAD_MAX {
-                            return Err(ApiError::new(413, "This file is too large to download here. Use Show in folder instead."));
+                            return Err(ApiError::new(
+                                413,
+                                "This file is too large to download here. Use Show in folder instead.",
+                            ));
                         }
-                        let body = fs::read(&path).map_err(|_| ApiError::new(404, "This file could not be found or read."))?;
+                        let body = fs::read(&path).map_err(|_| {
+                            ApiError::new(404, "This file could not be found or read.")
+                        })?;
                         if body.len() as u64 > DOWNLOAD_MAX {
-                            return Err(ApiError::new(413, "This file is too large to download here. Use Show in folder instead."));
+                            return Err(ApiError::new(
+                                413,
+                                "This file is too large to download here. Use Show in folder instead.",
+                            ));
                         }
                         // Never serve model-written HTML/SVG as our page's origin, even when opened outside the UI.
-                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
                         return Ok(Response::new(200, "application/octet-stream", body)
-                            .header("Content-Disposition", &format!("attachment; filename=download; filename*=UTF-8''{}", percent_encode(&name, "")))
-                            .header("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'"));
+                            .header(
+                                "Content-Disposition",
+                                &format!(
+                                    "attachment; filename=download; filename*=UTF-8''{}",
+                                    percent_encode(&name, "")
+                                ),
+                            )
+                            .header(
+                                "Content-Security-Policy",
+                                "sandbox; default-src 'none'; frame-ancestors 'none'",
+                            ));
                     }
                 }
             }
@@ -1591,13 +2319,20 @@ impl Server {
                 let c = hub.controller(sid)?;
                 for name in ["commit", "to"] {
                     if let Some(value) = q.get(name).filter(|v| !v.is_empty()) {
-                        let sha = value.len() >= 7 && value.len() <= 64 && value.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+                        let sha = value.len() >= 7
+                            && value.len() <= 64
+                            && value
+                                .chars()
+                                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
                         if !sha {
                             return Err(ApiError::new(400, "That is not a checkpoint."));
                         }
                     }
                 }
-                c.changes(q.get("commit").map(String::as_str), q.get("to").map(String::as_str))?
+                c.changes(
+                    q.get("commit").map(String::as_str),
+                    q.get("to").map(String::as_str),
+                )?
             }
             ["api", "sessions", sid, "rewind-preview"] => {
                 let c = hub.controller(sid)?;
@@ -1612,11 +2347,21 @@ impl Server {
             ["api", "sessions", sid, "export"] => {
                 let c = hub.controller(sid)?;
                 let md = q.get("format").map(String::as_str) == Some("md");
-                let body = if md { crate::export::export_markdown(&c.dir) } else { crate::export::export_html(&c.dir) };
+                let body = if md {
+                    crate::export::export_markdown(&c.dir)
+                } else {
+                    crate::export::export_html(&c.dir)
+                };
                 let ext = if md { "md" } else { "html" };
                 // Named after the session's title, cleaned of what a file name cannot hold; an ASCII name for old browsers.
                 let raw_title = session::info(&c.dir).map(|s| s.title).unwrap_or_default();
-                let cleaned: String = raw_title.chars().filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && (*c as u32) >= 32).collect();
+                let cleaned: String = raw_title
+                    .chars()
+                    .filter(|c| {
+                        !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                            && (*c as u32) >= 32
+                    })
+                    .collect();
                 let mut title = String::new();
                 let mut run = false;
                 for c in cleaned.chars() {
@@ -1631,18 +2376,50 @@ impl Server {
                     }
                 }
                 let title: String = title.trim_matches(['-', '_']).chars().take(80).collect();
-                let plain: String = title.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+                let plain: String = title
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect();
                 let plain = plain.trim_matches(['-', '_']).to_string();
-                let dir_name = c.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let plain = if plain.is_empty() { dir_name.clone() } else { plain };
-                let wide = percent_encode(&format!("freehand-{}.{ext}", if title.is_empty() { dir_name } else { title }), "");
-                return Ok(Response::new(200, if md { "text/markdown; charset=utf-8" } else { "text/html; charset=utf-8" }, body.into_bytes())
-                    .header("Content-Disposition", &format!("attachment; filename=\"freehand-{plain}.{ext}\"; filename*=UTF-8''{wide}"))
-                    .header("Content-Security-Policy", "sandbox"));
+                let dir_name = c
+                    .dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let plain = if plain.is_empty() {
+                    dir_name.clone()
+                } else {
+                    plain
+                };
+                let wide = percent_encode(
+                    &format!(
+                        "freehand-{}.{ext}",
+                        if title.is_empty() { dir_name } else { title }
+                    ),
+                    "",
+                );
+                return Ok(Response::new(
+                    200,
+                    if md {
+                        "text/markdown; charset=utf-8"
+                    } else {
+                        "text/html; charset=utf-8"
+                    },
+                    body.into_bytes(),
+                )
+                .header(
+                    "Content-Disposition",
+                    &format!(
+                        "attachment; filename=\"freehand-{plain}.{ext}\"; filename*=UTF-8''{wide}"
+                    ),
+                )
+                .header("Content-Security-Policy", "sandbox"));
             }
             ["api", "sessions", sid, "models"] => {
                 let controller = hub.controller(sid)?;
-                let cfg = home::read_json(&controller.dir.join("config.json")).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                let cfg = home::read_json(&controller.dir.join("config.json"))
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
                 models_reply(&cfg)?
             }
             _ => return Err(ApiError::new(404, "Not found.")),
@@ -1658,7 +2435,9 @@ impl Server {
         if stream.write_all(head.as_bytes()).is_err() {
             return;
         }
-        let mut pending: Vec<Value> = vec![json!({"type": "hello", "state": c.state(), "resumed": missed.is_some(), "seq": hello_seq})];
+        let mut pending: Vec<Value> = vec![
+            json!({"type": "hello", "state": c.state(), "resumed": missed.is_some(), "seq": hello_seq}),
+        ];
         pending.extend(missed.unwrap_or_default());
         loop {
             let event = if !pending.is_empty() {
@@ -1672,7 +2451,10 @@ impl Server {
             };
             let data = match &event {
                 Some(event) => {
-                    let eid = event.get("seq").map(|s| format!("id: {s}\n")).unwrap_or_default();
+                    let eid = event
+                        .get("seq")
+                        .map(|s| format!("id: {s}\n"))
+                        .unwrap_or_default();
                     format!("{eid}data: {}\n\n", pyjson::unicode(event))
                 }
                 None => ": ping\n\n".to_string(),
@@ -1691,7 +2473,9 @@ impl Server {
             return;
         }
         let mut close = request.close;
-        let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route_post(&request))) {
+        let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.route_post(&request)
+        })) {
             Ok(Ok(payload)) => Response::json(&payload, 200),
             Ok(Err(e)) => {
                 if matches!(e.status, 400 | 413) {
@@ -1709,9 +2493,17 @@ impl Server {
 
     fn route_post(&self, request: &Request) -> Api<Value> {
         let hub = &self.hub;
-        let Some(parts) = route(&request.path, 4) else { return Err(ApiError::new(404, "Not found.")) };
-        let data: Value = serde_json::from_slice(&request.body).map_err(|_| ApiError::new(400, "The request body is not JSON."))?;
-        let Some(data) = data.as_object() else { return Err(ApiError::new(400, "The request body must be a JSON object.")) };
+        let Some(parts) = route(&request.path, 4) else {
+            return Err(ApiError::new(404, "Not found."));
+        };
+        let data: Value = serde_json::from_slice(&request.body)
+            .map_err(|_| ApiError::new(400, "The request body is not JSON."))?;
+        let Some(data) = data.as_object() else {
+            return Err(ApiError::new(
+                400,
+                "The request body must be a JSON object.",
+            ));
+        };
         let data = Value::Object(data.clone());
         match parts.as_slice() {
             ["api", "model-icons"] => Ok(json!({"icons": Value::Object(Map::new())})),
@@ -1725,62 +2517,112 @@ impl Server {
                 Ok(json!({"ok": true}))
             }
             ["api", "trust"] => {
-                settings::set_trust(&hub.folder(data.get("cwd"))?, truthy(data.get("trusted").unwrap_or(&Value::Null))).map_err(ApiError::from)?;
+                settings::set_trust(
+                    &hub.folder(data.get("cwd"))?,
+                    truthy(data.get("trusted").unwrap_or(&Value::Null)),
+                )
+                .map_err(ApiError::from)?;
                 Ok(json!({"ok": true}))
             }
-            ["api", "sessions"] => Ok(json!({"id": hub.create(hub.location(&data)?.as_deref(), data.get("worktree"))?.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()})),
-            ["api", "projects"] => Ok(json!({"path": hub_list_project(&crate::export::pystr(data.get("path").unwrap_or(&Value::Null)), !truthy(data.get("remove").unwrap_or(&Value::Null)))?})),
+            ["api", "sessions"] => Ok(
+                json!({"id": hub.create(hub.location(&data)?.as_deref(), data.get("worktree"))?.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()}),
+            ),
+            ["api", "projects"] => Ok(
+                json!({"path": hub_list_project(&crate::export::pystr(data.get("path").unwrap_or(&Value::Null)), !truthy(data.get("remove").unwrap_or(&Value::Null)))?}),
+            ),
             ["api", "settings"] => {
                 let key = crate::export::pystr(data.get("key").unwrap_or(&Value::Null));
                 let value = data.get("value").cloned().unwrap_or(Value::Null);
-                let allowed = setting_choices(&key).is_some_and(|c| c.iter().any(|v| v == &value && !(matches!(key.as_str(), "progress_updates" | "next_question") && !value.is_null() && !value.is_boolean())));
+                let allowed = setting_choices(&key).is_some_and(|c| {
+                    c.iter().any(|v| {
+                        v == &value
+                            && !(matches!(key.as_str(), "progress_updates" | "next_question")
+                                && !value.is_null()
+                                && !value.is_boolean())
+                    })
+                });
                 if !allowed {
-                    return Err(ApiError::new(400, &format!("{key} cannot be set to that here.")));
+                    return Err(ApiError::new(
+                        400,
+                        &format!("{key} cannot be set to that here."),
+                    ));
                 }
                 if value.is_null() {
                     let mut kept = settings::read_settings().map_err(ApiError::from)?;
                     kept.shift_remove(&key);
-                    settings::write_settings(&kept).map_err(|e| ApiError::new(409, &e.to_string()))?;
+                    settings::write_settings(&kept)
+                        .map_err(|e| ApiError::new(409, &e.to_string()))?;
                 } else {
                     settings::save_setting(&key, value).map_err(ApiError::from)?;
                 }
                 Ok(hub.settings(hub.location(&data)?.as_deref())?)
             }
             ["api", "login"] => {
-                let service = data.get("service").and_then(Value::as_str).unwrap_or_default();
+                let service = data
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if service == "chatgpt" {
                     return Ok(json!({"signin": Arc::clone(hub).sign_in()}));
                 }
-                hub.save_key(service, &crate::export::pystr(data.get("key").unwrap_or(&Value::Null)), truthy(data.get("default").unwrap_or(&Value::Null)))?;
+                hub.save_key(
+                    service,
+                    &crate::export::pystr(data.get("key").unwrap_or(&Value::Null)),
+                    truthy(data.get("default").unwrap_or(&Value::Null)),
+                )?;
                 Ok(hub.settings(hub.location(&data)?.as_deref())?)
             }
             ["api", "provider"] => {
-                hub.use_service(&crate::export::pystr(data.get("service").unwrap_or(&Value::Null)))?;
+                hub.use_service(&crate::export::pystr(
+                    data.get("service").unwrap_or(&Value::Null),
+                ))?;
                 Ok(hub.settings(hub.location(&data)?.as_deref())?)
             }
             ["api", "logout"] => {
-                hub.sign_out(&crate::export::pystr(data.get("service").unwrap_or(&Value::Null)))?;
+                hub.sign_out(&crate::export::pystr(
+                    data.get("service").unwrap_or(&Value::Null),
+                ))?;
                 Ok(hub.settings(hub.location(&data)?.as_deref())?)
             }
             ["api", "mcp"] => {
                 let name = crate::export::pystr(data.get("name").unwrap_or(&Value::Null));
-                let raw = settings::read_settings().map_err(ApiError::from)?.get("mcp_servers").cloned().unwrap_or(json!({}));
+                let raw = settings::read_settings()
+                    .map_err(ApiError::from)?
+                    .get("mcp_servers")
+                    .cloned()
+                    .unwrap_or(json!({}));
                 let mut servers = raw.as_object().cloned().unwrap_or_default();
                 if truthy(data.get("remove").unwrap_or(&Value::Null)) {
                     servers.shift_remove(&name);
-                    settings::save_setting("mcp_servers", Value::Object(servers)).map_err(ApiError::from)?;
+                    settings::save_setting("mcp_servers", Value::Object(servers))
+                        .map_err(ApiError::from)?;
                     return hub.settings(hub.location(&data)?.as_deref());
                 }
                 if !crate::workbench::is_server_name(&name) {
-                    return Err(ApiError::new(400, "A server's name is letters, digits, `_`, `.` and `-`."));
+                    return Err(ApiError::new(
+                        400,
+                        "A server's name is letters, digits, `_`, `.` and `-`.",
+                    ));
                 }
                 let mut data = data.clone();
                 if data.get("command_line").is_some() || data.get("pairs_line").is_some() {
-                    let (argv, pairs) = workbench::parse_mcp(&crate::export::pystr(data.get("command_line").unwrap_or(&Value::Null)), &crate::export::pystr(data.get("pairs_line").unwrap_or(&Value::Null)))?;
+                    let (argv, pairs) = workbench::parse_mcp(
+                        &crate::export::pystr(data.get("command_line").unwrap_or(&Value::Null)),
+                        &crate::export::pystr(data.get("pairs_line").unwrap_or(&Value::Null)),
+                    )?;
                     data["argv"] = json!(argv);
                     data["pairs"] = Value::Object(pairs);
                 }
-                let pairs: Map<String, Value> = data.get("pairs").and_then(Value::as_object).map(|p| p.iter().filter(|(k, v)| !k.is_empty() && v.is_string()).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+                let pairs: Map<String, Value> = data
+                    .get("pairs")
+                    .and_then(Value::as_object)
+                    .map(|p| {
+                        p.iter()
+                            .filter(|(k, v)| !k.is_empty() && v.is_string())
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let url = crate::export::pystr(data.get("url").unwrap_or(&Value::Null));
                 let spec = if url.starts_with("http://") || url.starts_with("https://") {
                     let mut spec = Map::new();
@@ -1789,7 +2631,11 @@ impl Server {
                         spec.insert("headers".into(), Value::Object(pairs));
                     }
                     Value::Object(spec)
-                } else if let Some(argv) = data.get("argv").and_then(Value::as_array).filter(|a| !a.is_empty() && a.iter().all(Value::is_string)) {
+                } else if let Some(argv) = data
+                    .get("argv")
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
+                {
                     let mut spec = Map::new();
                     spec.insert("command".into(), argv[0].clone());
                     spec.insert("args".into(), json!(argv[1..].to_vec()));
@@ -1798,31 +2644,70 @@ impl Server {
                     }
                     Value::Object(spec)
                 } else {
-                    return Err(ApiError::new(400, "Give the command that starts the server, or its http(s) address."));
+                    return Err(ApiError::new(
+                        400,
+                        "Give the command that starts the server, or its http(s) address.",
+                    ));
                 };
                 servers.insert(name, spec);
-                settings::save_setting("mcp_servers", Value::Object(servers)).map_err(ApiError::from)?;
+                settings::save_setting("mcp_servers", Value::Object(servers))
+                    .map_err(ApiError::from)?;
                 Ok(hub.settings(hub.location(&data)?.as_deref())?)
             }
             ["api", "sessions", sid, action] => {
                 let c = hub.controller(sid)?;
                 match *action {
                     "file-action" => {
-                        let path = linked_file(&c, &crate::export::pystr(data.get("path").unwrap_or(&Value::Null)))?;
-                        let action = crate::export::pystr(data.get("action").unwrap_or(&Value::Null));
-                        let url = if action == "browser" && matches!(suffix_of(&path).as_str(), "html" | "htm") { hub.preview_url(&path) } else { String::new() };
-                        linked_file_action(&path, &action, &url, &crate::export::pystr(data.get("editor").unwrap_or(&json!("code"))))?;
+                        let path = linked_file(
+                            &c,
+                            &crate::export::pystr(data.get("path").unwrap_or(&Value::Null)),
+                        )?;
+                        let action =
+                            crate::export::pystr(data.get("action").unwrap_or(&Value::Null));
+                        let url = if action == "browser"
+                            && matches!(suffix_of(&path).as_str(), "html" | "htm")
+                        {
+                            hub.preview_url(&path)
+                        } else {
+                            String::new()
+                        };
+                        linked_file_action(
+                            &path,
+                            &action,
+                            &url,
+                            &crate::export::pystr(data.get("editor").unwrap_or(&json!("code"))),
+                        )?;
                         Ok(json!({"ok": true}))
                     }
                     "message" => {
                         let mut images: Vec<(String, Vec<u8>)> = vec![];
-                        for img in data.get("images").and_then(Value::as_array).into_iter().flatten().take(IMAGES_MAX) {
-                            let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, img.get("data").and_then(Value::as_str).unwrap_or_default())
-                                .map_err(|_| ApiError::new(400, "An image could not be read."))?;
+                        for img in data
+                            .get("images")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .take(IMAGES_MAX)
+                        {
+                            let raw = base64::Engine::decode(
+                                &base64::engine::general_purpose::STANDARD,
+                                img.get("data").and_then(Value::as_str).unwrap_or_default(),
+                            )
+                            .map_err(|_| ApiError::new(400, "An image could not be read."))?;
                             if raw.len() > IMAGE_MAX {
-                                return Err(ApiError::new(413, &format!("{} is larger than 4 MB.", crate::export::pystr(img.get("name").unwrap_or(&json!("An image"))))));
+                                return Err(ApiError::new(
+                                    413,
+                                    &format!(
+                                        "{} is larger than 4 MB.",
+                                        crate::export::pystr(
+                                            img.get("name").unwrap_or(&json!("An image"))
+                                        )
+                                    ),
+                                ));
                             }
-                            images.push((crate::export::pystr(img.get("name").unwrap_or(&json!("image"))), raw));
+                            images.push((
+                                crate::export::pystr(img.get("name").unwrap_or(&json!("image"))),
+                                raw,
+                            ));
                         }
                         images.extend(hub.pictures(&c, data.get("pictures"))?); // kept with the session: sent once more
                         images.truncate(IMAGES_MAX);
@@ -1830,17 +2715,24 @@ impl Server {
                         if !matches!(mode, "steer" | "queue") {
                             return Err(ApiError::new(400, "Message mode must be steer or queue."));
                         }
-                        let text = hub.expand(&c, &crate::export::pystr(data.get("text").unwrap_or(&Value::Null)));
+                        let text = hub.expand(
+                            &c,
+                            &crate::export::pystr(data.get("text").unwrap_or(&Value::Null)),
+                        );
                         Ok(json!({"result": c.send(&text, images, mode)?}))
                     }
                     "shell" => {
-                        let command = crate::export::pystr(data.get("command").unwrap_or(&Value::Null));
+                        let command =
+                            crate::export::pystr(data.get("command").unwrap_or(&Value::Null));
                         let share = data.get("share").map(truthy).unwrap_or(true);
                         Ok(c.shell(&command, share)?)
                     }
                     "revert-files" => {
                         let paths = data.get("paths").cloned().unwrap_or(Value::Null);
-                        let Some(paths) = paths.as_array().filter(|p| !p.is_empty() && p.iter().all(Value::is_string)) else {
+                        let Some(paths) = paths
+                            .as_array()
+                            .filter(|p| !p.is_empty() && p.iter().all(Value::is_string))
+                        else {
                             return Err(ApiError::new(400, "Choose the files to put back."));
                         };
                         let paths: Vec<String> = paths.iter().map(crate::export::pystr).collect();
@@ -1860,16 +2752,37 @@ impl Server {
                     }
                     "rewind" => {
                         c.idle()?;
-                        if matches!(data.get("what").and_then(Value::as_str), Some("code" | "both"))
-                            && self.workbench.idle_folder(&c.workdir(), false).is_err()
+                        if matches!(
+                            data.get("what").and_then(Value::as_str),
+                            Some("code" | "both")
+                        ) && self.workbench.idle_folder(&c.workdir(), false).is_err()
                         {
-                            return Err(ApiError::with(409, "Another conversation is working in this folder. Uncheck ‘Revert file changes’ to undo the conversation only, or stop that conversation first.", "folder_busy", &[]));
+                            return Err(ApiError::with(
+                                409,
+                                "Another conversation is working in this folder. Uncheck ‘Revert file changes’ to undo the conversation only, or stop that conversation first.",
+                                "folder_busy",
+                                &[],
+                            ));
                         }
                         let n = data.get("n").and_then(Value::as_i64).unwrap_or(-1);
-                        let asked: Vec<Value> = control::history(&c.dir).into_iter().filter(|e| e["type"] == "user" && e.get("n") == Some(&json!(n))).collect();
-                        let done = c.rewind(n, &crate::export::pystr(data.get("what").unwrap_or(&Value::Null)), data.get("force") == Some(&json!(true)))?;
+                        let asked: Vec<Value> = control::history(&c.dir)
+                            .into_iter()
+                            .filter(|e| e["type"] == "user" && e.get("n") == Some(&json!(n)))
+                            .collect();
+                        let done = c.rewind(
+                            n,
+                            &crate::export::pystr(data.get("what").unwrap_or(&Value::Null)),
+                            data.get("force") == Some(&json!(true)),
+                        )?;
                         // The message's images, for the input (or to send again): they stay in the session's folder.
-                        let pictures = if done["conversation"] == json!(true) { asked.first().and_then(|e| e.get("pictures").cloned()).unwrap_or(json!([])) } else { json!([]) };
+                        let pictures = if done["conversation"] == json!(true) {
+                            asked
+                                .first()
+                                .and_then(|e| e.get("pictures").cloned())
+                                .unwrap_or(json!([]))
+                        } else {
+                            json!([])
+                        };
                         let mut out = done.clone();
                         out["pictures"] = pictures;
                         out["state"] = c.state();
@@ -1884,7 +2797,9 @@ impl Server {
                         hub.flag(sid, &name, truthy(data.get("on").unwrap_or(&Value::Null)))?;
                         Ok(json!({"state": c.state()}))
                     }
-                    "branch" => Ok(json!({"id": c.branch(data.get("n").and_then(Value::as_i64).unwrap_or(-1))?.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()})),
+                    "branch" => Ok(
+                        json!({"id": c.branch(data.get("n").and_then(Value::as_i64).unwrap_or(-1))?.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()}),
+                    ),
                     "delete" => {
                         hub.remove(sid)?;
                         Ok(json!({"ok": true}))
@@ -1894,7 +2809,10 @@ impl Server {
                         Ok(json!({"ok": true}))
                     }
                     "unqueue" => {
-                        c.unqueue(&crate::export::pystr(data.get("text").unwrap_or(&Value::Null)), &crate::export::pystr(data.get("queue_id").unwrap_or(&Value::Null)))?;
+                        c.unqueue(
+                            &crate::export::pystr(data.get("text").unwrap_or(&Value::Null)),
+                            &crate::export::pystr(data.get("queue_id").unwrap_or(&Value::Null)),
+                        )?;
                         Ok(json!({"state": c.state()}))
                     }
                     "suggestion" => {
@@ -1902,11 +2820,21 @@ impl Server {
                         Ok(c.suggest(turn, data.get("cancel") == Some(&Value::Bool(true)))?)
                     }
                     "config" => {
-                        c.configure(&crate::export::pystr(data.get("key").unwrap_or(&Value::Null)), data.get("value").unwrap_or(&Value::Null))?;
+                        c.configure(
+                            &crate::export::pystr(data.get("key").unwrap_or(&Value::Null)),
+                            data.get("value").unwrap_or(&Value::Null),
+                        )?;
                         Ok(json!({"state": c.state()}))
                     }
                     "title" => {
-                        let title: String = crate::export::pystr(data.get("title").unwrap_or(&Value::Null)).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+                        let title: String =
+                            crate::export::pystr(data.get("title").unwrap_or(&Value::Null))
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .chars()
+                                .take(200)
+                                .collect();
                         session::set_title(&c.dir, &title).map_err(ApiError::from)?;
                         c.emit(json!({"type": "title", "title": c.state()["title"]})); // the other tabs
                         Ok(json!({"state": c.state()}))
@@ -1937,7 +2865,10 @@ fn route(path: &str, max: usize) -> Option<Vec<&str>> {
 /// `Ok(None)` is the end of the stream.
 fn read_head_line(reader: &mut impl BufRead, max: usize) -> Result<Option<String>, ()> {
     let mut buf = Vec::new();
-    let read = reader.take(max as u64 + 1).read_until(b'\n', &mut buf).map_err(|_| ())?;
+    let read = reader
+        .take(max as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .map_err(|_| ())?;
     if read == 0 {
         return Ok(None);
     }
@@ -1956,8 +2887,7 @@ enum Head {
 }
 
 /// The answer to a connection over `CONNECTIONS_MAX`: refused, not queued, and the client is told so.
-const TOO_MANY_CONNECTIONS: &[u8] =
-    b"HTTP/1.1 503 Service Unavailable
+const TOO_MANY_CONNECTIONS: &[u8] = b"HTTP/1.1 503 Service Unavailable
 Retry-After: 1
 Content-Type: text/plain
 Content-Length: 0
@@ -1985,7 +2915,9 @@ fn read_request(stream: &mut TcpStream) -> Head {
     let method = parts.next().map(str::to_string);
     let target = parts.next().map(str::to_string);
     let version = parts.next().unwrap_or("HTTP/1.1").to_string();
-    let (Some(method), Some(target)) = (method, target) else { return Head::Closed };
+    let (Some(method), Some(target)) = (method, target) else {
+        return Head::Closed;
+    };
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut size = 0;
     // A blank line ends the headers; the end of the stream ends them too.
@@ -2017,13 +2949,22 @@ fn read_request(stream: &mut TcpStream) -> Head {
     let mut params: HashMap<String, String> = HashMap::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        params.entry(percent_decode(k)).or_insert_with(|| percent_decode(&v.replace('+', " ")));
+        params
+            .entry(percent_decode(k))
+            .or_insert_with(|| percent_decode(&v.replace('+', " ")));
     }
     let mut body = vec![];
     let mut close = version == "HTTP/1.0";
     if size > BODY_MAX {
         close = true;
-        return Head::Request(Request { method, path, query: params, headers, body, close });
+        return Head::Request(Request {
+            method,
+            path,
+            query: params,
+            headers,
+            body,
+            close,
+        });
     }
     if size > 0 {
         body.resize(size as usize, 0);
@@ -2031,7 +2972,14 @@ fn read_request(stream: &mut TcpStream) -> Head {
             close = true;
         }
     }
-    Head::Request(Request { method, path, query: params, headers, body, close })
+    Head::Request(Request {
+        method,
+        path,
+        query: params,
+        headers,
+        body,
+        close,
+    })
 }
 
 fn preview_request(hub: &Hub, mut stream: TcpStream, port: u16) {
@@ -2041,7 +2989,11 @@ fn preview_request(hub: &Hub, mut stream: TcpStream, port: u16) {
         Head::Closed => return,
     };
     let mut respond = |status: u16, body: &[u8], kind: &str, grant: &str| {
-        let source = if grant.is_empty() { "'none'".to_string() } else { format!("http://127.0.0.1:{port}/{grant}/") };
+        let source = if grant.is_empty() {
+            "'none'".to_string()
+        } else {
+            format!("http://127.0.0.1:{port}/{grant}/")
+        };
         let head = format!(
             "HTTP/1.1 {status} {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' {source}; style-src 'unsafe-inline' {source}; img-src data: blob: {source}; font-src data: {source}; media-src {source}; connect-src {source}; base-uri 'none'; form-action 'none'; object-src 'none'\r\nConnection: close\r\n\r\n",
             reason(status),
@@ -2052,7 +3004,12 @@ fn preview_request(hub: &Hub, mut stream: TcpStream, port: u16) {
         let _ = stream.flush();
     };
     if request.headers.get("host").map(String::as_str) != Some(&format!("127.0.0.1:{port}")) {
-        respond(403, b"Not a local preview address.", "text/plain; charset=utf-8", "");
+        respond(
+            403,
+            b"Not a local preview address.",
+            "text/plain; charset=utf-8",
+            "",
+        );
         return;
     }
     let parts: Vec<String> = request.path.split('/').map(percent_decode).collect();
@@ -2062,9 +3019,19 @@ fn preview_request(hub: &Hub, mut stream: TcpStream, port: u16) {
     // Hidden folders may hold credentials, not page assets. Recheck symlinks after files change on disk.
     let bad = root.is_none()
         || relative.is_empty()
-        || relative.iter().any(|p| p.is_empty() || p.starts_with('.') || p.contains('\\') || p.chars().any(|c| (c as u32) < 32));
+        || relative.iter().any(|p| {
+            p.is_empty()
+                || p.starts_with('.')
+                || p.contains('\\')
+                || p.chars().any(|c| (c as u32) < 32)
+        });
     if bad {
-        respond(404, b"Preview file not found.", "text/plain; charset=utf-8", "");
+        respond(
+            404,
+            b"Preview file not found.",
+            "text/plain; charset=utf-8",
+            "",
+        );
         return;
     }
     let root = root.unwrap_or_default();
@@ -2074,26 +3041,68 @@ fn preview_request(hub: &Hub, mut stream: TcpStream, port: u16) {
     }
     let path = path.canonicalize().unwrap_or(path);
     let kinds: HashMap<&str, &str> = HashMap::from([
-        ("html", "text/html; charset=utf-8"), ("htm", "text/html; charset=utf-8"), ("css", "text/css; charset=utf-8"),
-        ("js", "text/javascript; charset=utf-8"), ("mjs", "text/javascript; charset=utf-8"), ("json", "application/json"),
-        ("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp"),
-        ("svg", "image/svg+xml"), ("ico", "image/x-icon"), ("avif", "image/avif"), ("woff", "font/woff"), ("woff2", "font/woff2"),
-        ("ttf", "font/ttf"), ("otf", "font/otf"), ("mp4", "video/mp4"), ("webm", "video/webm"), ("mp3", "audio/mpeg"), ("wav", "audio/wav"),
+        ("html", "text/html; charset=utf-8"),
+        ("htm", "text/html; charset=utf-8"),
+        ("css", "text/css; charset=utf-8"),
+        ("js", "text/javascript; charset=utf-8"),
+        ("mjs", "text/javascript; charset=utf-8"),
+        ("json", "application/json"),
+        ("png", "image/png"),
+        ("jpg", "image/jpeg"),
+        ("jpeg", "image/jpeg"),
+        ("gif", "image/gif"),
+        ("webp", "image/webp"),
+        ("svg", "image/svg+xml"),
+        ("ico", "image/x-icon"),
+        ("avif", "image/avif"),
+        ("woff", "font/woff"),
+        ("woff2", "font/woff2"),
+        ("ttf", "font/ttf"),
+        ("otf", "font/otf"),
+        ("mp4", "video/mp4"),
+        ("webm", "video/webm"),
+        ("mp3", "audio/mpeg"),
+        ("wav", "audio/wav"),
     ]);
     let kind = kinds.get(suffix_of(&path).as_str()).copied();
     let inside = path.parent().is_some_and(|p| p.starts_with(&root)) || path.starts_with(&root);
     if !inside || kind.is_none() || !path.is_file() {
-        respond(404, b"Preview file not found.", "text/plain; charset=utf-8", "");
+        respond(
+            404,
+            b"Preview file not found.",
+            "text/plain; charset=utf-8",
+            "",
+        );
         return;
     }
     if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > PREVIEW_MAX {
-        respond(413, b"This preview asset is too large.", "text/plain; charset=utf-8", "");
+        respond(
+            413,
+            b"This preview asset is too large.",
+            "text/plain; charset=utf-8",
+            "",
+        );
         return;
     }
     match fs::read(&path) {
-        Ok(body) if body.len() as u64 <= PREVIEW_MAX => respond(200, &body, kind.unwrap_or("application/octet-stream"), &grant),
-        Ok(_) => respond(413, b"This preview asset is too large.", "text/plain; charset=utf-8", ""),
-        Err(_) => respond(404, b"Preview file not found.", "text/plain; charset=utf-8", ""),
+        Ok(body) if body.len() as u64 <= PREVIEW_MAX => respond(
+            200,
+            &body,
+            kind.unwrap_or("application/octet-stream"),
+            &grant,
+        ),
+        Ok(_) => respond(
+            413,
+            b"This preview asset is too large.",
+            "text/plain; charset=utf-8",
+            "",
+        ),
+        Err(_) => respond(
+            404,
+            b"Preview file not found.",
+            "text/plain; charset=utf-8",
+            "",
+        ),
     }
 }
 
@@ -2132,7 +3141,12 @@ impl Running {
             std::thread::spawn(move || {
                 // Held for the life of the connection, so every way out of this closure gives the slot back.
                 let _slot = slot;
-                let server = Server { hub: Arc::clone(&running.hub), workbench: Arc::clone(&running.workbench), assets: Arc::clone(&running.assets), port: running.port };
+                let server = Server {
+                    hub: Arc::clone(&running.hub),
+                    workbench: Arc::clone(&running.workbench),
+                    assets: Arc::clone(&running.assets),
+                    port: running.port,
+                };
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
                 let request = match read_request(&mut stream) {
@@ -2144,7 +3158,6 @@ impl Running {
             });
         }
     }
-
 
     /// Stops what is running so every transcript is left closed.
     pub fn close(&self) {
@@ -2165,24 +3178,42 @@ pub fn make_server(cwd: &Path, port: u16) -> std::io::Result<Arc<Running>> {
     let port = listener.local_addr()?.port();
     let workbench = Arc::clone(&hub.workbench);
     let assets = Arc::new(Assets::load());
-    Ok(Arc::new(Running { port, assets, hub, listener, workbench }))
+    Ok(Arc::new(Running {
+        port,
+        assets,
+        hub,
+        listener,
+        workbench,
+    }))
 }
 
 /// `handfree web`: the interface in a browser window, served to this machine only.
 pub fn run(args: &[String]) -> i32 {
-    let parsed = match crate::cliargs::parse("web", args, &["--port"], &["--no-open", "--json", "--background", "--daemon"]) {
+    let parsed = match crate::cliargs::parse(
+        "web",
+        args,
+        &["--port"],
+        &["--no-open", "--json", "--background", "--daemon"],
+    ) {
         Ok(p) => p,
         Err(code) => return code,
     };
     let port: u16 = match parsed.value("--port") {
         Some(p) => match p.parse::<u16>() {
             Ok(p) => p,
-            Err(_) => return crate::cliargs::usage_error("web", &format!("argument --port: invalid int value: '{p}'")),
+            Err(_) => {
+                return crate::cliargs::usage_error(
+                    "web",
+                    &format!("argument --port: invalid int value: '{p}'"),
+                );
+            }
         },
         None => 0,
     };
     if parsed.flag("--background") || parsed.flag("--daemon") {
-        eprintln!("The background web server is not part of handfree; run `handfree web` in the foreground.");
+        eprintln!(
+            "The background web server is not part of handfree; run `handfree web` in the foreground."
+        );
         return 2;
     }
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -2195,7 +3226,10 @@ pub fn run(args: &[String]) -> i32 {
     };
     let url = running.address();
     if parsed.flag("--json") {
-        println!("{}", pyjson::unicode(&json!({"url": url, "version": crate::cli::VERSION})));
+        println!(
+            "{}",
+            pyjson::unicode(&json!({"url": url, "version": crate::cli::VERSION}))
+        );
     } else {
         println!(
             "handfree {} is at {url}\nIt answers this machine only, and only someone with this address. Ctrl-C stops it.",
@@ -2214,7 +3248,9 @@ pub fn run(args: &[String]) -> i32 {
     std::thread::spawn(move || serving.serve());
     // Both a Ctrl-C and the page's Stop set the turn flag; only a Ctrl-C ends the server. `page_stop_pending`
     // says the flag came from the page, and is cleared with the flag when the turn is over.
-    while !(crate::cancel::requested() && !crate::cancel::page_stop_pending()) && !running.hub.stopping.load(Ordering::SeqCst) {
+    while !(crate::cancel::requested() && !crate::cancel::page_stop_pending())
+        && !running.hub.stopping.load(Ordering::SeqCst)
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
     running.close();
@@ -2233,7 +3269,10 @@ mod tests {
             let dir = std::env::temp_dir().join(format!(
                 "handfree-server-test-{label}-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
             ));
             std::fs::create_dir_all(&dir).unwrap();
             Scratch(dir)
@@ -2261,7 +3300,10 @@ mod tests {
     }
 
     fn message(err: &ApiError) -> String {
-        err.payload["error"].as_str().unwrap_or_default().to_string()
+        err.payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
     }
 
     #[test]
@@ -2278,7 +3320,8 @@ mod tests {
         let scratch = Scratch::new("climb");
         let work = scratch.work();
         let secret = scratch.write("outside/secret.txt", "not yours");
-        let err = resolve_linked_in(&work, std::slice::from_ref(&work), "../outside/secret.txt").unwrap_err();
+        let err = resolve_linked_in(&work, std::slice::from_ref(&work), "../outside/secret.txt")
+            .unwrap_err();
         assert_eq!(err.status, 404);
         // The file is there and readable; what refuses it is the root check, on the resolved path.
         assert!(secret.is_file());
@@ -2290,7 +3333,12 @@ mod tests {
         let scratch = Scratch::new("absolute");
         let work = scratch.work();
         let secret = scratch.write("outside/secret.txt", "not yours");
-        let err = resolve_linked_in(&work, std::slice::from_ref(&work), &secret.to_string_lossy()).unwrap_err();
+        let err = resolve_linked_in(
+            &work,
+            std::slice::from_ref(&work),
+            &secret.to_string_lossy(),
+        )
+        .unwrap_err();
         assert_eq!(err.status, 404);
         assert!(message(&err).contains("outside the session's working directory"));
     }
@@ -2299,7 +3347,8 @@ mod tests {
     fn a_link_that_does_not_resolve_is_refused_rather_than_checked_as_written() {
         let scratch = Scratch::new("missing");
         let work = scratch.work();
-        let err = resolve_linked_in(&work, std::slice::from_ref(&work), "sub/../missing.md").unwrap_err();
+        let err =
+            resolve_linked_in(&work, std::slice::from_ref(&work), "sub/../missing.md").unwrap_err();
         assert_eq!(err.status, 404);
         assert!(message(&err).contains("no longer exists"));
     }
@@ -2309,7 +3358,8 @@ mod tests {
         let scratch = Scratch::new("temp");
         let work = scratch.work();
         let shot = scratch.write("shot.png", "png");
-        let got = resolve_linked(&work, &scratch.0.join("session"), &shot.to_string_lossy()).unwrap();
+        let got =
+            resolve_linked(&work, &scratch.0.join("session"), &shot.to_string_lossy()).unwrap();
         assert_eq!(got, shot.canonicalize().unwrap());
     }
 
@@ -2317,15 +3367,30 @@ mod tests {
     fn a_file_url_names_the_local_machine_only() {
         let scratch = Scratch::new("file-url");
         let work = scratch.work();
-        assert_eq!(resolve_linked_in(&work, std::slice::from_ref(&work), "file://elsewhere/x").unwrap_err().status, 400);
+        assert_eq!(
+            resolve_linked_in(&work, std::slice::from_ref(&work), "file://elsewhere/x")
+                .unwrap_err()
+                .status,
+            400
+        );
     }
 
     #[test]
     fn a_path_with_a_control_character_is_not_a_path() {
         let scratch = Scratch::new("control");
         let work = scratch.work();
-        assert_eq!(resolve_linked_in(&work, std::slice::from_ref(&work), "no	tab").unwrap_err().status, 400);
-        assert_eq!(resolve_linked_in(&work, std::slice::from_ref(&work), "").unwrap_err().status, 400);
+        assert_eq!(
+            resolve_linked_in(&work, std::slice::from_ref(&work), "no	tab")
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            resolve_linked_in(&work, std::slice::from_ref(&work), "")
+                .unwrap_err()
+                .status,
+            400
+        );
     }
 
     #[test]
@@ -2340,10 +3405,16 @@ mod tests {
 
     #[test]
     fn a_head_line_ends_within_its_limit() {
-        let mut line = std::io::Cursor::new(b"GET / HTTP/1.1
-".to_vec());
-        assert_eq!(read_head_line(&mut line, 64).unwrap().unwrap(), "GET / HTTP/1.1
-");
+        let mut line = std::io::Cursor::new(
+            b"GET / HTTP/1.1
+"
+            .to_vec(),
+        );
+        assert_eq!(
+            read_head_line(&mut line, 64).unwrap().unwrap(),
+            "GET / HTTP/1.1
+"
+        );
         let mut empty = std::io::Cursor::new(Vec::new());
         assert!(read_head_line(&mut empty, 64).unwrap().is_none());
         // No newline within the limit: refused, not buffered until one arrives.
@@ -2353,7 +3424,10 @@ mod tests {
 
     #[test]
     fn a_route_keeps_the_depth_it_is_given() {
-        assert_eq!(route("/api/sessions/x", 3).unwrap(), vec!["api", "sessions", "x"]);
+        assert_eq!(
+            route("/api/sessions/x", 3).unwrap(),
+            vec!["api", "sessions", "x"]
+        );
         assert!(route("/a/b/c/d", 3).is_none());
         assert!(route("/api/model-icons", 2).is_some());
     }

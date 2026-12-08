@@ -28,18 +28,30 @@ pub struct NetError {
 impl NetError {
     /// The network rather than the service: a lost connection can come back without anything else changing.
     pub fn connection_failure(&self) -> bool {
-        matches!(self.kind, NetKind::Refused | NetKind::Connection | NetKind::Dns | NetKind::Unreachable)
+        matches!(
+            self.kind,
+            NetKind::Refused | NetKind::Connection | NetKind::Dns | NetKind::Unreachable
+        )
     }
 
     /// What went wrong with the connection, in words.
     pub fn problem(&self) -> String {
         match self.kind {
-            NetKind::Refused => "the connection was refused (is the service running at that address?)".into(),
-            NetKind::Dns => "the service's address could not be found (DNS); check the network or api_base".into(),
+            NetKind::Refused => {
+                "the connection was refused (is the service running at that address?)".into()
+            }
+            NetKind::Dns => {
+                "the service's address could not be found (DNS); check the network or api_base"
+                    .into()
+            }
             NetKind::Timeout => "the service did not answer in time".into(),
             NetKind::Connection if self.detail.is_empty() => "the connection failed".into(),
-            NetKind::Connection | NetKind::Protocol => format!("the connection failed ({})", self.detail),
-            NetKind::Unreachable | NetKind::Other => format!("could not reach the service: {}", self.detail),
+            NetKind::Connection | NetKind::Protocol => {
+                format!("the connection failed ({})", self.detail)
+            }
+            NetKind::Unreachable | NetKind::Other => {
+                format!("could not reach the service: {}", self.detail)
+            }
         }
     }
 }
@@ -87,7 +99,12 @@ impl CancelReader {
             // stays blocked and is deliberately abandoned: it owns the socket and ends at the read timeout or with
             // the process, and it touches nothing else.
         });
-        CancelReader { chunks, current: Vec::new(), at: 0, done: false }
+        CancelReader {
+            chunks,
+            current: Vec::new(),
+            at: 0,
+            done: false,
+        }
     }
 
     fn cancelled() -> std::io::Error {
@@ -143,13 +160,17 @@ impl Read for CancelReader {
 fn classify_io(err: &std::io::Error) -> NetKind {
     use std::io::ErrorKind::*;
     match err.raw_os_error() {
-        Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN) => return NetKind::Unreachable,
+        Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN) => {
+            return NetKind::Unreachable;
+        }
         Some(libc::ECONNREFUSED) => return NetKind::Refused,
         _ => {}
     }
     match err.kind() {
         ConnectionRefused => NetKind::Refused,
-        ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected | UnexpectedEof => NetKind::Connection,
+        ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected | UnexpectedEof => {
+            NetKind::Connection
+        }
         TimedOut | WouldBlock => NetKind::Timeout,
         _ => NetKind::Other,
     }
@@ -160,7 +181,10 @@ pub fn read_failure(err: std::io::Error) -> SendError {
     if cancel::requested() {
         return SendError::Cancelled;
     }
-    let net = NetError { kind: classify_io(&err), detail: err.to_string() };
+    let net = NetError {
+        kind: classify_io(&err),
+        detail: err.to_string(),
+    };
     SendError::Interrupted(net.problem())
 }
 
@@ -181,15 +205,20 @@ fn transport_error(t: ureq::Transport) -> SendError {
     }
     let detail = t.to_string();
     let lower = detail.to_lowercase();
-    if lower.contains("certificate") || lower.contains("invalidcertificate") || lower.contains("unknownissuer") {
+    if lower.contains("certificate")
+        || lower.contains("invalidcertificate")
+        || lower.contains("unknownissuer")
+    {
         return SendError::Fatal(format!("could not reach the service: {detail}"));
     }
     let kind = match t.kind() {
-        ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme | ureq::ErrorKind::InsecureRequestHttpsOnly => {
-            return SendError::Fatal(detail)
-        }
+        ureq::ErrorKind::InvalidUrl
+        | ureq::ErrorKind::UnknownScheme
+        | ureq::ErrorKind::InsecureRequestHttpsOnly => return SendError::Fatal(detail),
         ureq::ErrorKind::Dns => NetKind::Dns,
-        ureq::ErrorKind::BadStatus | ureq::ErrorKind::BadHeader | ureq::ErrorKind::TooManyRedirects => NetKind::Protocol,
+        ureq::ErrorKind::BadStatus
+        | ureq::ErrorKind::BadHeader
+        | ureq::ErrorKind::TooManyRedirects => NetKind::Protocol,
         ureq::ErrorKind::ProxyConnect | ureq::ErrorKind::ProxyUnauthorized => NetKind::Connection,
         _ => {
             let source = std::error::Error::source(&t).and_then(io_source);
@@ -201,7 +230,9 @@ fn transport_error(t: ureq::Transport) -> SendError {
 }
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -227,7 +258,10 @@ pub fn parse_retry_after(raw: &str) -> Option<f64> {
     let day: i64 = parts[1].parse().ok()?;
     let month = MONTHS.iter().position(|m| *m == parts[2])? as i64 + 1;
     let year: i64 = parts[3].parse().ok()?;
-    let hms: Vec<i64> = parts[4].split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let hms: Vec<i64> = parts[4]
+        .split(':')
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
     if hms.len() != 3 {
         return None;
     }
@@ -244,7 +278,11 @@ pub fn host_of(url: &str) -> String {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
     let host = if authority.starts_with('[') {
-        authority.split(']').next().map(|h| h.trim_start_matches('[')).unwrap_or("")
+        authority
+            .split(']')
+            .next()
+            .map(|h| h.trim_start_matches('['))
+            .unwrap_or("")
     } else {
         authority.split(':').next().unwrap_or("")
     };
@@ -257,7 +295,11 @@ fn proxy_for(url: &str) -> Option<ureq::Proxy> {
     if is_loopback(&host) {
         return None;
     }
-    let env = |names: &[&str]| names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()));
+    let env = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))
+    };
     if let Some(no_proxy) = env(&["no_proxy", "NO_PROXY"]) {
         for entry in no_proxy.split(',').map(str::trim).filter(|e| !e.is_empty()) {
             let entry = entry.trim_start_matches('.');
@@ -275,7 +317,12 @@ fn proxy_for(url: &str) -> Option<ureq::Proxy> {
 }
 
 /// POSTs `body`; returns once the status and headers have arrived.
-pub fn post(url: &str, headers: &[(String, String)], body: &[u8], timeout_s: f64) -> Result<Response, SendError> {
+pub fn post(
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout_s: f64,
+) -> Result<Response, SendError> {
     if cancel::requested() {
         return Err(SendError::Cancelled);
     }
@@ -303,10 +350,14 @@ pub fn post(url: &str, headers: &[(String, String)], body: &[u8], timeout_s: f64
     let sent = loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(sent) => break sent,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancel::requested() => return Err(SendError::Cancelled),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if cancel::requested() => {
+                return Err(SendError::Cancelled);
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(SendError::Interrupted("the request ended without an answer".into()))
+                return Err(SendError::Interrupted(
+                    "the request ended without an answer".into(),
+                ));
             }
         }
     };
@@ -320,7 +371,11 @@ pub fn post(url: &str, headers: &[(String, String)], body: &[u8], timeout_s: f64
             let retry_after = resp.header("retry-after").and_then(parse_retry_after);
             let mut raw = Vec::new();
             let _ = resp.into_reader().take(10_000_000).read_to_end(&mut raw);
-            Err(SendError::Status { status, body: String::from_utf8_lossy(&raw).into_owned(), retry_after })
+            Err(SendError::Status {
+                status,
+                body: String::from_utf8_lossy(&raw).into_owned(),
+                retry_after,
+            })
         }
         Err(ureq::Error::Transport(t)) => Err(transport_error(t)),
     }
@@ -341,7 +396,10 @@ mod tests {
     fn retry_after_takes_seconds_or_a_date() {
         assert_eq!(parse_retry_after("2.5"), Some(2.5));
         assert_eq!(parse_retry_after("-3"), Some(0.0));
-        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), Some(0.0));
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(0.0)
+        );
         assert!(parse_retry_after("soon").is_none());
     }
 

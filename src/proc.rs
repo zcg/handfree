@@ -6,8 +6,8 @@
 use crate::platform;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,10 @@ pub enum RunError {
 /// The child is put in a process group of its own before it starts, so `platform::kill_tree` reaches the whole tree
 /// when the deadline passes; without that a server that spawned helpers would leave them behind.
 pub fn output(mut command: Command, timeout: Duration) -> Result<Output, RunError> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     platform::detach_process_group(&mut command);
     let mut child = command.spawn().map_err(RunError::Io)?;
     // Immediately, before the program has started anything of its own: the job then covers every descendant
@@ -88,7 +91,11 @@ pub fn output(mut command: Command, timeout: Duration) -> Result<Output, RunErro
     platform::release_tree(&child);
     let stdout = out_rx.recv_timeout(PIPE_GRACE).unwrap_or_default();
     let stderr = err_rx.recv_timeout(PIPE_GRACE).unwrap_or_default();
-    Ok(Output { status, stdout, stderr })
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// How long the pipes of a program that has ended are waited for, in case something it started still holds them.
@@ -111,7 +118,9 @@ pub fn tail_chars(s: &str, n: usize) -> String {
     if total <= n {
         return s.to_string();
     }
-    s.char_indices().nth(total - n).map_or_else(String::new, |(at, _)| s[at..].to_string())
+    s.char_indices()
+        .nth(total - n)
+        .map_or_else(String::new, |(at, _)| s[at..].to_string())
 }
 
 /// Drops every `GIT_*` variable from what `command` passes on, as FreeHand does before it runs Git in a folder
@@ -135,8 +144,12 @@ pub fn realpath(path: &Path) -> PathBuf {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut head = path.to_path_buf();
     loop {
-        let Some(parent) = head.parent().map(Path::to_path_buf) else { return path.to_path_buf() };
-        let Some(name) = head.file_name().map(|n| n.to_os_string()) else { return path.to_path_buf() };
+        let Some(parent) = head.parent().map(Path::to_path_buf) else {
+            return path.to_path_buf();
+        };
+        let Some(name) = head.file_name().map(|n| n.to_os_string()) else {
+            return path.to_path_buf();
+        };
         tail.push(name);
         head = parent;
         if let Ok(resolved) = std::fs::canonicalize(&head) {
@@ -152,15 +165,17 @@ pub fn realpath(path: &Path) -> PathBuf {
 /// Windows canonical paths start with `\\?\` (and `\\?\UNC\` for a share); Python takes that prefix off again
 /// unless the path it was given already had it.
 fn strip_verbatim(original: &Path, resolved: PathBuf) -> PathBuf {
-    if cfg!(windows) && !original.to_string_lossy().starts_with(r"\\?\")
-        && let Some(text) = resolved.to_str() {
-            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-                return PathBuf::from(format!(r"\\{rest}"));
-            }
-            if let Some(rest) = text.strip_prefix(r"\\?\") {
-                return PathBuf::from(rest);
-            }
+    if cfg!(windows)
+        && !original.to_string_lossy().starts_with(r"\\?\")
+        && let Some(text) = resolved.to_str()
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
         }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
     resolved
 }
 
@@ -170,8 +185,12 @@ pub fn can_execute(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::raw::c_char;
-        let Some(text) = path.to_str() else { return false };
-        let Ok(c_path) = std::ffi::CString::new(text) else { return false };
+        let Some(text) = path.to_str() else {
+            return false;
+        };
+        let Ok(c_path) = std::ffi::CString::new(text) else {
+            return false;
+        };
         unsafe { libc::access(c_path.as_ptr() as *const c_char, libc::X_OK) == 0 }
     }
     #[cfg(windows)]
@@ -179,4 +198,3 @@ pub fn can_execute(path: &Path) -> bool {
         path.is_file()
     }
 }
-

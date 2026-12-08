@@ -14,9 +14,10 @@ pub mod sse;
 pub mod ws;
 
 use crate::config::Config;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-pub const IMAGE_REMOVED: &str = "[harness] an attached image was removed because the API rejected it as invalid image data]";
+pub const IMAGE_REMOVED: &str =
+    "[harness] an attached image was removed because the API rejected it as invalid image data]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -33,7 +34,10 @@ impl ProviderKind {
             "" | "openai-responses" => Ok(ProviderKind::Responses),
             "anthropic" => Ok(ProviderKind::Anthropic),
             "openai-chat" => Ok(ProviderKind::Chat),
-            other => Err(format!("unknown provider '{other}'; choose one of {}", NAMES.join(", "))),
+            other => Err(format!(
+                "unknown provider '{other}'; choose one of {}",
+                NAMES.join(", ")
+            )),
         }
     }
 
@@ -96,7 +100,9 @@ impl ProviderKind {
             ProviderKind::Responses => {
                 json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]})
             }
-            ProviderKind::Anthropic => json!({"role": "user", "content": [{"type": "text", "text": text}]}),
+            ProviderKind::Anthropic => {
+                json!({"role": "user", "content": [{"type": "text", "text": text}]})
+            }
             ProviderKind::Chat => json!({"role": "user", "content": text}),
         }
     }
@@ -111,11 +117,15 @@ impl ProviderKind {
 
     pub fn tool_result(self, call_id: &Value, output: &str) -> Value {
         match self {
-            ProviderKind::Responses => json!({"type": "function_call_output", "call_id": call_id, "output": output}),
+            ProviderKind::Responses => {
+                json!({"type": "function_call_output", "call_id": call_id, "output": output})
+            }
             ProviderKind::Anthropic => {
                 json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": output}]})
             }
-            ProviderKind::Chat => json!({"role": "tool", "tool_call_id": call_id, "content": output}),
+            ProviderKind::Chat => {
+                json!({"role": "tool", "tool_call_id": call_id, "content": output})
+            }
         }
     }
 
@@ -170,7 +180,9 @@ impl ProviderKind {
 fn strip_parts(items: &mut [Value], image_type: &str, text_type: &str) -> usize {
     let mut removed = 0;
     for it in items.iter_mut() {
-        let Some(content) = it.get_mut("content").and_then(Value::as_array_mut) else { continue };
+        let Some(content) = it.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
         for part in content.iter_mut() {
             if part["type"] == image_type {
                 removed += 1;
@@ -212,9 +224,17 @@ pub struct Digest {
 #[derive(Debug)]
 pub enum SendError {
     /// The API answered with an error status.
-    Status { status: u16, body: String, retry_after: Option<f64> },
+    Status {
+        status: u16,
+        body: String,
+        retry_after: Option<f64>,
+    },
     /// The stream (or a 200 body) reported a failure.
-    StreamFailure { code: Option<String>, body: String, retry_after: Option<f64> },
+    StreamFailure {
+        code: Option<String>,
+        body: String,
+        retry_after: Option<f64>,
+    },
     /// The reply ended before it was complete.
     Interrupted(String),
     /// No answer: the connection, before a response started.
@@ -231,10 +251,20 @@ pub enum SendError {
 impl SendError {
     pub fn stream_failure(code: Option<String>, body: String) -> SendError {
         let retry_after = serde_json::from_str::<Value>(&body).ok().and_then(|data| {
-            let err = if crate::config::truthy(&data["error"]) { data["error"].clone() } else { data };
-            err["retry_after_ms"].as_f64().map(|ms| (ms / 1000.0).max(0.0))
+            let err = if crate::config::truthy(&data["error"]) {
+                data["error"].clone()
+            } else {
+                data
+            };
+            err["retry_after_ms"]
+                .as_f64()
+                .map(|ms| (ms / 1000.0).max(0.0))
         });
-        SendError::StreamFailure { code, body, retry_after }
+        SendError::StreamFailure {
+            code,
+            body,
+            retry_after,
+        }
     }
 }
 
@@ -302,8 +332,15 @@ pub fn deployment(model: &str, accounts: &Value) -> String {
                 v if crate::config::truthy(v) => crate::pyjson::default(v),
                 _ => continue,
             };
-            if !prefix.is_empty() && model.starts_with(prefix.as_str()) && model.len() > prefix.len() {
-                return format!("{}/{}@{account}", prefix.trim_end_matches('-'), &model[prefix.len()..]);
+            if !prefix.is_empty()
+                && model.starts_with(prefix.as_str())
+                && model.len() > prefix.len()
+            {
+                return format!(
+                    "{}/{}@{account}",
+                    prefix.trim_end_matches('-'),
+                    &model[prefix.len()..]
+                );
             }
         }
     }
@@ -321,7 +358,10 @@ pub fn response_timeout(cfg: &Config) -> f64 {
 
 /// A non-streamed reply that came with HTTP 200: an error body is a stream failure, anything not `complete` an
 /// interrupted reply, so the call is retried rather than a partial reply kept in the transcript.
-pub fn check_json_reply(data: Value, complete: impl Fn(&Value) -> bool) -> Result<Value, SendError> {
+pub fn check_json_reply(
+    data: Value,
+    complete: impl Fn(&Value) -> bool,
+) -> Result<Value, SendError> {
     if !data.is_object() {
         let kind = match data {
             Value::Array(_) => "list",
@@ -331,16 +371,31 @@ pub fn check_json_reply(data: Value, complete: impl Fn(&Value) -> bool) -> Resul
             Value::Bool(_) => "bool",
             _ => "NoneType",
         };
-        return Err(SendError::Interrupted(format!("the API returned {kind} instead of a response object")));
+        return Err(SendError::Interrupted(format!(
+            "the API returned {kind} instead of a response object"
+        )));
     }
     if crate::config::truthy(&data["error"]) {
-        let err = if data["error"].is_object() { data["error"].clone() } else { json!({"message": text_or_json(&data["error"])}) };
-        let code = err["code"].as_str().or_else(|| err["type"].as_str()).filter(|c| !c.is_empty()).map(str::to_string);
-        return Err(SendError::stream_failure(code, crate::pyjson::default(&json!({"error": err}))));
+        let err = if data["error"].is_object() {
+            data["error"].clone()
+        } else {
+            json!({"message": text_or_json(&data["error"])})
+        };
+        let code = err["code"]
+            .as_str()
+            .or_else(|| err["type"].as_str())
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+        return Err(SendError::stream_failure(
+            code,
+            crate::pyjson::default(&json!({"error": err})),
+        ));
     }
     if !complete(&data) {
         let shown: String = crate::pyjson::default(&data).chars().take(500).collect();
-        return Err(SendError::Interrupted(format!("the API returned an unfinished response: {shown}")));
+        return Err(SendError::Interrupted(format!(
+            "the API returned an unfinished response: {shown}"
+        )));
     }
     Ok(data)
 }
@@ -359,23 +414,33 @@ mod tests {
     #[test]
     fn deployment_names_the_account_behind_a_prefix() {
         let accounts = json!({"gw-": "team-a"});
-        assert_eq!(deployment("gw-gpt-6-astra", &accounts), "gw/gpt-6-astra@team-a");
+        assert_eq!(
+            deployment("gw-gpt-6-astra", &accounts),
+            "gw/gpt-6-astra@team-a"
+        );
         assert_eq!(deployment("gpt-6-astra", &accounts), "gpt-6-astra");
         assert_eq!(deployment("gw-", &accounts), "gw-");
     }
 
     #[test]
     fn stripping_images_leaves_a_marker() {
-        let mut items = vec![json!({"role": "user", "content": [{"type": "input_image", "image_url": "x"}]})];
+        let mut items =
+            vec![json!({"role": "user", "content": [{"type": "input_image", "image_url": "x"}]})];
         assert_eq!(ProviderKind::Responses.strip_images(&mut items), 1);
         assert_eq!(items[0]["content"][0]["text"], IMAGE_REMOVED);
     }
 
     #[test]
     fn json_reply_with_error_is_a_stream_failure() {
-        let err = check_json_reply(json!({"error": {"code": "x", "retry_after_ms": 1500}}), |_| true).unwrap_err();
+        let err = check_json_reply(
+            json!({"error": {"code": "x", "retry_after_ms": 1500}}),
+            |_| true,
+        )
+        .unwrap_err();
         match err {
-            SendError::StreamFailure { code, retry_after, .. } => {
+            SendError::StreamFailure {
+                code, retry_after, ..
+            } => {
                 assert_eq!(code.as_deref(), Some("x"));
                 assert_eq!(retry_after, Some(1.5));
             }
@@ -383,6 +448,3 @@ mod tests {
         }
     }
 }
-
-
-

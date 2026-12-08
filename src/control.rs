@@ -12,7 +12,7 @@
 //! while it is, so nothing has to wait for it.
 
 use crate::agent::{Agent, Stop};
-use crate::config::{number, truthy, Config};
+use crate::config::{Config, number, truthy};
 use crate::export;
 use crate::home::{self, atomic_write_json, read_json};
 use crate::hooks::SessionHooks;
@@ -21,7 +21,7 @@ use crate::pyjson;
 use crate::session;
 use crate::settings;
 use base64::Engine;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,11 +45,20 @@ const PATCH_MAX: usize = 400_000;
 ///
 /// *label* is the description of the turn's latest step, kept while the model thinks between steps.
 pub fn doing(event: &Value, was: Option<&Value>) -> Option<Value> {
-    let kind = event.get("type").and_then(Value::as_str).unwrap_or_default();
-    let label = was.and_then(|w| w.get("label")).filter(|l| truthy(l)).map(|l| json!({"label": l})).unwrap_or_else(|| json!({}));
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let label = was
+        .and_then(|w| w.get("label"))
+        .filter(|l| truthy(l))
+        .map(|l| json!({"label": l}))
+        .unwrap_or_else(|| json!({}));
     let mut out = match kind {
         "model_call" | "reasoning" | "tool_end" | "retry_end" => {
-            if kind == "reasoning" && was.and_then(|w| w.get("kind")).and_then(Value::as_str) == Some("thinking") {
+            if kind == "reasoning"
+                && was.and_then(|w| w.get("kind")).and_then(Value::as_str) == Some("thinking")
+            {
                 return was.cloned();
             }
             json!({"kind": "thinking"})
@@ -61,8 +70,15 @@ pub fn doing(event: &Value, was: Option<&Value>) -> Option<Value> {
             json!({"kind": "writing"})
         }
         "tool_start" => {
-            let args = event.get("args").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
-            let description = args.get("description").and_then(Value::as_str).map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "));
+            let args = event
+                .get("args")
+                .filter(|a| a.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let description = args
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "));
             let description = description.map(|d| d.chars().take(120).collect::<String>());
             let line = description.clone().filter(|d| !d.is_empty()).or_else(|| {
                 let command = match args.get("command") {
@@ -71,15 +87,24 @@ pub fn doing(event: &Value, was: Option<&Value>) -> Option<Value> {
                     Some(v) => pyjson::default(v),
                     None => String::new(),
                 };
-                export::splitlines(&command).into_iter().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
+                export::splitlines(&command)
+                    .into_iter()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(str::to_string)
             });
-            let label = description.filter(|d| !d.is_empty()).map(|d| json!({"label": d})).unwrap_or_else(|| json!({}));
+            let label = description
+                .filter(|d| !d.is_empty())
+                .map(|d| json!({"label": d}))
+                .unwrap_or_else(|| json!({}));
             let text: String = line.unwrap_or_default().chars().take(160).collect();
-            return Some(if event.get("name").and_then(Value::as_str) == Some("bash") {
-                json!({"kind": "command", "text": text, "label": label["label"]})
-            } else {
-                json!({"kind": "tool", "text": event.get("name").map(export::pystr).unwrap_or_default(), "label": label["label"]})
-            });
+            return Some(
+                if event.get("name").and_then(Value::as_str) == Some("bash") {
+                    json!({"kind": "command", "text": text, "label": label["label"]})
+                } else {
+                    json!({"kind": "tool", "text": event.get("name").map(export::pystr).unwrap_or_default(), "label": label["label"]})
+                },
+            );
         }
         "retry" => json!({"kind": "retrying"}),
         "compaction_start" => json!({"kind": "compacting"}),
@@ -87,9 +112,10 @@ pub fn doing(event: &Value, was: Option<&Value>) -> Option<Value> {
         _ => return was.cloned(),
     };
     if let Some(map) = out.as_object_mut()
-        && let Some(l) = label.get("label") {
-            map.insert("label".into(), l.clone());
-        }
+        && let Some(l) = label.get("label")
+    {
+        map.insert("label".into(), l.clone());
+    }
     Some(out)
 }
 
@@ -103,11 +129,17 @@ pub struct ControlError {
 
 impl ControlError {
     pub fn new(message: impl Into<String>) -> ControlError {
-        ControlError { message: message.into(), detail: String::new() }
+        ControlError {
+            message: message.into(),
+            detail: String::new(),
+        }
     }
 
     pub fn detailed(message: impl Into<String>, detail: impl Into<String>) -> ControlError {
-        ControlError { message: message.into(), detail: detail.into() }
+        ControlError {
+            message: message.into(),
+            detail: detail.into(),
+        }
     }
 }
 
@@ -127,7 +159,10 @@ pub fn clip(text: &str, limit: usize) -> String {
     }
     let head: String = chars[..limit / 2].iter().collect();
     let tail: String = chars[chars.len() - limit / 2..].iter().collect();
-    format!("{head}\n… {} characters …\n{tail}", pyjson::commas((chars.len() - limit) as i64))
+    format!(
+        "{head}\n… {} characters …\n{tail}",
+        pyjson::commas((chars.len() - limit) as i64)
+    )
 }
 
 fn edit_event(data: &Value, you: bool) -> Value {
@@ -144,10 +179,18 @@ fn bash_output(_dir: &Path, args: &Map<String, Value>, result: &Value) -> String
     if path.is_empty() {
         return String::new();
     }
-    let text = fs::read(Path::new(&path)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    match args.get("command").and_then(Value::as_str).map(|c| format!("$ {c}\n")) {
+    let text = fs::read(Path::new(&path))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    match args
+        .get("command")
+        .and_then(Value::as_str)
+        .map(|c| format!("$ {c}\n"))
+    {
         Some(prefix) if text.starts_with(&prefix) => text[prefix.len()..].to_string(),
-        _ => text.split_once('\n').map_or(text.clone(), |(_, rest)| rest.to_string()),
+        _ => text
+            .split_once('\n')
+            .map_or(text.clone(), |(_, rest)| rest.to_string()),
     }
 }
 
@@ -162,13 +205,21 @@ pub fn history(d: &Path) -> Vec<Value> {
     for ev in export::journal(d) {
         let images = crate::config::int_of(&ev["images"]).max(0) as usize;
         if ev["kind"] == "user" && images > 0 {
-            let names: Vec<String> = (0..images).filter_map(|_| stored.next()).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+            let names: Vec<String> = (0..images)
+                .filter_map(|_| stored.next())
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
             pictures.insert(ev["ts"].to_string(), names);
         }
     }
     for e in timeline(d) {
         match e {
-            Entry::User { text, queued, images, at } => {
+            Entry::User {
+                text,
+                queued,
+                images,
+                at,
+            } => {
                 let mut entry = json!({"type": "user", "text": text, "queued": queued, "images": images, "at": at,
                                        "pictures": pictures.get(&at.to_string()).cloned().unwrap_or_default()});
                 if !queued {
@@ -177,25 +228,56 @@ pub fn history(d: &Path) -> Vec<Value> {
                 }
                 out.push(entry);
             }
-            Entry::Shared(text) => out.push(json!({"type": "shared", "text": clip(&text, OUTPUT_MAX)})),
-            Entry::Assistant { text, at } => out.push(json!({"type": "assistant", "text": text, "at": at})),
-            Entry::Reasoning { text, at } => out.push(json!({"type": "thought", "text": text, "at": at})),
-            Entry::Finish { summary, at } => out.push(json!({"type": "finish", "summary": summary, "at": at})),
-            Entry::Edit(data) => out.push(edit_event(&data, data["you"].as_bool().unwrap_or(false))),
-            Entry::Compaction(data) => out.push(json!({"type": "compaction", "note": export::compaction_note(&data)})),
+            Entry::Shared(text) => {
+                out.push(json!({"type": "shared", "text": clip(&text, OUTPUT_MAX)}))
+            }
+            Entry::Assistant { text, at } => {
+                out.push(json!({"type": "assistant", "text": text, "at": at}))
+            }
+            Entry::Reasoning { text, at } => {
+                out.push(json!({"type": "thought", "text": text, "at": at}))
+            }
+            Entry::Finish { summary, at } => {
+                out.push(json!({"type": "finish", "summary": summary, "at": at}))
+            }
+            Entry::Edit(data) => {
+                out.push(edit_event(&data, data["you"].as_bool().unwrap_or(false)))
+            }
+            Entry::Compaction(data) => {
+                out.push(json!({"type": "compaction", "note": export::compaction_note(&data)}))
+            }
             Entry::Interrupt { at } => {
                 if let Some(last) = out.last_mut()
-                    && last["type"] == "assistant" {
-                        last["cut"] = json!(true); // what the model was writing when it was stopped
-                    }
+                    && last["type"] == "assistant"
+                {
+                    last["cut"] = json!(true); // what the model was writing when it was stopped
+                }
                 out.push(json!({"type": "interrupt", "at": at}));
             }
-            Entry::Refusal => out.push(json!({"type": "turn_end", "status": "stopped_refusal", "summary": ""})),
-            Entry::TurnEnd { status, summary, at } => out.push(json!({"type": "turn_end", "status": status, "summary": summary, "at": at})),
-            Entry::Changes { files, commit, to } => out.push(json!({"type": "changes", "files": files, "commit": commit, "to": to})),
-            Entry::Tool { kind, args, result, stopped } => {
+            Entry::Refusal => {
+                out.push(json!({"type": "turn_end", "status": "stopped_refusal", "summary": ""}))
+            }
+            Entry::TurnEnd {
+                status,
+                summary,
+                at,
+            } => out
+                .push(json!({"type": "turn_end", "status": status, "summary": summary, "at": at})),
+            Entry::Changes { files, commit, to } => {
+                out.push(json!({"type": "changes", "files": files, "commit": commit, "to": to}))
+            }
+            Entry::Tool {
+                kind,
+                args,
+                result,
+                stopped,
+            } => {
                 let args_map = args.clone();
-                let args = if args.contains_key("_truncated") { json!({"command": args["_truncated"]}) } else { Value::Object(args) };
+                let args = if args.contains_key("_truncated") {
+                    json!({"command": args["_truncated"]})
+                } else {
+                    Value::Object(args)
+                };
                 let mut entry = json!({"type": "tool", "name": kind, "args": args, "done": result.is_some(), "ok": true,
                                        "status": "", "at": result.as_ref().map(|r| r["ts"].clone()).unwrap_or(Value::Null)});
                 if kind == "bash" && result.is_some() {
@@ -208,7 +290,13 @@ pub fn history(d: &Path) -> Vec<Value> {
                     } else if ok {
                         took.clone()
                     } else {
-                        format!("exit {} · {took}", r["exit_code"].as_i64().map(|n| n.to_string()).unwrap_or_else(|| export::pystr(&r["exit_code"])))
+                        format!(
+                            "exit {} · {took}",
+                            r["exit_code"]
+                                .as_i64()
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| export::pystr(&r["exit_code"]))
+                        )
                     };
                     let output = bash_output(d, &args_map, &r);
                     entry["output"] = json!(clip(output.trim_end_matches('\n'), OUTPUT_MAX));
@@ -236,12 +324,23 @@ pub fn item_summary(item: &Value) -> Value {
         let role = obj.get("role").and_then(Value::as_str).unwrap_or_default();
         let typ = obj.get("type").and_then(Value::as_str).unwrap_or_default();
         let content = obj.get("content");
-        let blocks: Vec<&Value> = content.and_then(Value::as_array).map(|a| a.iter().filter(|b| b.is_object()).collect()).unwrap_or_default();
-        let types: Vec<&str> = blocks.iter().filter_map(|b| b.get("type").and_then(Value::as_str)).collect();
+        let blocks: Vec<&Value> = content
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter(|b| b.is_object()).collect())
+            .unwrap_or_default();
+        let types: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| b.get("type").and_then(Value::as_str))
+            .collect();
         let has = |name: &str| types.contains(&name);
-        if typ == "reasoning" || (has("thinking") || has("redacted_thinking")) && !has("text") && !has("tool_use") {
+        if typ == "reasoning"
+            || (has("thinking") || has("redacted_thinking")) && !has("text") && !has("tool_use")
+        {
             kind = "reasoning";
-        } else if typ == "function_call" || role == "assistant" && (truthy(obj.get("tool_calls").unwrap_or(&Value::Null)) || has("tool_use")) {
+        } else if typ == "function_call"
+            || role == "assistant"
+                && (truthy(obj.get("tool_calls").unwrap_or(&Value::Null)) || has("tool_use"))
+        {
             kind = "call";
         } else if typ == "function_call_output" || role == "tool" || has("tool_result") {
             kind = "result";
@@ -256,14 +355,28 @@ pub fn item_summary(item: &Value) -> Value {
         for b in &blocks {
             let input = b.get("input").cloned().unwrap_or(json!({}));
             texts.push(export::pystr(&b["text"]).to_string());
-            let other = if truthy(&b["content"]) { export::pystr(&b["content"]) } else { export::pystr(&input["command"]) };
-            let picked = if truthy(&b["text"]) { export::pystr(&b["text"]) } else { other };
+            let other = if truthy(&b["content"]) {
+                export::pystr(&b["content"])
+            } else {
+                export::pystr(&input["command"])
+            };
+            let picked = if truthy(&b["text"]) {
+                export::pystr(&b["text"])
+            } else {
+                other
+            };
             texts.push(picked);
         }
         if truthy(obj.get("output").unwrap_or(&Value::Null)) {
             texts.push(export::pystr(&obj["output"]));
         }
-        for part in obj.get("summary").and_then(Value::as_array).into_iter().flatten().filter(|p| p.is_object()) {
+        for part in obj
+            .get("summary")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|p| p.is_object())
+        {
             texts.push(export::pystr(&part["text"]));
         }
         if typ == "function_call" {
@@ -271,17 +384,40 @@ pub fn item_summary(item: &Value) -> Value {
             match serde_json::from_str::<Value>(arguments) {
                 Ok(parsed) => {
                     let command = export::pystr(&parsed["command"]);
-                    texts.push(if truthy(&parsed["command"]) { command } else { arguments.to_string() });
+                    texts.push(if truthy(&parsed["command"]) {
+                        command
+                    } else {
+                        arguments.to_string()
+                    });
                 }
                 Err(_) => texts.push(arguments.to_string()),
             }
         }
-        for call in obj.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+        for call in obj
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             texts.push(export::pystr(&call["function"]["arguments"]));
         }
     }
-    let images = if size < 5_000_000 { dumped.matches("\"input_image\"").count() + dumped.matches("\"image\"").count() } else { 0 };
-    let preview: String = texts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+    let images = if size < 5_000_000 {
+        dumped.matches("\"input_image\"").count() + dumped.matches("\"image\"").count()
+    } else {
+        0
+    };
+    let preview: String = texts
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect();
     if kind == "user" && preview.starts_with("[harness]") {
         kind = "note";
     }
@@ -292,9 +428,13 @@ pub fn item_summary(item: &Value) -> Value {
 /// format: the model reads on from there, as the person saw it.
 pub fn said_item(provider: ProviderKind, text: &str) -> Option<Value> {
     match provider {
-        ProviderKind::Responses => Some(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})),
+        ProviderKind::Responses => Some(
+            json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}),
+        ),
         ProviderKind::Chat => Some(json!({"role": "assistant", "content": text})),
-        ProviderKind::Anthropic => Some(json!({"role": "assistant", "content": [{"type": "text", "text": text}]})),
+        ProviderKind::Anthropic => {
+            Some(json!({"role": "assistant", "content": [{"type": "text", "text": text}]}))
+        }
     }
 }
 
@@ -319,7 +459,11 @@ fn bash_parts(result: &str) -> (String, bool, String) {
         _ => (result.to_string(), String::new()),
     };
     let ok = tail.starts_with("[exit 0");
-    let parts: Vec<&str> = if tail.is_empty() { vec!["not run"] } else { tail.trim_matches(['[', ']']).split(", ").collect() };
+    let parts: Vec<&str> = if tail.is_empty() {
+        vec!["not run"]
+    } else {
+        tail.trim_matches(['[', ']']).split(", ").collect()
+    };
     let chosen = if ok { &parts[1..] } else { &parts[..] };
     (body, ok, chosen.join(" · "))
 }
@@ -341,10 +485,17 @@ fn key_text(env: &str) -> String {
 pub fn plan_text(cfg: &Config, auth_kind: &str) -> String {
     let provider = cfg.text_or("provider", "openai-responses");
     let env = cfg.text_or("api_key_env", "");
-    let base = cfg.text_or("api_base", "").trim_end_matches('/').to_string();
+    let base = cfg
+        .text_or("api_base", "")
+        .trim_end_matches('/')
+        .to_string();
     let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
     let own = kind.api_base().trim_end_matches('/');
-    let via = if !base.is_empty() && !own.is_empty() && base != own { format!(" via {}", host_of(&base)) } else { String::new() };
+    let via = if !base.is_empty() && !own.is_empty() && base != own {
+        format!(" via {}", host_of(&base))
+    } else {
+        String::new()
+    };
     match kind {
         ProviderKind::Anthropic => {
             let key = key_text(&env);
@@ -354,7 +505,15 @@ pub fn plan_text(cfg: &Config, auth_kind: &str) -> String {
                 format!("Anthropic API{via} · {key}")
             }
         }
-        ProviderKind::Chat => format!("{} · {}", cfg.text_or("api_base", "set api_base"), if key_text(&env).is_empty() { "no API key".into() } else { key_text(&env) }),
+        ProviderKind::Chat => format!(
+            "{} · {}",
+            cfg.text_or("api_base", "set api_base"),
+            if key_text(&env).is_empty() {
+                "no API key".into()
+            } else {
+                key_text(&env)
+            }
+        ),
         ProviderKind::Responses => {
             if auth_kind == "chatgpt" {
                 return "Using ChatGPT plan · Manage usage: https://chatgpt.com/codex/settings/usage".into();
@@ -372,13 +531,29 @@ pub fn plan_text(cfg: &Config, auth_kind: &str) -> String {
 
 fn host_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or("").split('@').next_back().unwrap_or("").split(':').next().unwrap_or("").to_string()
+    rest.split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next_back()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 /// The service a session's requests go to, in a few words for the sidebar.
 pub fn service_text(cfg: &Map<String, Value>, auth_kind: &str) -> String {
-    let provider = cfg.get("provider").and_then(Value::as_str).unwrap_or("openai-responses");
-    let base = cfg.get("api_base").and_then(Value::as_str).unwrap_or("").trim_end_matches('/');
+    let provider = cfg
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("openai-responses");
+    let base = cfg
+        .get("api_base")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim_end_matches('/');
     let kind = ProviderKind::parse(Some(provider)).unwrap_or(ProviderKind::Responses);
     let own = kind.api_base().trim_end_matches('/');
     if !base.is_empty() && !own.is_empty() && base != own {
@@ -386,7 +561,16 @@ pub fn service_text(cfg: &Map<String, Value>, auth_kind: &str) -> String {
     }
     match kind {
         ProviderKind::Anthropic => "Anthropic API".into(),
-        ProviderKind::Chat => crate::connections::services().find(|s| s.provider == provider && s.api_base.trim_end_matches('/') == base).map(|s| format!("{} API", s.label)).unwrap_or_else(|| if base.is_empty() { "No service set".into() } else { host_of(base) }),
+        ProviderKind::Chat => crate::connections::services()
+            .find(|s| s.provider == provider && s.api_base.trim_end_matches('/') == base)
+            .map(|s| format!("{} API", s.label))
+            .unwrap_or_else(|| {
+                if base.is_empty() {
+                    "No service set".into()
+                } else {
+                    host_of(base)
+                }
+            }),
         ProviderKind::Responses => {
             if auth_kind == "chatgpt" {
                 "ChatGPT plan".into()
@@ -398,7 +582,9 @@ pub fn service_text(cfg: &Map<String, Value>, auth_kind: &str) -> String {
 }
 
 fn cost_text(meta: &Map<String, Value>, long: bool) -> String {
-    if !meta.get("cost_known").is_none_or(truthy) || !truthy(meta.get("input_tokens").unwrap_or(&Value::Null)) {
+    if !meta.get("cost_known").is_none_or(truthy)
+        || !truthy(meta.get("input_tokens").unwrap_or(&Value::Null))
+    {
         return String::new();
     }
     let cost = number(meta.get("cost_usd").unwrap_or(&Value::Null)).unwrap_or(0.0);
@@ -420,27 +606,57 @@ fn context_share(cfg: &Config, meta: &Map<String, Value>) -> Value {
 pub fn model_efforts(cfg: &Config, model: Option<&str>) -> Vec<String> {
     let name = model.map(str::to_string).unwrap_or_else(|| cfg.model());
     let cache = settings::models_cache();
-    let tables = [crate::modelmetadata::clean_efforts(cache.get("efforts").unwrap_or(&Value::Null)), crate::modelmetadata::bundled_efforts().clone()];
+    let tables = [
+        crate::modelmetadata::clean_efforts(cache.get("efforts").unwrap_or(&Value::Null)),
+        crate::modelmetadata::bundled_efforts().clone(),
+    ];
     match crate::modelmetadata::efforts(&tables, cfg.get("api_base"), &name) {
         Some(found) => found,
-        None => crate::modelmetadata::DEFAULT_EFFORTS.iter().map(|s| s.to_string()).collect(),
+        None => crate::modelmetadata::DEFAULT_EFFORTS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
     }
 }
 
 /// What a model switch changes besides the model: only explicitly configured per-model options override the
 /// connection defaults, and an effort the new model does not take becomes the nearest one it does.
 fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value> {
-    let options = config.get("model_options").filter(|o| truthy(o)).cloned().unwrap_or_else(|| json!({}));
-    let defaults = config.get("model_defaults").filter(|d| truthy(d)).cloned().unwrap_or_else(|| json!({}));
+    let options = config
+        .get("model_options")
+        .filter(|o| truthy(o))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let defaults = config
+        .get("model_defaults")
+        .filter(|d| truthy(d))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let mut changed = Map::new();
     if options.as_object().is_none_or(Map::is_empty) {
         let window = defaults["context_window"].clone();
-        changed.insert("context_window".into(), if truthy(&window) { window } else { json!(settings::context_window(model)) });
+        changed.insert(
+            "context_window".into(),
+            if truthy(&window) {
+                window
+            } else {
+                json!(settings::context_window(model))
+            },
+        );
     } else {
         for key in ["context_window", "max_output_tokens", "request_extra"] {
-            changed.insert(key.into(), defaults.get(key).cloned().unwrap_or(Value::Null));
+            changed.insert(
+                key.into(),
+                defaults.get(key).cloned().unwrap_or(Value::Null),
+            );
         }
-        changed.insert("reasoning_effort".into(), defaults.get("reasoning_effort").cloned().unwrap_or_else(|| json!("high")));
+        changed.insert(
+            "reasoning_effort".into(),
+            defaults
+                .get("reasoning_effort")
+                .cloned()
+                .unwrap_or_else(|| json!("high")),
+        );
         if let Some(mine) = options.get(model).and_then(Value::as_object) {
             for (key, value) in mine {
                 if !value.is_null() {
@@ -449,12 +665,22 @@ fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value>
             }
         }
         if !changed.get("context_window").is_some_and(truthy) {
-            changed.insert("context_window".into(), json!(settings::context_window(model)));
+            changed.insert(
+                "context_window".into(),
+                json!(settings::context_window(model)),
+            );
         }
     }
     let cfg = Config(config.clone());
-    let effort = changed.get("reasoning_effort").cloned().or_else(|| config.get("reasoning_effort").cloned()).unwrap_or_else(|| json!("high"));
-    let fitted = fit_effort(effort.as_str().unwrap_or("high"), &model_efforts(&cfg, Some(model)));
+    let effort = changed
+        .get("reasoning_effort")
+        .cloned()
+        .or_else(|| config.get("reasoning_effort").cloned())
+        .unwrap_or_else(|| json!("high"));
+    let fitted = fit_effort(
+        effort.as_str().unwrap_or("high"),
+        &model_efforts(&cfg, Some(model)),
+    );
     if fitted != effort.as_str().unwrap_or("high") {
         changed.insert("reasoning_effort".into(), json!(fitted));
     }
@@ -468,13 +694,32 @@ fn fit_effort(effort: &str, efforts: &[String]) -> String {
     }
     let at = LEVELS.iter().position(|l| *l == effort).unwrap_or(3);
     let choices: Vec<&String> = efforts.iter().filter(|e| e.as_str() != "none").collect();
-    let choices = if choices.is_empty() { efforts.iter().collect::<Vec<_>>() } else { choices };
+    let choices = if choices.is_empty() {
+        efforts.iter().collect::<Vec<_>>()
+    } else {
+        choices
+    };
     let rank = |e: &str| LEVELS.iter().position(|l| *l == e).unwrap_or(0);
-    choices.into_iter().min_by_key(|e| ((rank(e) as i64 - at as i64).abs(), -(rank(e) as i64))).cloned().unwrap_or_else(|| effort.to_string())
+    choices
+        .into_iter()
+        .min_by_key(|e| ((rank(e) as i64 - at as i64).abs(), -(rank(e) as i64)))
+        .cloned()
+        .unwrap_or_else(|| effort.to_string())
 }
 
 fn efforts_text(offered: &[String]) -> String {
-    let names: Vec<String> = offered.iter().map(|e| if e == "none" { "off".into() } else if offered.len() == 2 && offered[0] == "none" && e == "high" { "on".into() } else { e.clone() }).collect();
+    let names: Vec<String> = offered
+        .iter()
+        .map(|e| {
+            if e == "none" {
+                "off".into()
+            } else if offered.len() == 2 && offered[0] == "none" && e == "high" {
+                "on".into()
+            } else {
+                e.clone()
+            }
+        })
+        .collect();
     match names.len() {
         0 => String::new(),
         1 => names[0].clone(),
@@ -484,7 +729,11 @@ fn efforts_text(offered: &[String]) -> String {
 
 /// An opaque picker identity: connection edits invalidate lists without exposing connection details.
 fn models_scope(cfg: &Config) -> String {
-    let identity = json!([cfg.get("connection_id").as_str().unwrap_or("current"), cfg.text_or("api_key_env", ""), cfg.text_or("auth", "auto")]);
+    let identity = json!([
+        cfg.get("connection_id").as_str().unwrap_or("current"),
+        cfg.text_or("api_key_env", ""),
+        cfg.text_or("auth", "auto")
+    ]);
     home::sha256_hex(pyjson::compact(&identity).as_bytes())[..16].to_string()
 }
 
@@ -623,7 +872,12 @@ impl Controller {
             // SAFETY: as in `agent_view`.
             unsafe { (*running).items.len() }
         } else {
-            self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).items.len()
+            self.agent
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .items
+                .len()
         }
     }
 
@@ -633,24 +887,44 @@ impl Controller {
     }
 
     pub fn open(session_dir: &Path, cwd: &Path) -> Result<Arc<Controller>> {
-        let mut agent = Agent::open(session_dir).map_err(|e| ControlError::detailed("The session could not be opened.", e.to_string()))?;
+        let mut agent = Agent::open(session_dir).map_err(|e| {
+            ControlError::detailed("The session could not be opened.", e.to_string())
+        })?;
         agent.log_to_stderr = false;
         let resumed = agent.start().map_err(ControlError::new)?;
         let fresh = !resumed || agent.items.is_empty();
         agent.hooks = Some(SessionHooks::attach(session_dir, cwd));
         // The folder the commands run in, which is what the snapshots are of.
-        let workdir = agent.cfg.text("workdir").map(PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
+        let workdir = agent
+            .cfg
+            .text("workdir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cwd.to_path_buf());
         let controller = Arc::new(Controller {
             dir: session_dir.to_path_buf(),
             cwd: cwd.to_path_buf(),
-            snaps: SnapCell(Mutex::new(crate::snapshots::Snapshots::new(session_dir, &workdir))),
+            snaps: SnapCell(Mutex::new(crate::snapshots::Snapshots::new(
+                session_dir,
+                &workdir,
+            ))),
             agent: AgentCell(Mutex::new(agent)),
             inbox: std::sync::Arc::new(Mutex::new(crate::agent::Inbox::new())),
-            suggestions: crate::suggestions::Suggestions::new(session_dir.join(".state").join("suggestion.json")),
+            suggestions: crate::suggestions::Suggestions::new(
+                session_dir.join(".state").join("suggestion.json"),
+            ),
             inner: Mutex::new(Inner {
                 state: State {
-                    busy: false, stopping: false, retry: None, transport_notice: None, elsewhere: false, queued: vec![],
-                    waiting: vec![], pending: Map::new(), asked_at: 0.0, elsewhere_since: None, steer_off: false,
+                    busy: false,
+                    stopping: false,
+                    retry: None,
+                    transport_notice: None,
+                    elsewhere: false,
+                    queued: vec![],
+                    waiting: vec![],
+                    pending: Map::new(),
+                    asked_at: 0.0,
+                    elsewhere_since: None,
+                    steer_off: false,
                     suggestion_turn: None,
                 },
                 buffer: VecDeque::with_capacity(BUFFER_MAX),
@@ -685,7 +959,11 @@ impl Controller {
 
     pub fn emit(&self, event: Value) {
         let mut inner = lock(&self.inner);
-        let kind = event.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
+        let kind = event
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         if kind == "turn_end" {
             let status = event.get("status").cloned().unwrap_or(Value::Null);
             // A finished answer is the only point a suggestion is worth paying for.
@@ -698,7 +976,16 @@ impl Controller {
         }
         if kind == "retry" {
             inner.state.retry = Some(event.clone());
-        } else if matches!(kind.as_str(), "model_call" | "text" | "reasoning" | "tool_start" | "retry_end" | "turn_end" | "transport_fallback") {
+        } else if matches!(
+            kind.as_str(),
+            "model_call"
+                | "text"
+                | "reasoning"
+                | "tool_start"
+                | "retry_end"
+                | "turn_end"
+                | "transport_fallback"
+        ) {
             inner.state.retry = None;
         }
         inner.doing = doing(&event, inner.doing.as_ref());
@@ -735,7 +1022,14 @@ impl Controller {
         if inner.buffer.is_empty() || inner.buffer[0]["seq"].as_i64().unwrap_or(0) > last_seq + 1 {
             return None;
         }
-        Some(inner.buffer.iter().filter(|ev| ev["seq"].as_i64().unwrap_or(0) > last_seq).cloned().collect())
+        Some(
+            inner
+                .buffer
+                .iter()
+                .filter(|ev| ev["seq"].as_i64().unwrap_or(0) > last_seq)
+                .cloned()
+                .collect(),
+        )
     }
 
     /// Registers a listener for the events emitted from now on; returns its channel and the current sequence.
@@ -745,7 +1039,6 @@ impl Controller {
         inner.listeners.push(tx);
         (rx, inner.seq)
     }
-
 
     pub fn busy(&self) -> bool {
         lock(&self.inner).state.busy
@@ -783,12 +1076,20 @@ impl Controller {
     }
 
     pub fn workdir(&self) -> PathBuf {
-        self.view().0.text("workdir").map(PathBuf::from).unwrap_or_else(|| self.cwd.clone())
+        self.view()
+            .0
+            .text("workdir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.cwd.clone())
     }
 
     pub fn project(&self) -> Option<String> {
         let info = session::info(&self.dir)?;
-        info.data.get("project").or_else(|| info.data.get("cwd")).and_then(Value::as_str).map(str::to_string)
+        info.data
+            .get("project")
+            .or_else(|| info.data.get("cwd"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
     }
 
     pub fn asked_at(&self) -> f64 {
@@ -812,7 +1113,13 @@ impl Controller {
 
     pub fn state(&self) -> Value {
         // Why undo is off, as the store has it now: a checkpoint that failed turns it off for the session.
-        let undo_off = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner()).disabled.clone();
+        let undo_off = self
+            .snaps
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .disabled
+            .clone();
         let (cfg, meta, items) = self.view();
         let info = session::info(&self.dir);
         let state = lock(&self.inner).state.clone();
@@ -860,16 +1167,27 @@ impl Controller {
 
     fn account(&self, cfg: &Config, auth_kind: &str) -> String {
         let text = plan_text(cfg, auth_kind);
-        if settings::credentials_problem(cfg).is_none() && (text.starts_with("Not signed in") || text.ends_with("no API key")) {
-            return format!("Using {}", cfg.text_or("api_base", "the configured service"));
+        if settings::credentials_problem(cfg).is_none()
+            && (text.starts_with("Not signed in") || text.ends_with("no API key"))
+        {
+            return format!(
+                "Using {}",
+                cfg.text_or("api_base", "the configured service")
+            );
         }
-        text.replace("/login, or set", "sign in under Settings, or set").replace("no key: handfree login anthropic", "no key: add one under Settings")
+        text.replace("/login, or set", "sign in under Settings, or set")
+            .replace(
+                "no key: handfree login anthropic",
+                "no key: add one under Settings",
+            )
     }
 
     // ---- another process at work on this session -------------------------------------------------------------- //
 
     fn journal_size(&self) -> u64 {
-        fs::metadata(self.dir.join("log").join("journal.jsonl")).map(|m| m.len()).unwrap_or(0)
+        fs::metadata(self.dir.join("log").join("journal.jsonl"))
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     /// Whether another Freehand process runs a turn of this session now: it holds the session's lock.
@@ -945,9 +1263,16 @@ impl Controller {
                 if !now {
                     inner.fresh = inner.fresh && empty;
                 }
-                let asks: Vec<&Value> = shown.iter().filter(|e| e["type"] == "user" && !truthy(&e["queued"])).collect();
+                let asks: Vec<&Value> = shown
+                    .iter()
+                    .filter(|e| e["type"] == "user" && !truthy(&e["queued"]))
+                    .collect();
                 inner.state.elsewhere_since = if now {
-                    Some(asks.last().and_then(|e| e["at"].as_f64()).unwrap_or_else(home::now))
+                    Some(
+                        asks.last()
+                            .and_then(|e| e["at"].as_f64())
+                            .unwrap_or_else(home::now),
+                    )
                 } else {
                     None
                 };
@@ -1027,7 +1352,12 @@ impl Controller {
     /// as it comes; that file is read here, so the runtime does not have to know anybody is watching.
     fn follow_output(self: &Arc<Self>) {
         let out_dir = self.dir.join("log").join("outputs");
-        let before: std::collections::HashSet<String> = fs::read_dir(&out_dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let before: std::collections::HashSet<String> = fs::read_dir(&out_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         *lock(&self.tail_stop) = Some(Arc::clone(&stop));
         let me = Arc::clone(self);
@@ -1041,7 +1371,9 @@ impl Controller {
                 let done = {
                     let (flag, cond) = &*stop;
                     let guard = lock(flag);
-                    let (guard, _) = cond.wait_timeout(guard, TAIL_EVERY).unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = cond
+                        .wait_timeout(guard, TAIL_EVERY)
+                        .unwrap_or_else(|e| e.into_inner());
                     *guard
                 };
                 if path.is_none() {
@@ -1075,7 +1407,8 @@ impl Controller {
                             t
                         }
                         Err(e) if e.error_len().is_none() => {
-                            let t = String::from_utf8_lossy(&raw_left[..e.valid_up_to()]).into_owned();
+                            let t =
+                                String::from_utf8_lossy(&raw_left[..e.valid_up_to()]).into_owned();
                             raw_left.drain(..e.valid_up_to());
                             t
                         }
@@ -1111,7 +1444,12 @@ impl Controller {
     // ---- turns ------------------------------------------------------------------------------------------------ //
 
     /// Start a turn, or defer a separate turn until the running one finishes ("started" or "queued").
-    pub fn send(self: &Arc<Self>, text: &str, images: Vec<(String, Vec<u8>)>, mode: &str) -> Result<&'static str> {
+    pub fn send(
+        self: &Arc<Self>,
+        text: &str,
+        images: Vec<(String, Vec<u8>)>,
+        mode: &str,
+    ) -> Result<&'static str> {
         if !matches!(mode, "steer" | "queue") {
             return Err(ControlError::new("Message mode must be steer or queue."));
         }
@@ -1141,7 +1479,9 @@ impl Controller {
                 // A steer goes into the running response when one can take it; whatever cannot waits for the next
                 // step, as does everything queued outright.
                 if mode == "queue" {
-                    inner.deferred.push((text.clone(), images.take().unwrap_or_default()));
+                    inner
+                        .deferred
+                        .push((text.clone(), images.take().unwrap_or_default()));
                 }
                 inner.state.queued = inner.queued.clone();
                 inner.state.waiting = inner.waiting.clone();
@@ -1149,7 +1489,9 @@ impl Controller {
             } else {
                 if self.locked_elsewhere(false) {
                     inner.state.elsewhere = true;
-                    return Err(ControlError::new("The model is working on this session in another Freehand window or terminal. Your message stays in the input: send it once that turn is done."));
+                    return Err(ControlError::new(
+                        "The model is working on this session in another Freehand window or terminal. Your message stays in the input: send it once that turn is done.",
+                    ));
                 }
                 if let Some(problem) = problem {
                     return Err(ControlError::new(problem));
@@ -1169,7 +1511,10 @@ impl Controller {
                     .iter()
                     .filter_map(|(_, data)| image_part(data))
                     .collect();
-                self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push(text.clone(), parts);
+                self.inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(text.clone(), parts);
             }
             self.emit(json!({"type": "queue_changed", "state": self.state()}));
             return Ok("queued");
@@ -1183,32 +1528,58 @@ impl Controller {
 
     pub fn unqueue(&self, text: &str, queue_id: &str) -> Result<()> {
         let mut inner = lock(&self.inner);
-        let entry = if queue_id.is_empty() { None } else { inner.waiting.iter().find(|e| e["id"] == queue_id).cloned() };
+        let entry = if queue_id.is_empty() {
+            None
+        } else {
+            inner.waiting.iter().find(|e| e["id"] == queue_id).cloned()
+        };
         if !queue_id.is_empty() && entry.is_none() {
             return Err(ControlError::new("The model has read it already."));
         }
-        let text = entry.as_ref().map(|e| e["text"].as_str().unwrap_or_default().to_string()).unwrap_or_else(|| text.to_string());
-        let mode = entry.as_ref().and_then(|e| e["mode"].as_str()).unwrap_or("queue").to_string();
+        let text = entry
+            .as_ref()
+            .map(|e| e["text"].as_str().unwrap_or_default().to_string())
+            .unwrap_or_else(|| text.to_string());
+        let mode = entry
+            .as_ref()
+            .and_then(|e| e["mode"].as_str())
+            .unwrap_or("queue")
+            .to_string();
         if mode == "steer" {
             // The running response may already have it; the inbox knows whether it can still be taken back.
             drop(inner);
-            if !self.inbox.lock().unwrap_or_else(|e| e.into_inner()).unqueue(&text) {
+            if !self
+                .inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unqueue(&text)
+            {
                 return Err(ControlError::new("The model has read it already."));
             }
             inner = lock(&self.inner);
         } else {
             // The newest follow-up with this text, which with an ID is the one the page named.
             let index = inner.deferred.iter().rposition(|(t, _)| t == &text);
-            let Some(index) = index else { return Err(ControlError::new("The model has read it already.")) };
+            let Some(index) = index else {
+                return Err(ControlError::new("The model has read it already."));
+            };
             inner.deferred.remove(index);
         }
         if let Some(at) = inner.queued.iter().position(|q| *q == text) {
             inner.queued.remove(at);
         }
         let removed = if queue_id.is_empty() {
-            inner.waiting.iter().rposition(|e| e["text"] == text.as_str()).map(|i| inner.waiting.remove(i))
+            inner
+                .waiting
+                .iter()
+                .rposition(|e| e["text"] == text.as_str())
+                .map(|i| inner.waiting.remove(i))
         } else {
-            inner.waiting.iter().position(|e| e["id"].as_str() == Some(queue_id)).map(|i| inner.waiting.remove(i))
+            inner
+                .waiting
+                .iter()
+                .position(|e| e["id"].as_str() == Some(queue_id))
+                .map(|i| inner.waiting.remove(i))
         };
         inner.state.queued = inner.queued.clone();
         inner.state.waiting = inner.waiting.clone();
@@ -1223,7 +1594,12 @@ impl Controller {
         timeline(&self.dir)
             .into_iter()
             .filter_map(|e| match e {
-                Entry::User { text, queued: false, images, at } => Some(json!({"text": text, "images": images, "ts": at})),
+                Entry::User {
+                    text,
+                    queued: false,
+                    images,
+                    at,
+                } => Some(json!({"text": text, "images": images, "ts": at})),
                 _ => None,
             })
             .collect()
@@ -1232,14 +1608,19 @@ impl Controller {
     /// The next-question suggestion for a completed turn: one request at most, cached per turn.
     pub fn suggest(&self, turn: &str, cancel: bool) -> Result<Value> {
         if cancel {
-            self.suggestions.cancel(if turn.is_empty() { None } else { Some(turn) });
+            self.suggestions
+                .cancel(if turn.is_empty() { None } else { Some(turn) });
             return Ok(json!({"turn": turn, "status": "cancelled", "text": ""}));
         }
         let (cfg, _, _) = self.view();
         if !cfg.flag("next_question", false) {
             return Ok(json!({"turn": turn, "status": "disabled", "text": ""}));
         }
-        let current = lock(&self.inner).state.suggestion_turn.clone().unwrap_or_default();
+        let current = lock(&self.inner)
+            .state
+            .suggestion_turn
+            .clone()
+            .unwrap_or_default();
         if turn.is_empty() || turn != current {
             // A late request for a turn the conversation has left: nothing to predict from.
             return Ok(json!({"turn": turn, "status": "cancelled", "text": ""}));
@@ -1271,17 +1652,26 @@ impl Controller {
             .arg(&command)
             .current_dir(&self.cwd)
             .stdin(std::process::Stdio::null())
-            .stdout(out.try_clone().map_err(|e| ControlError::new(e.to_string()))?)
+            .stdout(
+                out.try_clone()
+                    .map_err(|e| ControlError::new(e.to_string()))?,
+            )
             .stderr(out);
         // Its own process group: stopping it stops what it started too.
         crate::platform::detach_process_group(&mut runner);
-        let mut child = runner.spawn().map_err(|e| ControlError::new(format!("the command could not run: {e}")))?;
+        let mut child = runner
+            .spawn()
+            .map_err(|e| ControlError::new(format!("the command could not run: {e}")))?;
         let mut stopped = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {}
-                Err(e) => return Err(ControlError::new(format!("the command could not be watched: {e}"))),
+                Err(e) => {
+                    return Err(ControlError::new(format!(
+                        "the command could not be watched: {e}"
+                    )));
+                }
             }
             if crate::cancel::requested() {
                 crate::platform::kill_tree(&child);
@@ -1291,17 +1681,30 @@ impl Controller {
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         let rc = crate::platform::exit_code(status);
-        let mut text = std::fs::read(&outfile).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let mut text = std::fs::read(&outfile)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         if stopped {
             text.push_str("\n[stopped]");
         }
-        let max = cfg.number("tool_output_max_chars").map_or(40000, |n| n as i64).max(0) as usize;
-        let output = crate::agent::transcript::truncate_middle(&text, max, None).trim_end_matches('\n').to_string();
+        let max = cfg
+            .number("tool_output_max_chars")
+            .map_or(40000, |n| n as i64)
+            .max(0) as usize;
+        let output = crate::agent::transcript::truncate_middle(&text, max, None)
+            .trim_end_matches('\n')
+            .to_string();
         if share {
-            let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
+            let shared = format!(
+                "I ran this command myself:\n$ {command}\n{}\n[exit {rc}]",
+                output.trim_end()
+            );
             if lock(&self.inner).state.busy {
                 // It waits for the next step: a command's output is never steered into a running answer.
-                self.inbox.lock().unwrap_or_else(|e| e.into_inner()).push_quiet(shared);
+                self.inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_quiet(shared);
             } else {
                 let mut agent = lock(&self.agent.0);
                 agent.add_user_context(&shared);
@@ -1324,14 +1727,22 @@ impl Controller {
             let next = inner.deferred.first().cloned();
             if let Some((next_text, next_images)) = next {
                 inner.deferred.remove(0);
-                let entry = inner.waiting.iter().position(|e| e["text"] == next_text.as_str()).map(|i| inner.waiting.remove(i));
+                let entry = inner
+                    .waiting
+                    .iter()
+                    .position(|e| e["text"] == next_text.as_str())
+                    .map(|i| inner.waiting.remove(i));
                 // forget_waiting takes one copy of the text out of what the page shows, not every copy.
                 if let Some(at) = inner.queued.iter().position(|q| *q == next_text) {
                     inner.queued.remove(at);
                 }
                 inner.state.queued = inner.queued.clone();
                 inner.state.waiting = inner.waiting.clone();
-                let pics: Vec<Value> = next_images.iter().filter_map(|(_, data)| image_part(data)).map(|p| p["image_url"].clone()).collect();
+                let pics: Vec<Value> = next_images
+                    .iter()
+                    .filter_map(|(_, data)| image_part(data))
+                    .map(|p| p["image_url"].clone())
+                    .collect();
                 let event = json!({"type": "user", "text": next_text, "images": next_images.len(),
                                    "queue_id": entry.as_ref().map(|e| e["id"].clone()).unwrap_or(Value::Null),
                                    "pics": pics, "n": self.asked().len()});
@@ -1353,7 +1764,11 @@ impl Controller {
             inner.journal_size = size;
             inner.state.busy = false;
             inner.state.stopping = false;
-            let returned: Vec<Value> = inner.deferred.iter().map(|(t, imgs)| json!({"text": t, "images": imgs.len()})).collect();
+            let returned: Vec<Value> = inner
+                .deferred
+                .iter()
+                .map(|(t, imgs)| json!({"text": t, "images": imgs.len()}))
+                .collect();
             let returned_images: Vec<Value> = inner
                 .deferred
                 .iter()
@@ -1405,8 +1820,19 @@ impl Controller {
         lock(&self.inner).turn_tools = 0;
         // The snapshot of the files is taken before the model is called: what undo and the changed-files list
         // compare against.
-        let label: String = export::splitlines(&asked).first().copied().unwrap_or("").chars().take(80).collect();
-        let commit = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner()).checkpoint(&label);
+        let label: String = export::splitlines(&asked)
+            .first()
+            .copied()
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect();
+        let commit = self
+            .snaps
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkpoint(&label);
         let mut record = self.messages();
         record.push(json!({"items": at, "commit": commit, "text": asked.chars().take(4000).collect::<String>(), "time": sent}));
         self.save_messages(&record);
@@ -1418,8 +1844,22 @@ impl Controller {
         let mut text = text.to_string();
         let fresh = lock(&self.inner).fresh;
         if fresh {
-            let trusted = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.get("project_instructions") != &Value::Bool(false);
-            let configured = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.text("shell").map(str::to_string);
+            let trusted = self
+                .agent
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cfg
+                .get("project_instructions")
+                != &Value::Bool(false);
+            let configured = self
+                .agent
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cfg
+                .text("shell")
+                .map(str::to_string);
             text = session::context_block(&self.cwd, trusted, configured.as_deref()) + &text;
             lock(&self.inner).fresh = false;
         }
@@ -1453,10 +1893,22 @@ impl Controller {
                 self.emit(json!({"type": "turn_end", "status": status, "summary": if status == "replied" { String::new() } else { outcome.summary.clone() }, "elapsed_s": elapsed}));
                 crate::hooks::run_event(
                     "post_turn",
-                    [("session".to_string(), json!(self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
-                     ("cwd".to_string(), json!(self.cwd.display().to_string())),
-                     ("status".to_string(), json!(status)),
-                     ("elapsed_s".to_string(), json!(elapsed))].into_iter().collect(),
+                    [
+                        (
+                            "session".to_string(),
+                            json!(
+                                self.dir
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            ),
+                        ),
+                        ("cwd".to_string(), json!(self.cwd.display().to_string())),
+                        ("status".to_string(), json!(status)),
+                        ("elapsed_s".to_string(), json!(elapsed)),
+                    ]
+                    .into_iter()
+                    .collect(),
                     Some(&self.cwd),
                     false,
                 );
@@ -1480,7 +1932,11 @@ impl Controller {
                     (inner.said.trim().to_string(), inner.said_at)
                 };
                 let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
-                let cut = if agent.items.len() == said_at { said } else { String::new() };
+                let cut = if agent.items.len() == said_at {
+                    said
+                } else {
+                    String::new()
+                };
                 let kept = said_item(agent.provider, &cut).filter(|_| !cut.is_empty());
                 if kept.is_some() {
                     agent.journal("assistant", json!({"text": cut}));
@@ -1495,7 +1951,8 @@ impl Controller {
                 lock(&self.inner).said.clear();
                 {
                     let mut inner = lock(&self.inner);
-                    let pending: Vec<String> = inner.deferred.iter().map(|(t, _)| t.clone()).collect();
+                    let pending: Vec<String> =
+                        inner.deferred.iter().map(|(t, _)| t.clone()).collect();
                     let returned_images: Vec<Value> = inner
                         .deferred
                         .iter()
@@ -1509,8 +1966,10 @@ impl Controller {
                     inner.waiting.clear();
                     inner.state.queued.clear();
                     inner.state.waiting.clear();
-                    inner.interrupted_event = Some(json!({"type": "turn_end", "status": "interrupted", "summary": "",
-                        "not_sent": pending, "give_back": give_back, "returned_images": returned_images, "kept": kept.is_some()}));
+                    inner.interrupted_event = Some(
+                        json!({"type": "turn_end", "status": "interrupted", "summary": "",
+                        "not_sent": pending, "give_back": give_back, "returned_images": returned_images, "kept": kept.is_some()}),
+                    );
                 }
                 // Never block stop on an unfinished snapshot: the same whole-tree commit the end of a replied
                 // turn does, on a thread of its own. Skipped when no tool ran, since then nothing changed.
@@ -1523,7 +1982,9 @@ impl Controller {
             }
             Err(Stop::Model(err)) => {
                 self.report_changes(commit.as_deref());
-                self.emit(json!({"type": "turn_end", "status": "error", "summary": format!("{err}")}));
+                self.emit(
+                    json!({"type": "turn_end", "status": "error", "summary": format!("{err}")}),
+                );
                 false
             }
             Err(Stop::NeedLogin(message)) => {
@@ -1541,26 +2002,46 @@ impl Controller {
         if snaps.disabled.is_some() {
             return;
         }
-        let Ok(found) = snaps.diff(commit, None, 0, "", None) else { return };
+        let Ok(found) = snaps.diff(commit, None, 0, "", None) else {
+            return;
+        };
         let to = found["to"].as_str().unwrap_or_default().to_string();
         if snaps.finish(commit, &to).is_err() {
             return;
         }
-        let files: Vec<Value> = found["files"].as_array().cloned().unwrap_or_default().into_iter().take(200).collect();
+        let files: Vec<Value> = found["files"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .take(200)
+            .collect();
         if files.is_empty() {
             return;
         }
         drop(snaps);
-        self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).journal("changes", json!({"files": files, "commit": commit, "to": to}));
+        self.agent
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .journal(
+                "changes",
+                json!({"files": files, "commit": commit, "to": to}),
+            );
         self.emit(json!({"type": "changes", "files": files, "commit": commit, "to": to}));
     }
 
     pub fn messages(&self) -> Vec<Value> {
-        read_json(&self.dir.join("messages.json")).and_then(|v| v.as_array().cloned()).unwrap_or_default()
+        read_json(&self.dir.join("messages.json"))
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
     }
 
     pub fn save_messages(&self, records: &[Value]) {
-        let _ = atomic_write_json(&self.dir.join("messages.json"), &Value::Array(records.to_vec()));
+        let _ = atomic_write_json(
+            &self.dir.join("messages.json"),
+            &Value::Array(records.to_vec()),
+        );
     }
 
     pub fn interrupt(&self) {
@@ -1599,7 +2080,9 @@ impl Controller {
         let mut commit = commit.map(str::to_string);
         if commit.is_none() {
             let entries = snaps.entries();
-            let Some(last) = entries.last() else { return Ok(json!({"files": [], "patch": "", "label": ""})) };
+            let Some(last) = entries.last() else {
+                return Ok(json!({"files": [], "patch": "", "label": ""}));
+            };
             commit = Some(last.commit.clone());
             label = last.label.clone();
         }
@@ -1627,8 +2110,16 @@ impl Controller {
             .map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?
             .unwrap_or_else(|| (entries[entries.len() - 1].clone(), vec![]));
         drop(snaps);
-        self.note_files(&done, &format!("the user undid the file changes made since their message “{}”", last.label));
-        Ok(json!({"label": last.label, "files": done.iter().map(|(s, p)| json!({"status": s, "path": p})).collect::<Vec<_>>()}))
+        self.note_files(
+            &done,
+            &format!(
+                "the user undid the file changes made since their message “{}”",
+                last.label
+            ),
+        );
+        Ok(
+            json!({"label": last.label, "files": done.iter().map(|(s, p)| json!({"status": s, "path": p})).collect::<Vec<_>>()}),
+        )
     }
 
     /// Put some of the files back as they were before the person's last message (a part of undo()); the model is
@@ -1641,13 +2132,22 @@ impl Controller {
         }
         let entries = snaps.entries();
         let Some(last) = entries.last() else {
-            return Err(ControlError::new("There is no checkpoint to put these files back to."));
+            return Err(ControlError::new(
+                "There is no checkpoint to put these files back to.",
+            ));
         };
-        let done = snaps.restore_paths(&last.commit, paths).map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
+        let done = snaps
+            .restore_paths(&last.commit, paths)
+            .map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
         let label = last.label.clone();
         drop(snaps);
-        self.note_files(&done, &format!("the user undid the file changes made since their message “{label}”"));
-        Ok(json!({"label": label, "files": done.iter().map(|(s, p)| json!({"status": s, "path": p})).collect::<Vec<_>>()}))
+        self.note_files(
+            &done,
+            &format!("the user undid the file changes made since their message “{label}”"),
+        );
+        Ok(
+            json!({"label": label, "files": done.iter().map(|(s, p)| json!({"status": s, "path": p})).collect::<Vec<_>>()}),
+        )
     }
 
     /// Put back the person's own changes that a forced rewind overwrote; the model is told with the next message.
@@ -1655,18 +2155,39 @@ impl Controller {
         self.idle()?;
         let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some((before, paths)) = snaps.overwritten() else {
-            return Err(ControlError::new("There are no overwritten changes to put back."));
+            return Err(ControlError::new(
+                "There are no overwritten changes to put back.",
+            ));
         };
-        let done = snaps.restore_paths(&before, &paths).map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
+        let done = snaps
+            .restore_paths(&before, &paths)
+            .map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
         // Put back once: there is nothing left to put back afterwards.
         snaps.forget_overwritten();
         drop(snaps);
         if !done.is_empty() {
-            let files = done.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ");
-            let more = if done.len() > 20 { format!(" and {} more", done.len() - 20) } else { String::new() };
-            self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).append_note(&format!("[harness] the user put back their own changes to these files: {files}{more}."));
+            let files = done
+                .iter()
+                .take(20)
+                .map(|(_, p)| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = if done.len() > 20 {
+                format!(" and {} more", done.len() - 20)
+            } else {
+                String::new()
+            };
+            self.agent
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append_note(&format!(
+                    "[harness] the user put back their own changes to these files: {files}{more}."
+                ));
         }
-        Ok(json!({"files": done.iter().map(|(s, p)| json!({"status": s, "path": p})).collect::<Vec<_>>()}))
+        Ok(
+            json!({"files": done.iter().map(|(s, p)| json!({"status": s, "path": p})).collect::<Vec<_>>()}),
+        )
     }
 
     /// The note to the model about files that were put back, in the words undo and rewind use.
@@ -1674,10 +2195,25 @@ impl Controller {
         if done.is_empty() {
             return;
         }
-        let files = done.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ");
-        let more = if done.len() > 20 { format!(" and {} more", done.len() - 20) } else { String::new() };
-        let note = format!("[harness] {what}; these files are back to their earlier state: {files}{more}.");
-        self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).append_note(&note);
+        let files = done
+            .iter()
+            .take(20)
+            .map(|(_, p)| p.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if done.len() > 20 {
+            format!(" and {} more", done.len() - 20)
+        } else {
+            String::new()
+        };
+        let note = format!(
+            "[harness] {what}; these files are back to their earlier state: {files}{more}."
+        );
+        self.agent
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append_note(&note);
     }
 
     pub fn rewind_preview(&self, n: i64) -> Result<Value> {
@@ -1688,12 +2224,18 @@ impl Controller {
         }
         let records = self.messages();
         let at = n - (shown.len() as i64 - records.len() as i64);
-        let record = (at >= 0).then(|| records.get(at as usize).cloned()).flatten();
+        let record = (at >= 0)
+            .then(|| records.get(at as usize).cloned())
+            .flatten();
         let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(off) = &snaps.disabled {
             return Ok(json!({"files": [], "off": off}));
         }
-        let Some(commit) = record.as_ref().map(|r| r["commit"].as_str().unwrap_or_default().to_string()).filter(|c| !c.is_empty()) else {
+        let Some(commit) = record
+            .as_ref()
+            .map(|r| r["commit"].as_str().unwrap_or_default().to_string())
+            .filter(|c| !c.is_empty())
+        else {
             return Ok(json!({"files": [], "off": "No saved file checkpoint for this message."}));
         };
         match snaps.preview_restore_to(&commit) {
@@ -1713,41 +2255,83 @@ impl Controller {
         }
         let records = self.messages();
         let offset = shown.len() as i64 - records.len() as i64; // records line up with the newest messages
-        let record = (n - offset >= 0).then(|| records.get((n - offset) as usize).cloned()).flatten();
-        let firsts: Vec<String> = shown.iter().map(|e| export::splitlines(e["text"].as_str().unwrap_or_default().trim()).first().copied().unwrap_or_default().to_string()).collect();
-        let text = shown[n as usize]["text"].as_str().unwrap_or_default().to_string();
+        let record = (n - offset >= 0)
+            .then(|| records.get((n - offset) as usize).cloned())
+            .flatten();
+        let firsts: Vec<String> = shown
+            .iter()
+            .map(|e| {
+                export::splitlines(e["text"].as_str().unwrap_or_default().trim())
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        let text = shown[n as usize]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         let cut = {
             let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
-            cut_point(&agent.items, record.as_ref(), &text, firsts[..n as usize].iter().filter(|f| **f == firsts[n as usize]).count())
+            cut_point(
+                &agent.items,
+                record.as_ref(),
+                &text,
+                firsts[..n as usize]
+                    .iter()
+                    .filter(|f| **f == firsts[n as usize])
+                    .count(),
+            )
         };
         // The files go back without the agent's lock: git can take its time, and a reader must not wait for it.
         let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut changes: Vec<(String, String)> = vec![];
-        let commit = record.as_ref().map(|r| r["commit"].as_str().unwrap_or_default().to_string()).filter(|c| !c.is_empty());
+        let commit = record
+            .as_ref()
+            .map(|r| r["commit"].as_str().unwrap_or_default().to_string())
+            .filter(|c| !c.is_empty());
         if let Some(commit) = &commit
-            && snaps.disabled.is_none() {
-                changes = snaps.changes_since(commit).unwrap_or_default();
-            }
+            && snaps.disabled.is_none()
+        {
+            changes = snaps.changes_since(commit).unwrap_or_default();
+        }
         let code = matches!(what, "code" | "both");
         let talk = matches!(what, "conversation" | "both");
         if talk && cut.is_none() {
-            return Err(ControlError::new("A context edit took this message out of the transcript; only the files can go back."));
+            return Err(ControlError::new(
+                "A context edit took this message out of the transcript; only the files can go back.",
+            ));
         }
         if code && !talk && changes.is_empty() {
-            return Err(ControlError::new("The files have not changed since this message."));
+            return Err(ControlError::new(
+                "The files have not changed since this message.",
+            ));
         }
         let listing = |changes: &[(String, String)]| {
-            let more = if changes.len() > 20 { format!(" and {} more", changes.len() - 20) } else { String::new() };
-            changes.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ") + &more
+            let more = if changes.len() > 20 {
+                format!(" and {} more", changes.len() - 20)
+            } else {
+                String::new()
+            };
+            changes
+                .iter()
+                .take(20)
+                .map(|(_, p)| p.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+                + &more
         };
         let mut overwritten: Vec<String> = vec![];
-        if code
-            && let (Some(commit), false) = (&commit, changes.is_empty()) {
-                changes = snaps
-                    .restore_to(commit, true, force)
-                    .map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
-                overwritten = snaps.overwritten().map(|(_, paths)| paths).unwrap_or_default();
-            }
+        if code && let (Some(commit), false) = (&commit, changes.is_empty()) {
+            changes = snaps
+                .restore_to(commit, true, force)
+                .map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
+            overwritten = snaps
+                .overwritten()
+                .map(|(_, paths)| paths)
+                .unwrap_or_default();
+        }
         drop(snaps);
         if talk {
             if let Some(cut) = cut {
@@ -1774,10 +2358,11 @@ impl Controller {
         } else if code && !changes.is_empty() {
             self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).append_note(&format!("[harness] the user put the files back as they were before their message “{}”: {}.", firsts[n as usize].chars().take(80).collect::<String>(), listing(&changes)));
         }
-        Ok(json!({"text": if talk { text } else { String::new() }, "files": if code { changes.len() } else { 0 },
-                  "conversation": talk, "overwritten": overwritten}))
+        Ok(
+            json!({"text": if talk { text } else { String::new() }, "files": if code { changes.len() } else { 0 },
+                  "conversation": talk, "overwritten": overwritten}),
+        )
     }
-
 
     /// A new session holding this one up to the end of the turn the person's message number *n* started.
     pub fn branch(&self, n: i64) -> Result<PathBuf> {
@@ -1790,21 +2375,53 @@ impl Controller {
         }
         let records = self.messages();
         let offset = shown.len() as i64 - records.len() as i64; // records line up with the newest messages
-        let mut items = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).items.clone();
-        let kept: Vec<Value> = records.iter().take((n + 1 - offset).max(0) as usize).cloned().collect();
+        let mut items = self
+            .agent
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .clone();
+        let kept: Vec<Value> = records
+            .iter()
+            .take((n + 1 - offset).max(0) as usize)
+            .cloned()
+            .collect();
         if (n + 1) < shown.len() as i64 {
             // A reply before the last: cut before the next message.
             let nxt = n + 1;
-            let record = (nxt - offset >= 0).then(|| records.get((nxt - offset) as usize).cloned()).flatten();
-            let firsts: Vec<String> = shown.iter().map(|e| export::splitlines(e["text"].as_str().unwrap_or_default().trim()).first().copied().unwrap_or_default().to_string()).collect();
-            let nth = firsts[..nxt as usize].iter().filter(|f| **f == firsts[nxt as usize]).count();
-            let Some(cut) = cut_point(&items, record.as_ref(), shown[nxt as usize]["text"].as_str().unwrap_or_default(), nth) else {
-                return Err(ControlError::new("A context edit took the next message out of the transcript, so the conversation cannot be cut after this reply."));
+            let record = (nxt - offset >= 0)
+                .then(|| records.get((nxt - offset) as usize).cloned())
+                .flatten();
+            let firsts: Vec<String> = shown
+                .iter()
+                .map(|e| {
+                    export::splitlines(e["text"].as_str().unwrap_or_default().trim())
+                        .first()
+                        .copied()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect();
+            let nth = firsts[..nxt as usize]
+                .iter()
+                .filter(|f| **f == firsts[nxt as usize])
+                .count();
+            let Some(cut) = cut_point(
+                &items,
+                record.as_ref(),
+                shown[nxt as usize]["text"].as_str().unwrap_or_default(),
+                nth,
+            ) else {
+                return Err(ControlError::new(
+                    "A context edit took the next message out of the transcript, so the conversation cannot be cut after this reply.",
+                ));
             };
             items.truncate(cut);
         }
         let project = self.project().is_some();
-        let new = session::create(&self.cwd, true, &Map::new(), project).map_err(ControlError::new)?;
+        let new =
+            session::create(&self.cwd, true, &Map::new(), project).map_err(ControlError::new)?;
         for name in ["config.json", "prompt.md", "snapshots.json"] {
             if self.dir.join(name).exists() {
                 let _ = fs::copy(self.dir.join(name), new.join(name));
@@ -1822,12 +2439,31 @@ impl Controller {
         }
         if (n + 1) < shown.len() as i64 {
             // What came after, taken back as a rewind takes it back.
-            let turn = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).meta.get("turn").cloned().unwrap_or(json!(0));
-            let _ = home::append_line(&new.join("log").join("journal.jsonl"), &pyjson::unicode(&json!({"ts": pyjson::round(home::now(), 3), "turn": turn, "kind": "rewind", "users": n + 1})));
+            let turn = self
+                .agent
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .meta
+                .get("turn")
+                .cloned()
+                .unwrap_or(json!(0));
+            let _ = home::append_line(
+                &new.join("log").join("journal.jsonl"),
+                &pyjson::unicode(
+                    &json!({"ts": pyjson::round(home::now(), 3), "turn": turn, "kind": "rewind", "users": n + 1}),
+                ),
+            );
         }
         let _ = atomic_write_json(&new.join("messages.json"), &Value::Array(kept));
         let _ = fs::create_dir_all(new.join(".state"));
-        let mut meta = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).meta.clone();
+        let mut meta = self
+            .agent
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .meta
+            .clone();
         meta.insert("status".into(), json!("idle"));
         meta.insert("finish_summary".into(), Value::Null);
         let _ = atomic_write_json(&new.join(".state").join("meta.json"), &Value::Object(meta));
@@ -1837,23 +2473,48 @@ impl Controller {
         copy.items = items;
         copy.save_transcript(true);
         copy.save_meta();
-        let title = session::info(&self.dir).map(|s| s.title).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
-        let _ = session::set_title(&new, &if title.ends_with("(branch)") { title } else { format!("{title} (branch)") });
+        let title = session::info(&self.dir)
+            .map(|s| s.title)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Untitled".into());
+        let _ = session::set_title(
+            &new,
+            &if title.ends_with("(branch)") {
+                title
+            } else {
+                format!("{title} (branch)")
+            },
+        );
         Ok(new)
     }
 
     /// An image the model shows in a reply (`![...](path)`): read for the page, but only an image (by its bytes),
     /// and only from the working directory, its Git worktrees, the session or the temp directories, so a reply
     /// cannot put an unrelated file of the machine on the page.
-    pub fn image_file(&self, raw: &str) -> std::result::Result<(Vec<u8>, &'static str), (u16, String)> {
+    pub fn image_file(
+        &self,
+        raw: &str,
+    ) -> std::result::Result<(Vec<u8>, &'static str), (u16, String)> {
         let workdir = self.workdir();
         let workdir = workdir.canonicalize().unwrap_or(workdir);
         let cleaned = raw.strip_prefix("file://").unwrap_or(raw);
         let path = crate::workbench::expand_user(cleaned);
-        let path = if path.is_absolute() { path } else { workdir.join(path) };
+        let path = if path.is_absolute() {
+            path
+        } else {
+            workdir.join(path)
+        };
         let path = path.canonicalize().unwrap_or(path);
-        let roots = [workdir.clone(), self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone()), std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir()), PathBuf::from("/tmp")];
-        let allowed = roots.iter().any(|r| path == *r || path.starts_with(r)) || crate::workbench::in_related_worktree(&workdir, &path);
+        let roots = [
+            workdir.clone(),
+            self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone()),
+            std::env::temp_dir()
+                .canonicalize()
+                .unwrap_or_else(|_| std::env::temp_dir()),
+            PathBuf::from("/tmp"),
+        ];
+        let allowed = roots.iter().any(|r| path == *r || path.starts_with(r))
+            || crate::workbench::in_related_worktree(&workdir, &path);
         if !path.is_file() || !allowed {
             return Err((404, "No such image here.".into()));
         }
@@ -1873,16 +2534,38 @@ impl Controller {
         let (items, tokens, window) = if self.busy() {
             // A turn holds the agent for as long as it runs: the count it was given, as recorded, until it ends.
             let (cfg, meta, _) = self.view();
-            (vec![], meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0), cfg.get("context_window").clone())
+            (
+                vec![],
+                meta.get("last_context_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                cfg.get("context_window").clone(),
+            )
         } else {
             let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
-            (agent.items.clone(), agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0), agent.cfg.get("context_window").clone())
+            (
+                agent.items.clone(),
+                agent
+                    .meta
+                    .get("last_context_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                agent.cfg.get("context_window").clone(),
+            )
         };
         let mut rows: Vec<Value> = items.iter().map(item_summary).collect();
-        let total: i64 = rows.iter().map(|r| r["chars"].as_i64().unwrap_or(0)).sum::<i64>().max(1);
+        let total: i64 = rows
+            .iter()
+            .map(|r| r["chars"].as_i64().unwrap_or(0))
+            .sum::<i64>()
+            .max(1);
         for r in rows.iter_mut() {
             let chars = r["chars"].as_i64().unwrap_or(0);
-            r["tokens"] = json!(if tokens != 0 { ((tokens as f64) * chars as f64 / total as f64).round() as i64 } else { (chars as f64 / 4.0).round() as i64 });
+            r["tokens"] = json!(if tokens != 0 {
+                ((tokens as f64) * chars as f64 / total as f64).round() as i64
+            } else {
+                (chars as f64 / 4.0).round() as i64
+            });
         }
         json!({"items": rows, "tokens": tokens, "window": window, "path": self.dir.join("transcript.json").display().to_string()})
     }
@@ -1893,13 +2576,27 @@ impl Controller {
         let value = value.clone();
         if key == "reasoning_effort" {
             let cfg = self.view().0;
-            let model = lock(&self.inner).pending.get("model").cloned().unwrap_or_else(|| cfg.get("model").clone());
+            let model = lock(&self.inner)
+                .pending
+                .get("model")
+                .cloned()
+                .unwrap_or_else(|| cfg.get("model").clone());
             let offered = model_efforts(&cfg, model.as_str());
-            if !offered.iter().any(|e| e == value.as_str().unwrap_or_default()) {
+            if !offered
+                .iter()
+                .any(|e| e == value.as_str().unwrap_or_default())
+            {
                 return Err(ControlError::new(if offered.is_empty() {
-                    format!("The reasoning effort of {} cannot be set.", export::pystr(&model))
+                    format!(
+                        "The reasoning effort of {} cannot be set.",
+                        export::pystr(&model)
+                    )
                 } else {
-                    format!("{} takes the effort {}.", export::pystr(&model), efforts_text(&offered))
+                    format!(
+                        "{} takes the effort {}.",
+                        export::pystr(&model),
+                        efforts_text(&offered)
+                    )
                 }));
             }
         }
@@ -1909,7 +2606,10 @@ impl Controller {
             }
         } else if key == "compaction" {
             crate::compaction::validate(&value).map_err(ControlError::new)?;
-        } else if !matches!(key, "model" | "reasoning_effort") || !value.is_string() || value.as_str().is_some_and(str::is_empty) {
+        } else if !matches!(key, "model" | "reasoning_effort")
+            || !value.is_string()
+            || value.as_str().is_some_and(str::is_empty)
+        {
             return Err(ControlError::new(format!("{key} cannot be set here.")));
         }
         {
@@ -1923,18 +2623,37 @@ impl Controller {
         let mut changes = Map::new();
         changes.insert(key.to_string(), value.clone());
         if key == "model" {
-            let cfg = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.clone();
+            let cfg = self
+                .agent
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cfg
+                .clone();
             if let Some(gw) = settings::gateway(&settings::load_settings()) {
                 let route = settings::gateway_route(value.as_str().unwrap_or_default(), gw);
-                if route.get("provider").and_then(Value::as_str) != Some(self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).provider.name()) {
-                    return Err(ControlError::new("This port cannot switch the API of a session; start a new conversation for that model."));
+                if route.get("provider").and_then(Value::as_str)
+                    != Some(
+                        self.agent
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .provider
+                            .name(),
+                    )
+                {
+                    return Err(ControlError::new(
+                        "This port cannot switch the API of a session; start a new conversation for that model.",
+                    ));
                 }
                 changes.extend(route);
             }
             changes.extend(model_changes(&cfg.0, value.as_str().unwrap_or_default()));
         }
         let path = self.dir.join("config.json");
-        let mut cfg = read_json(&path).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let mut cfg = read_json(&path)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
         cfg.extend(changes.clone());
         let _ = atomic_write_json(&path, &Value::Object(cfg));
         {
@@ -1956,9 +2675,20 @@ impl Controller {
     /// A model selected in an older connection must not overwrite a different new-session default: the rule
     /// `session::save_session_setting` applies for the terminal.
     fn save_session_setting(&self, key: &str, value: &Value) {
-        let cfg = self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg.0.clone();
+        let cfg = self
+            .agent
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cfg
+            .0
+            .clone();
         if let Err(problem) = session::save_session_setting(&cfg, key, value.clone()) {
-            self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).log(&format!("{key} was not saved as the default: {problem}"));
+            self.agent
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .log(&format!("{key} was not saved as the default: {problem}"));
         }
     }
 
@@ -1970,8 +2700,11 @@ impl Controller {
         for (key, value) in pending {
             let mut value = value;
             if key == "reasoning_effort" {
-            let cfg = self.view().0;
-                value = json!(fit_effort(value.as_str().unwrap_or_default(), &model_efforts(&cfg, None)));
+                let cfg = self.view().0;
+                value = json!(fit_effort(
+                    value.as_str().unwrap_or_default(),
+                    &model_efforts(&cfg, None)
+                ));
             }
             if let Err(e) = self.configure(&key, &value) {
                 return Some(e.message);
@@ -1984,7 +2717,12 @@ impl Controller {
 /// Where the transcript goes back to: before the message's item. None when a context edit took it out.
 fn cut_point(items: &[Value], record: Option<&Value>, text: &str, nth: usize) -> Option<usize> {
     let snippet: String = text.trim().chars().take(200).collect();
-    let found: Vec<usize> = items.iter().enumerate().filter(|(_, item)| !snippet.is_empty() && user_item_text(item).contains(&snippet)).map(|(i, _)| i).collect();
+    let found: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !snippet.is_empty() && user_item_text(item).contains(&snippet))
+        .map(|(i, _)| i)
+        .collect();
     if let Some(record) = record {
         let at = crate::config::int_of(&record["items"]).max(0) as usize;
         if found.iter().any(|i| at <= *i && *i <= at + 2) {
@@ -2001,7 +2739,12 @@ fn user_item_text(item: &Value) -> String {
     }
     match item.get("content") {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts.iter().filter(|b| b.is_object()).map(|b| export::pystr(&b["text"])).collect::<Vec<_>>().join(" "),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|b| b.is_object())
+            .map(|b| export::pystr(&b["text"]))
+            .collect::<Vec<_>>()
+            .join(" "),
         _ => String::new(),
     }
 }
@@ -2023,18 +2766,47 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 // ---- the journal as the page reads it ---------------------------------------------------------------------------- //
 
 enum Entry {
-    User { text: String, queued: bool, images: usize, at: Value },
+    User {
+        text: String,
+        queued: bool,
+        images: usize,
+        at: Value,
+    },
     Shared(String),
-    Assistant { text: String, at: Value },
-    Reasoning { text: String, at: Value },
-    Finish { summary: String, at: Value },
+    Assistant {
+        text: String,
+        at: Value,
+    },
+    Reasoning {
+        text: String,
+        at: Value,
+    },
+    Finish {
+        summary: String,
+        at: Value,
+    },
     Edit(Value),
     Compaction(Value),
-    Interrupt { at: Value },
+    Interrupt {
+        at: Value,
+    },
     Refusal,
-    TurnEnd { status: Value, summary: Value, at: Value },
-    Changes { files: Value, commit: Value, to: Value },
-    Tool { kind: String, args: Map<String, Value>, result: Option<Value>, stopped: bool },
+    TurnEnd {
+        status: Value,
+        summary: Value,
+        at: Value,
+    },
+    Changes {
+        files: Value,
+        commit: Value,
+        to: Value,
+    },
+    Tool {
+        kind: String,
+        args: Map<String, Value>,
+        result: Option<Value>,
+        stopped: bool,
+    },
 }
 
 /// The journal read as the page's timeline: a rewind takes back everything from the message it went back before.
@@ -2050,9 +2822,15 @@ fn timeline(d: &Path) -> Vec<Entry> {
     for ev in export::journal(d) {
         let kind = ev["kind"].as_str().unwrap_or_default();
         if matches!(kind, "user" | "interrupt" | "assistant" | "rewind")
-            && let Some((tool, args)) = pending.take() {
-                raw.push(entry(Entry::Tool { kind: tool, args, result: None, stopped: kind == "interrupt" }));
-            }
+            && let Some((tool, args)) = pending.take()
+        {
+            raw.push(entry(Entry::Tool {
+                kind: tool,
+                args,
+                result: None,
+                stopped: kind == "interrupt",
+            }));
+        }
         match kind {
             "user" => {
                 let text = export::pystr(&ev["text"]);
@@ -2103,14 +2881,24 @@ fn timeline(d: &Path) -> Vec<Entry> {
         }
     }
     if let Some((tool, args)) = pending.take() {
-        raw.push(entry(Entry::Tool { kind: tool, args, result: None, stopped: false }));
+        raw.push(entry(Entry::Tool {
+            kind: tool,
+            args,
+            result: None,
+            stopped: false,
+        }));
     }
     let mut out: Vec<Entry> = vec![];
     for item in raw {
         match item {
             Raw::Entry(e) => out.push(*e),
             Raw::Rewind(n) => {
-                let starts: Vec<usize> = out.iter().enumerate().filter(|(_, e)| matches!(e, Entry::User { queued: false, .. })).map(|(i, _)| i).collect();
+                let starts: Vec<usize> = out
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| matches!(e, Entry::User { queued: false, .. }))
+                    .map(|(i, _)| i)
+                    .collect();
                 out.truncate(starts.get(n).copied().unwrap_or(out.len()));
             }
         }
@@ -2121,20 +2909,43 @@ fn timeline(d: &Path) -> Vec<Entry> {
 /// Tool calls and replies still in transcript.json, keyed the way the old journal cut them, to restore them.
 fn known_calls(dir: &Path) -> HashMap<String, Value> {
     let mut out = HashMap::new();
-    let Some(data) = read_json(&dir.join("transcript.json")) else { return out };
-    let items = if data.is_object() { &data["items"] } else { &data };
+    let Some(data) = read_json(&dir.join("transcript.json")) else {
+        return out;
+    };
+    let items = if data.is_object() {
+        &data["items"]
+    } else {
+        &data
+    };
     for item in items.as_array().into_iter().flatten() {
         if item["role"] == "assistant"
-            && let Some(content) = item["content"].as_array() {
-                let text: String = content.iter().filter(|c| c.is_object()).map(|c| export::pystr(&c["text"])).collect();
-                if text.chars().count() > 4000 {
-                    out.insert(format!("text:{}", text.chars().take(4000).collect::<String>()), json!(text));
-                }
+            && let Some(content) = item["content"].as_array()
+        {
+            let text: String = content
+                .iter()
+                .filter(|c| c.is_object())
+                .map(|c| export::pystr(&c["text"]))
+                .collect();
+            if text.chars().count() > 4000 {
+                out.insert(
+                    format!("text:{}", text.chars().take(4000).collect::<String>()),
+                    json!(text),
+                );
             }
-        if let Some(Ok(args)) = item["arguments"].as_str().map(serde_json::from_str::<Value>)
-            && args.is_object() {
-                out.insert(pyjson::default(&args).chars().take(3000).collect::<String>(), args);
-            }
+        }
+        if let Some(Ok(args)) = item["arguments"]
+            .as_str()
+            .map(serde_json::from_str::<Value>)
+            && args.is_object()
+        {
+            out.insert(
+                pyjson::default(&args)
+                    .chars()
+                    .take(3000)
+                    .collect::<String>(),
+                args,
+            );
+        }
     }
     out
 }
@@ -2147,7 +2958,9 @@ pub fn auto_title(dir: &Path) -> Option<String> {
 
 /// Whether a new session here would have something to sign its requests with.
 pub fn ready(settings: &Map<String, Value>) -> bool {
-    if truthy(settings.get("gateway").unwrap_or(&Value::Null)) || truthy(settings.get("active_connection").unwrap_or(&Value::Null)) {
+    if truthy(settings.get("gateway").unwrap_or(&Value::Null))
+        || truthy(settings.get("active_connection").unwrap_or(&Value::Null))
+    {
         return true;
     }
     let mut cfg = Config::defaults();
@@ -2159,29 +2972,41 @@ pub fn ready(settings: &Map<String, Value>) -> bool {
     settings::credentials_problem(&cfg).is_none()
 }
 
-
-
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_shell_command_runs_and_returns_its_output() {
-        let root = std::env::temp_dir().join(format!("handfree-shell-{}-{}", std::process::id(), crate::home::uuid4_hex()));
+        let root = std::env::temp_dir().join(format!(
+            "handfree-shell-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
         std::fs::create_dir_all(&root).expect("a temp session");
         let controller = Controller::open(&root, &root).expect("a controller");
-        let out = controller.shell("echo hello-shell", false).expect("a command");
+        let out = controller
+            .shell("echo hello-shell", false)
+            .expect("a command");
         assert_eq!(out["rc"], 0, "{out}");
-        assert!(out["output"].as_str().unwrap_or_default().contains("hello-shell"), "{out}");
+        assert!(
+            out["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("hello-shell"),
+            "{out}"
+        );
         assert_eq!(out["shared"], false);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn an_empty_command_is_refused() {
-        let root = std::env::temp_dir().join(format!("handfree-shell-empty-{}-{}", std::process::id(), crate::home::uuid4_hex()));
+        let root = std::env::temp_dir().join(format!(
+            "handfree-shell-empty-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
         std::fs::create_dir_all(&root).expect("a temp session");
         let controller = Controller::open(&root, &root).expect("a controller");
         assert!(controller.shell("   ", false).is_err());

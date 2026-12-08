@@ -17,9 +17,9 @@
 
 use crate::auth::USAGE_URL;
 use crate::home;
-use crate::proc::{self, RunError};
 use crate::platform;
-use serde_json::{json, Map, Value};
+use crate::proc::{self, RunError};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -49,7 +49,11 @@ pub fn find_codex() -> Option<PathBuf> {
     if let Some(found) = platform::which("codex") {
         return Some(found);
     }
-    let mut places = vec![home::user_home().join(".local").join("bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")];
+    let mut places = vec![
+        home::user_home().join(".local").join("bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
     let node = platform::which("node");
     if let Some(node) = &node {
         // Python's os.path.realpath follows a link to the program itself; npm's shims are links in the same folder.
@@ -82,10 +86,18 @@ pub fn install_codex() -> Value {
     command.args(["install", "-g", "@openai/codex"]);
     let done = match proc::output(command, Duration::from_secs(INSTALL_TIMEOUT_S)) {
         Ok(done) => done,
-        Err(RunError::Timeout) => return json!({"ok": false, "detail": "The installation did not finish in time."}),
-        Err(RunError::Io(e)) => return json!({"ok": false, "detail": proc::truncate_chars(&e.to_string(), 300)}),
+        Err(RunError::Timeout) => {
+            return json!({"ok": false, "detail": "The installation did not finish in time."});
+        }
+        Err(RunError::Io(e)) => {
+            return json!({"ok": false, "detail": proc::truncate_chars(&e.to_string(), 300)});
+        }
     };
-    let shown = proc::text(if done.stderr.is_empty() { &done.stdout } else { &done.stderr });
+    let shown = proc::text(if done.stderr.is_empty() {
+        &done.stdout
+    } else {
+        &done.stderr
+    });
     let tail = proc::truncate_chars(&last_lines(shown.trim_end(), 6), 600);
     json!({"ok": done.ok() && find_codex().is_some(), "detail": tail})
 }
@@ -98,7 +110,11 @@ fn last_lines(text: &str, n: usize) -> String {
 }
 
 /// Runs an app server over standard input and output (a JSON object a line) and returns the reply to each call.
-fn rpc(command: &[&str], calls: &[(&str, Option<Value>)], timeout: Duration) -> Result<Vec<Value>, String> {
+fn rpc(
+    command: &[&str],
+    calls: &[(&str, Option<Value>)],
+    timeout: Duration,
+) -> Result<Vec<Value>, String> {
     let mut child = Command::new(command[0])
         .args(&command[1..])
         .stdin(Stdio::piped())
@@ -133,14 +149,17 @@ fn rpc(command: &[&str], calls: &[(&str, Option<Value>)], timeout: Duration) -> 
             }
             // Notifications arrive between replies, and a line that is not JSON is noise: both are skipped.
             if let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&line)
-                && data.get("id").and_then(Value::as_i64) == Some(want) {
-                    return Ok(Value::Object(data));
-                }
+                && data.get("id").and_then(Value::as_i64) == Some(want)
+            {
+                return Ok(Value::Object(data));
+            }
         }
     };
     let result = (|| {
         let send = |stdin: &mut std::process::ChildStdin, obj: &Value| -> Result<(), String> {
-            stdin.write_all(format!("{}\n", crate::pyjson::default(obj)).as_bytes()).map_err(|e| e.to_string())?;
+            stdin
+                .write_all(format!("{}\n", crate::pyjson::default(obj)).as_bytes())
+                .map_err(|e| e.to_string())?;
             stdin.flush().map_err(|e| e.to_string())
         };
         send(
@@ -174,10 +193,26 @@ fn rpc(command: &[&str], calls: &[(&str, Option<Value>)], timeout: Duration) -> 
 fn codex_windows(snapshot: &Map<String, Value>) -> Vec<Value> {
     let mut windows = Vec::new();
     for key in ["primary", "secondary"] {
-        let Some(w) = snapshot.get(key).filter(|w| w.is_object()) else { continue };
-        let Some(used) = w.get("usedPercent").filter(|u| u.is_number()).and_then(Value::as_f64) else { continue };
-        let minutes = w.get("windowDurationMins").filter(|m| m.is_number()).and_then(Value::as_f64).filter(|m| *m > 0.0);
-        let resets = w.get("resetsAt").filter(|r| r.is_number()).and_then(Value::as_f64).filter(|r| *r > 0.0);
+        let Some(w) = snapshot.get(key).filter(|w| w.is_object()) else {
+            continue;
+        };
+        let Some(used) = w
+            .get("usedPercent")
+            .filter(|u| u.is_number())
+            .and_then(Value::as_f64)
+        else {
+            continue;
+        };
+        let minutes = w
+            .get("windowDurationMins")
+            .filter(|m| m.is_number())
+            .and_then(Value::as_f64)
+            .filter(|m| *m > 0.0);
+        let resets = w
+            .get("resetsAt")
+            .filter(|r| r.is_number())
+            .and_then(Value::as_f64)
+            .filter(|r| *r > 0.0);
         windows.push(json!({
             "id": key,
             "used_percent": used.clamp(0.0, 100.0),
@@ -204,12 +239,22 @@ pub fn chatgpt() -> Value {
     };
     let program = codex.to_string_lossy().into_owned();
     // account/read first: it refreshes a token that has expired since Codex was last used.
-    let calls = [("account/read", Some(json!({"refreshToken": true}))), ("account/rateLimits/read", None)];
-    let limits = match rpc(&[&program, "app-server"], &calls, Duration::from_secs(CODEX_TIMEOUT_S)) {
+    let calls = [
+        ("account/read", Some(json!({"refreshToken": true}))),
+        ("account/rateLimits/read", None),
+    ];
+    let limits = match rpc(
+        &[&program, "app-server"],
+        &calls,
+        Duration::from_secs(CODEX_TIMEOUT_S),
+    ) {
         Ok(mut replies) if replies.len() == 2 => replies.remove(1),
         Ok(_) => {
             out.insert("state".into(), json!("error"));
-            out.insert("detail".into(), json!("the app server closed before it answered"));
+            out.insert(
+                "detail".into(),
+                json!("the app server closed before it answered"),
+            );
             return Value::Object(out);
         }
         Err(e) => {
@@ -230,20 +275,43 @@ pub fn chatgpt() -> Value {
                 _ => String::new(),
             })
             .unwrap_or_default();
-        let signed_out = ["401", "unauthorized", "not logged in", "auth"].iter().any(|word| message.to_lowercase().contains(word));
-        out.insert("state".into(), json!(if signed_out { "signed_out" } else { "error" }));
+        let signed_out = ["401", "unauthorized", "not logged in", "auth"]
+            .iter()
+            .any(|word| message.to_lowercase().contains(word));
+        out.insert(
+            "state".into(),
+            json!(if signed_out { "signed_out" } else { "error" }),
+        );
         out.insert("login".into(), json!(CODEX_LOGIN));
-        let first = message.split('\n').next().unwrap_or("").trim_end_matches('\r');
+        let first = message
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r');
         out.insert("detail".into(), json!(proc::truncate_chars(first, 200)));
         return Value::Object(out);
     }
-    let result = limits.get("result").filter(|r| r.is_object()).cloned().unwrap_or_else(|| json!({}));
-    let by_id = result.get("rateLimitsByLimitId").filter(|r| r.is_object()).and_then(|r| r.get("codex")).filter(|c| c.is_object()).cloned();
-    let snapshot = by_id.or_else(|| result.get("rateLimits").filter(|r| r.is_object()).cloned()).unwrap_or_else(|| json!({}));
+    let result = limits
+        .get("result")
+        .filter(|r| r.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let by_id = result
+        .get("rateLimitsByLimitId")
+        .filter(|r| r.is_object())
+        .and_then(|r| r.get("codex"))
+        .filter(|c| c.is_object())
+        .cloned();
+    let snapshot = by_id
+        .or_else(|| result.get("rateLimits").filter(|r| r.is_object()).cloned())
+        .unwrap_or_else(|| json!({}));
     let windows = snapshot.as_object().map(codex_windows).unwrap_or_default();
     if windows.is_empty() {
         out.insert("state".into(), json!("error"));
-        out.insert("detail".into(), json!("Codex returned no limits for this account."));
+        out.insert(
+            "detail".into(),
+            json!("Codex returned no limits for this account."),
+        );
         return Value::Object(out);
     }
     let plan = snapshot.get("planType").map(|p| match p {
@@ -263,7 +331,10 @@ pub fn install(service: &str) -> Value {
         return json!({"ok": false, "detail": "Nothing to install for this service."});
     }
     let result = install_codex();
-    cache().lock().unwrap_or_else(|e| e.into_inner()).remove(service);
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(service);
     result
 }
 
@@ -274,15 +345,21 @@ pub fn read(service: &str, fresh: bool) -> Value {
     }
     let now = Instant::now();
     if !fresh
-        && let Some((at, value)) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(service)
-            && now.duration_since(*at).as_secs_f64() < CACHE_S {
-                return value.clone();
-            }
+        && let Some((at, value)) = cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(service)
+        && now.duration_since(*at).as_secs_f64() < CACHE_S
+    {
+        return value.clone();
+    }
     let mut value = chatgpt();
     if let Some(map) = value.as_object_mut() {
         map.insert("checked".into(), json!(home::now()));
     }
-    cache().lock().unwrap_or_else(|e| e.into_inner()).insert(service.to_string(), (now, value.clone()));
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(service.to_string(), (now, value.clone()));
     value
 }
-

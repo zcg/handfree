@@ -8,39 +8,53 @@ use crate::home::{self, local_time, now, read_json};
 use crate::platform;
 use crate::pyjson;
 use crate::settings::{self, git_root};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const PROMPT: &str = include_str!("prompt.md");
 const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.\n";
 const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
-pub const UNTRUSTED_HEADLESS: &str =
-    "This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, run `freehand` here once and trust the folder.";
+pub const UNTRUSTED_HEADLESS: &str = "This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, run `freehand` here once and trust the folder.";
 
 /// A session directory: create it, find it, describe it.
-pub fn create(cwd: &Path, interactive: bool, overrides: &Map<String, Value>, project: bool) -> Result<PathBuf, String> {
-    let sid = format!("{}-{}", local_time(now()).compact(), &home::uuid4_hex()[..6]);
+pub fn create(
+    cwd: &Path,
+    interactive: bool,
+    overrides: &Map<String, Value>,
+    project: bool,
+) -> Result<PathBuf, String> {
+    let sid = format!(
+        "{}-{}",
+        local_time(now()).compact(),
+        &home::uuid4_hex()[..6]
+    );
     let d = home::sessions_dir().join(&sid);
     fs::create_dir_all(&d).map_err(|e| format!("cannot create {}: {e}", d.display()))?;
     let prompt = PROMPT.to_string() + if interactive { INTERACTIVE_NOTE } else { "" };
     fs::write(d.join("prompt.md"), prompt).map_err(|e| e.to_string())?;
     let mut config = settings::new_config(cwd, interactive, overrides)?;
     let trusted = project && settings::trust(cwd) == Some(true);
-    config.entry("project_instructions").or_insert(json!(trusted));
+    config
+        .entry("project_instructions")
+        .or_insert(json!(trusted));
     if !project {
         config.insert("workdir".into(), json!(cwd.display().to_string()));
         config.insert("project_instructions".into(), json!(false));
     }
-    fs::write(d.join("config.json"), pyjson::indented_ascii(&Value::Object(config)) + "\n").map_err(|e| e.to_string())?;
+    fs::write(
+        d.join("config.json"),
+        pyjson::indented_ascii(&Value::Object(config)) + "\n",
+    )
+    .map_err(|e| e.to_string())?;
     let info = json!({
         "id": sid, "cwd": cwd.display().to_string(), "project": if project { json!(cwd.display().to_string()) } else { Value::Null },
         "created": local_time(now()).iso(), "interactive": interactive,
     });
-    fs::write(d.join("session.json"), pyjson::indented_ascii(&info) + "\n").map_err(|e| e.to_string())?;
+    fs::write(d.join("session.json"), pyjson::indented_ascii(&info) + "\n")
+        .map_err(|e| e.to_string())?;
     Ok(d)
 }
-
 
 pub struct SessionInfo {
     pub id: String,
@@ -69,7 +83,10 @@ impl SessionInfo {
 
 /// Splits like Python's `str.splitlines`, enough to take the first line.
 fn first_line(text: &str) -> &str {
-    let end = text.find(['\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}']);
+    let end = text.find([
+        '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+        '\u{2029}',
+    ]);
     &text[..end.unwrap_or(text.len())]
 }
 
@@ -81,16 +98,19 @@ pub fn clip_title(line: &str, limit: usize) -> String {
     }
     let mut cut: Vec<char> = chars[..limit - 1].to_vec();
     if let Some(space) = cut.iter().rposition(|c| *c == ' ')
-        && space > limit / 2 {
-            cut.truncate(space);
-        }
+        && space > limit / 2
+    {
+        cut.truncate(space);
+    }
     let cut: String = cut.into_iter().collect();
     format!("{}…", cut.trim_end_matches([' ', ',', ';', ':', '-']))
 }
 
 /// The person's first words in the session, without the context block that precedes them.
 fn first_user_text(dir: &Path) -> String {
-    let Some(transcript) = read_json(&dir.join("transcript.json")) else { return String::new() };
+    let Some(transcript) = read_json(&dir.join("transcript.json")) else {
+        return String::new();
+    };
     for item in transcript["items"].as_array().into_iter().flatten() {
         if item["role"] != "user" {
             continue;
@@ -115,22 +135,47 @@ pub fn info(dir: &Path) -> Option<SessionInfo> {
     let meta = read_json(&meta_path).unwrap_or(Value::Null);
     let meta_present = meta.as_object().is_some_and(|m| !m.is_empty());
     let turns = crate::config::int_of(&meta["turn"]);
-    let updated = if meta_present { home::mtime(&meta_path) } else { home::mtime(&dir.join("session.json")) }.unwrap_or(0.0);
+    let updated = if meta_present {
+        home::mtime(&meta_path)
+    } else {
+        home::mtime(&dir.join("session.json"))
+    }
+    .unwrap_or(0.0);
     let records = read_json(&dir.join("messages.json"));
-    let last_time = records.as_ref().and_then(Value::as_array).and_then(|r| r.last()).and_then(|r| match &r["time"] {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    });
+    let last_time = records
+        .as_ref()
+        .and_then(Value::as_array)
+        .and_then(|r| r.last())
+        .and_then(|r| match &r["time"] {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        });
     let has_messages = last_time.is_some();
     let asked = last_time.unwrap_or(0.0);
-    let title = data.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()).map_or_else(|| first_user_text(dir), str::to_string);
-    let id = data.get("id").and_then(Value::as_str).map_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned(), str::to_string);
+    let title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| first_user_text(dir), str::to_string);
+    let id = data.get("id").and_then(Value::as_str).map_or_else(
+        || {
+            dir.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        },
+        str::to_string,
+    );
     Some(SessionInfo {
         id,
         path: dir.to_path_buf(),
         data,
-        meta: if meta.is_object() { meta } else { Value::Object(Map::new()) },
+        meta: if meta.is_object() {
+            meta
+        } else {
+            Value::Object(Map::new())
+        },
         turns,
         updated,
         asked: if asked != 0.0 { asked } else { updated },
@@ -140,7 +185,13 @@ pub fn info(dir: &Path) -> Option<SessionInfo> {
 }
 
 fn session_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = fs::read_dir(home::sessions_dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let mut dirs: Vec<PathBuf> = fs::read_dir(home::sessions_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     dirs.sort();
     dirs
 }
@@ -152,17 +203,25 @@ fn newest_first(mut found: Vec<SessionInfo>) -> Vec<SessionInfo> {
 
 /// Every session the person has sent a message in, or that has run a model call; the one they wrote to last first.
 pub fn all_sessions() -> Vec<SessionInfo> {
-    let found = session_dirs().into_iter().filter(|d| d.join("session.json").exists()).filter_map(|d| info(&d)).filter(|s| s.turns != 0 || s.has_messages);
+    let found = session_dirs()
+        .into_iter()
+        .filter(|d| d.join("session.json").exists())
+        .filter_map(|d| info(&d))
+        .filter(|s| s.turns != 0 || s.has_messages);
     newest_first(found.collect())
 }
 
 /// Sessions started in `cwd`, most recently used first.
 pub fn for_cwd(cwd: &Path, interactive_only: bool) -> Vec<SessionInfo> {
-    let found = session_dirs().into_iter().filter_map(|d| info(&d)).filter(|s| {
-        s.cwd().is_some_and(|recorded| same_path(Path::new(recorded), cwd))
-            && (s.turns != 0 || s.has_messages)
-            && (s.interactive() || !interactive_only)
-    });
+    let found = session_dirs()
+        .into_iter()
+        .filter_map(|d| info(&d))
+        .filter(|s| {
+            s.cwd()
+                .is_some_and(|recorded| same_path(Path::new(recorded), cwd))
+                && (s.turns != 0 || s.has_messages)
+                && (s.interactive() || !interactive_only)
+        });
     newest_first(found.collect())
 }
 
@@ -174,7 +233,11 @@ pub fn same_path(recorded: &Path, here: &Path) -> bool {
         // Canonicalize when both sides exist (this also resolves a short 8.3 name), else compare the spellings.
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         // A Unix path may itself contain a backslash, so only Windows folds the separator onto `/`.
-        let text = if cfg!(windows) { path.to_string_lossy().replace('\\', "/") } else { path.to_string_lossy().into_owned() };
+        let text = if cfg!(windows) {
+            path.to_string_lossy().replace('\\', "/")
+        } else {
+            path.to_string_lossy().into_owned()
+        };
         let text = text.strip_prefix("//?/").unwrap_or(&text).to_string();
         if cfg!(windows) {
             text.to_lowercase()
@@ -187,7 +250,10 @@ pub fn same_path(recorded: &Path, here: &Path) -> bool {
 
 /// The one session directory whose name starts with `prefix`.
 pub fn find(prefix: &str) -> Option<PathBuf> {
-    let mut matches = session_dirs().into_iter().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix)));
+    let mut matches = session_dirs().into_iter().filter(|d| {
+        d.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+    });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
@@ -216,13 +282,26 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// A new session in `d`'s folder holding its conversation, journal, message records, images and file snapshots,
 /// titled "… (branch)". `d` is left as it is (`--resume ID --fork`).
 pub fn fork(d: &Path) -> Result<PathBuf, String> {
-    let items = read_json(&d.join("transcript.json")).and_then(|t| t["items"].as_array().cloned()).unwrap_or_default();
+    let items = read_json(&d.join("transcript.json"))
+        .and_then(|t| t["items"].as_array().cloned())
+        .unwrap_or_default();
     let src = info(d);
-    let title = src.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
+    let title = src
+        .as_ref()
+        .map(|s| s.title.clone())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "Untitled".into());
     let src = src.map(|s| s.data).unwrap_or_default();
-    let cwd = src.get("cwd").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let cwd = src
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let interactive = src.get("interactive").is_none_or(truthy);
-    let project = src.get("project").or_else(|| src.get("cwd")).is_some_and(|p| !p.is_null());
+    let project = src
+        .get("project")
+        .or_else(|| src.get("cwd"))
+        .is_some_and(|p| !p.is_null());
     let new = create(&cwd, interactive, &Map::new(), project)?;
     let io = |e: std::io::Error| e.to_string();
     for name in ["config.json", "prompt.md", "snapshots.json"] {
@@ -239,21 +318,38 @@ pub fn fork(d: &Path) -> Result<PathBuf, String> {
     if d.join("log/journal.jsonl").exists() {
         fs::copy(d.join("log/journal.jsonl"), new.join("log/journal.jsonl")).map_err(io)?;
     }
-    let meta = read_json(&d.join(".state/meta.json")).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let meta = read_json(&d.join(".state/meta.json"))
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     let messages = read_json(&d.join("messages.json")).unwrap_or_else(|| json!([]));
-    fs::write(new.join("messages.json"), pyjson::indented(&messages) + "\n").map_err(io)?;
+    fs::write(
+        new.join("messages.json"),
+        pyjson::indented(&messages) + "\n",
+    )
+    .map_err(io)?;
     fs::create_dir_all(new.join(".state")).map_err(io)?;
     let mut meta = meta;
     meta["status"] = json!("idle");
     meta["finish_summary"] = Value::Null;
-    fs::write(new.join(".state/meta.json"), pyjson::indented_ascii(&meta) + "\n").map_err(io)?;
+    fs::write(
+        new.join(".state/meta.json"),
+        pyjson::indented_ascii(&meta) + "\n",
+    )
+    .map_err(io)?;
     let mut copy = crate::agent::Agent::open(&new).map_err(|e| e.to_string())?;
     copy.log_to_stderr = false;
     copy.start()?;
     copy.items = items;
     copy.save_transcript(true);
     copy.save_meta();
-    set_title(&new, &if title.ends_with("(branch)") { title } else { format!("{title} (branch)") })?;
+    set_title(
+        &new,
+        &if title.ends_with("(branch)") {
+            title
+        } else {
+            format!("{title} (branch)")
+        },
+    )?;
     Ok(new)
 }
 
@@ -262,11 +358,22 @@ pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
     let mut dirs: Vec<&Path> = std::iter::once(cwd.as_path())
-        .chain(cwd.ancestors().skip(1).filter(|p| *p == root || p.starts_with(&root) && *p != root.as_path()))
+        .chain(
+            cwd.ancestors()
+                .skip(1)
+                .filter(|p| *p == root || p.starts_with(&root) && *p != root.as_path()),
+        )
         .collect();
     dirs.retain(|p| p.starts_with(&root));
     dirs.reverse();
-    dirs.iter().filter_map(|d| PROJECT_FILES.iter().map(|name| d.join(name)).find(|f| f.is_file())).collect()
+    dirs.iter()
+        .filter_map(|d| {
+            PROJECT_FILES
+                .iter()
+                .map(|name| d.join(name))
+                .find(|f| f.is_file())
+        })
+        .collect()
 }
 
 fn uname() -> (String, String, String) {
@@ -279,7 +386,11 @@ fn macos_version() -> String {
 
 pub fn environment(cwd: &Path, configured_shell: Option<&str>) -> String {
     let (system, release, machine) = uname();
-    let os_name = if system == "Darwin" { format!("macOS {}", macos_version()) } else { format!("{system} {release}") };
+    let os_name = if system == "Darwin" {
+        format!("macOS {}", macos_version())
+    } else {
+        format!("{system} {release}")
+    };
     // The shell a command actually runs in, which on Windows is PowerShell and not the one $SHELL names, and
     // which the person may have set to Git Bash or cmd.
     let shell = platform::shell_label(configured_shell);
@@ -288,7 +399,10 @@ pub fn environment(cwd: &Path, configured_shell: Option<&str>) -> String {
         format!("os: {os_name} ({machine})"),
         // Naming the shell rather than repeating the invocation keeps FreeHand's line (`shell: bash (commands run
         // in bash -lc)`) for every POSIX shell: `shell_label` is the invocation, not a name.
-        format!("shell: {} (commands run in {shell})", platform::shell_name(configured_shell)),
+        format!(
+            "shell: {} (commands run in {shell})",
+            platform::shell_name(configured_shell)
+        ),
         format!("date: {}", local_time(now()).date()),
     ];
     if let Some(root) = git_root(cwd) {
@@ -301,16 +415,24 @@ fn instruction_block(file: &Path, tag: &str, max_chars: usize) -> String {
     let raw = fs::read(file).unwrap_or_default();
     let mut text = String::from_utf8_lossy(&raw).into_owned();
     if text.chars().count() > max_chars {
-        text = text.chars().take(max_chars).collect::<String>() + &format!("\n…[truncated; full file: {}]", file.display());
+        text = text.chars().take(max_chars).collect::<String>()
+            + &format!("\n…[truncated; full file: {}]", file.display());
     }
-    format!("<{tag} path=\"{}\">\n{}\n</{tag}>", file.display(), text.trim())
+    format!(
+        "<{tag} path=\"{}\">\n{}\n</{tag}>",
+        file.display(),
+        text.trim()
+    )
 }
 
 /// Environment and instructions, sent once at the start of a session as part of the first message. `project` is
 /// false in a folder the person does not trust, whose AGENTS.md and skills are then left out.
 pub fn context_block(cwd: &Path, project: bool, configured_shell: Option<&str>) -> String {
     let max_chars = 40000;
-    let mut parts = vec![format!("<environment>\n{}\n</environment>", environment(cwd, configured_shell))];
+    let mut parts = vec![format!(
+        "<environment>\n{}\n</environment>",
+        environment(cwd, configured_shell)
+    )];
     let mine = home::home().join("AGENTS.md");
     if mine.is_file() {
         parts.push(instruction_block(&mine, "user_instructions", max_chars));
@@ -325,7 +447,6 @@ pub fn context_block(cwd: &Path, project: bool, configured_shell: Option<&str>) 
     format!("<context>\n{}\n</context>\n\n", parts.join("\n"))
 }
 
-
 // ---- trash (the web's soft delete) ----------------------------------------------------------------------------- //
 
 /// The marker a trashed session carries: `gc` measures a session's time in the trash from it.
@@ -336,24 +457,35 @@ pub const TRASHED_AT: &str = ".trashed-at";
 pub fn trash(d: &Path) -> Result<PathBuf, String> {
     // Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
     // moved: a turn starting meanwhile in another process is refused instead of writing into it.
-    fs::create_dir_all(d.join(".state")).map_err(|e| format!("cannot create {}/.state: {e}", d.display()))?;
+    fs::create_dir_all(d.join(".state"))
+        .map_err(|e| format!("cannot create {}/.state: {e}", d.display()))?;
     let lock_path = d.join(".state").join("session.lock");
-    let lock = home::FileLock::acquire(&lock_path, false).map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+    let lock = home::FileLock::acquire(&lock_path, false)
+        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
     let Some(_lock) = lock else {
-        return Err("the model is working in that session in another Freehand; stop it there first".to_string());
+        return Err(
+            "the model is working in that session in another Freehand; stop it there first"
+                .to_string(),
+        );
     };
-    let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = d
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut target = home::home().join("trash").join(&name);
-    fs::create_dir_all(target.parent().unwrap_or(Path::new("."))).map_err(|e| format!("cannot create {}: {e}", target.display()))?;
+    fs::create_dir_all(target.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| format!("cannot create {}: {e}", target.display()))?;
     if target.exists() {
         target = target.with_file_name(format!("{name}-{}", now() as i64));
     }
     // Write the timestamp before the session becomes visible to gc.
-    fs::write(d.join(TRASHED_AT), b"").map_err(|e| format!("cannot write {}/{}: {e}", d.display(), TRASHED_AT))?;
+    fs::write(d.join(TRASHED_AT), b"")
+        .map_err(|e| format!("cannot write {}/{}: {e}", d.display(), TRASHED_AT))?;
     // The lock is held by an open file inside the folder; on Windows the rename only succeeds while the handle
     // allows the delete, so the lock is dropped first and a turn that starts meanwhile is refused by the rename.
     drop(_lock);
-    fs::rename(d, &target).map_err(|e| format!("cannot move {} to {}: {e}", d.display(), target.display()))?;
+    fs::rename(d, &target)
+        .map_err(|e| format!("cannot move {} to {}: {e}", d.display(), target.display()))?;
     Ok(target)
 }
 
@@ -363,22 +495,55 @@ pub const TITLE_PROMPT: &str = "You name conversations. Given the start of one, 
 
 /// Whether sessions are named automatically (`session_titles` in config.json; "off" turns it off).
 pub fn auto_titles() -> bool {
-    settings::load_settings().get("session_titles").and_then(Value::as_str) != Some("off")
+    settings::load_settings()
+        .get("session_titles")
+        .and_then(Value::as_str)
+        != Some("off")
 }
 
 /// What the model answered with, as a title: its first non-empty line without the wrapping, the label and the
 /// full stop models like to add. Empty when there is nothing to keep.
 pub fn clean_title(reply: &str) -> String {
-    let line = reply.trim().lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let line = reply
+        .trim()
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
     let mut line = line.to_string();
     for _ in 0..2 {
         // **Title: "x"**: the wrapping, the label, the wrapping again
-        line = line.trim().trim_start_matches('#').trim().trim_matches(|c| matches!(c, '*' | '_' | '`' | '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}' | '\u{300c}' | '\u{300d}' | '\u{300e}' | '\u{300f}')).trim().to_string();
+        line = line
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    '*' | '_'
+                        | '`'
+                        | '"'
+                        | '\''
+                        | '\u{201c}'
+                        | '\u{201d}'
+                        | '\u{2018}'
+                        | '\u{2019}'
+                        | '\u{300c}'
+                        | '\u{300d}'
+                        | '\u{300e}'
+                        | '\u{300f}'
+                )
+            })
+            .trim()
+            .to_string();
         if let Some(rest) = strip_title_label(&line) {
             line = rest.to_string();
         }
     }
-    line.trim_end_matches(['.', '\u{3002}', '!', '\u{ff01}']).trim().chars().take(80).collect()
+    line.trim_end_matches(['.', '\u{3002}', '!', '\u{ff01}'])
+        .trim()
+        .chars()
+        .take(80)
+        .collect()
 }
 
 /// `^(title|标题)\s*[:：]\s*`, case-insensitively.
@@ -404,14 +569,21 @@ fn strip_title_label(line: &str) -> Option<&str> {
 /// done when the person named it already, or when the call fails: the first line of their message stays the name.
 /// The model of the session never sees this call, and its tokens are not in the session's cost.
 pub fn auto_title(d: &Path) -> Option<String> {
-    if read_json(&d.join("session.json")).and_then(|s| s.get("title").cloned()).is_some_and(|t| truthy(&t)) {
+    if read_json(&d.join("session.json"))
+        .and_then(|s| s.get("title").cloned())
+        .is_some_and(|t| truthy(&t))
+    {
         return None;
     }
     let entries = crate::export::timeline(d);
     let asked = entries
         .iter()
         .find_map(|e| match e {
-            crate::export::Entry::User { text, queued: false, .. } => Some(text.trim()),
+            crate::export::Entry::User {
+                text,
+                queued: false,
+                ..
+            } => Some(text.trim()),
             _ => None,
         })
         .unwrap_or("");
@@ -427,7 +599,11 @@ pub fn auto_title(d: &Path) -> Option<String> {
     }
     let mut cfg = read_json(&d.join("config.json"))?.as_object()?.clone();
     // A scratch session in the system temporary directory: its own journal, its own trace, its own cost.
-    let base = std::env::temp_dir().join(format!("handfree-title-{}-{}", std::process::id(), &home::uuid4_hex()[..6]));
+    let base = std::env::temp_dir().join(format!(
+        "handfree-title-{}-{}",
+        std::process::id(),
+        &home::uuid4_hex()[..6]
+    ));
     let h = base.join("title");
     fs::create_dir_all(&h).ok()?;
     let outcome = title_call(&h, &mut cfg, asked, said);
@@ -438,7 +614,10 @@ pub fn auto_title(d: &Path) -> Option<String> {
         return None;
     }
     // Named by the person meanwhile: theirs stays.
-    if read_json(&d.join("session.json")).and_then(|s| s.get("title").cloned()).is_some_and(|t| truthy(&t)) {
+    if read_json(&d.join("session.json"))
+        .and_then(|s| s.get("title").cloned())
+        .is_some_and(|t| truthy(&t))
+    {
         return None;
     }
     set_title(d, &title).ok()?;
@@ -446,25 +625,47 @@ pub fn auto_title(d: &Path) -> Option<String> {
 }
 
 /// One model call in a session of its own; the reply's text and whether it asked for a tool.
-fn title_call(h: &Path, cfg: &mut Map<String, Value>, asked: &str, said: &str) -> Option<(String, bool)> {
-    let workdir = h.parent().map(|p| p.display().to_string()).unwrap_or_default();
+fn title_call(
+    h: &Path,
+    cfg: &mut Map<String, Value>,
+    asked: &str,
+    said: &str,
+) -> Option<(String, bool)> {
+    let workdir = h
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     cfg.insert("workdir".into(), json!(workdir));
     cfg.insert("reasoning_effort".into(), json!("low"));
     cfg.insert("max_turns".into(), json!(1));
     cfg.insert("status_line".into(), json!(false));
     cfg.insert("progress_updates".into(), json!(false));
-    fs::write(h.join("config.json"), crate::pyjson::default(&Value::Object(cfg.clone()))).ok()?;
+    fs::write(
+        h.join("config.json"),
+        crate::pyjson::default(&Value::Object(cfg.clone())),
+    )
+    .ok()?;
     fs::write(h.join("prompt.md"), TITLE_PROMPT).ok()?;
     let mut agent = crate::agent::Agent::open(h).ok()?;
     agent.log_to_stderr = false;
     agent.start().ok()?;
     let take = |text: &str, limit: usize| text.chars().take(limit).collect::<String>();
-    let began = if said.is_empty() { String::new() } else { format!("
+    let began = if said.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "
 
 The reply began:
-{}", take(said, 1000)) };
-    let text = format!("The person wrote:
-{}{began}", take(asked, 2000));
+{}",
+            take(said, 1000)
+        )
+    };
+    let text = format!(
+        "The person wrote:
+{}{began}",
+        take(asked, 2000)
+    );
     let item = agent.provider.user_text(&text);
     agent.items = vec![item];
     let resp = agent.call_model().ok()?;
@@ -473,7 +674,11 @@ The reply began:
 }
 
 /// A model selected in an older connection must not overwrite a different new-session default.
-pub fn save_session_setting(config: &Map<String, Value>, key: &str, value: Value) -> Result<(), String> {
+pub fn save_session_setting(
+    config: &Map<String, Value>,
+    key: &str,
+    value: Value,
+) -> Result<(), String> {
     let _lock = settings::lock().map_err(|e| format!("config.lock cannot be opened ({e})."))?;
     let mut data = settings::read_settings()?;
     if data.get("active_connection").is_some_and(truthy)
@@ -485,7 +690,10 @@ pub fn save_session_setting(config: &Map<String, Value>, key: &str, value: Value
         return Ok(());
     }
     if !config.get("gateway").is_some_and(truthy) {
-        let same = match (crate::connections::identity(config), crate::connections::identity(&data)) {
+        let same = match (
+            crate::connections::identity(config),
+            crate::connections::identity(&data),
+        ) {
             (Ok(mine), Ok(theirs)) => mine == theirs,
             _ => false,
         };
@@ -495,7 +703,12 @@ pub fn save_session_setting(config: &Map<String, Value>, key: &str, value: Value
     }
     data.insert(key.to_string(), value);
     settings::sync_connection(&mut data);
-    settings::write_settings(&data).map_err(|e| format!("{} cannot be written ({e}).", settings::settings_path().display()))
+    settings::write_settings(&data).map_err(|e| {
+        format!(
+            "{} cannot be written ({e}).",
+            settings::settings_path().display()
+        )
+    })
 }
 
 // ---- the first time in a folder --------------------------------------------------------------------------------- //
@@ -563,7 +776,10 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let ps = environment(&cwd, Some("pwsh"));
         if cfg!(windows) {
-            assert!(ps.contains("shell: PowerShell (commands run in pwsh -NoProfile -Command)"), "{ps}");
+            assert!(
+                ps.contains("shell: PowerShell (commands run in pwsh -NoProfile -Command)"),
+                "{ps}"
+            );
         }
         assert!(environment(&cwd, Some("bash")).contains("shell: bash (commands run in bash -lc)"));
         if cfg!(windows) {
@@ -580,4 +796,3 @@ mod tests {
         assert_eq!(clip_title("short", 80), "short");
     }
 }
-

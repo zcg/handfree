@@ -49,7 +49,11 @@ impl Inbox {
         let Some(at) = self.messages.iter().rposition(|(t, _)| t == text) else {
             return false;
         };
-        let taking = self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let taking = self
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         if taking && self.messages[at].1.is_empty() {
             return false;
         }
@@ -59,14 +63,22 @@ impl Inbox {
 
     /// One copy the service took into the response it was streaming.
     pub fn steered(&mut self, text: &str) {
-        if let Some(at) = self.messages.iter().position(|(t, images)| t == text && images.is_empty()) {
+        if let Some(at) = self
+            .messages
+            .iter()
+            .position(|(t, images)| t == text && images.is_empty())
+        {
             self.messages.remove(at);
         }
     }
 
     /// Take one text-only copy back, whatever the running call (what Esc Esc does in the terminal).
     pub fn take_back(&mut self, text: &str) -> bool {
-        let Some(at) = self.messages.iter().rposition(|(t, images)| t == text && images.is_empty()) else {
+        let Some(at) = self
+            .messages
+            .iter()
+            .rposition(|(t, images)| t == text && images.is_empty())
+        else {
             return false;
         };
         self.messages.remove(at);
@@ -112,8 +124,16 @@ mod tests {
         }));
         inbox.push("one".into(), vec![]);
         inbox.push("two".into(), vec![json!({"type": "input_image"})]);
-        assert_eq!(&*seen.lock().unwrap(), &["one".to_string()], "only text steers");
-        assert_eq!(inbox.len(), 2, "both still wait for the next step until the service takes them");
+        assert_eq!(
+            &*seen.lock().unwrap(),
+            &["one".to_string()],
+            "only text steers"
+        );
+        assert_eq!(
+            inbox.len(),
+            2,
+            "both still wait for the next step until the service takes them"
+        );
         inbox.steered("one");
         assert_eq!(inbox.texts(), vec!["two".to_string()]);
     }
@@ -125,9 +145,15 @@ mod tests {
         assert!(inbox.unqueue("waiting"));
         inbox.push("live".into(), vec![]);
         *inbox.slot.lock().unwrap() = Some(Arc::new(|_: &str| true));
-        assert!(!inbox.unqueue("live"), "a running response may already have it");
+        assert!(
+            !inbox.unqueue("live"),
+            "a running response may already have it"
+        );
         assert_eq!(inbox.len(), 1);
-        assert!(inbox.take_back("live"), "Esc Esc still puts it back in the input");
+        assert!(
+            inbox.take_back("live"),
+            "Esc Esc still puts it back in the input"
+        );
         assert!(inbox.is_empty());
     }
 }

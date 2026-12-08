@@ -8,7 +8,7 @@
 
 use crate::pyjson;
 use crate::settings::load_settings;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -32,7 +32,10 @@ pub fn configured(event: &str) -> Vec<Hook> {
     entries
         .iter()
         .filter_map(|item| match item {
-            Value::String(s) if !s.trim().is_empty() => Some(Hook { command: s.trim().into(), timeout_s: DEFAULT_TIMEOUT_S }),
+            Value::String(s) if !s.trim().is_empty() => Some(Hook {
+                command: s.trim().into(),
+                timeout_s: DEFAULT_TIMEOUT_S,
+            }),
             Value::Object(o) => {
                 let command = o.get("command")?.as_str()?.trim();
                 if command.is_empty() {
@@ -40,9 +43,13 @@ pub fn configured(event: &str) -> Vec<Hook> {
                 }
                 let timeout = match o.get("timeout_s") {
                     None => DEFAULT_TIMEOUT_S,
-                    Some(v) => crate::config::number(v).map_or(DEFAULT_TIMEOUT_S, |t| t.clamp(1.0, MAX_TIMEOUT_S)),
+                    Some(v) => crate::config::number(v)
+                        .map_or(DEFAULT_TIMEOUT_S, |t| t.clamp(1.0, MAX_TIMEOUT_S)),
                 };
-                Some(Hook { command: command.into(), timeout_s: timeout })
+                Some(Hook {
+                    command: command.into(),
+                    timeout_s: timeout,
+                })
             }
             _ => None,
         })
@@ -50,13 +57,21 @@ pub fn configured(event: &str) -> Vec<Hook> {
 }
 
 enum Outcome {
-    Exited { code: i32, stdout: Vec<u8>, stderr: Vec<u8> },
+    Exited {
+        code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
     TimedOut,
 }
 
 fn run(hook: &Hook, body: &[u8], cwd: Option<&Path>) -> std::io::Result<Outcome> {
     let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c").arg(&hook.command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.arg("-c")
+        .arg(&hook.command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if let Some(dir) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
@@ -81,7 +96,11 @@ fn run(hook: &Hook, body: &[u8], cwd: Option<&Path>) -> std::io::Result<Outcome>
     loop {
         if let Some(status) = child.try_wait()? {
             let (stdout, stderr) = reader.join().unwrap_or_default();
-            return Ok(Outcome::Exited { code: status.code().unwrap_or(-1), stdout, stderr });
+            return Ok(Outcome::Exited {
+                code: status.code().unwrap_or(-1),
+                stdout,
+                stderr,
+            });
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -93,7 +112,12 @@ fn run(hook: &Hook, body: &[u8], cwd: Option<&Path>) -> std::io::Result<Outcome>
 }
 
 /// Runs every hook for `event`. When `blocking`, the first refusal is returned as the reason.
-pub fn run_event(event: &str, payload: Map<String, Value>, cwd: Option<&Path>, blocking: bool) -> Option<String> {
+pub fn run_event(
+    event: &str,
+    payload: Map<String, Value>,
+    cwd: Option<&Path>,
+    blocking: bool,
+) -> Option<String> {
     let hooks = configured(event);
     if hooks.is_empty() {
         return None;
@@ -105,13 +129,24 @@ pub fn run_event(event: &str, payload: Map<String, Value>, cwd: Option<&Path>, b
     for hook in &hooks {
         match run(hook, &body, cwd) {
             Ok(Outcome::TimedOut) if blocking => {
-                return Some(format!("hook timed out after {}s", pyjson::float_repr(hook.timeout_s).trim_end_matches(".0")))
+                return Some(format!(
+                    "hook timed out after {}s",
+                    pyjson::float_repr(hook.timeout_s).trim_end_matches(".0")
+                ));
             }
             Err(e) if blocking => return Some(format!("hook could not run ({e})")),
-            Ok(Outcome::Exited { code, stdout, stderr }) if blocking && code != 0 => {
+            Ok(Outcome::Exited {
+                code,
+                stdout,
+                stderr,
+            }) if blocking && code != 0 => {
                 let raw = if stderr.is_empty() { stdout } else { stderr };
                 let msg = String::from_utf8_lossy(&raw).trim().to_string();
-                return Some(if msg.is_empty() { format!("hook exited with status {code}") } else { msg.chars().take(1000).collect() });
+                return Some(if msg.is_empty() {
+                    format!("hook exited with status {code}")
+                } else {
+                    msg.chars().take(1000).collect()
+                });
             }
             _ => {}
         }
@@ -128,7 +163,10 @@ pub struct SessionHooks {
 impl SessionHooks {
     pub fn attach(session_dir: &Path, cwd: &Path) -> SessionHooks {
         let hooks = SessionHooks {
-            session: session_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            session: session_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             cwd: cwd.to_path_buf(),
         };
         run_event("on_session_start", hooks.payload(&[]), Some(cwd), false);
@@ -146,11 +184,20 @@ impl SessionHooks {
     }
 
     pub fn pre_bash(&self, command: &str) -> Option<String> {
-        run_event("pre_bash", self.payload(&[("command", json!(command))]), Some(&self.cwd), true)
+        run_event(
+            "pre_bash",
+            self.payload(&[("command", json!(command))]),
+            Some(&self.cwd),
+            true,
+        )
     }
 
     pub fn post_bash(&self, command: &str, exit_code: i32, duration_s: f64) {
-        let extra = [("command", json!(command)), ("exit_code", json!(exit_code)), ("duration_s", json!(pyjson::round(duration_s, 3)))];
+        let extra = [
+            ("command", json!(command)),
+            ("exit_code", json!(exit_code)),
+            ("duration_s", json!(pyjson::round(duration_s, 3))),
+        ];
         run_event("post_bash", self.payload(&extra), Some(&self.cwd), false);
     }
 }

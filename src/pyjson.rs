@@ -47,7 +47,11 @@ pub fn unicode(value: &Value) -> String {
 
 /// Python's `repr()` of a string, for messages that quote what the person typed.
 pub fn py_repr(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
     let mut out = String::from(quote);
     for c in s.chars() {
         match c {
@@ -59,7 +63,9 @@ pub fn py_repr(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -128,7 +134,11 @@ fn write_value(out: &mut String, value: &Value, style: Style, depth: usize) {
                 }
                 newline(out, style, depth + 1);
                 write_string(out, key, ascii_only(style));
-                out.push_str(if matches!(style, Style::Compact) { ":" } else { ": " });
+                out.push_str(if matches!(style, Style::Compact) {
+                    ":"
+                } else {
+                    ": "
+                });
                 write_value(out, item, style, depth + 1);
             }
             newline(out, style, depth);
@@ -201,11 +211,19 @@ pub fn float_repr(x: f64) -> String {
         } else if decpt as usize >= digits.len() {
             format!("{}{}.0", digits, "0".repeat(decpt as usize - digits.len()))
         } else {
-            format!("{}.{}", &digits[..decpt as usize], &digits[decpt as usize..])
+            format!(
+                "{}.{}",
+                &digits[..decpt as usize],
+                &digits[decpt as usize..]
+            )
         };
         format!("{sign}{body}")
     } else {
-        let mantissa = if digits.len() > 1 { format!("{}.{}", &digits[..1], &digits[1..]) } else { digits };
+        let mantissa = if digits.len() > 1 {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        } else {
+            digits
+        };
         let e_sign = if exp < 0 { "-" } else { "+" };
         format!("{sign}{mantissa}e{e_sign}{:02}", exp.abs())
     }
@@ -226,7 +244,10 @@ pub fn fmt_g(x: f64) -> String {
     let decimals = (5 - exp).max(0) as usize;
     let fixed = format!("{x:.decimals$}");
     if fixed.contains('.') {
-        fixed.trim_end_matches('0').trim_end_matches('.').to_string()
+        fixed
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
     } else {
         fixed
     }
@@ -294,11 +315,15 @@ impl Scanner<'_> {
     }
 
     fn starts(&self, i: usize, word: &str) -> bool {
-        word.chars().enumerate().all(|(k, c)| self.doc.get(i + k) == Some(&c))
+        word.chars()
+            .enumerate()
+            .all(|(k, c)| self.doc.get(i + k) == Some(&c))
     }
 
     fn value(&self, i: usize) -> Scan {
-        let Some(&c) = self.doc.get(i) else { return Err(("Expecting value", i)) };
+        let Some(&c) = self.doc.get(i) else {
+            return Err(("Expecting value", i));
+        };
         match c {
             '"' => self.string(i),
             '{' => self.object(i + 1),
@@ -352,11 +377,15 @@ impl Scanner<'_> {
     fn string(&self, start: usize) -> Scan {
         let mut i = start + 1;
         loop {
-            let Some(&c) = self.doc.get(i) else { return Err(("Unterminated string starting at", start)) };
+            let Some(&c) = self.doc.get(i) else {
+                return Err(("Unterminated string starting at", start));
+            };
             match c {
                 '"' => return Ok(i + 1),
                 '\\' => {
-                    let Some(&e) = self.doc.get(i + 1) else { return Err(("Unterminated string starting at", start)) };
+                    let Some(&e) = self.doc.get(i + 1) else {
+                        return Err(("Unterminated string starting at", start));
+                    };
                     if e == 'u' {
                         let hex = self.doc.get(i + 2..i + 6);
                         if !hex.is_some_and(|h| h.iter().all(char::is_ascii_hexdigit)) {
@@ -439,7 +468,10 @@ mod tests {
     #[test]
     fn default_style_escapes_non_ascii_with_spaces() {
         let v = json!({"a": [1, "é😀\u{7f}"], "b": {}});
-        assert_eq!(default(&v), r#"{"a": [1, "\u00e9\ud83d\ude00\u007f"], "b": {}}"#);
+        assert_eq!(
+            default(&v),
+            r#"{"a": [1, "\u00e9\ud83d\ude00\u007f"], "b": {}}"#
+        );
     }
 
     #[test]
@@ -460,7 +492,10 @@ mod tests {
     fn compact_and_indented_styles_keep_unicode() {
         let v = json!({"a": [1, "é"], "b": []});
         assert_eq!(compact(&v), r#"{"a":[1,"é"],"b":[]}"#);
-        assert_eq!(indented(&v), "{\n \"a\": [\n  1,\n  \"é\"\n ],\n \"b\": []\n}");
+        assert_eq!(
+            indented(&v),
+            "{\n \"a\": [\n  1,\n  \"é\"\n ],\n \"b\": []\n}"
+        );
     }
 
     #[test]
@@ -477,18 +512,54 @@ mod tests {
 
     #[test]
     fn decode_errors_read_as_pythons() {
-        assert_eq!(decode_error(""), "Expecting value: line 1 column 1 (char 0)");
-        assert_eq!(decode_error("not json\n"), "Expecting value: line 1 column 1 (char 0)");
-        assert_eq!(decode_error("{\"command\": "), "Expecting value: line 1 column 13 (char 12)");
-        assert_eq!(decode_error("{not json"), "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)");
-        assert_eq!(decode_error("{\"a\" 1}"), "Expecting ':' delimiter: line 1 column 6 (char 5)");
-        assert_eq!(decode_error("[1 2]"), "Expecting ',' delimiter: line 1 column 4 (char 3)");
-        assert_eq!(decode_error("{}\n x"), "Extra data: line 2 column 2 (char 4)");
-        assert_eq!(decode_error("\"abc"), "Unterminated string starting at: line 1 column 1 (char 0)");
-        assert_eq!(decode_error("\"a\\q\""), "Invalid \\escape: line 1 column 3 (char 2)");
-        assert_eq!(decode_error("\"a\\u12\""), "Invalid \\uXXXX escape: line 1 column 4 (char 3)");
-        assert_eq!(decode_error("\"a\u{1}\""), "Invalid control character at: line 1 column 3 (char 2)");
-        assert_eq!(decode_error("[1,]"), "Expecting value: line 1 column 4 (char 3)");
+        assert_eq!(
+            decode_error(""),
+            "Expecting value: line 1 column 1 (char 0)"
+        );
+        assert_eq!(
+            decode_error("not json\n"),
+            "Expecting value: line 1 column 1 (char 0)"
+        );
+        assert_eq!(
+            decode_error("{\"command\": "),
+            "Expecting value: line 1 column 13 (char 12)"
+        );
+        assert_eq!(
+            decode_error("{not json"),
+            "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+        );
+        assert_eq!(
+            decode_error("{\"a\" 1}"),
+            "Expecting ':' delimiter: line 1 column 6 (char 5)"
+        );
+        assert_eq!(
+            decode_error("[1 2]"),
+            "Expecting ',' delimiter: line 1 column 4 (char 3)"
+        );
+        assert_eq!(
+            decode_error("{}\n x"),
+            "Extra data: line 2 column 2 (char 4)"
+        );
+        assert_eq!(
+            decode_error("\"abc"),
+            "Unterminated string starting at: line 1 column 1 (char 0)"
+        );
+        assert_eq!(
+            decode_error("\"a\\q\""),
+            "Invalid \\escape: line 1 column 3 (char 2)"
+        );
+        assert_eq!(
+            decode_error("\"a\\u12\""),
+            "Invalid \\uXXXX escape: line 1 column 4 (char 3)"
+        );
+        assert_eq!(
+            decode_error("\"a\u{1}\""),
+            "Invalid control character at: line 1 column 3 (char 2)"
+        );
+        assert_eq!(
+            decode_error("[1,]"),
+            "Expecting value: line 1 column 4 (char 3)"
+        );
         assert_eq!(decode_error("1."), "Extra data: line 1 column 2 (char 1)");
         assert_eq!(decode_error("01"), "Extra data: line 1 column 2 (char 1)");
     }

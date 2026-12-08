@@ -7,7 +7,6 @@
 //! welcome; what a person acts on, the context bar and the working dot are violet; the shell's `$` and `!` are pink;
 //! green, red and amber mean ok, error and warning and nothing else. The rest is ink on paper, in greys.
 
-
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// The roles a palette names, plus `s1..s8`: the logo's ribbon from its left tip to its right one.
@@ -50,7 +49,9 @@ pub const DARK: Palette = Palette {
     add: "#7EE2A8",
     del: "#FFA8B4",
     band: "#26262B",
-    spectrum: ["#FFC42E", "#FF8A2A", "#FF4A4A", "#FF4D8D", "#D43DD0", "#7A4DFF", "#3A78FF", "#22C3F3"],
+    spectrum: [
+        "#FFC42E", "#FF8A2A", "#FF4A4A", "#FF4D8D", "#D43DD0", "#7A4DFF", "#3A78FF", "#22C3F3",
+    ],
 };
 
 // On paper the stops are a little deeper, so that a thin stroke in the lightest of them does not vanish.
@@ -71,15 +72,13 @@ pub const LIGHT: Palette = Palette {
     add: "#1A7F37",
     del: "#CF222E",
     band: "#E9E9E4",
-    spectrum: ["#D49400", "#E86A0C", "#EC3B3B", "#EC3A7C", "#C232BE", "#6B3FF2", "#2F6BF0", "#0FA3D6"],
+    spectrum: [
+        "#D49400", "#E86A0C", "#EC3B3B", "#EC3A7C", "#C232BE", "#6B3FF2", "#2F6BF0", "#0FA3D6",
+    ],
 };
 
 pub fn palette(name: &str) -> &'static Palette {
-    if name == "light" {
-        &LIGHT
-    } else {
-        &DARK
-    }
+    if name == "light" { &LIGHT } else { &DARK }
 }
 
 pub const THEMES: [&str; 3] = ["auto", "dark", "light"];
@@ -91,11 +90,7 @@ pub fn is_dark(p: &Palette) -> bool {
 
 /// What a flash of light heads for: white on a dark terminal; on a light one white would vanish, so the text.
 pub fn hot(p: &Palette) -> &'static str {
-    if is_dark(p) {
-        "#ffffff"
-    } else {
-        p.text
-    }
+    if is_dark(p) { "#ffffff" } else { p.text }
 }
 
 // ---- colour arithmetic (as meter.py does it: blends in OKLCH so every step is the same hue) -------------------- //
@@ -118,11 +113,7 @@ fn round_half(x: f64) -> i64 {
     let diff = x - floor;
     if (diff - 0.5).abs() < f64::EPSILON {
         let f = floor as i64;
-        if f % 2 == 0 {
-            f
-        } else {
-            f + 1
-        }
+        if f % 2 == 0 { f } else { f + 1 }
     } else {
         x.round() as i64
     }
@@ -182,7 +173,15 @@ pub fn from_oklch(big_l: f64, chroma: f64, hue: f64) -> Option<String> {
     }
     let gamma = |v: f64| {
         let v = v.clamp(0.0, 1.0);
-        round_half(255.0 * if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }).clamp(0, 255) as u8
+        round_half(
+            255.0
+                * if v <= 0.0031308 {
+                    12.92 * v
+                } else {
+                    1.055 * v.powf(1.0 / 2.4) - 0.055
+                },
+        )
+        .clamp(0, 255) as u8
     };
     Some(hex([gamma(rgb[0]), gamma(rgb[1]), gamma(rgb[2])]))
 }
@@ -251,7 +250,10 @@ pub fn width(text: &str) -> usize {
 /// came out wider than the rest.
 pub fn pad(text: &str, width: usize) -> String {
     let mut out = text.to_string();
-    out.extend(std::iter::repeat_n(' ', width.saturating_sub(self::width(text))));
+    out.extend(std::iter::repeat_n(
+        ' ',
+        width.saturating_sub(self::width(text)),
+    ));
     out
 }
 
@@ -331,7 +333,9 @@ pub fn mark(p: &Palette) -> Vec<crate::tui::Line> {
                 if ch == ' ' {
                     line.push(ch, crate::tui::Style::default());
                 } else {
-                    let t = SCALE.find(at).map_or(0.0, |i| i as f64 / (SCALE.len() - 1) as f64);
+                    let t = SCALE
+                        .find(at)
+                        .map_or(0.0, |i| i as f64 / (SCALE.len() - 1) as f64);
                     line.push(ch, crate::tui::Style::fg(&ramp(&stops, t)));
                 }
             }

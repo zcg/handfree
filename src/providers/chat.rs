@@ -1,23 +1,39 @@
 //! OpenAI-compatible Chat Completions (OpenRouter, Gemini, DeepSeek, Kimi, Qwen, vLLM, Ollama, ...). The transcript
 //! is the `messages` list without the system message, which comes from prompt.md.
 
-use super::{check_json_reply, deployment, http, response_timeout, responses::read_reply, sse, text_of, Digest, Exchange, Request, SendError, ToolCall};
+use super::{
+    Digest, Exchange, Request, SendError, ToolCall, check_json_reply, deployment, http,
+    response_timeout, responses::read_reply, sse, text_of,
+};
 use crate::config::truthy;
 use crate::home::sha256_hex;
 use crate::pyjson;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const REASONING_KEYS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
 const INTERLEAVED_HOSTS: [&str; 12] = [
-    "deepseek.com", "moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com", "bigmodel.cn", "z.ai", "minimax.io",
-    "minimax.cn", "minimaxi.com", "aliyuncs.com", "qwencloud.com",
+    "deepseek.com",
+    "moonshot.ai",
+    "moonshot.cn",
+    "kimi.ai",
+    "kimi.com",
+    "bigmodel.cn",
+    "z.ai",
+    "minimax.io",
+    "minimax.cn",
+    "minimaxi.com",
+    "aliyuncs.com",
+    "qwencloud.com",
 ];
 const MISTRAL_MODELS: [&str; 5] = ["mistral", "codestral", "devstral", "ministral", "pixtral"];
 
 pub fn user(parts: &[Value]) -> Value {
     if parts.iter().all(|p| p["type"] == "input_text") {
-        let text: String = parts.iter().map(|p| p["text"].as_str().unwrap_or_default()).collect();
+        let text: String = parts
+            .iter()
+            .map(|p| p["text"].as_str().unwrap_or_default())
+            .collect();
         return json!({"role": "user", "content": text});
     }
     let content: Vec<Value> = parts
@@ -39,7 +55,10 @@ pub fn pair_calls(items: &mut Vec<Value>, text: &str) -> usize {
     let mut i = 0;
     while i < items.len() {
         let ids: Vec<Value> = if items[i]["role"] == "assistant" {
-            items[i]["tool_calls"].as_array().map(|c| c.iter().map(|c| c["id"].clone()).collect()).unwrap_or_default()
+            items[i]["tool_calls"]
+                .as_array()
+                .map(|c| c.iter().map(|c| c["id"].clone()).collect())
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -59,7 +78,10 @@ pub fn pair_calls(items: &mut Vec<Value>, text: &str) -> usize {
 pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
     let mut msg = match &resp["output"] {
         Value::Object(m) if !m.is_empty() => m.clone(),
-        _ => json!({"role": "assistant", "content": ""}).as_object().cloned().unwrap_or_default(),
+        _ => json!({"role": "assistant", "content": ""})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
     };
     if !keep_reasoning {
         for k in REASONING_KEYS {
@@ -75,19 +97,30 @@ pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
                 .map(|c| ToolCall {
                     call_id: c["id"].clone(),
                     name: c["function"]["name"].clone(),
-                    arguments: c["function"]["arguments"].as_str().filter(|a| !a.is_empty()).unwrap_or("{}").to_string(),
+                    arguments: c["function"]["arguments"]
+                        .as_str()
+                        .filter(|a| !a.is_empty())
+                        .unwrap_or("{}")
+                        .to_string(),
                     invalid: None,
                 })
                 .collect()
         })
         .unwrap_or_default();
     let text = text_of(msg.get("content").unwrap_or(&Value::Null));
-    Digest { items: vec![Value::Object(msg)], calls, text }
+    Digest {
+        items: vec![Value::Object(msg)],
+        calls,
+        text,
+    }
 }
 
 pub fn open_calls(items: &[Value]) -> Vec<Value> {
-    let answered: HashSet<String> =
-        items.iter().filter(|i| i["role"] == "tool").map(|i| pyjson::default(&i["tool_call_id"])).collect();
+    let answered: HashSet<String> = items
+        .iter()
+        .filter(|i| i["role"] == "tool")
+        .map(|i| pyjson::default(&i["tool_call_id"]))
+        .collect();
     items
         .iter()
         .filter(|i| i["role"] == "assistant")
@@ -128,7 +161,14 @@ pub fn tools(specs: &Value) -> Value {
 /// (host, model as given in lower case, the model's own slug).
 fn target(api_base: &str, model: &str) -> (String, String, String) {
     let raw = model.to_lowercase();
-    let slug = raw.rsplit('/').next().unwrap_or("").split('@').next().unwrap_or("").to_string();
+    let slug = raw
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .to_string();
     (http::host_of(api_base), raw, slug)
 }
 
@@ -142,7 +182,11 @@ fn ends_with_any(s: &str, suffixes: &[&str]) -> bool {
 
 /// Model families that expect their earlier reasoning back during tool-call turns.
 fn interleaved_model(slug: &str) -> bool {
-    let digit = |s: &str, lo: char| s.chars().next().is_some_and(|c| c.is_ascii_digit() && c >= lo);
+    let digit = |s: &str, lo: char| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() && c >= lo)
+    };
     if let Some(rest) = slug.strip_prefix("deepseek-") {
         return rest.starts_with("reasoner")
             || rest.strip_prefix('r').is_some_and(|r| digit(r, '0'))
@@ -166,7 +210,11 @@ fn interleaved_model(slug: &str) -> bool {
 }
 
 fn fills_empty_model(slug: &str) -> bool {
-    let digit = |s: &str, lo: char| s.chars().next().is_some_and(|c| c.is_ascii_digit() && c >= lo);
+    let digit = |s: &str, lo: char| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() && c >= lo)
+    };
     if let Some(rest) = slug.strip_prefix("deepseek-") {
         return rest.starts_with("reasoner")
             || rest.strip_prefix('r').is_some_and(|r| digit(r, '0'))
@@ -183,13 +231,27 @@ fn sends_reasoning(setting: &Value, host: &str, slug: &str, items: &[Value]) -> 
     let interleaved = INTERLEAVED_HOSTS.iter().any(|h| host.ends_with(h))
         || interleaved_model(slug)
         || items.iter().any(|i| truthy(&i["reasoning_details"]));
-    let fill_empty = ends_with_any(host, &["deepseek.com", "moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com", "bigmodel.cn", "z.ai"])
-        || fills_empty_model(slug);
+    let fill_empty = ends_with_any(
+        host,
+        &[
+            "deepseek.com",
+            "moonshot.ai",
+            "moonshot.cn",
+            "kimi.ai",
+            "kimi.com",
+            "bigmodel.cn",
+            "z.ai",
+        ],
+    ) || fills_empty_model(slug);
     match setting {
         Value::Bool(true) => return (true, fill_empty),
         Value::Bool(false) => return (false, false),
-        Value::String(s) if matches!(s.as_str(), "on" | "true" | "always") => return (true, fill_empty),
-        Value::String(s) if matches!(s.as_str(), "off" | "false" | "never") => return (false, false),
+        Value::String(s) if matches!(s.as_str(), "on" | "true" | "always") => {
+            return (true, fill_empty);
+        }
+        Value::String(s) if matches!(s.as_str(), "off" | "false" | "never") => {
+            return (false, false);
+        }
         _ => {}
     }
     (interleaved || host.contains("openrouter.ai"), fill_empty)
@@ -208,7 +270,9 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
     if host.contains("openrouter.ai") {
         return json!({"reasoning": {"effort": if off { "none" } else { eff.as_str() }}});
     }
-    if host.ends_with("deepseek.com") || starts_with_any(slug, &["deepseek-reasoner", "deepseek-v3.2", "deepseek-v4"]) {
+    if host.ends_with("deepseek.com")
+        || starts_with_any(slug, &["deepseek-reasoner", "deepseek-v3.2", "deepseek-v4"])
+    {
         if off {
             return json!({"thinking": {"type": "disabled"}});
         }
@@ -218,9 +282,15 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
         }
         return out;
     }
-    if ends_with_any(host, &["moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com"]) || starts_with_any(slug, &["kimi-k2", "kimi-k3"]) {
+    if ends_with_any(host, &["moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com"])
+        || starts_with_any(slug, &["kimi-k2", "kimi-k3"])
+    {
         if slug.starts_with("kimi-k3") {
-            return if off { json!({}) } else { json!({"reasoning_effort": eff}) };
+            return if off {
+                json!({})
+            } else {
+                json!({"reasoning_effort": eff})
+            };
         }
         if slug.starts_with("kimi-k2.7") {
             return json!({"thinking": {"type": "enabled"}});
@@ -230,7 +300,9 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
         }
         return json!({});
     }
-    if ends_with_any(host, &["bigmodel.cn", "z.ai"]) || starts_with_any(slug, &["glm-4.5", "glm-4.6", "glm-4.7", "glm-5"]) {
+    if ends_with_any(host, &["bigmodel.cn", "z.ai"])
+        || starts_with_any(slug, &["glm-4.5", "glm-4.6", "glm-4.7", "glm-5"])
+    {
         if slug.starts_with("glm-5.3") {
             return if off {
                 json!({"thinking": {"type": "enabled"}})
@@ -240,7 +312,9 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
         }
         return json!({"thinking": {"type": if off { "disabled" } else { "enabled" }}});
     }
-    if ends_with_any(host, &["minimax.io", "minimax.cn", "minimaxi.com"]) || starts_with_any(slug, &["minimax-m2", "minimax-m3"]) {
+    if ends_with_any(host, &["minimax.io", "minimax.cn", "minimaxi.com"])
+        || starts_with_any(slug, &["minimax-m2", "minimax-m3"])
+    {
         if slug.starts_with("minimax-m3.1") {
             return json!({});
         }
@@ -259,9 +333,18 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
         }
         return out;
     }
-    if host.ends_with("mistral.ai") || starts_with_any(slug, &["mistral-large-4", "mistral-medium-26", "mistral-medium-3"]) {
+    if host.ends_with("mistral.ai")
+        || starts_with_any(
+            slug,
+            &["mistral-large-4", "mistral-medium-26", "mistral-medium-3"],
+        )
+    {
         if slug.starts_with("mistral-large-4") {
-            return if off { json!({}) } else { json!({"reasoning_effort": eff}) };
+            return if off {
+                json!({})
+            } else {
+                json!({"reasoning_effort": eff})
+            };
         }
         if starts_with_any(slug, &["mistral-medium-26", "mistral-medium-3"]) {
             return json!({"reasoning_effort": if off { "none" } else { eff.as_str() }});
@@ -270,13 +353,33 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
     }
     if host.ends_with("groq.com") && starts_with_any(slug, &["gpt-oss", "qwen3"]) {
         if off {
-            return if slug.starts_with("qwen3") { json!({"reasoning_effort": "none"}) } else { json!({}) };
+            return if slug.starts_with("qwen3") {
+                json!({"reasoning_effort": "none"})
+            } else {
+                json!({})
+            };
         }
         return json!({"reasoning_effort": eff});
     }
     let google = host.contains("generativelanguage.googleapis.com");
     if google
-        || starts_with_any(slug, &["gemini-2.5", "gemini-3", "gemini-4", "o1", "o3", "o4", "gpt-5", "gpt-6", "grok-3-mini", "grok-4", "qwen3", "qwen4"])
+        || starts_with_any(
+            slug,
+            &[
+                "gemini-2.5",
+                "gemini-3",
+                "gemini-4",
+                "o1",
+                "o3",
+                "o4",
+                "gpt-5",
+                "gpt-6",
+                "grok-3-mini",
+                "grok-4",
+                "qwen3",
+                "qwen4",
+            ],
+        )
     {
         if off && google {
             return json!({});
@@ -297,7 +400,11 @@ fn mistral_id(raw: &Value, mapping: &mut HashMap<String, String>) -> String {
     }
     let clean: String = s.chars().filter(|c| c.is_alphanumeric()).collect();
     let digest = sha256_hex(s.as_bytes());
-    let mut cand: String = if clean.chars().count() >= 9 { clean.chars().take(9).collect() } else { (clean + &digest).chars().take(9).collect() };
+    let mut cand: String = if clean.chars().count() >= 9 {
+        clean.chars().take(9).collect()
+    } else {
+        (clean + &digest).chars().take(9).collect()
+    };
     if cand.is_empty() {
         cand = "call00001".into();
     }
@@ -314,12 +421,19 @@ fn mark_anthropic_cache(messages: &mut [Value]) {
     let n = messages.len();
     let targets: Vec<usize> = if n > 1 { vec![0, n - 1] } else { vec![0] };
     for idx in targets {
-        let Some(m) = messages.get_mut(idx) else { continue };
+        let Some(m) = messages.get_mut(idx) else {
+            continue;
+        };
         match m["content"].clone() {
             Value::String(c) if !c.is_empty() => {
-                m["content"] = json!([{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]);
+                m["content"] =
+                    json!([{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]);
             }
-            Value::Array(mut blocks) if blocks.last().is_some_and(|b| b.is_object() && b.get("cache_control").is_none()) => {
+            Value::Array(mut blocks)
+                if blocks
+                    .last()
+                    .is_some_and(|b| b.is_object() && b.get("cache_control").is_none()) =>
+            {
                 if let Some(last) = blocks.last_mut() {
                     last["cache_control"] = json!({"type": "ephemeral"});
                 }
@@ -333,7 +447,11 @@ fn mark_anthropic_cache(messages: &mut [Value]) {
 pub fn body(req: &Request) -> Value {
     let cfg = req.cfg;
     let (host, raw, slug) = target(&cfg.text_or("api_base", ""), &cfg.text_or("model", ""));
-    let setting = cfg.0.get("send_reasoning").cloned().unwrap_or_else(|| json!("auto"));
+    let setting = cfg
+        .0
+        .get("send_reasoning")
+        .cloned()
+        .unwrap_or_else(|| json!("auto"));
     let (send_reasoning, fill_empty) = sends_reasoning(&setting, &host, &slug, req.items);
     let mistral = host.ends_with("mistral.ai") || starts_with_any(&slug, &MISTRAL_MODELS);
     let mut id_map = HashMap::new();
@@ -355,7 +473,11 @@ pub fn body(req: &Request) -> Value {
             if m.get("content").is_none_or(Value::is_null) {
                 m.insert("content".into(), json!(""));
             }
-            if send_reasoning && fill_empty && get(&m, "tool_calls") && !m.contains_key("reasoning_content") {
+            if send_reasoning
+                && fill_empty
+                && get(&m, "tool_calls")
+                && !m.contains_key("reasoning_content")
+            {
                 let r = match m.get("reasoning") {
                     Some(Value::String(s)) => s.clone(),
                     Some(v) if truthy(v) => pyjson::default(v),
@@ -389,7 +511,8 @@ pub fn body(req: &Request) -> Value {
             messages.push(it.clone());
         }
     }
-    if host.contains("openrouter.ai") && (raw.contains("anthropic/") || slug.starts_with("claude-")) {
+    if host.contains("openrouter.ai") && (raw.contains("anthropic/") || slug.starts_with("claude-"))
+    {
         mark_anthropic_cache(&mut messages);
     }
     let stream = cfg.flag("stream", true);
@@ -403,10 +526,17 @@ pub fn body(req: &Request) -> Value {
         body["stream_options"] = json!({"include_usage": true});
     }
     if let Some(n) = cfg.number("max_output_tokens") {
-        let key = if starts_with_any(&slug, &["o1", "o3", "o4", "gpt-5", "gpt-6"]) { "max_completion_tokens" } else { "max_tokens" };
+        let key = if starts_with_any(&slug, &["o1", "o3", "o4", "gpt-5", "gpt-6"]) {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
         body[key] = json!(n as i64);
     }
-    merge(&mut body, &effort_fields(cfg.get("reasoning_effort"), &host, &slug));
+    merge(
+        &mut body,
+        &effort_fields(cfg.get("reasoning_effort"), &host, &slug),
+    );
     merge(&mut body, cfg.get("request_extra"));
     body
 }
@@ -422,7 +552,11 @@ fn merge(body: &mut Value, extra: &Value) {
 fn usage(u: &Value) -> Value {
     let details = &u["prompt_tokens_details"];
     let int = |v: &Value| crate::config::number(v).unwrap_or(0.0) as i64;
-    let cached = if truthy(&details["cached_tokens"]) { int(&details["cached_tokens"]) } else { int(&u["prompt_cache_hit_tokens"]) };
+    let cached = if truthy(&details["cached_tokens"]) {
+        int(&details["cached_tokens"])
+    } else {
+        int(&u["prompt_cache_hit_tokens"])
+    };
     let mut out = json!({
         "input_tokens": int(&u["prompt_tokens"]),
         "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": int(&details["cache_write_tokens"])},
@@ -435,7 +569,13 @@ fn usage(u: &Value) -> Value {
     out
 }
 
-fn normalized(msg: Value, usage_raw: &Value, model: Value, finish: Option<&str>, refused: bool) -> Value {
+fn normalized(
+    msg: Value,
+    usage_raw: &Value,
+    model: Value,
+    finish: Option<&str>,
+    refused: bool,
+) -> Value {
     let length = finish == Some("length");
     json!({
         "output": msg,
@@ -450,31 +590,52 @@ fn normalized(msg: Value, usage_raw: &Value, model: Value, finish: Option<&str>,
 fn from_json(data: &Value) -> Value {
     let choice = data["choices"].get(0).cloned().unwrap_or_else(|| json!({}));
     let msg = &choice["message"];
-    let content = if truthy(&msg["content"]) { msg["content"].clone() } else { json!("") };
+    let content = if truthy(&msg["content"]) {
+        msg["content"].clone()
+    } else {
+        json!("")
+    };
     let mut out = json!({"role": "assistant", "content": content});
     if truthy(&msg["tool_calls"]) {
         out["tool_calls"] = msg["tool_calls"].clone();
     }
     if truthy(&msg["reasoning_content"]) || truthy(&msg["reasoning"]) {
-        out["reasoning_content"] = if truthy(&msg["reasoning_content"]) { msg["reasoning_content"].clone() } else { msg["reasoning"].clone() };
+        out["reasoning_content"] = if truthy(&msg["reasoning_content"]) {
+            msg["reasoning_content"].clone()
+        } else {
+            msg["reasoning"].clone()
+        };
     }
     if truthy(&msg["reasoning_details"]) {
         out["reasoning_details"] = msg["reasoning_details"].clone();
     }
     let finish = choice["finish_reason"].as_str();
-    normalized(out, &data["usage"], data["model"].clone(), finish, truthy(&msg["refusal"]))
+    normalized(
+        out,
+        &data["usage"],
+        data["model"].clone(),
+        finish,
+        truthy(&msg["refusal"]),
+    )
 }
 
 /// Accumulates streamed indexed dicts (such as OpenRouter `reasoning_details`).
 fn merge_stream_list(acc: &mut Vec<Value>, incoming: &Value) {
-    let Some(incoming) = incoming.as_array() else { return };
+    let Some(incoming) = incoming.as_array() else {
+        return;
+    };
     for item in incoming.iter().filter(|i| i.is_object()) {
-        let idx = item["index"].as_i64().filter(|i| *i >= 0 && (*i as usize) < acc.len()).map(|i| i as usize);
+        let idx = item["index"]
+            .as_i64()
+            .filter(|i| *i >= 0 && (*i as usize) < acc.len())
+            .map(|i| i as usize);
         match idx {
             Some(i) if acc[i]["type"] == item["type"] => {
                 let cur = &mut acc[i];
                 for (k, v) in item.as_object().into_iter().flatten() {
-                    if matches!(k.as_str(), "text" | "summary" | "data" | "signature") && v.is_string() {
+                    if matches!(k.as_str(), "text" | "summary" | "data" | "signature")
+                        && v.is_string()
+                    {
                         let before = cur[k.as_str()].as_str().unwrap_or_default().to_string();
                         cur[k.as_str()] = json!(before + v.as_str().unwrap_or_default());
                     } else if !v.is_null() {
@@ -503,15 +664,24 @@ fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<V
             done = true;
             return Ok(true);
         }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else { return Ok(false) };
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            return Ok(false);
+        };
         if truthy(&chunk["error"]) {
             let err = if chunk["error"].is_object() {
                 chunk["error"].clone()
             } else {
                 json!({"message": chunk["error"].as_str().map_or_else(|| pyjson::default(&chunk["error"]), str::to_string)})
             };
-            let code = err["code"].as_str().or_else(|| err["type"].as_str()).filter(|c| !c.is_empty()).map(str::to_string);
-            return Err(SendError::stream_failure(code, pyjson::default(&json!({"error": err}))));
+            let code = err["code"]
+                .as_str()
+                .or_else(|| err["type"].as_str())
+                .filter(|c| !c.is_empty())
+                .map(str::to_string);
+            return Err(SendError::stream_failure(
+                code,
+                pyjson::default(&json!({"error": err})),
+            ));
         }
         if truthy(&chunk["model"]) {
             model = chunk["model"].clone();
@@ -525,14 +695,21 @@ fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<V
             if truthy(&delta["reasoning_details"]) {
                 merge_stream_list(&mut reasoning_details, &delta["reasoning_details"]);
             }
-            let piece = if truthy(&delta["reasoning_content"]) { &delta["reasoning_content"] } else { &delta["reasoning"] };
+            let piece = if truthy(&delta["reasoning_content"]) {
+                &delta["reasoning_content"]
+            } else {
+                &delta["reasoning"]
+            };
             if let Some(piece) = piece.as_str().filter(|p| !p.is_empty()) {
                 if !started_reasoning {
                     started_reasoning = true;
                     ex.on_stream("response.reasoning_summary_part.added", &json!({}))?;
                 }
                 reasoning.push_str(piece);
-                ex.on_stream("response.reasoning_summary_text.delta", &json!({"delta": piece}))?;
+                ex.on_stream(
+                    "response.reasoning_summary_text.delta",
+                    &json!({"delta": piece}),
+                )?;
             }
             if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
                 content.push_str(text);
@@ -548,7 +725,10 @@ fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<V
                 }
                 for key in ["name", "arguments"] {
                     if let Some(piece) = tc["function"][key].as_str() {
-                        let before = slot["function"][key].as_str().unwrap_or_default().to_string();
+                        let before = slot["function"][key]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
                         slot["function"][key] = json!(before + piece);
                     }
                 }
@@ -576,7 +756,9 @@ fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<V
         Ok(false)
     })?;
     if !done && finish.is_none() {
-        return Err(SendError::Interrupted("the stream ended before its final chunk".into()));
+        return Err(SendError::Interrupted(
+            "the stream ended before its final chunk".into(),
+        ));
     }
     if started_reasoning {
         ex.on_stream("response.reasoning_summary_part.done", &json!({}))?;
@@ -603,13 +785,29 @@ fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<V
     if !reasoning_details.is_empty() {
         msg["reasoning_details"] = Value::Array(reasoning_details);
     }
-    Ok(normalized(msg, &usage_raw, model, finish.as_deref(), refused))
+    Ok(normalized(
+        msg,
+        &usage_raw,
+        model,
+        finish.as_deref(),
+        refused,
+    ))
 }
 
-fn post_once(req: &Request, url: &str, headers: &[(String, String)], ex: &mut dyn Exchange) -> Result<(Value, bool), SendError> {
+fn post_once(
+    req: &Request,
+    url: &str,
+    headers: &[(String, String)],
+    ex: &mut dyn Exchange,
+) -> Result<(Value, bool), SendError> {
     let body = body(req);
     ex.sending(&body, "messages", None);
-    let resp = http::post(url, headers, pyjson::default(&body).as_bytes(), response_timeout(req.cfg))?;
+    let resp = http::post(
+        url,
+        headers,
+        pyjson::default(&body).as_bytes(),
+        response_timeout(req.cfg),
+    )?;
     let streamed = truthy(&body["stream"]);
     let mut assembled = false;
     let out = read_reply(resp, streamed, |r| {
@@ -623,7 +821,9 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
     let Some(api_base) = req.cfg.text("api_base").map(str::to_string) else {
         return Err(SendError::Status {
             status: 400,
-            body: pyjson::default(&json!({"error": {"message": "openai-chat needs api_base, e.g. https://openrouter.ai/api/v1"}})),
+            body: pyjson::default(
+                &json!({"error": {"message": "openai-chat needs api_base, e.g. https://openrouter.ai/api/v1"}}),
+            ),
             retry_after: None,
         });
     };
@@ -632,11 +832,19 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
         headers.push(("Authorization".into(), format!("Bearer {token}")));
     }
     if http::host_of(&api_base).contains("openrouter.ai") {
-        headers.push(("x-session-id".into(), crate::home::dashed_uuid(req.session_id)));
+        headers.push((
+            "x-session-id".into(),
+            crate::home::dashed_uuid(req.session_id),
+        ));
     }
     let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
     let (out, assembled) = match post_once(&req, &url, &headers, ex) {
-        Err(SendError::Status { status: 400, body, .. }) if body.contains("stream_options") && !*req.no_stream_options && req.cfg.flag("stream", true) => {
+        Err(SendError::Status {
+            status: 400, body, ..
+        }) if body.contains("stream_options")
+            && !*req.no_stream_options
+            && req.cfg.flag("stream", true) =>
+        {
             *req.no_stream_options = true;
             post_once(&req, &url, &headers, ex)?
         }
@@ -659,24 +867,52 @@ mod tests {
 
     #[test]
     fn text_only_user_message_is_a_string() {
-        assert_eq!(user(&[json!({"type": "input_text", "text": "a"}), json!({"type": "input_text", "text": "b"})]), json!({"role": "user", "content": "ab"}));
+        assert_eq!(
+            user(&[
+                json!({"type": "input_text", "text": "a"}),
+                json!({"type": "input_text", "text": "b"})
+            ]),
+            json!({"role": "user", "content": "ab"})
+        );
         let with_image = user(&[json!({"type": "input_image", "image_url": "data:x"})]);
         assert_eq!(with_image["content"][0]["image_url"]["url"], "data:x");
     }
 
     #[test]
     fn effort_uses_each_services_field_names() {
-        assert_eq!(effort_fields(&json!("high"), "api.deepseek.com", "deepseek-v4-pro"), json!({"thinking": {"type": "enabled"}, "reasoning_effort": "high"}));
-        assert_eq!(effort_fields(&json!("high"), "openrouter.ai", "x"), json!({"reasoning": {"effort": "high"}}));
-        assert_eq!(effort_fields(&json!("off"), "api.moonshot.ai", "kimi-k2.6"), json!({"thinking": {"type": "disabled"}}));
-        assert_eq!(effort_fields(&json!("high"), "localhost", "llama"), json!({}));
+        assert_eq!(
+            effort_fields(&json!("high"), "api.deepseek.com", "deepseek-v4-pro"),
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "high"})
+        );
+        assert_eq!(
+            effort_fields(&json!("high"), "openrouter.ai", "x"),
+            json!({"reasoning": {"effort": "high"}})
+        );
+        assert_eq!(
+            effort_fields(&json!("off"), "api.moonshot.ai", "kimi-k2.6"),
+            json!({"thinking": {"type": "disabled"}})
+        );
+        assert_eq!(
+            effort_fields(&json!("high"), "localhost", "llama"),
+            json!({})
+        );
     }
 
     #[test]
     fn reasoning_goes_back_to_models_that_expect_it() {
-        assert_eq!(sends_reasoning(&json!("auto"), "api.deepseek.com", "deepseek-v4-pro", &[]), (true, true));
-        assert_eq!(sends_reasoning(&json!("auto"), "localhost", "llama", &[]), (false, false));
-        assert!(interleaved_model("glm-4.6") && !interleaved_model("glm-4.1") && interleaved_model("qwen3-coder"));
+        assert_eq!(
+            sends_reasoning(&json!("auto"), "api.deepseek.com", "deepseek-v4-pro", &[]),
+            (true, true)
+        );
+        assert_eq!(
+            sends_reasoning(&json!("auto"), "localhost", "llama", &[]),
+            (false, false)
+        );
+        assert!(
+            interleaved_model("glm-4.6")
+                && !interleaved_model("glm-4.1")
+                && interleaved_model("qwen3-coder")
+        );
     }
 
     #[test]
@@ -695,6 +931,9 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "a", "content": "x"}),
         ];
         assert_eq!(pair_calls(&mut items, "lost"), 1);
-        assert_eq!(items[1], json!({"role": "tool", "tool_call_id": "b", "content": "lost"}));
+        assert_eq!(
+            items[1],
+            json!({"role": "tool", "tool_call_id": "b", "content": "lost"})
+        );
     }
 }

@@ -12,7 +12,7 @@
 use crate::acp_mcp::{self, Broker};
 use crate::agent::{Agent, Stop};
 use crate::cancel;
-use crate::config::{int_of, truthy, Config};
+use crate::config::{Config, int_of, truthy};
 use crate::export;
 use crate::home::{self, FileLock};
 use crate::mcp;
@@ -20,7 +20,7 @@ use crate::pyjson;
 use crate::session;
 use crate::settings;
 use base64::Engine;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -56,7 +56,10 @@ pub struct RpcError {
 
 impl RpcError {
     pub fn new(code: i64, message: impl Into<String>) -> RpcError {
-        RpcError { code, message: message.into() }
+        RpcError {
+            code,
+            message: message.into(),
+        }
     }
 }
 
@@ -78,7 +81,9 @@ fn invalid_params<T>(message: impl Into<String>) -> Rpc<T> {
 /// A nonempty string parameter without a NUL in it.
 fn string(obj: &Map<String, Value>, key: &str) -> Rpc<String> {
     match obj.get(key) {
-        Some(Value::String(value)) if !value.is_empty() && !value.contains('\0') => Ok(value.clone()),
+        Some(Value::String(value)) if !value.is_empty() && !value.contains('\0') => {
+            Ok(value.clone())
+        }
         _ => invalid_params(format!("{key} must be a nonempty string.")),
     }
 }
@@ -107,14 +112,20 @@ pub fn content(blocks: &Value) -> Rpc<Prompt> {
     let mut texts: Vec<String> = Vec::new();
     let mut images: Vec<(String, Vec<u8>)> = Vec::new();
     for block in blocks {
-        let Some(block) = block.as_object() else { return invalid_params("Content blocks must be objects.") };
+        let Some(block) = block.as_object() else {
+            return invalid_params("Content blocks must be objects.");
+        };
         let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "text" => match block.get("text") {
                 Some(Value::String(text)) => texts.push(text.clone()),
                 _ => return invalid_params("Text content must be a string."),
             },
-            "resource_link" => texts.push(format!("{}: {}", string(block, "name")?, string(block, "uri")?)),
+            "resource_link" => texts.push(format!(
+                "{}: {}",
+                string(block, "name")?,
+                string(block, "uri")?
+            )),
             "image" | "resource" => {
                 let resource = if kind == "image" {
                     block
@@ -124,12 +135,17 @@ pub fn content(blocks: &Value) -> Rpc<Prompt> {
                         None => return invalid_params("resource must be an object."),
                     }
                 };
-                let label = if kind == "image" { "image".to_string() } else { string(resource, "uri")? };
+                let label = if kind == "image" {
+                    "image".to_string()
+                } else {
+                    string(resource, "uri")?
+                };
                 if kind == "resource"
-                    && let Some(Value::String(text)) = resource.get("text") {
-                        texts.push(format!("{label}:\n{text}"));
-                        continue;
-                    }
+                    && let Some(Value::String(text)) = resource.get("text")
+                {
+                    texts.push(format!("{label}:\n{text}"));
+                    continue;
+                }
                 let field = if kind == "image" { "data" } else { "blob" };
                 let Some(data) = base64_decode(&string(resource, field)?) else {
                     return invalid_params("Invalid base64 content.");
@@ -150,7 +166,11 @@ pub fn content(blocks: &Value) -> Rpc<Prompt> {
                 } else if kind == "resource" {
                     match String::from_utf8(data) {
                         Ok(text) => texts.push(format!("{label}:\n{text}")),
-                        Err(_) => return invalid_params("Binary resources other than images are not supported."),
+                        Err(_) => {
+                            return invalid_params(
+                                "Binary resources other than images are not supported.",
+                            );
+                        }
                     }
                 } else {
                     return invalid_params("Image content requires a supported image MIME type.");
@@ -187,7 +207,9 @@ fn stop_reply(cancelled: bool, status: &str) -> Value {
 /// A bash result as `(output, succeeded)`: the body without the `[exit 0, 1.2s]` tail the tool appends.
 fn bash_parts(result: &str) -> (String, bool) {
     match result.rsplit_once('\n') {
-        Some((body, tail)) if tail.starts_with('[') => (body.to_string(), tail.starts_with("[exit 0")),
+        Some((body, tail)) if tail.starts_with('[') => {
+            (body.to_string(), tail.starts_with("[exit 0"))
+        }
         _ => (result.to_string(), false),
     }
 }
@@ -205,8 +227,18 @@ fn clip(text: &str, limit: usize) -> String {
 /// What a session's journal holds that a loaded session is shown again.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HistoryEvent {
-    Message { kind: &'static str, text: String, pictures: Vec<String>, queued: bool },
-    Tool { name: String, args: Map<String, Value>, output: String, ok: bool },
+    Message {
+        kind: &'static str,
+        text: String,
+        pictures: Vec<String>,
+        queued: bool,
+    },
+    Tool {
+        name: String,
+        args: Map<String, Value>,
+        output: String,
+        ok: bool,
+    },
 }
 
 /// The session so far as the events an interface shows, from its journal. The images sent with each message are
@@ -253,18 +285,48 @@ pub fn history(dir: &Path) -> Vec<HistoryEvent> {
                 if truthy(&ev["context_only"]) {
                     continue;
                 }
-                let text = if ev["text"].is_null() { String::new() } else { export::user_text(&export::pystr(&ev["text"])) };
+                let text = if ev["text"].is_null() {
+                    String::new()
+                } else {
+                    export::user_text(&export::pystr(&ev["text"]))
+                };
                 let queued = truthy(&ev["queued"]);
-                let pictures = pictures.get(&pyjson::default(&ev["ts"])).cloned().unwrap_or_default();
-                raw.push(Raw::Entry(HistoryEvent::Message { kind: "user", text, pictures, queued }));
+                let pictures = pictures
+                    .get(&pyjson::default(&ev["ts"]))
+                    .cloned()
+                    .unwrap_or_default();
+                raw.push(Raw::Entry(HistoryEvent::Message {
+                    kind: "user",
+                    text,
+                    pictures,
+                    queued,
+                }));
             }
             "assistant" => {
-                let text = if ev["text"].is_null() { String::new() } else { export::pystr(&ev["text"]) };
-                raw.push(Raw::Entry(HistoryEvent::Message { kind: "assistant", text, pictures: Vec::new(), queued: false }));
+                let text = if ev["text"].is_null() {
+                    String::new()
+                } else {
+                    export::pystr(&ev["text"])
+                };
+                raw.push(Raw::Entry(HistoryEvent::Message {
+                    kind: "assistant",
+                    text,
+                    pictures: Vec::new(),
+                    queued: false,
+                }));
             }
             "reasoning" => {
-                let text = if ev["text"].is_null() { String::new() } else { export::pystr(&ev["text"]) };
-                raw.push(Raw::Entry(HistoryEvent::Message { kind: "thought", text, pictures: Vec::new(), queued: false }));
+                let text = if ev["text"].is_null() {
+                    String::new()
+                } else {
+                    export::pystr(&ev["text"])
+                };
+                raw.push(Raw::Entry(HistoryEvent::Message {
+                    kind: "thought",
+                    text,
+                    pictures: Vec::new(),
+                    queued: false,
+                }));
             }
             "tool_call" => {
                 flush(&mut pending, &mut raw);
@@ -281,18 +343,27 @@ pub fn history(dir: &Path) -> Vec<HistoryEvent> {
                     // An old journal kept only the head of the arguments: the command is all there is to show.
                     args = Map::from_iter([("command".to_string(), json!(raw))]);
                 }
-                pending = Some(HistoryEvent::Tool { name, args, output: String::new(), ok: false });
+                pending = Some(HistoryEvent::Tool {
+                    name,
+                    args,
+                    output: String::new(),
+                    ok: false,
+                });
             }
             "tool_result" => {
                 let matches = pending.as_ref().is_some_and(|p| match p {
                     HistoryEvent::Tool { name, .. } => Value::String(name.clone()) == ev["tool"],
                     _ => false,
                 });
-                if matches
-                    && let Some(HistoryEvent::Tool { name, args, .. }) = pending.take() {
-                        let (output, ok) = tool_output(&name, &args, ev);
-                        raw.push(Raw::Entry(HistoryEvent::Tool { name, args, output, ok }));
-                    }
+                if matches && let Some(HistoryEvent::Tool { name, args, .. }) = pending.take() {
+                    let (output, ok) = tool_output(&name, &args, ev);
+                    raw.push(Raw::Entry(HistoryEvent::Tool {
+                        name,
+                        args,
+                        output,
+                        ok,
+                    }));
+                }
             }
             "rewind" => raw.push(Raw::Rewind(int_of(&ev["users"]).max(0) as usize)),
             _ => {}
@@ -307,7 +378,16 @@ pub fn history(dir: &Path) -> Vec<HistoryEvent> {
                 let starts: Vec<usize> = out
                     .iter()
                     .enumerate()
-                    .filter(|(_, e)| matches!(e, HistoryEvent::Message { kind: "user", queued: false, .. }))
+                    .filter(|(_, e)| {
+                        matches!(
+                            e,
+                            HistoryEvent::Message {
+                                kind: "user",
+                                queued: false,
+                                ..
+                            }
+                        )
+                    })
                     .map(|(i, _)| i)
                     .collect();
                 out.truncate(starts.get(n).copied().unwrap_or(out.len()));
@@ -323,10 +403,18 @@ fn tool_output(name: &str, args: &Map<String, Value>, result: &Value) -> (String
     if name != "bash" {
         return (String::new(), true);
     }
-    let text = std::fs::read(Path::new(&export::pystr(&result["output"]))).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    let body = match args.get("command").and_then(Value::as_str).map(|c| format!("$ {c}\n")) {
+    let text = std::fs::read(Path::new(&export::pystr(&result["output"])))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let body = match args
+        .get("command")
+        .and_then(Value::as_str)
+        .map(|c| format!("$ {c}\n"))
+    {
         Some(prefix) if text.starts_with(&prefix) => text[prefix.len()..].to_string(),
-        _ => text.split_once('\n').map_or(text.clone(), |(_, rest)| rest.to_string()),
+        _ => text
+            .split_once('\n')
+            .map_or(text.clone(), |(_, rest)| rest.to_string()),
     };
     let ok = result["exit_code"] == 0 && !truthy(&result["killed"]);
     (clip(body.trim_end_matches('\n'), OUTPUT_MAX), ok)
@@ -348,7 +436,9 @@ fn image_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
 /// folder cannot be written.
 fn store_image(dir: &Path, data: &[u8]) -> Option<String> {
     let path = export::store_image(dir, data);
-    path.is_file().then(|| path.file_name().map(|n| n.to_string_lossy().into_owned())).flatten()
+    path.is_file()
+        .then(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .flatten()
 }
 
 // ---- the wire ----------------------------------------------------------------------------------------------- //
@@ -394,13 +484,24 @@ impl Wire {
         let thread = {
             let stopped = stopped.clone();
             let done = done.clone();
-            std::thread::Builder::new().name("handfree-acp-stdout".into()).spawn(move || write_loop(inbox, stopped, done)).ok()
+            std::thread::Builder::new()
+                .name("handfree-acp-stdout".into())
+                .spawn(move || write_loop(inbox, stopped, done))
+                .ok()
         };
-        Wire { queue, stopped, done, thread: Mutex::new(thread) }
+        Wire {
+            queue,
+            stopped,
+            done,
+            thread: Mutex::new(thread),
+        }
     }
 
     pub fn sender(&self) -> Sender {
-        Sender { queue: self.queue.clone(), stopped: self.stopped.clone() }
+        Sender {
+            queue: self.queue.clone(),
+            stopped: self.stopped.clone(),
+        }
     }
 
     pub fn stopped(&self) -> bool {
@@ -435,7 +536,11 @@ fn write_loop(inbox: Receiver<Value>, stopped: Arc<AtomicBool>, done: Arc<Atomic
             Err(RecvTimeoutError::Disconnected) => return,
         };
         let line = format!("{}\n", pyjson::unicode(&msg));
-        if out.write_all(line.as_bytes()).and_then(|_| out.flush()).is_err() {
+        if out
+            .write_all(line.as_bytes())
+            .and_then(|_| out.flush())
+            .is_err()
+        {
             stopped.store(true, Ordering::SeqCst);
             return;
         }
@@ -514,10 +619,16 @@ impl Conversation {
         {
             let mut state = lock(&self.state);
             if state.active {
-                return Err(RpcError::new(-32000, "A prompt is already running in this session."));
+                return Err(RpcError::new(
+                    -32000,
+                    "A prompt is already running in this session.",
+                ));
             }
             if settings::credentials_problem(&session_config(&self.dir)).is_some() {
-                return Err(RpcError::new(-32000, "Authentication required. Run `handfree login` in a terminal first."));
+                return Err(RpcError::new(
+                    -32000,
+                    "Authentication required. Run `handfree login` in a terminal first.",
+                ));
             }
             cancel::clear();
             state.active = true;
@@ -531,7 +642,12 @@ impl Conversation {
         Ok(())
     }
 
-    fn spawn_turn(&self, rid: Value, text: String, images: Vec<(String, Vec<u8>)>) -> Option<std::thread::JoinHandle<()>> {
+    fn spawn_turn(
+        &self,
+        rid: Value,
+        text: String,
+        images: Vec<(String, Vec<u8>)>,
+    ) -> Option<std::thread::JoinHandle<()>> {
         let dir = self.dir.clone();
         let cwd = self.cwd.clone();
         let id = self.id.clone();
@@ -588,7 +704,12 @@ impl Conversation {
     fn replay(&self) {
         for event in history(&self.dir) {
             match event {
-                HistoryEvent::Message { kind, text, pictures, .. } => {
+                HistoryEvent::Message {
+                    kind,
+                    text,
+                    pictures,
+                    ..
+                } => {
                     let update = match kind {
                         "user" => "user_message_chunk",
                         "assistant" => "agent_message_chunk",
@@ -596,12 +717,20 @@ impl Conversation {
                     };
                     self.text(update, &text);
                     for name in pictures {
-                        let Some((data, mime)) = image_file(&self.dir.join("images").join(&name)) else { continue };
+                        let Some((data, mime)) = image_file(&self.dir.join("images").join(&name))
+                        else {
+                            continue;
+                        };
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
                         self.update(json!({"sessionUpdate": "user_message_chunk", "content": {"type": "image", "mimeType": mime, "data": b64}}));
                     }
                 }
-                HistoryEvent::Tool { name, args, output, ok } => {
+                HistoryEvent::Tool {
+                    name,
+                    args,
+                    output,
+                    ok,
+                } => {
                     let id = home::uuid4_hex();
                     self.start_tool(&name, &Value::Object(args), &id);
                     self.tool_update(&id, &output, if ok { "completed" } else { "failed" });
@@ -651,7 +780,12 @@ fn turn(
     if let Err(problem) = agent.start() {
         return failed(problem);
     }
-    let mirror = Mirror { state: state.clone(), write: write.clone(), id: id.to_string(), dir: dir.to_path_buf() };
+    let mirror = Mirror {
+        state: state.clone(),
+        write: write.clone(),
+        id: id.to_string(),
+        dir: dir.to_path_buf(),
+    };
     agent.set_observer(Box::new(move |kind, data| mirror.event(kind, data)));
 
     // The context block goes with the session's first message, and the MCP note with the first one after a load.
@@ -681,7 +815,12 @@ fn turn(
     // As `Agent::submit` does, with the prompt's images in the message it starts from.
     let session_lock = match FileLock::acquire(&dir.join(".state").join("session.lock"), false) {
         Ok(Some(session_lock)) => session_lock,
-        Ok(None) => return ("error".to_string(), "The model is working on this session in another Freehand process.".into()),
+        Ok(None) => {
+            return (
+                "error".to_string(),
+                "The model is working on this session in another Freehand process.".into(),
+            );
+        }
         Err(e) => return failed(format!("cannot lock the session ({e})")),
     };
     sync(&mut agent);
@@ -710,11 +849,13 @@ fn turn(
                 let s = lock(state);
                 (s.partial.trim().to_string(), s.said_at)
             };
-            if !partial.is_empty() && agent.items.len() == said_at
-                && let Some(kept) = said_item(&agent, &partial) {
-                    agent.items.push(kept);
-                    agent.journal("assistant", json!({"text": partial}));
-                }
+            if !partial.is_empty()
+                && agent.items.len() == said_at
+                && let Some(kept) = said_item(&agent, &partial)
+            {
+                agent.items.push(kept);
+                agent.journal("assistant", json!({"text": partial}));
+            }
             agent.interrupted();
             ("interrupted".to_string(), String::new())
         }
@@ -732,8 +873,14 @@ fn turn(
     };
     if !matches!(status.as_str(), "interrupted" | "error") {
         let done = matches!(status.as_str(), "replied" | "done");
-        agent.meta.insert("status".into(), json!(if done { "idle" } else { status.as_str() }));
-        agent.meta.insert("finish_summary".into(), if done { Value::Null } else { json!(summary) });
+        agent.meta.insert(
+            "status".into(),
+            json!(if done { "idle" } else { status.as_str() }),
+        );
+        agent.meta.insert(
+            "finish_summary".into(),
+            if done { Value::Null } else { json!(summary) },
+        );
         if status == "error" {
             agent.journal("turn_end", json!({"status": status, "summary": summary}));
         }
@@ -744,11 +891,17 @@ fn turn(
 
 /// Takes up what another process did with this session since this one last saved it.
 fn sync(agent: &mut Agent) {
-    let Some(theirs) = home::read_json(&agent.h.join(".state").join("meta.json")).and_then(|m| m["transcript_sha"].as_str().map(str::to_string)) else { return };
+    let Some(theirs) = home::read_json(&agent.h.join(".state").join("meta.json"))
+        .and_then(|m| m["transcript_sha"].as_str().map(str::to_string))
+    else {
+        return;
+    };
     if theirs.is_empty() {
         return;
     }
-    let Ok(raw) = std::fs::read(agent.h.join("transcript.json")) else { return };
+    let Ok(raw) = std::fs::read(agent.h.join("transcript.json")) else {
+        return;
+    };
     if home::sha256_hex(&raw) == theirs {
         agent.load_state();
     }
@@ -757,19 +910,32 @@ fn sync(agent: &mut Agent) {
 /// What the model had written of a reply when it was stopped, as an item of its transcript in the provider's format.
 fn said_item(agent: &Agent, text: &str) -> Option<Value> {
     match agent.provider {
-        crate::providers::ProviderKind::Responses => Some(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})),
+        crate::providers::ProviderKind::Responses => Some(
+            json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}),
+        ),
         crate::providers::ProviderKind::Chat => Some(json!({"role": "assistant", "content": text})),
-        crate::providers::ProviderKind::Anthropic => Some(json!({"role": "assistant", "content": [{"type": "text", "text": text}]})),
+        crate::providers::ProviderKind::Anthropic => {
+            Some(json!({"role": "assistant", "content": [{"type": "text", "text": text}]}))
+        }
     }
 }
 
 /// Passes on what a running command prints. The agent writes a command's output to a file of its own as it comes;
 /// that file is read here, so the agent does not have to know anybody is watching. Its first line is the command
 /// itself, which is skipped.
-fn follow_output(dir: &Path, session: &str, state: &Arc<Mutex<TurnState>>, write: &Sender, stop: &Arc<AtomicBool>) {
+fn follow_output(
+    dir: &Path,
+    session: &str,
+    state: &Arc<Mutex<TurnState>>,
+    write: &Sender,
+    stop: &Arc<AtomicBool>,
+) {
     let out_dir = dir.join("log").join("outputs");
     let before: Vec<String> = match std::fs::read_dir(&out_dir) {
-        Ok(entries) => entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
         Err(_) => return,
     };
     let mut path: Option<PathBuf> = None;
@@ -882,7 +1048,10 @@ impl Mirror {
         match kind {
             "stream" => {
                 let name = data["event"].as_str().unwrap_or("");
-                let delta = data["data"]["delta"].as_str().unwrap_or_default().to_string();
+                let delta = data["data"]["delta"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
                 if name == "response.output_text.delta" {
                     state.partial.push_str(&delta);
                     drop(state);
@@ -896,7 +1065,10 @@ impl Mirror {
                 state.partial.clear();
                 drop(state);
                 // ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
-                self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n");
+                self.text(
+                    "agent_message_chunk",
+                    "\n\n[Retrying the model request; partial output may repeat.]\n\n",
+                );
             }
             "tool_start" => {
                 let name = data["name"].as_str().unwrap_or("tool").to_string();
@@ -910,8 +1082,15 @@ impl Mirror {
                 if name == "bash" {
                     let stop = Arc::new(AtomicBool::new(false));
                     state.tail = Some(stop.clone());
-                    let (dir, state, write, session) = (self.dir.clone(), self.state.clone(), self.write.clone(), self.id.clone());
-                    let _ = std::thread::Builder::new().name("handfree-acp-tail".into()).spawn(move || follow_output(&dir, &session, &state, &write, &stop));
+                    let (dir, state, write, session) = (
+                        self.dir.clone(),
+                        self.state.clone(),
+                        self.write.clone(),
+                        self.id.clone(),
+                    );
+                    let _ = std::thread::Builder::new()
+                        .name("handfree-acp-tail".into())
+                        .spawn(move || follow_output(&dir, &session, &state, &write, &stop));
                 }
                 drop(state);
                 let title = match args.get("description") {
@@ -931,7 +1110,11 @@ impl Mirror {
                 }
                 drop(state);
                 let result = data["result"].as_str().unwrap_or_default();
-                let (output, ok) = if data["name"] == "bash" { bash_parts(result) } else { (result.to_string(), true) };
+                let (output, ok) = if data["name"] == "bash" {
+                    bash_parts(result)
+                } else {
+                    (result.to_string(), true)
+                };
                 self.send(json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": if ok { "completed" } else { "failed" },
                                  "content": [{"type": "content", "content": {"type": "text", "text": clip(&output, OUTPUT_MAX)}}]}));
             }
@@ -943,7 +1126,10 @@ impl Mirror {
 /// The context block a session's first message carries, naming the servers this session can reach (the client's
 /// own, as well as the global ones) rather than only the global ones.
 fn context_block(cwd: &Path, agent: &Agent, trusted: bool, names: &[String]) -> String {
-    let mut parts = vec![format!("<environment>\n{}\n</environment>", session::environment(cwd, agent.cfg.text("shell")))];
+    let mut parts = vec![format!(
+        "<environment>\n{}\n</environment>",
+        session::environment(cwd, agent.cfg.text("shell"))
+    )];
     let mine = home::home().join("AGENTS.md");
     if mine.is_file() {
         parts.push(instruction_block(&mine, "user_instructions"));
@@ -965,16 +1151,27 @@ fn instruction_block(file: &Path, tag: &str) -> String {
     let raw = std::fs::read(file).unwrap_or_default();
     let mut text = String::from_utf8_lossy(&raw).into_owned();
     if text.chars().count() > MAX_CHARS {
-        text = text.chars().take(MAX_CHARS).collect::<String>() + &format!("\n…[truncated; full file: {}]", file.display());
+        text = text.chars().take(MAX_CHARS).collect::<String>()
+            + &format!("\n…[truncated; full file: {}]", file.display());
     }
-    format!("<{tag} path=\"{}\">\n{}\n</{tag}>", file.display(), text.trim())
+    format!(
+        "<{tag} path=\"{}\">\n{}\n</{tag}>",
+        file.display(),
+        text.trim()
+    )
 }
 
 /// The MCP note a loaded session gets with its next message: the server list it was loaded with replaces the
 /// earlier one.
 fn refresh_note(names: &[String]) -> String {
-    let list = if names.is_empty() { "No MCP servers.".to_string() } else { mcp::note(names, &format!("{} mcp", mcp::own_command())) };
-    format!("<context>\nMCP connections have been refreshed for this session. The current server list replaces the earlier list.\n{list}\n</context>")
+    let list = if names.is_empty() {
+        "No MCP servers.".to_string()
+    } else {
+        mcp::note(names, &format!("{} mcp", mcp::own_command()))
+    };
+    format!(
+        "<context>\nMCP connections have been refreshed for this session. The current server list replaces the earlier list.\n{list}\n</context>"
+    )
 }
 
 // ---- the connection ----------------------------------------------------------------------------------------- //
@@ -1007,11 +1204,21 @@ pub struct Server {
 
 impl Server {
     pub fn new(write: Sender, overrides: Map<String, Value>) -> Server {
-        Server { replies: Arc::new(Replies { pending: Mutex::new(Vec::new()), write }), overrides, initialized: false, sessions: HashMap::new() }
+        Server {
+            replies: Arc::new(Replies {
+                pending: Mutex::new(Vec::new()),
+                write,
+            }),
+            overrides,
+            initialized: false,
+            sessions: HashMap::new(),
+        }
     }
 
     fn error(&self, code: i64, message: &str) {
-        self.replies.write.send(json!({"jsonrpc": "2.0", "id": null, "error": {"code": code, "message": message}}));
+        self.replies.write.send(
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": code, "message": message}}),
+        );
     }
 
     /// One newline-delimited request from the client.
@@ -1050,7 +1257,10 @@ impl Server {
             Some(Value::Object(params)) => params.clone(),
             Some(_) => {
                 if !notification {
-                    self.replies.finish(&rid, json!({"error": {"code": -32602, "message": "params must be an object."}}));
+                    self.replies.finish(
+                        &rid,
+                        json!({"error": {"code": -32602, "message": "params must be an object."}}),
+                    );
                 }
                 return;
             }
@@ -1076,11 +1286,18 @@ impl Server {
                 return Err(RpcError::new(-32600, "Already initialized."));
             }
             // A float is not an int: `type(x) is int`.
-            let version = params.get("protocolVersion").filter(|v| v.is_i64() || v.is_u64()).and_then(Value::as_f64).unwrap_or(0.0);
+            let version = params
+                .get("protocolVersion")
+                .filter(|v| v.is_i64() || v.is_u64())
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             if version < 1.0 {
                 return invalid_params("protocolVersion must be a positive integer.");
             }
-            if !params.get("clientCapabilities").is_none_or(Value::is_object) {
+            if !params
+                .get("clientCapabilities")
+                .is_none_or(Value::is_object)
+            {
                 return invalid_params("clientCapabilities must be an object.");
             }
             self.initialized = true;
@@ -1114,9 +1331,15 @@ impl Server {
     }
 
     fn open(&mut self, params: &Map<String, Value>, load: bool) -> Rpc<Value> {
-        let known_sid = params.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+        let known_sid = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if self.sessions.len() >= 64 && (!load || !self.sessions.contains_key(known_sid)) {
-            return Err(RpcError::new(-32001, "Too many open sessions; start another ACP connection."));
+            return Err(RpcError::new(
+                -32001,
+                "Too many open sessions; start another ACP connection.",
+            ));
         }
         let cwd = PathBuf::from(string(params, "cwd")?);
         if !cwd.is_absolute() || !cwd.is_dir() {
@@ -1132,12 +1355,17 @@ impl Server {
                 return invalid_params("Invalid sessionId.");
             }
             let directory = home::sessions_dir().join(&sid);
-            let symlink = std::fs::symlink_metadata(&directory).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+            let symlink = std::fs::symlink_metadata(&directory)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
             if symlink || !directory.join("config.json").is_file() {
                 return invalid_params("Session not found.");
             }
             let config = home::read_json(&directory.join("config.json")).unwrap_or(Value::Null);
-            let saved = config["workdir"].as_str().map(PathBuf::from).unwrap_or_default();
+            let saved = config["workdir"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or_default();
             let saved = saved.canonicalize().unwrap_or(saved);
             if saved != cwd {
                 return invalid_params("cwd does not match the saved session directory.");
@@ -1145,7 +1373,10 @@ impl Server {
             if let Some(old) = self.sessions.remove(&sid) {
                 if lock(&old.state).active {
                     self.sessions.insert(sid, old);
-                    return Err(RpcError::new(-32000, "Cannot load a session while a prompt is running."));
+                    return Err(RpcError::new(
+                        -32000,
+                        "Cannot load a session while a prompt is running.",
+                    ));
                 }
                 old.close();
             }
@@ -1154,21 +1385,47 @@ impl Server {
             session::create(&cwd, true, &self.overrides, true)
                 .map_err(|_| RpcError::new(-32602, "Invalid session or MCP configuration."))?
         };
-        let broker = Broker::new(&directory, &specs).map_err(|_| RpcError::new(-32602, "Invalid session or MCP configuration."))?;
+        let broker = Broker::new(&directory, &specs)
+            .map_err(|_| RpcError::new(-32602, "Invalid session or MCP configuration."))?;
         // Another Freehand process may be running a turn of this session: it holds the session's lock.
-        if matches!(FileLock::acquire(&directory.join(".state").join("session.lock"), false), Ok(None)) {
-            return Err(RpcError::new(-32000, "Session is running in another Freehand process."));
+        if matches!(
+            FileLock::acquire(&directory.join(".state").join("session.lock"), false),
+            Ok(None)
+        ) {
+            return Err(RpcError::new(
+                -32000,
+                "Session is running in another Freehand process.",
+            ));
         }
-        let id = directory.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = directory
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let names: Vec<String> = match acp_mcp::servers(&settings::load_settings(), &directory) {
-            Ok(known) => known.into_iter().filter(|(_, spec)| !truthy(&spec["_acp_removed"])).map(|(n, _)| n).collect(),
-            Err(_) => return Err(RpcError::new(-32603, "Freehand could not complete the request.")),
+            Ok(known) => known
+                .into_iter()
+                .filter(|(_, spec)| !truthy(&spec["_acp_removed"]))
+                .map(|(n, _)| n)
+                .collect(),
+            Err(_) => {
+                return Err(RpcError::new(
+                    -32603,
+                    "Freehand could not complete the request.",
+                ));
+            }
         };
         let mut agent = match Agent::open(&directory) {
             Ok(agent) => agent,
-            Err(_) => return Err(RpcError::new(-32603, "Freehand could not complete the request.")),
+            Err(_) => {
+                return Err(RpcError::new(
+                    -32603,
+                    "Freehand could not complete the request.",
+                ));
+            }
         };
-        let resumed = agent.start().map_err(|_| RpcError::new(-32603, "Freehand could not complete the request."))?;
+        let resumed = agent
+            .start()
+            .map_err(|_| RpcError::new(-32603, "Freehand could not complete the request."))?;
         let fresh = !resumed || agent.items.is_empty();
         if load && !fresh {
             refresh = Some(refresh_note(&names));
@@ -1180,7 +1437,12 @@ impl Server {
             broker: Arc::new(Mutex::new(broker)),
             write: self.replies.write.clone(),
             replies: self.replies.clone(),
-            state: Arc::new(Mutex::new(TurnState { fresh, refresh, names, ..TurnState::default() })),
+            state: Arc::new(Mutex::new(TurnState {
+                fresh,
+                refresh,
+                names,
+                ..TurnState::default()
+            })),
             cancelling: Arc::new(AtomicBool::new(false)),
             finished: Mutex::new(None),
         });
@@ -1188,7 +1450,11 @@ impl Server {
             conv.replay();
         }
         self.sessions.insert(id.clone(), conv);
-        Ok(if load { json!({}) } else { json!({"sessionId": id}) })
+        Ok(if load {
+            json!({})
+        } else {
+            json!({"sessionId": id})
+        })
     }
 
     pub fn close(&mut self) {
@@ -1206,7 +1472,8 @@ impl Server {
 /// `[A-Za-z0-9][A-Za-z0-9_.-]*`
 fn session_id_is_valid(sid: &str) -> bool {
     let mut chars = sid.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphanumeric()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 /// The `acp` subcommand: serve ACP v1 on stdin and stdout. Returns the exit status.
@@ -1268,7 +1535,9 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if let Some(e) = problem {
-        wire.sender().send(json!({"jsonrpc": "2.0", "id": null, "error": {"code": e.code, "message": e.message}}));
+        wire.sender().send(
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": e.code, "message": e.message}}),
+        );
     }
     server.close();
     wire.finish();
@@ -1296,11 +1565,18 @@ fn parse_overrides(args: &[String]) -> Result<Map<String, Value>, String> {
             Some(value) => value,
             None => return Err(format!("argument {name}: expected one argument")),
         };
-        if key == "reasoning_effort" && !["low", "medium", "high", "xhigh", "max"].contains(&value.as_str()) {
-            return Err(format!("argument --effort: invalid choice: '{value}' (choose from low, medium, high, xhigh, max)"));
+        if key == "reasoning_effort"
+            && !["low", "medium", "high", "xhigh", "max"].contains(&value.as_str())
+        {
+            return Err(format!(
+                "argument --effort: invalid choice: '{value}' (choose from low, medium, high, xhigh, max)"
+            ));
         }
         if key == "provider" && !crate::providers::NAMES.contains(&value.as_str()) {
-            return Err(format!("argument --provider: invalid choice: '{value}' (choose from {})", crate::providers::NAMES.join(", ")));
+            return Err(format!(
+                "argument --provider: invalid choice: '{value}' (choose from {})",
+                crate::providers::NAMES.join(", ")
+            ));
         }
         if !value.is_empty() {
             overrides.insert(key.into(), json!(value));

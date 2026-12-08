@@ -20,9 +20,11 @@ pub fn home() -> PathBuf {
 /// `FREEHAND_HOME` is FreeHand's own variable and wins; `HANDFREE_HOME` is the same home under this program's
 /// name, for a machine that wants them apart. This is the only place either is read.
 fn resolved_home(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    ["FREEHAND_HOME", "HANDFREE_HOME"]
-        .iter()
-        .find_map(|name| lookup(name).filter(|dir| !dir.is_empty()).map(PathBuf::from))
+    ["FREEHAND_HOME", "HANDFREE_HOME"].iter().find_map(|name| {
+        lookup(name)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    })
 }
 
 pub fn user_home() -> PathBuf {
@@ -39,11 +41,17 @@ pub fn sessions_dir() -> PathBuf {
 }
 
 pub fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 pub fn random_bytes(n: usize) -> Vec<u8> {
@@ -51,12 +59,19 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
 }
 
 pub fn random_hex(bytes: usize) -> String {
-    random_bytes(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    random_bytes(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 pub fn mtime(path: &Path) -> Option<f64> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
-    Some(modified.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()))
+    Some(
+        modified
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64()),
+    )
 }
 
 /// A random UUID4 as 32 hex digits (Python's `uuid.uuid4().hex`).
@@ -72,7 +87,14 @@ pub fn dashed_uuid(hex: &str) -> String {
     if hex.len() != 32 {
         return hex.to_string();
     }
-    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 pub fn read_json(path: &Path) -> Option<Value> {
@@ -88,8 +110,15 @@ pub fn read_json(path: &Path) -> Option<Value> {
 /// cannot find the file specified". Two writers of 300 files each lost five writes that way.
 pub fn write_json(path: &Path, data: &Value) -> std::io::Result<Vec<u8>> {
     let raw = (pyjson::indented(data) + "\n").into_bytes();
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), random_hex(3)));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        random_hex(3)
+    ));
     fs::write(&tmp, &raw)?;
     if let Err(e) = replace(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -136,8 +165,15 @@ pub fn atomic_write(path: &Path, text: &str, mode: Option<u32>) -> std::io::Resu
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), random_hex(3)));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        random_hex(3)
+    ));
     fs::write(&tmp, text.as_bytes())?;
     if mode.is_some() {
         // Credentials and other private files: readable by this user alone (mode 0600, or a one-entry ACL).
@@ -159,7 +195,10 @@ pub fn iso_utc(seconds: f64) -> String {
 }
 
 pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     f.write_all(line.as_bytes())?;
     f.write_all(b"\n")
 }
@@ -188,20 +227,40 @@ mod tests {
     }
 
     fn picked(pairs: &[(&str, &str)]) -> Option<PathBuf> {
-        let pairs: Vec<(String, String)> = pairs.iter().map(|(n, v)| ((*n).to_string(), (*v).to_string())).collect();
-        resolved_home(|name| pairs.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()))
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+            .collect();
+        resolved_home(|name| {
+            pairs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        })
     }
 
     #[test]
     fn freehand_home_wins_and_handfree_home_is_the_fallback() {
-        assert_eq!(picked(&[("FREEHAND_HOME", "/a"), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/a")));
-        assert_eq!(picked(&[("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
-        assert_eq!(picked(&[("FREEHAND_HOME", ""), ("HANDFREE_HOME", "/b")]), Some(PathBuf::from("/b")));
+        assert_eq!(
+            picked(&[("FREEHAND_HOME", "/a"), ("HANDFREE_HOME", "/b")]),
+            Some(PathBuf::from("/a"))
+        );
+        assert_eq!(
+            picked(&[("HANDFREE_HOME", "/b")]),
+            Some(PathBuf::from("/b"))
+        );
+        assert_eq!(
+            picked(&[("FREEHAND_HOME", ""), ("HANDFREE_HOME", "/b")]),
+            Some(PathBuf::from("/b"))
+        );
         assert_eq!(picked(&[]), None);
     }
 
     #[test]
     fn sha256_of_empty_input() {
-        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 }

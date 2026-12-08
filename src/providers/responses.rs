@@ -3,11 +3,14 @@
 //! The WebSocket mode (steering a running response with a message typed meanwhile) is not ported: it only serves an
 //! interface someone types into, and `handfree` runs headless. Every call goes over HTTP with server-sent events.
 
+use super::{
+    Digest, Exchange, Request, SendError, ToolCall, check_json_reply, deployment, http,
+    response_timeout, sse, text_of, ws,
+};
 use crate::config::Config;
-use super::{check_json_reply, deployment, http, response_timeout, sse, text_of, ws, Digest, Exchange, Request, SendError, ToolCall};
 use crate::config::truthy;
 use crate::pyjson;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
 fn pick(item: &Value, keys: &[&str]) -> Value {
@@ -28,7 +31,10 @@ pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
         match it["type"].as_str() {
             Some("reasoning") => {
                 if keep_reasoning && truthy(&it["encrypted_content"]) {
-                    kept.push(pick(it, &["type", "id", "summary", "encrypted_content", "content"]));
+                    kept.push(pick(
+                        it,
+                        &["type", "id", "summary", "encrypted_content", "content"],
+                    ));
                 }
             }
             Some("message") if it["role"] == "user" => kept.push(it.clone()),
@@ -41,7 +47,9 @@ pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
                 }));
                 text.push_str(&text_of(&it["content"]));
             }
-            Some("function_call") => kept.push(pick(it, &["type", "id", "call_id", "name", "arguments"])),
+            Some("function_call") => {
+                kept.push(pick(it, &["type", "id", "call_id", "name", "arguments"]))
+            }
             _ => kept.push(it.clone()),
         }
     }
@@ -51,33 +59,53 @@ pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
         .map(|it| ToolCall {
             call_id: it["call_id"].clone(),
             name: it["name"].clone(),
-            arguments: it["arguments"].as_str().filter(|a| !a.is_empty()).unwrap_or("{}").to_string(),
+            arguments: it["arguments"]
+                .as_str()
+                .filter(|a| !a.is_empty())
+                .unwrap_or("{}")
+                .to_string(),
             invalid: None,
         })
         .collect();
-    Digest { items: kept, calls, text }
+    Digest {
+        items: kept,
+        calls,
+        text,
+    }
 }
 
 pub fn open_calls(items: &[Value]) -> Vec<Value> {
-    let answered: HashSet<String> =
-        items.iter().filter(|i| i["type"] == "function_call_output").map(|i| pyjson::default(&i["call_id"])).collect();
+    let answered: HashSet<String> = items
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| pyjson::default(&i["call_id"]))
+        .collect();
     items
         .iter()
-        .filter(|i| i["type"] == "function_call" && !answered.contains(&pyjson::default(&i["call_id"])))
+        .filter(|i| {
+            i["type"] == "function_call" && !answered.contains(&pyjson::default(&i["call_id"]))
+        })
         .map(|i| i["call_id"].clone())
         .collect()
 }
 
 /// Each output goes after the run of calls and outputs its call belongs to.
 pub fn pair_calls(items: &mut Vec<Value>, text: &str) -> usize {
-    let have: HashSet<String> =
-        items.iter().filter(|i| i["type"] == "function_call_output").map(|i| pyjson::default(&i["call_id"])).collect();
+    let have: HashSet<String> = items
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| pyjson::default(&i["call_id"]))
+        .collect();
     let mut out = Vec::with_capacity(items.len());
     let mut pending: Vec<Value> = Vec::new();
     let mut added = 0;
     let mut flush = |out: &mut Vec<Value>, pending: &mut Vec<Value>| {
         added += pending.len();
-        out.extend(pending.drain(..).map(|c| json!({"type": "function_call_output", "call_id": c, "output": text})));
+        out.extend(
+            pending
+                .drain(..)
+                .map(|c| json!({"type": "function_call_output", "call_id": c, "output": text})),
+        );
     };
     for it in items.drain(..) {
         let kind = it["type"].as_str().unwrap_or_default().to_string();
@@ -103,10 +131,13 @@ fn sendable(items: &[Value]) -> Vec<Value> {
         .filter(|it| !(it["type"] == "reasoning" && !truthy(&it["encrypted_content"])))
         .map(|it| {
             let mut it = it.clone();
-            if matches!(it["type"].as_str(), Some("message" | "reasoning" | "function_call"))
-                && let Some(obj) = it.as_object_mut() {
-                    obj.shift_remove("id");
-                }
+            if matches!(
+                it["type"].as_str(),
+                Some("message" | "reasoning" | "function_call")
+            ) && let Some(obj) = it.as_object_mut()
+            {
+                obj.shift_remove("id");
+            }
             it
         })
         .collect()
@@ -132,24 +163,33 @@ pub fn body(req: &Request, plan: bool) -> Value {
     if cfg.flag("prompt_cache_key", true) {
         body["prompt_cache_key"] = json!(req.session_id);
     }
-    if !plan
-        && let Some(n) = cfg.number("max_output_tokens") {
-            body["max_output_tokens"] = json!(n as i64);
-        }
+    if !plan && let Some(n) = cfg.number("max_output_tokens") {
+        body["max_output_tokens"] = json!(n as i64);
+    }
     body
 }
 
 /// Assembles a streamed call into the response a non-streamed call returns: output items from
 /// `response.output_item.done`, status and usage from the final `response.completed` / `response.incomplete`.
-pub fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<Value, SendError> {
+pub fn read_stream(
+    reader: impl std::io::BufRead,
+    ex: &mut dyn Exchange,
+) -> Result<Value, SendError> {
     let mut items: Vec<(i64, Value)> = Vec::new();
     let mut result: Option<Value> = None;
     sse::for_each(reader, |event, data| {
         if data.trim() == "[DONE]" {
             return Ok(true);
         }
-        let Ok(d) = serde_json::from_str::<Value>(data) else { return Ok(false) };
-        let kind = d["type"].as_str().filter(|k| !k.is_empty()).or(event).unwrap_or("").to_string();
+        let Ok(d) = serde_json::from_str::<Value>(data) else {
+            return Ok(false);
+        };
+        let kind = d["type"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .or(event)
+            .unwrap_or("")
+            .to_string();
         ex.on_stream(&kind, &d)?;
         match kind.as_str() {
             "response.output_item.done" if d["item"].is_object() => {
@@ -157,7 +197,11 @@ pub fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Resu
                 items.push((index, d["item"].clone()));
             }
             "response.completed" | "response.incomplete" => {
-                let mut fin = if d["response"].is_object() { d["response"].clone() } else { json!({}) };
+                let mut fin = if d["response"].is_object() {
+                    d["response"].clone()
+                } else {
+                    json!({})
+                };
                 if !items.is_empty() {
                     items.sort_by_key(|(i, _)| *i);
                     fin["output"] = Value::Array(items.drain(..).map(|(_, it)| it).collect());
@@ -169,17 +213,25 @@ pub fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Resu
                 let err = d["response"]["error"].clone();
                 let err = if truthy(&err) { err } else { json!({}) };
                 let code = err["code"].as_str().map(str::to_string);
-                return Err(SendError::stream_failure(code, pyjson::default(&json!({"error": err}))));
+                return Err(SendError::stream_failure(
+                    code,
+                    pyjson::default(&json!({"error": err})),
+                ));
             }
             "error" => {
-                let code = d["code"].as_str().filter(|c| !c.is_empty()).or_else(|| d["error"]["code"].as_str()).map(str::to_string);
+                let code = d["code"]
+                    .as_str()
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| d["error"]["code"].as_str())
+                    .map(str::to_string);
                 return Err(SendError::stream_failure(code, data.to_string()));
             }
             _ => {}
         }
         Ok(false)
     })?;
-    result.ok_or_else(|| SendError::Interrupted("the stream ended before response.completed".into()))
+    result
+        .ok_or_else(|| SendError::Interrupted("the stream ended before response.completed".into()))
 }
 
 /// Reads a reply: a stream when one came (or was asked for and the reply is not JSON), else one JSON object.
@@ -188,11 +240,19 @@ pub fn read_reply(
     streamed: bool,
     read_stream: impl FnOnce(&mut http::Response) -> Result<Value, SendError>,
 ) -> Result<Value, SendError> {
-    if resp.content_type.contains("event-stream") || (streamed && !resp.content_type.contains("json")) {
+    if resp.content_type.contains("event-stream")
+        || (streamed && !resp.content_type.contains("json"))
+    {
         return read_stream(&mut resp).map_err(|err| match err {
-            SendError::StreamFailure { code, body, retry_after: None } => {
-                SendError::StreamFailure { code, body, retry_after: resp.retry_after }
-            }
+            SendError::StreamFailure {
+                code,
+                body,
+                retry_after: None,
+            } => SendError::StreamFailure {
+                code,
+                body,
+                retry_after: resp.retry_after,
+            },
             other => other,
         });
     }
@@ -210,9 +270,15 @@ pub fn request_parts(req: &Request, chatgpt: bool) -> (String, Vec<(String, Stri
     }
     if cfg.flag("prompt_cache_key", true) {
         // Session affinity: without it the ChatGPT route sent each call to a different prompt cache.
-        headers.push(("session_id".into(), crate::home::dashed_uuid(req.session_id)));
+        headers.push((
+            "session_id".into(),
+            crate::home::dashed_uuid(req.session_id),
+        ));
     }
-    let url = format!("{}/responses", cfg.text_or("api_base", "").trim_end_matches('/'));
+    let url = format!(
+        "{}/responses",
+        cfg.text_or("api_base", "").trim_end_matches('/')
+    );
     (url, headers, body)
 }
 
@@ -220,7 +286,12 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
     let cfg = req.cfg;
     let (url, headers, body) = request_parts(&req, req.chatgpt);
     ex.sending(&body, "input", None);
-    let resp = http::post(&url, &headers, pyjson::default(&body).as_bytes(), response_timeout(cfg))?;
+    let resp = http::post(
+        &url,
+        &headers,
+        pyjson::default(&body).as_bytes(),
+        response_timeout(cfg),
+    )?;
     let streamed = truthy(&body["stream"]);
     let out = read_reply(resp, streamed, |r| read_stream(&mut r.body, ex))?;
     check_json_reply(out, |d| {
@@ -262,7 +333,9 @@ pub fn send_ws(
             None => url.to_string(),
         },
     };
-    let socket = Arc::new(ws::Ws::connect(&ws_url, headers, response_timeout(cfg)).map_err(ws::to_send_error)?);
+    let socket = Arc::new(
+        ws::Ws::connect(&ws_url, headers, response_timeout(cfg)).map_err(ws::to_send_error)?,
+    );
     // The WebSocket request carries no stream flag and names itself instead of being a bare body.
     let mut request = body.clone();
     if let Some(obj) = request.as_object_mut() {
@@ -277,7 +350,13 @@ pub fn send_ws(
         early: Vec<String>,
         open: bool,
     }
-    let chain = Arc::new(Mutex::new(Chain { current: None, pending: Vec::new(), accepted: Vec::new(), early: Vec::new(), open: true }));
+    let chain = Arc::new(Mutex::new(Chain {
+        current: None,
+        pending: Vec::new(),
+        accepted: Vec::new(),
+        early: Vec::new(),
+        open: true,
+    }));
     let sender = Arc::clone(&socket);
     let shared = Arc::clone(&chain);
     let steer_fn: ws::SteerFn = Arc::new(move |text: &str| {
@@ -290,7 +369,8 @@ pub fn send_ws(
             st.early.push(text.to_string());
             return true;
         }
-        let payload = json!({"type": "response.steer", "previous_response_id": st.current, "input": text});
+        let payload =
+            json!({"type": "response.steer", "previous_response_id": st.current, "input": text});
         if !sender.send_json(&payload) {
             return false;
         }
@@ -300,7 +380,9 @@ pub fn send_ws(
     *steer.lock().unwrap_or_else(|e| e.into_inner()) = Some(steer_fn);
     let _guard = SteerSlotGuard(steer);
     if !socket.send_json(&request) {
-        return Err(SendError::WsFallback("the WebSocket closed before the request went out".into()));
+        return Err(SendError::WsFallback(
+            "the WebSocket closed before the request went out".into(),
+        ));
     }
     let mut output: Vec<Value> = Vec::new();
     let mut consumed: Vec<String> = Vec::new();
@@ -316,10 +398,14 @@ pub fn send_ws(
             None => continue,
             Some(Ok(text)) => text,
             Some(Err(err)) => {
-                return Err(SendError::Interrupted(format!("the WebSocket closed before the response finished ({err})")))
+                return Err(SendError::Interrupted(format!(
+                    "the WebSocket closed before the response finished ({err})"
+                )));
             }
         };
-        let Ok(d) = serde_json::from_str::<Value>(&text) else { continue };
+        let Ok(d) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
         if !d.is_object() {
             continue;
         }
@@ -365,11 +451,16 @@ pub fn send_ws(
                     items.push((index, d["item"].clone()));
                 }
                 "response.completed" | "response.incomplete" => {
-                    let mut fin = if d["response"].is_object() { d["response"].clone() } else { json!({}) };
+                    let mut fin = if d["response"].is_object() {
+                        d["response"].clone()
+                    } else {
+                        json!({})
+                    };
                     if !items.is_empty() {
                         let mut sorted = std::mem::take(&mut items);
                         sorted.sort_by_key(|(i, _)| *i);
-                        fin["output"] = Value::Array(sorted.into_iter().map(|(_, it)| it).collect());
+                        fin["output"] =
+                            Value::Array(sorted.into_iter().map(|(_, it)| it).collect());
                     }
                     if let Some(previous) = last.replace(fin) {
                         earlier.push(previous);
@@ -385,13 +476,25 @@ pub fn send_ws(
                     let err = if truthy(&err) { err } else { json!({}) };
                     let code = err["code"].as_str().map(str::to_string);
                     if steer_refused(code.as_deref(), err["message"].as_str().unwrap_or_default()) {
-                        return Err(SendError::WsFallback(err["message"].as_str().unwrap_or_default().to_string()));
+                        return Err(SendError::WsFallback(
+                            err["message"].as_str().unwrap_or_default().to_string(),
+                        ));
                     }
-                    return Err(SendError::stream_failure(code, pyjson::default(&json!({"error": err}))));
+                    return Err(SendError::stream_failure(
+                        code,
+                        pyjson::default(&json!({"error": err})),
+                    ));
                 }
                 "error" => {
-                    let code = d["code"].as_str().filter(|c| !c.is_empty()).or_else(|| d["error"]["code"].as_str()).map(str::to_string);
-                    let message = d["message"].as_str().or_else(|| d["error"]["message"].as_str()).unwrap_or_default();
+                    let code = d["code"]
+                        .as_str()
+                        .filter(|c| !c.is_empty())
+                        .or_else(|| d["error"]["code"].as_str())
+                        .map(str::to_string);
+                    let message = d["message"]
+                        .as_str()
+                        .or_else(|| d["error"]["message"].as_str())
+                        .unwrap_or_default();
                     if steer_refused(code.as_deref(), message) {
                         // The service takes `response.create` here but not steering: HTTPS from now on, and the
                         // message waits in the inbox for the next step.
@@ -468,7 +571,11 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
 
     #[test]
     fn a_stream_without_its_final_event_is_interrupted() {
-        let err = read_stream("data: {\"type\":\"response.created\"}\n\n".as_bytes(), &mut Quiet).unwrap_err();
+        let err = read_stream(
+            "data: {\"type\":\"response.created\"}\n\n".as_bytes(),
+            &mut Quiet,
+        )
+        .unwrap_err();
         assert!(matches!(err, SendError::Interrupted(_)));
     }
 
@@ -476,7 +583,9 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
     fn failed_stream_reports_its_code() {
         let stream = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n";
         match read_stream(stream.as_bytes(), &mut Quiet).unwrap_err() {
-            SendError::StreamFailure { code, .. } => assert_eq!(code.as_deref(), Some("server_error")),
+            SendError::StreamFailure { code, .. } => {
+                assert_eq!(code.as_deref(), Some("server_error"))
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -490,7 +599,10 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             json!({"type": "message", "role": "user"}),
         ];
         assert_eq!(pair_calls(&mut items, "lost"), 1);
-        assert_eq!(items[3], json!({"type": "function_call_output", "call_id": "b", "output": "lost"}));
+        assert_eq!(
+            items[3],
+            json!({"type": "function_call_output", "call_id": "b", "output": "lost"})
+        );
         assert_eq!(items[4]["type"], "message");
     }
 
@@ -546,7 +658,9 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
             while !head.ends_with(b"\r\n\r\n") {
@@ -558,7 +672,10 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             let text = String::from_utf8_lossy(&head).into_owned();
             let key = text
                 .lines()
-                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                .find_map(|l| {
+                    l.strip_prefix("Sec-WebSocket-Key: ")
+                        .map(|v| v.trim().to_string())
+                })
                 .expect("a key");
             let accept = base64::engine::general_purpose::STANDARD
                 .encode(ws::sha1(format!("{key}{}", ws::GUID).as_bytes()));
@@ -602,8 +719,16 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             fn on_stream(&mut self, kind: &str, _: &Value) -> Result<(), SendError> {
                 if kind == "response.output_text.delta" && !self.sent {
                     self.sent = true;
-                    let sent = self.slot.lock().unwrap().as_ref().is_some_and(|steer| steer("also say ping"));
-                    assert!(sent, "the steer function must be installed while the call runs");
+                    let sent = self
+                        .slot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|steer| steer("also say ping"));
+                    assert!(
+                        sent,
+                        "the steer function must be installed while the call runs"
+                    );
                 }
                 Ok(())
             }
@@ -615,8 +740,12 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
         let mut cfg = crate::config::Config::defaults();
         cfg.set("api_base", json!(format!("http://127.0.0.1:{port}/v1")));
         let slot: super::super::SteerSlot = Default::default();
-        let mut exchange = SteerOnFirstDelta { slot: slot.clone(), sent: false };
-        let body = json!({"model": "m", "instructions": "", "input": [], "stream": true, "store": false});
+        let mut exchange = SteerOnFirstDelta {
+            slot: slot.clone(),
+            sent: false,
+        };
+        let body =
+            json!({"model": "m", "instructions": "", "input": [], "stream": true, "store": false});
         let url = format!("http://127.0.0.1:{port}/v1/responses");
         let out = send_ws(&cfg, &url, &[], &body, &mut exchange, &slot).expect("a response");
         assert_eq!(out["_steered"], json!(["also say ping"]));
@@ -631,7 +760,9 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
     #[test]
     #[ignore]
     fn live_steer() {
-        let Ok(url) = std::env::var("HANDFREE_WS_URL") else { return };
+        let Ok(url) = std::env::var("HANDFREE_WS_URL") else {
+            return;
+        };
         let model = std::env::var("HANDFREE_WS_MODEL").unwrap_or_else(|_| "gpt-6".into());
         let mut cfg = crate::config::Config::defaults();
         cfg.set("api_base", json!(url));
@@ -654,7 +785,10 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
                 if slot_for_thread.lock().unwrap().is_some() {
                     std::thread::sleep(std::time::Duration::from_millis(800));
                     if let Some(steer) = slot_for_thread.lock().unwrap().as_ref() {
-                        flag.store(steer("Also say the word: ping"), std::sync::atomic::Ordering::SeqCst);
+                        flag.store(
+                            steer("Also say the word: ping"),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
                     }
                     return;
                 }
@@ -672,7 +806,14 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             }
         }
         let mut sink = Sink;
-        let out = match send_ws(&cfg, &format!("{url}/responses"), &[], &body, &mut sink, &slot) {
+        let out = match send_ws(
+            &cfg,
+            &format!("{url}/responses"),
+            &[],
+            &body,
+            &mut sink,
+            &slot,
+        ) {
             Ok(out) => out,
             Err(SendError::WsFallback(detail)) => {
                 eprintln!("the service refused steering (falling back to HTTPS): {detail}");
@@ -680,8 +821,15 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
             }
             Err(err) => panic!("a response, not {err:?}"),
         };
-        eprintln!("steered={} output={}", steered.load(std::sync::atomic::Ordering::SeqCst), out["output"]);
-        assert!(matches!(out["status"].as_str(), Some("completed" | "incomplete")));
+        eprintln!(
+            "steered={} output={}",
+            steered.load(std::sync::atomic::Ordering::SeqCst),
+            out["output"]
+        );
+        assert!(matches!(
+            out["status"].as_str(),
+            Some("completed" | "incomplete")
+        ));
     }
     #[test]
     fn digest_keeps_calls_and_text_and_drops_bare_reasoning() {

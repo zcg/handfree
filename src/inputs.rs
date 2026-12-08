@@ -3,20 +3,37 @@
 use crate::export;
 use crate::platform;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const MAX_FILES: usize = 20000;
 const SKIP_DIRS: [&str; 12] = [
-    ".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build", ".tox", ".next", "target",
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
+    ".tox",
+    ".next",
+    "target",
 ];
 
 /// Written by tools, never by a person: left out of @ suggestions even where nothing ignores them (no .gitignore).
 pub fn generated(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    for dir in ["__pycache__/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", "node_modules/"] {
+    for dir in [
+        "__pycache__/",
+        ".pytest_cache/",
+        ".mypy_cache/",
+        ".ruff_cache/",
+        "node_modules/",
+    ] {
         if lower.starts_with(dir) || lower.contains(&format!("/{dir}")) {
             return true;
         }
@@ -26,7 +43,9 @@ pub fn generated(path: &str) -> bool {
 
 fn is_image_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|ext| lower.ends_with(ext))
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 /// The file `raw` names, relative to `cwd` unless absolute; a typed or copied screenshot name with a plain space
@@ -37,7 +56,11 @@ pub fn existing(raw: &str, cwd: &Path) -> Option<PathBuf> {
     } else {
         PathBuf::from(raw)
     };
-    let path = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
+    let path = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
     if path.is_file() {
         return Some(path);
     }
@@ -47,7 +70,9 @@ pub fn existing(raw: &str, cwd: &Path) -> Option<PathBuf> {
         let tail = &text[at + a.len_utf8()..];
         // only a space before AM/PM in a screenshot name
         let mut chars = tail.chars();
-        let marker = matches!(chars.next(), Some('A') | Some('P')) && matches!(chars.next(), Some('M')) && chars.next() == Some('.');
+        let marker = matches!(chars.next(), Some('A') | Some('P'))
+            && matches!(chars.next(), Some('M'))
+            && chars.next() == Some('.');
         if !marker || !tail[3..].contains('.') {
             continue;
         }
@@ -113,7 +138,10 @@ pub fn image_names(text: &str) -> Vec<(String, bool)> {
             if c == '\\' && j + 1 < chars.len() {
                 end = chars[j + 1].0 + chars[j + 1].1.len_utf8();
                 j += 2;
-            } else if c == '\u{00a0}' || c == '\u{202f}' || (!c.is_whitespace() && c != '\'' && c != '"' && c != '\\') {
+            } else if c == '\u{00a0}'
+                || c == '\u{202f}'
+                || (!c.is_whitespace() && c != '\'' && c != '"' && c != '\\')
+            {
                 end = pos + c.len_utf8();
                 j += 1;
             } else {
@@ -123,7 +151,9 @@ pub fn image_names(text: &str) -> Vec<(String, bool)> {
         if j > i {
             let run = &text[at..end];
             let next = chars.get(j).map(|(_, c)| *c);
-            let stops = next.is_none_or(|c| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | ')' | '!' | '?'));
+            let stops = next.is_none_or(|c| {
+                c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | ')' | '!' | '?')
+            });
             if is_image_name(run) && !run.contains('\n') && stops {
                 found.push((run.to_string(), true));
                 i = j;
@@ -137,24 +167,40 @@ pub fn image_names(text: &str) -> Vec<(String, bool)> {
 
 /// Image files named in a message. Returns the images that were read, as (path, input_image part), and a note for
 /// each named image that could not be attached.
-pub fn find_images(text: &str, cwd: &Path, max_bytes: usize) -> (Vec<(PathBuf, Value)>, Vec<String>) {
+pub fn find_images(
+    text: &str,
+    cwd: &Path,
+    max_bytes: usize,
+) -> (Vec<(PathBuf, Value)>, Vec<String>) {
     let mut images = Vec::new();
     let mut problems = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
     for (raw, shell_escaped) in image_names(text) {
-        let Some(path) = image_file(&raw, cwd, shell_escaped) else { continue };
+        let Some(path) = image_file(&raw, cwd, shell_escaped) else {
+            continue;
+        };
         if seen.contains(&path) {
             continue;
         }
         seen.push(path.clone());
-        let Ok(data) = std::fs::read(&path) else { continue };
-        let part = if data.len() <= max_bytes { image_part(&data) } else { None };
+        let Ok(data) = std::fs::read(&path) else {
+            continue;
+        };
+        let part = if data.len() <= max_bytes {
+            image_part(&data)
+        } else {
+            None
+        };
         match part {
             Some(part) => images.push((path, part)),
             None => problems.push(format!(
                 "{} was not attached ({})",
                 path.display(),
-                if data.len() > max_bytes { "too large" } else { "not a valid image" }
+                if data.len() > max_bytes {
+                    "too large"
+                } else {
+                    "not a valid image"
+                }
             )),
         }
     }
@@ -177,7 +223,8 @@ pub fn image_part(data: &[u8]) -> Option<Value> {
 /// The image file that `text` names, when the whole text is one path (a file dragged into the terminal).
 pub fn image_path(text: &str, cwd: &Path) -> Option<PathBuf> {
     let mut raw = text.trim();
-    let quoted = raw.len() > 1 && raw.starts_with(['\'', '"']) && raw.ends_with(raw.chars().next().unwrap());
+    let quoted =
+        raw.len() > 1 && raw.starts_with(['\'', '"']) && raw.ends_with(raw.chars().next().unwrap());
     if quoted {
         raw = &raw[1..raw.len() - 1];
     }
@@ -198,11 +245,19 @@ pub struct FileIndex {
 
 impl FileIndex {
     pub fn new(root: &Path) -> FileIndex {
-        FileIndex { root: root.to_path_buf(), files: Vec::new(), dirs: Vec::new(), loaded: None }
+        FileIndex {
+            root: root.to_path_buf(),
+            files: Vec::new(),
+            dirs: Vec::new(),
+            loaded: None,
+        }
     }
 
     pub fn list(&mut self) -> &[String] {
-        if self.loaded.is_none_or(|at| at.elapsed() > Duration::from_secs(15)) {
+        if self
+            .loaded
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(15))
+        {
             self.files = self.scan();
             self.loaded = Some(Instant::now());
             // the folders the files are in, as "src/" ("look at @src/" is asked as often as about one file)
@@ -225,31 +280,51 @@ impl FileIndex {
     fn scan(&self) -> Vec<String> {
         // NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
         if let Ok(out) = Command::new("git")
-            .args(["-c", "core.fsmonitor=false", "ls-files", "-z", "-co", "--exclude-standard"])
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "ls-files",
+                "-z",
+                "-co",
+                "--exclude-standard",
+            ])
             .current_dir(&self.root)
             .stderr(Stdio::null())
             .output()
-            && out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let mut files: Vec<String> = text.split('\0').filter(|f| !f.is_empty() && !generated(f)).map(str::to_string).collect();
-                files.truncate(MAX_FILES);
-                return files;
-            }
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut files: Vec<String> = text
+                .split('\0')
+                .filter(|f| !f.is_empty() && !generated(f))
+                .map(str::to_string)
+                .collect();
+            files.truncate(MAX_FILES);
+            return files;
+        }
         let mut found: Vec<String> = Vec::new();
         let mut stack = vec![self.root.clone()];
         while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
-                let Ok(kind) = entry.file_type() else { continue };
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
                 if kind.is_dir() {
                     if !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
                         stack.push(path);
                     }
                     continue;
                 }
-                let rel = path.strip_prefix(&self.root).unwrap_or(&path).to_string_lossy().replace(char::from(92), "/");
+                let rel = path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace(char::from(92), "/");
                 if !generated(&rel) {
                     found.push(rel);
                 }
@@ -313,7 +388,10 @@ pub struct ProjectHistory {
 
 impl ProjectHistory {
     pub fn new(path: &Path, cwd: &Path) -> ProjectHistory {
-        ProjectHistory { path: path.to_path_buf(), cwd: cwd.display().to_string() }
+        ProjectHistory {
+            path: path.to_path_buf(),
+            cwd: cwd.display().to_string(),
+        }
     }
 
     /// Newest first: this folder's entries, then the others'.
@@ -321,7 +399,10 @@ impl ProjectHistory {
         let (mut here, mut elsewhere) = (Vec::new(), Vec::new());
         let mut lines: Vec<String> = Vec::new();
         let mut where_ = String::new();
-        let add = |lines: &mut Vec<String>, where_: &str, here: &mut Vec<String>, elsewhere: &mut Vec<String>| {
+        let add = |lines: &mut Vec<String>,
+                   where_: &str,
+                   here: &mut Vec<String>,
+                   elsewhere: &mut Vec<String>| {
             if !lines.is_empty() {
                 let joined = lines.concat();
                 let text = joined.strip_suffix('\n').unwrap_or(&joined).to_string();
@@ -341,7 +422,9 @@ impl ProjectHistory {
                 add(&mut lines, &where_, &mut here, &mut elsewhere);
                 lines.clear();
                 if let Some(comment) = line.strip_prefix("# ") {
-                    where_ = comment.split_once(" · ").map_or(String::new(), |(_, after)| after.trim().to_string());
+                    where_ = comment
+                        .split_once(" · ")
+                        .map_or(String::new(), |(_, after)| after.trim().to_string());
                 }
             }
         }
@@ -354,9 +437,23 @@ impl ProjectHistory {
 
     pub fn append(&self, text: &str) {
         use std::io::Write;
-        let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) else { return };
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        else {
+            return;
+        };
         let stamp = platform::local_time(crate::home::now());
-        let _ = write!(file, "\n# {} {}:{:02}:{:02} · {}\n", stamp.date(), stamp.hour, stamp.minute, stamp.second, self.cwd);
+        let _ = write!(
+            file,
+            "\n# {} {}:{:02}:{:02} · {}\n",
+            stamp.date(),
+            stamp.hour,
+            stamp.minute,
+            stamp.second,
+            self.cwd
+        );
         for line in text.split('\n') {
             let _ = writeln!(file, "+{line}");
         }
@@ -366,10 +463,25 @@ impl ProjectHistory {
 /// The end of what a running command has written, as text, for its live tail: a line a progress bar redraws
 /// with carriage returns as it now stands.
 pub fn shown_so_far(chunks: &[Vec<u8>], limit: usize) -> String {
-    let tail = chunks.iter().rev().take(200).rev().flatten().copied().collect::<Vec<u8>>();
+    let tail = chunks
+        .iter()
+        .rev()
+        .take(200)
+        .rev()
+        .flatten()
+        .copied()
+        .collect::<Vec<u8>>();
     let start = tail.len().saturating_sub(limit);
     let text = String::from_utf8_lossy(&tail[start..]).replace("\r\n", "\n");
-    text.split('\n').map(|line| line.rsplit('\r').next().unwrap_or(line).trim_end_matches('\r')).collect::<Vec<_>>().join("\n")
+    text.split('\n')
+        .map(|line| {
+            line.rsplit('\r')
+                .next()
+                .unwrap_or(line)
+                .trim_end_matches('\r')
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
@@ -395,7 +507,9 @@ pub fn run_shell(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     platform::detach_process_group(&mut command);
-    let mut child = command.spawn().map_err(|e| format!("cannot start {}: {e}", shell.program.display()))?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", shell.program.display()))?;
     if let Some(started) = started {
         started(&child);
     }
@@ -407,7 +521,9 @@ pub fn run_shell(
     if let Some(mut err) = child.stderr.take() {
         let _ = err.read_to_end(&mut both);
     }
-    let status = child.wait().map_err(|e| format!("{} did not finish: {e}", shell.program.display()))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("{} did not finish: {e}", shell.program.display()))?;
     for chunk in both.chunks(65536) {
         chunks.push(chunk.to_vec());
     }
@@ -415,5 +531,8 @@ pub fn run_shell(
         output.extend(chunks.iter().cloned());
     }
     let text = String::from_utf8_lossy(&both).into_owned();
-    Ok((status.code().unwrap_or(-1), crate::agent::transcript::truncate_middle(&text, max_chars, None)))
+    Ok((
+        status.code().unwrap_or(-1),
+        crate::agent::transcript::truncate_middle(&text, max_chars, None),
+    ))
 }

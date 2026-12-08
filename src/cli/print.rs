@@ -3,11 +3,11 @@
 
 use super::RunArgs;
 use crate::agent::{Agent, Stop};
-use crate::config::{truthy, Config};
+use crate::config::{Config, truthy};
 use crate::hooks::SessionHooks;
 use crate::pyjson;
 use crate::{calltrace, cancel, session, settings};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -31,17 +31,25 @@ fn json_event(kind: &str, data: &Value) -> Option<Value> {
                 "response.reasoning_summary_text.delta" => "reasoning",
                 _ => return None,
             };
-            let delta = data["data"].get("delta").cloned().unwrap_or_else(|| json!(""));
+            let delta = data["data"]
+                .get("delta")
+                .cloned()
+                .unwrap_or_else(|| json!(""));
             Some(json!({"type": name, "delta": delta}))
         }
         "model_call" => Some(json!({"type": "model_call", "turn": data["turn"]})),
-        "tool_start" => Some(json!({"type": "tool_start", "name": data["name"], "args": data["args"]})),
+        "tool_start" => {
+            Some(json!({"type": "tool_start", "name": data["name"], "args": data["args"]}))
+        }
         "tool_end" => {
-            let result = data["result"].as_str().map_or_else(|| pyjson::default(&data["result"]), str::to_string);
+            let result = data["result"]
+                .as_str()
+                .map_or_else(|| pyjson::default(&data["result"]), str::to_string);
             Some(json!({"type": "tool_end", "name": data["name"], "result": result}))
         }
         "transcript_edit" => Some(with_type("context_edit")),
-        "retry" | "transport_fallback" | "compaction_start" | "compaction" | "compaction_failed" => Some(with_type(kind)),
+        "retry" | "transport_fallback" | "compaction_start" | "compaction"
+        | "compaction_failed" => Some(with_type(kind)),
         _ => None,
     }
 }
@@ -60,7 +68,9 @@ struct Progress {
 
 impl Progress {
     fn new() -> Self {
-        Self { at_line_start: true }
+        Self {
+            at_line_start: true,
+        }
     }
 
     fn write(&mut self, out: &mut impl Write, text: &str) {
@@ -90,7 +100,10 @@ impl Progress {
             }
             "tool_start" => {
                 let args = &data["args"];
-                let shown = args["description"].as_str().or_else(|| args["command"].as_str()).unwrap_or_default();
+                let shown = args["description"]
+                    .as_str()
+                    .or_else(|| args["command"].as_str())
+                    .unwrap_or_default();
                 self.next_line(out);
                 self.line(out, &format!("● {shown}"));
             }
@@ -101,22 +114,35 @@ impl Progress {
                 }
             }
             "retry" => {
-                let text = format!("  retrying: {} (in {}s)", data["reason"].as_str().unwrap_or_default(), pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0)));
+                let text = format!(
+                    "  retrying: {} (in {}s)",
+                    data["reason"].as_str().unwrap_or_default(),
+                    pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0))
+                );
                 self.next_line(out);
                 self.line(out, &text);
             }
             "transcript_edit" => {
-                let text = format!("  ↺ context edited ({} -> {} items)", data["before"], data["after"]);
+                let text = format!(
+                    "  ↺ context edited ({} -> {} items)",
+                    data["before"], data["after"]
+                );
                 self.next_line(out);
                 self.line(out, &text);
             }
             "compaction" => {
-                let text = format!("  context compacted ({} -> {} items)", data["old_items"], data["new_items"]);
+                let text = format!(
+                    "  context compacted ({} -> {} items)",
+                    data["old_items"], data["new_items"]
+                );
                 self.next_line(out);
                 self.line(out, &text);
             }
             "compaction_failed" => {
-                let text = format!("  compaction failed: {}", data["error"].as_str().unwrap_or_default());
+                let text = format!(
+                    "  compaction failed: {}",
+                    data["error"].as_str().unwrap_or_default()
+                );
                 self.next_line(out);
                 self.line(out, &text);
             }
@@ -140,11 +166,16 @@ fn result_lines(result: &str) -> Vec<String> {
         Some(_) => (&lines[..], None),
         None => (&[][..], None),
     };
-    let mut shown: Vec<String> = body.iter().take(BODY).map(|line| line.to_string()).collect();
+    let mut shown: Vec<String> = body
+        .iter()
+        .take(BODY)
+        .map(|line| line.to_string())
+        .collect();
     if body.len() > BODY
-        && let Some(last) = shown.last_mut() {
-            last.push_str(" …");
-        }
+        && let Some(last) = shown.last_mut()
+    {
+        last.push_str(" …");
+    }
     match (shown.is_empty(), tail) {
         (true, Some(tail)) => vec![tail.to_string()],
         (false, Some(tail)) => {
@@ -169,7 +200,10 @@ fn status_text(agent: &Agent) -> String {
     let m = &agent.meta;
     let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
     let cost = if m.get("cost_known").is_none_or(truthy) {
-        format!(" · ${:.2}", m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0))
+        format!(
+            " · ${:.2}",
+            m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)
+        )
     } else {
         String::new()
     };
@@ -184,17 +218,35 @@ fn status_text(agent: &Agent) -> String {
 }
 
 fn result_event(status: &str, summary: &Value, d: &Path, agent: &Agent) -> Value {
-    let usage: Map<String, Value> = ["model_calls", "tool_calls", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens", "cost_usd"]
-        .iter()
-        .map(|k| (k.to_string(), agent.meta.get(*k).cloned().unwrap_or(Value::Null)))
-        .collect();
+    let usage: Map<String, Value> = [
+        "model_calls",
+        "tool_calls",
+        "input_tokens",
+        "cached_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+        "cost_usd",
+    ]
+    .iter()
+    .map(|k| {
+        (
+            k.to_string(),
+            agent.meta.get(*k).cloned().unwrap_or(Value::Null),
+        )
+    })
+    .collect();
     json!({"type": "result", "status": status, "summary": summary, "session": d.display().to_string(),
            "model": agent.cfg.get("model"), "usage": usage})
 }
 
 /// Runs a session without the interface: a new one works on its task.md; with `message` an earlier one gets it as
 /// its next message (`overrides`: the model and effort for this run) and ends when the model replies.
-fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &Map<String, Value>) -> (i32, String) {
+fn run_headless(
+    d: &Path,
+    as_json: bool,
+    message: Option<&str>,
+    overrides: &Map<String, Value>,
+) -> (i32, String) {
     let mut agent = match Agent::open(d) {
         Ok(agent) => agent,
         Err(e) => {
@@ -204,7 +256,10 @@ fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &Map<
     };
     agent.log_to_stderr = false;
     let configured = crate::home::read_json(&d.join("config.json")).unwrap_or(Value::Null);
-    let workdir = configured["workdir"].as_str().map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let workdir = configured["workdir"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     agent.hooks = Some(SessionHooks::attach(d, &workdir));
     if as_json {
         agent.set_observer(Box::new(|kind, data| {
@@ -212,9 +267,14 @@ fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &Map<
                 emit(&event);
             }
         }));
-        let id = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        emit(&json!({"type": "session", "schema": JSON_SCHEMA, "id": id, "path": d.display().to_string(),
-                     "version": super::VERSION, "resumed": message.is_some()}));
+        let id = d
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        emit(
+            &json!({"type": "session", "schema": JSON_SCHEMA, "id": id, "path": d.display().to_string(),
+                     "version": super::VERSION, "resumed": message.is_some()}),
+        );
     } else {
         let mut progress = Progress::new();
         agent.set_observer(Box::new(move |kind, data| {
@@ -224,8 +284,21 @@ fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &Map<
     }
     let result: Result<(i32, String, Value), Stop> = match message {
         None => agent.run().map(|rc| {
-            let status = agent.meta.get("status").and_then(Value::as_str).unwrap_or_default().to_string();
-            (rc, status, agent.meta.get("finish_summary").cloned().unwrap_or(Value::Null))
+            let status = agent
+                .meta
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            (
+                rc,
+                status,
+                agent
+                    .meta
+                    .get("finish_summary")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            )
         }),
         Some(message) => {
             if let Err(problem) = agent.start() {
@@ -236,12 +309,17 @@ fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &Map<
             if let Some(problem) = settings::credentials_problem(&agent.cfg) {
                 eprintln!("{problem}");
                 if as_json {
-                    emit(&json!({"type": "result", "status": "error", "summary": problem, "session": d.display().to_string()}));
+                    emit(
+                        &json!({"type": "result", "status": "error", "summary": problem, "session": d.display().to_string()}),
+                    );
                 }
                 return (2, String::new());
             }
             agent.submit(message).map(|outcome| {
-                let rc = i32::from(matches!(outcome.status.as_str(), "error" | "stopped_usage_limit"));
+                let rc = i32::from(matches!(
+                    outcome.status.as_str(),
+                    "error" | "stopped_usage_limit"
+                ));
                 (rc, outcome.status, json!(outcome.summary))
             })
         }
@@ -268,7 +346,11 @@ fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &Map<
         emit(&result_event(&status, &summary, d, &agent));
         return (rc, String::new());
     }
-    eprintln!("\n{} · {status} · session {}", status_text(&agent), d.display());
+    eprintln!(
+        "\n{} · {status} · session {}",
+        status_text(&agent),
+        d.display()
+    );
     (rc, summary.as_str().map(str::to_string).unwrap_or_default())
 }
 
@@ -327,10 +409,16 @@ pub fn run(task: String, args: RunArgs) -> i32 {
             } else {
                 found
             };
-            let bound: Vec<&str> = ["provider", "api_base", "api_key_env"].into_iter().filter(|k| overrides.contains_key(*k)).collect();
+            let bound: Vec<&str> = ["provider", "api_base", "api_key_env"]
+                .into_iter()
+                .filter(|k| overrides.contains_key(*k))
+                .collect();
             if !bound.is_empty() {
                 // A session keeps the API it was started with.
-                let flags: Vec<String> = bound.iter().map(|k| format!("--{}", k.replace('_', "-"))).collect();
+                let flags: Vec<String> = bound
+                    .iter()
+                    .map(|k| format!("--{}", k.replace('_', "-")))
+                    .collect();
                 eprintln!("Ignored for a resumed session: {}.", flags.join(", "));
                 for k in bound {
                     overrides.shift_remove(k);
@@ -340,7 +428,12 @@ pub fn run(task: String, args: RunArgs) -> i32 {
         }
         None => {
             let trusted = settings::trust(&cwd) == Some(true);
-            let listed = |project: bool| crate::skills::skills(&cwd, project).into_iter().map(|s| (s.name, s.path)).collect::<Vec<_>>();
+            let listed = |project: bool| {
+                crate::skills::skills(&cwd, project)
+                    .into_iter()
+                    .map(|s| (s.name, s.path))
+                    .collect::<Vec<_>>()
+            };
             let differs = || listed(true) != listed(false);
             if !trusted && (!session::project_files(&cwd).is_empty() || differs()) {
                 // Nobody is asked here, so without this line the project's instructions would just be missing.
@@ -353,7 +446,9 @@ pub fn run(task: String, args: RunArgs) -> i32 {
                     return 2;
                 }
             };
-            let configured = crate::home::read_json(&d.join("config.json")).and_then(|c| c.as_object().cloned()).unwrap_or_default();
+            let configured = crate::home::read_json(&d.join("config.json"))
+                .and_then(|c| c.as_object().cloned())
+                .unwrap_or_default();
             let mut cfg = Config::defaults();
             cfg.update(&configured);
             if let Some(problem) = settings::credentials_problem(&cfg) {
@@ -366,7 +461,8 @@ pub fn run(task: String, args: RunArgs) -> i32 {
                 }
                 return 2;
             }
-            let task_md = session::context_block(&cwd, trusted, cfg.text("shell")) + task.trim() + "\n";
+            let task_md =
+                session::context_block(&cwd, trusted, cfg.text("shell")) + task.trim() + "\n";
             if let Err(e) = std::fs::write(d.join("task.md"), task_md) {
                 eprintln!("cannot write the task: {e}");
                 return 2;
@@ -391,10 +487,17 @@ mod tests {
 
     #[test]
     fn json_events_name_streamed_text_and_edits() {
-        let text = json_event("stream", &json!({"event": "response.output_text.delta", "data": {"delta": "hi"}})).unwrap();
+        let text = json_event(
+            "stream",
+            &json!({"event": "response.output_text.delta", "data": {"delta": "hi"}}),
+        )
+        .unwrap();
         assert_eq!(text, json!({"type": "text", "delta": "hi"}));
         let edit = json_event("transcript_edit", &json!({"before": 3, "after": 2})).unwrap();
-        assert_eq!(edit, json!({"type": "context_edit", "before": 3, "after": 2}));
+        assert_eq!(
+            edit,
+            json!({"type": "context_edit", "before": 3, "after": 2})
+        );
         assert!(json_event("log", &json!({"message": "x"})).is_none());
     }
 
@@ -409,14 +512,38 @@ mod tests {
 
     fn three_tools() -> Vec<(&'static str, Value)> {
         vec![
-            ("stream", json!({"event": "response.output_text.delta", "data": {"delta": "I'll look at the files."}})),
-            ("stream", json!({"event": "response.output_item.done", "data": {}})),
-            ("tool_start", json!({"name": "bash", "args": {"command": "ls"}})),
-            ("tool_end", json!({"name": "bash", "result": "Cargo.toml\nsrc\n[exit 0, 0.1s]"})),
-            ("tool_start", json!({"name": "bash", "args": {"command": "cargo test --quiet"}})),
-            ("tool_end", json!({"name": "bash", "result": "test result: ok. 12 passed; 0 failed\n[exit 0, 0.8s]"})),
-            ("tool_start", json!({"name": "bash", "args": {"command": "git status --short"}})),
-            ("tool_end", json!({"name": "bash", "result": " M src/cli/print.rs\n[exit 0, 0.2s]"})),
+            (
+                "stream",
+                json!({"event": "response.output_text.delta", "data": {"delta": "I'll look at the files."}}),
+            ),
+            (
+                "stream",
+                json!({"event": "response.output_item.done", "data": {}}),
+            ),
+            (
+                "tool_start",
+                json!({"name": "bash", "args": {"command": "ls"}}),
+            ),
+            (
+                "tool_end",
+                json!({"name": "bash", "result": "Cargo.toml\nsrc\n[exit 0, 0.1s]"}),
+            ),
+            (
+                "tool_start",
+                json!({"name": "bash", "args": {"command": "cargo test --quiet"}}),
+            ),
+            (
+                "tool_end",
+                json!({"name": "bash", "result": "test result: ok. 12 passed; 0 failed\n[exit 0, 0.8s]"}),
+            ),
+            (
+                "tool_start",
+                json!({"name": "bash", "args": {"command": "git status --short"}}),
+            ),
+            (
+                "tool_end",
+                json!({"name": "bash", "result": " M src/cli/print.rs\n[exit 0, 0.2s]"}),
+            ),
         ]
     }
 
@@ -433,12 +560,18 @@ mod tests {
                         ● git status --short\n\
                         \x20  M src/cli/print.rs  [exit 0, 0.2s]\n";
         assert_eq!(text, expected);
-        assert!(!text.contains("\n\n"), "a tool call left a blank line: {text:?}");
+        assert!(
+            !text.contains("\n\n"),
+            "a tool call left a blank line: {text:?}"
+        );
     }
 
     #[test]
     fn a_result_keeps_its_first_lines_and_joins_the_exit_line() {
-        assert_eq!(result_lines("a\nb\nc\n[exit 1, 2.0s]"), vec!["a", "b …  [exit 1, 2.0s]"]);
+        assert_eq!(
+            result_lines("a\nb\nc\n[exit 1, 2.0s]"),
+            vec!["a", "b …  [exit 1, 2.0s]"]
+        );
         assert_eq!(result_lines("a\nb\nc"), vec!["a", "b …"]);
         assert_eq!(result_lines("[exit 0, 0.1s]"), vec!["[exit 0, 0.1s]"]);
         assert!(result_lines("").is_empty());

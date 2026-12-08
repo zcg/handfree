@@ -42,11 +42,21 @@ pub struct Cell {
 
 impl Cell {
     pub fn new(ch: char) -> Cell {
-        Cell { ch, fg: None, bg: None, bold: false }
+        Cell {
+            ch,
+            fg: None,
+            bg: None,
+            bold: false,
+        }
     }
 
     pub fn fg(ch: char, fg: &str) -> Cell {
-        Cell { ch, fg: Some(fg.to_string()), bg: None, bold: false }
+        Cell {
+            ch,
+            fg: Some(fg.to_string()),
+            bg: None,
+            bold: false,
+        }
     }
 }
 
@@ -150,14 +160,20 @@ impl Rng {
     }
 
     fn step(&mut self) {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
     }
 }
 
 impl Slam {
     pub fn new(before: f64, after: f64, note: &str, by_model: bool) -> Slam {
         let (doing, done_label) = if by_model {
-            ("The model is editing its own context", "The model edited its own context")
+            (
+                "The model is editing its own context",
+                "The model edited its own context",
+            )
         } else {
             ("Loading your edited context", "You edited the context")
         };
@@ -166,7 +182,12 @@ impl Slam {
         for _ in 0..24 {
             let ang = rnd.next() * 360.0f64.to_radians();
             let v = 0.5 + rnd.next() * 1.2;
-            sparks.push((ang.cos() * v * 1.3, ang.sin() * v * 0.22, 14.0 + rnd.next() * 16.0, rnd.next() * 3.0));
+            sparks.push((
+                ang.cos() * v * 1.3,
+                ang.sin() * v * 0.22,
+                14.0 + rnd.next() * 16.0,
+                rnd.next() * 3.0,
+            ));
         }
         let mut slam = Slam {
             a: before.clamp(0.0, 1.0) * 100.0,
@@ -201,7 +222,12 @@ impl Slam {
     pub fn line(&self, p: &Palette) -> Vec<Cell> {
         let mut cells = vec![Cell::new(' '), Cell::fg('◆', p.text), Cell::new(' ')];
         for ch in self.done_label.chars() {
-            cells.push(Cell { ch, fg: Some(p.text.to_string()), bg: None, bold: true });
+            cells.push(Cell {
+                ch,
+                fg: Some(p.text.to_string()),
+                bg: None,
+                bold: true,
+            });
         }
         if !self.note.is_empty() {
             for ch in " · ".chars() {
@@ -236,7 +262,18 @@ impl Slam {
 /// A line ends on a whole cell; a block bar ends to an eighth of a cell, its edge cell split between the fill
 /// (foreground of a partial block) and the track (background).
 #[allow(clippy::too_many_arguments)]
-pub fn bar(pct: f64, n: usize, p: &Palette, heat: f64, head: f64, trail: f64, glint: f64, afterglow: f64, freed: f64, kind: Kind) -> Vec<Cell> {
+pub fn bar(
+    pct: f64,
+    n: usize,
+    p: &Palette,
+    heat: f64,
+    head: f64,
+    trail: f64,
+    glint: f64,
+    afterglow: f64,
+    freed: f64,
+    kind: Kind,
+) -> Vec<Cell> {
     let accent = gradient(p);
     let mut cells: Vec<Cell> = Vec::with_capacity(n);
     if kind == Kind::Block {
@@ -255,17 +292,40 @@ pub fn bar(pct: f64, n: usize, p: &Palette, heat: f64, head: f64, trail: f64, gl
             let mut track = p.rule.to_string();
             let d = k as f64 + 0.5 - ke;
             if trail > 0.5 && d > 0.0 && d < trail {
-                track = style::blend(&track, &style::blend(accent, WHITE, 0.55 + heat * 0.4), (1.0 - d / trail).powf(1.1));
+                track = style::blend(
+                    &track,
+                    &style::blend(accent, WHITE, 0.55 + heat * 0.4),
+                    (1.0 - d / trail).powf(1.1),
+                );
             } else if afterglow > 0.0 && (k as f64) < freed && d > 0.0 {
-                track = style::blend(&track, accent, 0.4 * afterglow * (1.0 - d / (2.0f64).max((freed - ke) * 0.7)).max(0.0));
+                track = style::blend(
+                    &track,
+                    accent,
+                    0.4 * afterglow * (1.0 - d / (2.0f64).max((freed - ke) * 0.7)).max(0.0),
+                );
             }
             let eighths = ((ke - k as f64).clamp(0.0, 1.0) * 8.0).round() as usize;
             cells.push(if eighths >= 8 {
-                Cell { ch: '█', fg: Some(fill), bg: None, bold: false }
+                Cell {
+                    ch: '█',
+                    fg: Some(fill),
+                    bg: None,
+                    bold: false,
+                }
             } else if eighths == 0 {
-                Cell { ch: '█', fg: Some(track), bg: None, bold: false }
+                Cell {
+                    ch: '█',
+                    fg: Some(track),
+                    bg: None,
+                    bold: false,
+                }
             } else {
-                Cell { ch: PARTS[eighths], fg: Some(fill), bg: Some(track), bold: false }
+                Cell {
+                    ch: PARTS[eighths],
+                    fg: Some(fill),
+                    bg: Some(track),
+                    bold: false,
+                }
             });
         }
         return cells;
@@ -273,7 +333,11 @@ pub fn bar(pct: f64, n: usize, p: &Palette, heat: f64, head: f64, trail: f64, gl
     let ke = pct / 100.0 * n as f64;
     let ek = ((ke as i64).min(n as i64 - 1)).max(0);
     let fr = ke - ke.floor();
-    let mut last = if fr >= 0.5 || ke >= n as f64 { ek } else { ek - 1 };
+    let mut last = if fr >= 0.5 || ke >= n as f64 {
+        ek
+    } else {
+        ek - 1
+    };
     if pct < 0.5 {
         last = -1;
     }
@@ -285,25 +349,44 @@ pub fn bar(pct: f64, n: usize, p: &Palette, heat: f64, head: f64, trail: f64, gl
             if k as i64 == last && head > 0.02 {
                 c = style::blend(&c, WHITE, head);
             }
-            cells.push(Cell { ch: '━', fg: Some(c), bg: None, bold: false });
+            cells.push(Cell {
+                ch: '━',
+                fg: Some(c),
+                bg: None,
+                bold: false,
+            });
             continue;
         }
         let mut c = p.rule.to_string();
         let d = k as f64 + 0.5 - ke;
         if trail > 0.5 && d < trail {
-            c = style::blend(&c, &style::blend(accent, WHITE, 0.55 + heat * 0.4), (1.0 - d / trail).powf(1.1));
+            c = style::blend(
+                &c,
+                &style::blend(accent, WHITE, 0.55 + heat * 0.4),
+                (1.0 - d / trail).powf(1.1),
+            );
         } else if afterglow > 0.0 && (k as f64) < freed {
-            c = style::blend(&c, accent, 0.4 * afterglow * (1.0 - d / (2.0f64).max((freed - ke) * 0.7)).max(0.0));
+            c = style::blend(
+                &c,
+                accent,
+                0.4 * afterglow * (1.0 - d / (2.0f64).max((freed - ke) * 0.7)).max(0.0),
+            );
         }
-        cells.push(Cell { ch: '━', fg: Some(c), bg: None, bold: false });
+        cells.push(Cell {
+            ch: '━',
+            fg: Some(c),
+            bg: None,
+            bold: false,
+        });
     }
     if glint > 0.05 {
         for (k, cell) in cells.iter_mut().enumerate() {
             let g = glint * (1.0 - (k as f64 + 0.5 - ke).abs() / 4.0).max(0.0);
             if g > 0.05
-                && let Some(fg) = cell.fg.clone() {
-                    cell.fg = Some(style::blend(&fg, WHITE, g));
-                }
+                && let Some(fg) = cell.fg.clone()
+            {
+                cell.fg = Some(style::blend(&fg, WHITE, g));
+            }
         }
     }
     cells
@@ -321,12 +404,19 @@ pub fn footer(level: f64, n: usize, p: &Palette, kind: Kind) -> Vec<Cell> {
 
 /// The rows between the activity line and the input while a slam plays: sparks, the label, the bar, sparks.
 /// `origin` is (column, cells) of the bar in the footer, where it travels from and back to.
-pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kind: Kind) -> Vec<Vec<Cell>> {
+pub fn stage(
+    slam: &Slam,
+    width: usize,
+    p: &Palette,
+    origin: (usize, usize),
+    kind: Kind,
+) -> Vec<Vec<Cell>> {
     let g = slam.clock();
     let f = g - TRAVEL - WAIT; // the slam's own frame; negative while it waits
     let mut rows: Vec<Vec<Cell>> = vec![vec![Cell::new(' '); width]; STAGE_ROWS];
     let (tx, tn) = (10usize, origin.1); // slides to the left edge; its length never changes
-    let (mut pct, mut heat, mut head, mut trail, mut glint, mut afterglow, mut hit) = (slam.a, 0.0, 0.0, 0.0, 0.0, 0.0, false);
+    let (mut pct, mut heat, mut head, mut trail, mut glint, mut afterglow, mut hit) =
+        (slam.a, 0.0, 0.0, 0.0, 0.0, 0.0, false);
     let (mut x, n): (usize, usize);
     if g < TRAVEL {
         // rising from the footer
@@ -341,7 +431,11 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
         let ht = f - HIT;
         pct = slam.edge(f);
         let span = (slam.a / slam.b.max(0.1) - 1.0).max(0.01);
-        let fade = if hit { (1.0 - ht / (END - HIT - 6.0)).max(0.0) } else { 1.0 };
+        let fade = if hit {
+            (1.0 - ht / (END - HIT - 6.0)).max(0.0)
+        } else {
+            1.0
+        };
         heat = fade
             * if hit {
                 (-ht / 14.0).exp()
@@ -349,11 +443,16 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
                 0.12 * ((f - ARM) / (GO - ARM)).clamp(0.0, 1.0)
             } else {
                 (slam.a / pct.max(slam.b).max(0.1) - 1.0) / span
-            }.max(0.0);
+            }
+            .max(0.0);
         if !hit && f >= GO {
             heat = heat.max(0.12);
         }
-        let speed = if hit { 0.0 } else { (slam.edge(f) - slam.edge(f - 1.0)).abs() / slam.top_speed };
+        let speed = if hit {
+            0.0
+        } else {
+            (slam.edge(f) - slam.edge(f - 1.0)).abs() / slam.top_speed
+        };
         head = fade
             * if hit {
                 (-ht / 5.0).exp()
@@ -361,7 +460,11 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
                 0.3 * ((f - ARM) / (GO - ARM)).clamp(0.0, 1.0) + 0.7 * (speed * 1.5).min(1.0)
             };
         trail = (n as f64 * 0.5).min(speed * n as f64 * 0.6);
-        glint = if hit && ht < 9.0 { (-ht / 2.2).exp() } else { 0.0 };
+        glint = if hit && ht < 9.0 {
+            (-ht / 2.2).exp()
+        } else {
+            0.0
+        };
         afterglow = if !hit && f >= GO { 1.0 } else { 0.0 };
     } else {
         // going back down
@@ -376,7 +479,12 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
         // the result line, the diamond flashing white as it lands
         let mut label = slam.line(p);
         let flash = (-(f - HIT) / 4.0).exp();
-        label[1] = Cell { ch: '◆', fg: Some(style::blend(p.text, style::hot(p), flash)), bg: None, bold: f - HIT < 12.0 };
+        label[1] = Cell {
+            ch: '◆',
+            fg: Some(style::blend(p.text, style::hot(p), flash)),
+            bg: None,
+            bold: f - HIT < 12.0,
+        };
         label
     } else {
         // under way: a breathing diamond, the words shimmering
@@ -385,10 +493,19 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
         let glyph = ['◇', '◈', '◆'][((pulse * 3.0) as usize).min(2)];
         let mut label = vec![
             Cell::new(' '),
-            Cell { ch: glyph, fg: Some(style::blend(p.dim, style::hot(p), 0.2 + 0.8 * pulse)), bg: None, bold: pulse > 0.66 },
+            Cell {
+                ch: glyph,
+                fg: Some(style::blend(p.dim, style::hot(p), 0.2 + 0.8 * pulse)),
+                bg: None,
+                bold: pulse > 0.66,
+            },
             Cell::new(' '),
         ];
-        for (ch, colour) in slam.doing.chars().zip(shimmer(slam.doing.chars().count(), secs, p)) {
+        for (ch, colour) in slam
+            .doing
+            .chars()
+            .zip(shimmer(slam.doing.chars().count(), secs, p))
+        {
             label.push(Cell::fg(ch, &colour));
         }
         label
@@ -402,7 +519,21 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
             rows[2][x - 8 + i] = Cell::fg(ch, p.dim);
         }
     }
-    for (i, cell) in bar(pct, n, p, heat, head, trail, glint, afterglow, slam.a / 100.0 * n as f64, kind).into_iter().enumerate() {
+    for (i, cell) in bar(
+        pct,
+        n,
+        p,
+        heat,
+        head,
+        trail,
+        glint,
+        afterglow,
+        slam.a / 100.0 * n as f64,
+        kind,
+    )
+    .into_iter()
+    .enumerate()
+    {
         if x + i < width {
             rows[2][x + i] = cell;
         }
@@ -410,7 +541,12 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
     let number = format!("{:>3}%", pct.round() as i64);
     for (i, ch) in number.chars().enumerate() {
         if x + n + 1 + i < width {
-            rows[2][x + n + 1 + i] = Cell { ch, fg: Some(style::blend(p.dim, style::hot(p), heat)), bg: None, bold: heat > 0.3 };
+            rows[2][x + n + 1 + i] = Cell {
+                ch,
+                fg: Some(style::blend(p.dim, style::hot(p), heat)),
+                bg: None,
+                bold: heat > 0.3,
+            };
         }
     }
 
@@ -418,7 +554,8 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
         // sparks: round font dots with a short fading tail
         let ht = f - HIT;
         let tip = x as f64 + slam.b / 100.0 * n as f64;
-        let mut lit_at: std::collections::HashMap<(i64, i64), (f64, char)> = std::collections::HashMap::new();
+        let mut lit_at: std::collections::HashMap<(i64, i64), (f64, char)> =
+            std::collections::HashMap::new();
         for &(vx, vy, life, delay) in &slam.sparks {
             let lt = ht - delay;
             if lt < 0.5 || lt > life {
@@ -456,13 +593,19 @@ pub fn stage(slam: &Slam, width: usize, p: &Palette, origin: (usize, usize), kin
                 // never between the label's words
                 let dim = style::blend(p.rule, p.accent, 0.4);
                 let bright = style::blend(p.accent, style::hot(p), lit);
-                rows[cy][cx] = Cell { ch: glyph, fg: Some(style::blend(&dim, &bright, 0.3 + 0.7 * lit)), bg: None, bold: lit > 0.7 };
+                rows[cy][cx] = Cell {
+                    ch: glyph,
+                    fg: Some(style::blend(&dim, &bright, 0.3 + 0.7 * lit)),
+                    bg: None,
+                    bold: lit > 0.7,
+                };
             }
         }
         if ht < 8.0 {
             // the impact shakes the stage by a column
             let mut rnd = Rng(f as u64);
-            let shake = (((rnd.next() - 0.5) * 3.2 * (-ht / 3.5).exp()).round() as i64).clamp(-1, 1);
+            let shake =
+                (((rnd.next() - 0.5) * 3.2 * (-ht / 3.5).exp()).round() as i64).clamp(-1, 1);
             for row in rows.iter_mut() {
                 if shake > 0 {
                     row.insert(0, Cell::new(' '));

@@ -5,11 +5,11 @@
 //! is spoken to over HTTP (a POST per message, answered as JSON or as an event stream). `${NAME}` in env and
 //! headers is taken from the environment. A server's own requests are answered "not supported".
 
-use crate::daemon;
 use crate::config::truthy;
+use crate::daemon;
 use crate::pyjson::{indented, py_str, unicode};
 use crate::settings::{read_settings, save_setting};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -57,7 +57,9 @@ pub fn expand(value: &Value) -> String {
         let after = &rest[start + 2..];
         let name_len = after
             .char_indices()
-            .take_while(|(i, c)| c.is_ascii_alphabetic() || *c == '_' || (*i > 0 && c.is_ascii_digit()))
+            .take_while(|(i, c)| {
+                c.is_ascii_alphabetic() || *c == '_' || (*i > 0 && c.is_ascii_digit())
+            })
             .count();
         if name_len > 0 && after[name_len..].starts_with('}') {
             out.push_str(&rest[..start]);
@@ -74,7 +76,9 @@ pub fn expand(value: &Value) -> String {
 
 /// The usable servers of a config, in file order.
 pub fn servers(settings: &Map<String, Value>) -> Vec<(String, Value)> {
-    let Some(Value::Object(found)) = settings.get("mcp_servers") else { return Vec::new() };
+    let Some(Value::Object(found)) = settings.get("mcp_servers") else {
+        return Vec::new();
+    };
     found
         .iter()
         .filter(|(_, spec)| spec.is_object() && (truthy(&spec["command"]) || truthy(&spec["url"])))
@@ -87,7 +91,10 @@ pub fn describe(spec: &Value) -> String {
         return py_str(&spec["url"]);
     }
     let args = spec["args"].as_array().into_iter().flatten().map(py_str);
-    std::iter::once(py_str(&spec["command"])).chain(args).collect::<Vec<_>>().join(" ")
+    std::iter::once(py_str(&spec["command"]))
+        .chain(args)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn is_persistent_stdio(spec: &Value) -> bool {
@@ -133,18 +140,39 @@ impl Stdio {
     fn start(spec: &Value) -> Result<Stdio> {
         let literal = truthy(&spec["_literal"]);
         let command = py_str(&spec["command"]);
-        let args: Vec<String> = spec["args"].as_array().into_iter().flatten().map(py_str).collect();
+        let args: Vec<String> = spec["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(py_str)
+            .collect();
         let mut cmd = Command::new(&command);
-        cmd.args(&args).stdin(ProcStdio::piped()).stdout(ProcStdio::piped()).stderr(ProcStdio::piped());
+        cmd.args(&args)
+            .stdin(ProcStdio::piped())
+            .stdout(ProcStdio::piped())
+            .stderr(ProcStdio::piped());
         for (key, value) in spec["env"].as_object().into_iter().flatten() {
-            cmd.env(key, if literal { py_str(value) } else { expand(value) });
+            cmd.env(
+                key,
+                if literal {
+                    py_str(value)
+                } else {
+                    expand(value)
+                },
+            );
         }
         if truthy(&spec["cwd"]) {
             cmd.current_dir(py_str(&spec["cwd"]));
         }
         let mut child = cmd.spawn().map_err(|e| {
-            let argv: Vec<String> = std::iter::once(command.clone()).chain(args.iter().cloned()).collect();
-            McpError(format!("could not start `{}` ({})", argv.join(" "), io_reason(&e)))
+            let argv: Vec<String> = std::iter::once(command.clone())
+                .chain(args.iter().cloned())
+                .collect();
+            McpError(format!(
+                "could not start `{}` ({})",
+                argv.join(" "),
+                io_reason(&e)
+            ))
         })?;
         let errors = Arc::new(Mutex::new(VecDeque::new()));
         let (sender, inbox) = mpsc::channel();
@@ -172,24 +200,39 @@ impl Stdio {
         let done = stderr_done.clone();
         std::thread::spawn(move || {
             for raw in BufReader::new(stderr).split(b'\n').map_while(|r| r.ok()) {
-                push_error(&stderr_errors, String::from_utf8_lossy(&raw).trim_end().to_string());
+                push_error(
+                    &stderr_errors,
+                    String::from_utf8_lossy(&raw).trim_end().to_string(),
+                );
             }
             done.store(true, Ordering::SeqCst);
         });
         let stdin = child.stdin.take();
-        Ok(Stdio { child, stdin, inbox, errors, stderr_done })
+        Ok(Stdio {
+            child,
+            stdin,
+            inbox,
+            errors,
+            stderr_done,
+        })
     }
 
     fn said(&self) -> String {
         let lines: Vec<String> = lock(&self.errors).iter().cloned().collect();
         let all = lines.join("\n");
         let tail = all.trim();
-        if tail.is_empty() { String::new() } else { format!("; it said:\n{}", tail_chars(tail, 2000)) }
+        if tail.is_empty() {
+            String::new()
+        } else {
+            format!("; it said:\n{}", tail_chars(tail, 2000))
+        }
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
         let stopped = |me: &Stdio| McpError(format!("the server stopped{}", me.said()));
-        let Some(stdin) = self.stdin.as_mut() else { return Err(stopped(self)) };
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(stopped(self));
+        };
         let line = format!("{}\n", unicode(message));
         match stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()) {
             Ok(()) => Ok(()),
@@ -200,16 +243,22 @@ impl Stdio {
     fn receive(&mut self, timeout: Duration) -> Result<Value> {
         match self.inbox.recv_timeout(timeout) {
             Ok(Some(message)) => Ok(message),
-            Err(RecvTimeoutError::Timeout) => {
-                fail(format!("no answer from the server in {} seconds{}", fmt_g(timeout.as_secs_f64()), self.said()))
-            }
+            Err(RecvTimeoutError::Timeout) => fail(format!(
+                "no answer from the server in {} seconds{}",
+                fmt_g(timeout.as_secs_f64()),
+                self.said()
+            )),
             Ok(None) | Err(RecvTimeoutError::Disconnected) => {
                 let status = self.wait_for_exit(Duration::from_secs(5));
                 let deadline = Instant::now() + Duration::from_millis(500);
                 while !self.stderr_done.load(Ordering::SeqCst) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                fail(format!("the server stopped (exit status {}){}", status, self.said()))
+                fail(format!(
+                    "the server stopped (exit status {}){}",
+                    status,
+                    self.said()
+                ))
             }
         }
     }
@@ -222,7 +271,9 @@ impl Stdio {
                     let (code, signal) = crate::platform::exit_code_parts(status);
                     return exit_status_text(code, signal);
                 }
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
                 _ => return "unknown".to_string(),
             }
         }
@@ -234,7 +285,9 @@ impl Stdio {
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
                 _ => break,
             }
         }
@@ -252,7 +305,11 @@ fn push_error(errors: &Mutex<VecDeque<String>>, line: String) {
 }
 
 fn fmt_g(seconds: f64) -> String {
-    if seconds.fract() == 0.0 { format!("{}", seconds as i64) } else { format!("{seconds}") }
+    if seconds.fract() == 0.0 {
+        format!("{}", seconds as i64)
+    } else {
+        format!("{seconds}")
+    }
 }
 
 /// A server at a URL: each message is a POST; its answer is one JSON message, or an event stream of them.
@@ -268,9 +325,16 @@ struct Http {
 impl Http {
     fn start(spec: &Value, timeout: Duration) -> Http {
         let literal = truthy(&spec["_literal"]);
-        let headers =
-            spec["headers"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), if literal { py_str(v) } else { expand(v) })).collect();
-        let agent = ureq::AgentBuilder::new().timeout_connect(timeout).timeout_read(timeout).build();
+        let headers = spec["headers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), if literal { py_str(v) } else { expand(v) }))
+            .collect();
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .build();
         Http {
             url: py_str(&spec["url"]),
             headers,
@@ -305,14 +369,20 @@ impl Http {
                 let detail = detail.trim();
                 return fail(format!(
                     "the server answered HTTP {code}{}",
-                    if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    }
                 ));
             }
             Err(ureq::Error::Transport(t)) => {
                 let os_error = std::error::Error::source(&t)
                     .and_then(|e| e.downcast_ref::<std::io::Error>())
                     .and_then(|e| Some(format!("[Errno {}] {}", e.raw_os_error()?, io_reason(e))));
-                let reason = os_error.or_else(|| t.message().map(str::to_string)).unwrap_or_else(|| t.to_string());
+                let reason = os_error
+                    .or_else(|| t.message().map(str::to_string))
+                    .unwrap_or_else(|| t.to_string());
                 return fail(format!("could not reach {} ({reason})", self.url));
             }
         };
@@ -321,7 +391,8 @@ impl Http {
         }
         let kind = response.content_type().to_string();
         let url = self.url.clone();
-        let unreachable = move |e: std::io::Error| McpError(format!("could not reach {url} ({})", io_reason(&e)));
+        let unreachable =
+            move |e: std::io::Error| McpError(format!("could not reach {url} ({})", io_reason(&e)));
         let mut reader = BufReader::new(response.into_reader());
         if kind == "text/event-stream" {
             let mut data: Vec<String> = Vec::new();
@@ -356,16 +427,18 @@ impl Http {
 
     fn take(&mut self, text: &str) {
         match serde_json::from_str::<Value>(text) {
-            Ok(Value::Array(items)) => self.inbox.extend(items.into_iter().filter(Value::is_object)),
+            Ok(Value::Array(items)) => self
+                .inbox
+                .extend(items.into_iter().filter(Value::is_object)),
             Ok(message) if message.is_object() => self.inbox.push_back(message),
             _ => {}
         }
     }
 
     fn receive(&mut self) -> Result<Value> {
-        self.inbox
-            .pop_front()
-            .ok_or_else(|| McpError("the server's answer did not hold the reply that was asked for".to_string()))
+        self.inbox.pop_front().ok_or_else(|| {
+            McpError("the server's answer did not hold the reply that was asked for".to_string())
+        })
     }
 }
 
@@ -418,7 +491,11 @@ impl Client {
         } else {
             Transport::Stdio(Stdio::start(spec)?)
         };
-        let mut client = Client { transport, timeout, last_id: 0 };
+        let mut client = Client {
+            transport,
+            timeout,
+            last_id: 0,
+        };
         if let Err(e) = client.handshake() {
             client.transport.close();
             return Err(e);
@@ -433,9 +510,16 @@ impl Client {
                    "clientInfo": {"name": "handfree", "version": env!("CARGO_PKG_VERSION")}}),
         )?;
         if let Transport::Http(http) = &mut self.transport {
-            http.version = Some(hello["protocolVersion"].as_str().filter(|v| !v.is_empty()).unwrap_or(PROTOCOL).into());
+            http.version = Some(
+                hello["protocolVersion"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(PROTOCOL)
+                    .into(),
+            );
         }
-        self.transport.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        self.transport
+            .send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -456,7 +540,10 @@ impl Client {
                         json!({"error": {"code": -32601, "message": "not supported by this client"}})
                     };
                     let mut answer = json!({"jsonrpc": "2.0", "id": id});
-                    answer.as_object_mut().unwrap().extend(reply.as_object().unwrap().clone());
+                    answer
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(reply.as_object().unwrap().clone());
                     self.transport.send(&answer)?;
                 }
                 continue;
@@ -466,9 +553,17 @@ impl Client {
             }
             if truthy(&message["error"]) {
                 let err = &message["error"];
-                return fail(if err.is_object() { py_str(&err["message"]) } else { py_str(err) });
+                return fail(if err.is_object() {
+                    py_str(&err["message"])
+                } else {
+                    py_str(err)
+                });
             }
-            return Ok(if message["result"].is_object() { message["result"].clone() } else { json!({}) });
+            return Ok(if message["result"].is_object() {
+                message["result"].clone()
+            } else {
+                json!({})
+            });
         }
     }
 }
@@ -478,10 +573,19 @@ impl McpSession for Client {
         let mut found = Vec::new();
         let mut cursor = Value::Null;
         for _ in 0..50 {
-            let params = if truthy(&cursor) { json!({"cursor": cursor}) } else { json!({}) };
+            let params = if truthy(&cursor) {
+                json!({"cursor": cursor})
+            } else {
+                json!({})
+            };
             let page = self.request("tools/list", params)?;
             found.extend(
-                page["tools"].as_array().into_iter().flatten().filter(|t| t.is_object() && truthy(&t["name"])).cloned(),
+                page["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| t.is_object() && truthy(&t["name"]))
+                    .cloned(),
             );
             cursor = page["nextCursor"].clone();
             if !truthy(&cursor) {
@@ -509,7 +613,9 @@ pub fn open_client(name: &str, spec: &Value, timeout: Duration) -> Result<Box<dy
         return crate::acp_mcp::open_client(name, spec, timeout);
     }
     if is_persistent_stdio(spec) {
-        return Ok(Box::new(daemon::PersistentClient::open(name, spec, timeout)?));
+        return Ok(Box::new(daemon::PersistentClient::open(
+            name, spec, timeout,
+        )?));
     }
     Ok(Box::new(Client::open(spec, timeout)?))
 }
@@ -540,7 +646,9 @@ fn base64_decode(text: &str) -> Vec<u8> {
 }
 
 fn fresh_temp_dir() -> PathBuf {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
     let dir = std::env::temp_dir().join(format!("handfree-mcp-{}-{nanos:08x}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -548,22 +656,52 @@ fn fresh_temp_dir() -> PathBuf {
 
 fn safe_extension(mime: &str) -> String {
     let subtype = mime.split_once('/').map_or(mime, |(_, sub)| sub);
-    let ext = subtype.split('+').next().unwrap_or("").split(';').next().unwrap_or("").trim().to_lowercase();
-    let safe = (1..=10).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let ext = subtype
+        .split('+')
+        .next()
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let safe = (1..=10).contains(&ext.len())
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     if safe { ext } else { "bin".to_string() }
 }
 
 /// A tool's result as text: its text parts, and for anything else where it was saved or what it is.
 pub fn result_text(result: &Value, save_dir: Option<&Path>) -> String {
     let mut out: Vec<String> = Vec::new();
-    for part in result["content"].as_array().into_iter().flatten().filter(|p| p.is_object()) {
+    for part in result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p.is_object())
+    {
         let kind = part["type"].as_str().unwrap_or("");
         if kind == "text" {
-            out.push(if part.get("text").is_some() { py_str(&part["text"]) } else { String::new() });
+            out.push(if part.get("text").is_some() {
+                py_str(&part["text"])
+            } else {
+                String::new()
+            });
         } else if (kind == "image" || kind == "audio") && truthy(&part["data"]) {
-            let mime = if truthy(&part["mimeType"]) { py_str(&part["mimeType"]) } else { "application/octet-stream".into() };
-            let folder = save_dir.map(Path::to_path_buf).unwrap_or_else(fresh_temp_dir);
-            let path = folder.join(format!("{kind}-{}.{}", out.len() + 1, safe_extension(&mime)));
+            let mime = if truthy(&part["mimeType"]) {
+                py_str(&part["mimeType"])
+            } else {
+                "application/octet-stream".into()
+            };
+            let folder = save_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(fresh_temp_dir);
+            let path = folder.join(format!(
+                "{kind}-{}.{}",
+                out.len() + 1,
+                safe_extension(&mime)
+            ));
             let bytes = base64_decode(&py_str(&part["data"]));
             out.push(match std::fs::write(&path, bytes) {
                 Ok(()) => format!("[{kind} ({mime}) saved to {}]", path.display()),
@@ -571,7 +709,11 @@ pub fn result_text(result: &Value, save_dir: Option<&Path>) -> String {
             });
         } else if kind == "resource" && part["resource"].is_object() {
             let res = &part["resource"];
-            out.push(if res["text"].is_null() { format!("[resource {}]", py_str(&res["uri"])) } else { py_str(&res["text"]) });
+            out.push(if res["text"].is_null() {
+                format!("[resource {}]", py_str(&res["uri"]))
+            } else {
+                py_str(&res["text"])
+            });
         } else if kind == "resource_link" {
             out.push(format!("[resource {}]", py_str(&part["uri"])));
         } else {
@@ -597,14 +739,24 @@ pub fn note(names: &[String], command: &str) -> String {
 
 /// How a command the model runs reaches this program: `handfree` when that name on PATH is this binary, else its path.
 pub fn own_command() -> String {
-    let Ok(me) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return "handfree".to_string() };
-    let on_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).any(
-        |dir| dir.join("handfree").canonicalize().is_ok_and(|found| found == me),
-    );
+    let Ok(me) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
+        return "handfree".to_string();
+    };
+    let on_path = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .any(|dir| {
+            dir.join("handfree")
+                .canonicalize()
+                .is_ok_and(|found| found == me)
+        });
     let shown = me.to_string_lossy();
     if on_path {
         "handfree".to_string()
-    } else if shown.bytes().all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./-_".contains(&b)) {
+    } else if shown
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./-_".contains(&b))
+    {
         shown.into_owned()
     } else {
         format!("'{}'", shown.replace('\'', "'\"'\"'"))
@@ -613,7 +765,10 @@ pub fn own_command() -> String {
 
 /// The `<mcp_servers>` block for a session's first message, or nothing when no server is set up.
 pub fn context_note() -> Option<String> {
-    let names: Vec<String> = servers(&read_settings().unwrap_or_default()).into_iter().map(|(n, _)| n).collect();
+    let names: Vec<String> = servers(&read_settings().unwrap_or_default())
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
     (!names.is_empty()).then(|| note(&names, &format!("{} mcp", own_command())))
 }
 
@@ -649,14 +804,22 @@ fn parse_options(args: &[String]) -> std::result::Result<Parsed, String> {
             Some((flag, value)) => (flag, Some(value.to_string())),
             None => (arg.as_str(), None),
         };
-        let mut value = || inline.clone().or_else(|| iter.next().cloned()).ok_or(format!("{flag} needs a value"));
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| iter.next().cloned())
+                .ok_or(format!("{flag} needs a value"))
+        };
         match flag {
             "--url" => parsed.url = Some(value()?),
             "--header" => parsed.headers.push(value()?),
             "--env" => parsed.env.push(value()?),
             "--timeout" => {
                 let text = value()?;
-                parsed.timeout = Some(text.parse().map_err(|_| format!("--timeout: invalid number {text:?}"))?);
+                parsed.timeout = Some(
+                    text.parse()
+                        .map_err(|_| format!("--timeout: invalid number {text:?}"))?,
+                );
             }
             "--persistent" => parsed.persistent = true,
             "--json" => parsed.json = true,
@@ -682,7 +845,9 @@ fn name_is_valid(name: &str) -> bool {
 fn name_value_pairs(items: &[String]) -> std::result::Result<Map<String, Value>, String> {
     let mut pairs = Map::new();
     for item in items {
-        let (key, value) = item.split_once('=').ok_or(format!("'{item}' is not NAME=VALUE."))?;
+        let (key, value) = item
+            .split_once('=')
+            .ok_or(format!("'{item}' is not NAME=VALUE."))?;
         pairs.insert(key.to_string(), json!(value));
     }
     Ok(pairs)
@@ -698,8 +863,13 @@ pub fn run(args: &[String]) -> i32 {
         Some((action, rest)) => (action.as_str(), rest),
         None => ("list", args),
     };
-    if !matches!(action, "list" | "add" | "remove" | "tools" | "call" | "_daemon") {
-        return usage_error(&format!("invalid choice: '{action}' (choose from list, add, remove, tools, call)"));
+    if !matches!(
+        action,
+        "list" | "add" | "remove" | "tools" | "call" | "_daemon"
+    ) {
+        return usage_error(&format!(
+            "invalid choice: '{action}' (choose from list, add, remove, tools, call)"
+        ));
     }
     let parsed = match parse_options(rest) {
         Ok(parsed) => parsed,
@@ -712,15 +882,19 @@ pub fn run(args: &[String]) -> i32 {
     };
     // Inside an ACP session (FREEHAND_SESSION) the client supplies servers of its own, reached through its
     // broker; what it dropped is a tombstone the broker refuses.
-    let session = std::env::var("FREEHAND_SESSION").ok().filter(|s| !s.is_empty());
+    let session = std::env::var("FREEHAND_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty());
     let known = match &session {
-        Some(dir) if matches!(action, "list" | "tools" | "call") => match crate::acp_mcp::servers(&settings, Path::new(dir)) {
-            Ok(found) => found,
-            Err(e) => {
-                eprintln!("{e}");
-                return 1;
+        Some(dir) if matches!(action, "list" | "tools" | "call") => {
+            match crate::acp_mcp::servers(&settings, Path::new(dir)) {
+                Ok(found) => found,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
             }
-        },
+        }
         _ => servers(&settings),
     };
     let positional = |n: usize| parsed.positionals.get(n).map(String::as_str);
@@ -728,16 +902,27 @@ pub fn run(args: &[String]) -> i32 {
         "list" => list(&known),
         "add" => add(&parsed, raw),
         "remove" => {
-            let Some(name) = positional(0) else { return usage_error("remove needs a server name") };
+            let Some(name) = positional(0) else {
+                return usage_error("remove needs a server name");
+            };
             remove(name, raw)
         }
         _ => {
-            let Some(name) = positional(0) else { return usage_error(&format!("{action} needs a server name")) };
+            let Some(name) = positional(0) else {
+                return usage_error(&format!("{action} needs a server name"));
+            };
             let Some((_, spec)) = known.iter().find(|(n, _)| n == name) else {
                 let hint = if known.is_empty() {
                     "; none is set up (`handfree mcp add`).".to_string()
                 } else {
-                    format!("; there are: {}.", known.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "))
+                    format!(
+                        "; there are: {}.",
+                        known
+                            .iter()
+                            .map(|(n, _)| n.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
                 };
                 eprintln!("No MCP server is called '{name}'{hint}");
                 return 2;
@@ -746,7 +931,9 @@ pub fn run(args: &[String]) -> i32 {
             match action {
                 "_daemon" => daemon::serve(name, spec, seconds(daemon::DAEMON_IDLE_S)),
                 "call" => {
-                    let Some(tool) = positional(1) else { return usage_error("call needs a tool name") };
+                    let Some(tool) = positional(1) else {
+                        return usage_error("call needs a tool name");
+                    };
                     call(name, spec, tool, positional(2).unwrap_or("{}"), timeout)
                 }
                 _ => tools(name, spec, positional(1), parsed.json, timeout),
@@ -767,21 +954,31 @@ fn list(known: &[(String, Value)]) -> i32 {
         println!("{name}  {}{tag}", describe(spec));
     }
     if known.is_empty() {
-        println!("No MCP servers. Add one with `handfree mcp add NAME -- COMMAND [ARGS...]` or `handfree mcp add NAME --url URL`.");
+        println!(
+            "No MCP servers. Add one with `handfree mcp add NAME -- COMMAND [ARGS...]` or `handfree mcp add NAME --url URL`."
+        );
     }
     0
 }
 
 fn add(parsed: &Parsed, mut raw: Map<String, Value>) -> i32 {
-    let (env, headers) = match (name_value_pairs(&parsed.env), name_value_pairs(&parsed.headers)) {
+    let (env, headers) = match (
+        name_value_pairs(&parsed.env),
+        name_value_pairs(&parsed.headers),
+    ) {
         (Ok(env), Ok(headers)) => (env, headers),
         (Err(m), _) | (_, Err(m)) => {
             eprintln!("{m}");
             return 2;
         }
     };
-    let Some(name) = parsed.positionals.first() else { return usage_error("add needs a server name") };
-    let argv: Vec<&String> = parsed.positionals[1..].iter().chain(&parsed.after_dashes).collect();
+    let Some(name) = parsed.positionals.first() else {
+        return usage_error("add needs a server name");
+    };
+    let argv: Vec<&String> = parsed.positionals[1..]
+        .iter()
+        .chain(&parsed.after_dashes)
+        .collect();
     if !name_is_valid(name) {
         eprintln!("A server's name is letters, digits, `_`, `.` and `-`.");
         return 2;
@@ -839,18 +1036,23 @@ fn call(name: &str, spec: &Value, tool: &str, text: &str, timeout: Duration) -> 
     } else {
         text.to_string()
     };
-    let arguments = match serde_json::from_str::<Value>(if text.trim().is_empty() { "{}" } else { &text }) {
-        Ok(arguments) => arguments,
-        Err(_) => {
-            eprintln!("The arguments are not valid JSON ({}).", crate::pyjson::decode_error(&text));
-            return 2;
-        }
-    };
+    let arguments =
+        match serde_json::from_str::<Value>(if text.trim().is_empty() { "{}" } else { &text }) {
+            Ok(arguments) => arguments,
+            Err(_) => {
+                eprintln!(
+                    "The arguments are not valid JSON ({}).",
+                    crate::pyjson::decode_error(&text)
+                );
+                return 2;
+            }
+        };
     if !arguments.is_object() {
         eprintln!("The arguments must be a JSON object, e.g. '{{\"path\": \"README.md\"}}'.");
         return 2;
     }
-    let outcome = open_client(name, spec, timeout).and_then(|mut client| client.call(tool, &arguments));
+    let outcome =
+        open_client(name, spec, timeout).and_then(|mut client| client.call(tool, &arguments));
     match outcome {
         Ok(result) => {
             println!("{}", result_text(&result, None));
@@ -877,16 +1079,43 @@ fn tools(name: &str, spec: &Value, tool: Option<&str>, as_json: bool, timeout: D
     } else if let Some(wanted) = tool {
         let Some(found) = tools.iter().find(|t| t["name"].as_str() == Some(wanted)) else {
             let names: Vec<String> = tools.iter().map(|t| py_str(&t["name"])).collect();
-            eprintln!("{name} has no tool '{wanted}'; it has: {}.", names.join(", "));
+            eprintln!(
+                "{name} has no tool '{wanted}'; it has: {}.",
+                names.join(", ")
+            );
             return 1;
         };
-        let description = if truthy(&found["description"]) { py_str(&found["description"]) } else { String::new() };
-        let schema = if truthy(&found["inputSchema"]) { found["inputSchema"].clone() } else { json!({}) };
-        println!("{}\n{}\n\nInput schema:\n{}", py_str(&found["name"]), description.trim(), indented(&schema));
+        let description = if truthy(&found["description"]) {
+            py_str(&found["description"])
+        } else {
+            String::new()
+        };
+        let schema = if truthy(&found["inputSchema"]) {
+            found["inputSchema"].clone()
+        } else {
+            json!({})
+        };
+        println!(
+            "{}\n{}\n\nInput schema:\n{}",
+            py_str(&found["name"]),
+            description.trim(),
+            indented(&schema)
+        );
     } else {
         for t in &tools {
-            let description = if truthy(&t["description"]) { py_str(&t["description"]) } else { String::new() };
-            let first: String = description.trim().lines().next().unwrap_or("").chars().take(160).collect();
+            let description = if truthy(&t["description"]) {
+                py_str(&t["description"])
+            } else {
+                String::new()
+            };
+            let first: String = description
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect();
             println!("{}  {first}", py_str(&t["name"]));
         }
         if tools.is_empty() {
@@ -904,7 +1133,10 @@ mod tests {
     fn expand_takes_names_from_the_environment_and_blanks_unset_ones() {
         // SAFETY: a test sets one variable before it starts any thread that reads the environment.
         unsafe { std::env::set_var("HANDFREE_TEST_EXPAND", "secret-1") };
-        assert_eq!(expand(&json!("Bearer ${HANDFREE_TEST_EXPAND}!")), "Bearer secret-1!");
+        assert_eq!(
+            expand(&json!("Bearer ${HANDFREE_TEST_EXPAND}!")),
+            "Bearer secret-1!"
+        );
         assert_eq!(expand(&json!("a${HANDFREE_TEST_SURELY_UNSET}b")), "ab");
         assert_eq!(expand(&json!("${1bad} ${ }")), "${1bad} ${ }");
         assert_eq!(expand(&json!(5)), "5");
@@ -913,13 +1145,19 @@ mod tests {
     #[test]
     fn only_entries_with_a_command_or_a_url_are_servers() {
         let settings = json!({"mcp_servers": {"files": {"command": "x"}, "docs": {"url": "http://y"}, "broken": {}, "odd": 3}});
-        let names: Vec<String> = servers(settings.as_object().unwrap()).into_iter().map(|(n, _)| n).collect();
+        let names: Vec<String> = servers(settings.as_object().unwrap())
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
         assert_eq!(names, ["files", "docs"]);
     }
 
     #[test]
     fn describe_joins_the_command_with_its_arguments_or_shows_the_url() {
-        assert_eq!(describe(&json!({"command": "npx", "args": ["-y", "pkg"]})), "npx -y pkg");
+        assert_eq!(
+            describe(&json!({"command": "npx", "args": ["-y", "pkg"]})),
+            "npx -y pkg"
+        );
         assert_eq!(describe(&json!({"url": "http://x/mcp"})), "http://x/mcp");
     }
 
@@ -931,9 +1169,22 @@ mod tests {
         let result = json!({"content": [{"type": "text", "text": "a chart"},
                                         {"type": "image", "data": png, "mimeType": "image/png"}]});
         let text = result_text(&result, Some(&dir));
-        assert_eq!(text, format!("a chart\n[image (image/png) saved to {}]", dir.join("image-2.png").display()));
-        assert!(std::fs::read(dir.join("image-2.png")).unwrap().starts_with(b"\x89PNG"));
-        assert_eq!(result_text(&json!({"content": [], "structuredContent": {"n": 1}}), None), "{\n \"n\": 1\n}");
+        assert_eq!(
+            text,
+            format!(
+                "a chart\n[image (image/png) saved to {}]",
+                dir.join("image-2.png").display()
+            )
+        );
+        assert!(
+            std::fs::read(dir.join("image-2.png"))
+                .unwrap()
+                .starts_with(b"\x89PNG")
+        );
+        assert_eq!(
+            result_text(&json!({"content": [], "structuredContent": {"n": 1}}), None),
+            "{\n \"n\": 1\n}"
+        );
     }
 
     #[test]
@@ -945,7 +1196,10 @@ mod tests {
             {"type": "resource", "resource": {"uri": "file:///b"}},
             {"type": "resource_link", "uri": "file:///c"},
             {"type": "weird", "n": 1}]});
-        assert_eq!(result_text(&result, None), "body\n[resource file:///b]\n[resource file:///c]\n{\"type\": \"weird\", \"n\": 1}");
+        assert_eq!(
+            result_text(&result, None),
+            "body\n[resource file:///b]\n[resource file:///c]\n{\"type\": \"weird\", \"n\": 1}"
+        );
     }
 
     #[test]

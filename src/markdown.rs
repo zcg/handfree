@@ -26,7 +26,10 @@ fn encode_url(url: &str) -> String {
         let keep = b.is_ascii_alphanumeric() || b";/?:@&=+$,-_.!~*'()#".contains(&b);
         if keep {
             out.push(b as char);
-        } else if b == b'%' && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit) && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+        } else if b == b'%'
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+        {
             out.push('%');
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -38,16 +41,38 @@ fn encode_url(url: &str) -> String {
 
 fn link_allowed(url: &str, image: bool) -> bool {
     let low = url.trim().to_ascii_lowercase();
-    let bad = ["vbscript:", "javascript:", "file:", "data:"].iter().any(|p| low.starts_with(p));
-    !bad || (image && ["data:image/gif", "data:image/png", "data:image/jpeg", "data:image/webp"].iter().any(|p| low.starts_with(p)))
+    let bad = ["vbscript:", "javascript:", "file:", "data:"]
+        .iter()
+        .any(|p| low.starts_with(p));
+    !bad || (image
+        && [
+            "data:image/gif",
+            "data:image/png",
+            "data:image/jpeg",
+            "data:image/webp",
+        ]
+        .iter()
+        .any(|p| low.starts_with(p)))
 }
 
 fn is_inline_start(event: &Event) -> bool {
     matches!(
         event,
-        Event::Text(_) | Event::Code(_) | Event::SoftBreak | Event::HardBreak | Event::InlineHtml(_) | Event::InlineMath(_)
-            | Event::DisplayMath(_) | Event::FootnoteReference(_)
-            | Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+        Event::Text(_)
+            | Event::Code(_)
+            | Event::SoftBreak
+            | Event::HardBreak
+            | Event::InlineHtml(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_)
+            | Event::FootnoteReference(_)
+            | Event::Start(
+                Tag::Emphasis
+                    | Tag::Strong
+                    | Tag::Strikethrough
+                    | Tag::Link { .. }
+                    | Tag::Image { .. }
+            )
     )
 }
 
@@ -69,12 +94,23 @@ struct Image {
 /// Whether the event is part of a paragraph's inline content (opening or closing).
 fn is_inline(event: &Event) -> bool {
     is_inline_start(event)
-        || matches!(event, Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image))
+        || matches!(
+            event,
+            Event::End(
+                TagEnd::Emphasis
+                    | TagEnd::Strong
+                    | TagEnd::Strikethrough
+                    | TagEnd::Link
+                    | TagEnd::Image
+            )
+        )
 }
 
 pub fn render(source: &str) -> String {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let spans: Vec<(Event, std::ops::Range<usize>)> = Parser::new_ext(source, options).into_offset_iter().collect();
+    let spans: Vec<(Event, std::ops::Range<usize>)> = Parser::new_ext(source, options)
+        .into_offset_iter()
+        .collect();
     let events: Vec<Event> = spans.iter().map(|(e, _)| e.clone()).collect();
     let mut out = String::new();
     let mut aligns: Vec<Alignment> = vec![];
@@ -98,8 +134,16 @@ pub fn render(source: &str) -> String {
                 Event::Text(t) | Event::Code(t) => img.alt.push_str(t),
                 Event::SoftBreak | Event::HardBreak => img.alt.push('\n'),
                 Event::End(TagEnd::Image) => {
-                    let title = if img.title.is_empty() { String::new() } else { format!(" title=\"{}\"", escape(&img.title)) };
-                    out.push_str(&format!("<img src=\"{}\" alt=\"{}\"{title} />", escape(&img.url), escape(&img.alt)));
+                    let title = if img.title.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" title=\"{}\"", escape(&img.title))
+                    };
+                    out.push_str(&format!(
+                        "<img src=\"{}\" alt=\"{}\"{title} />",
+                        escape(&img.url),
+                        escape(&img.alt)
+                    ));
                     image = None;
                 }
                 _ => {}
@@ -109,11 +153,21 @@ pub fn render(source: &str) -> String {
         }
         let block_start = matches!(
             event,
-            Event::Start(Tag::List(_) | Tag::BlockQuote(_) | Tag::CodeBlock(_) | Tag::Heading { .. } | Tag::Table(_) | Tag::HtmlBlock)
-                | Event::Rule
+            Event::Start(
+                Tag::List(_)
+                    | Tag::BlockQuote(_)
+                    | Tag::CodeBlock(_)
+                    | Tag::Heading { .. }
+                    | Tag::Table(_)
+                    | Tag::HtmlBlock
+            ) | Event::Rule
         );
         // markdown-it hides a tight item's paragraph and starts the next block on a new line.
-        if block_start && in_item > 0 && prev_inline && !matches!(event, Event::Start(Tag::CodeBlock(_))) {
+        if block_start
+            && in_item > 0
+            && prev_inline
+            && !matches!(event, Event::Start(Tag::CodeBlock(_)))
+        {
             out.push('\n');
         }
         match event {
@@ -123,16 +177,26 @@ pub fn render(source: &str) -> String {
             }
             Event::End(TagEnd::Paragraph) => out.push_str("</p>\n"),
             Event::Start(Tag::Heading { level, .. }) => {
-                out.push_str(&format!("<h{}>{}", *level as usize, gap(TagEnd::Heading(*level))));
+                out.push_str(&format!(
+                    "<h{}>{}",
+                    *level as usize,
+                    gap(TagEnd::Heading(*level))
+                ));
             }
-            Event::End(TagEnd::Heading(level)) => out.push_str(&format!("</h{}>\n", *level as usize)),
-            Event::Start(Tag::BlockQuote(kind)) => out.push_str(&format!("<blockquote>{}", gap(TagEnd::BlockQuote(*kind)))),
+            Event::End(TagEnd::Heading(level)) => {
+                out.push_str(&format!("</h{}>\n", *level as usize))
+            }
+            Event::Start(Tag::BlockQuote(kind)) => {
+                out.push_str(&format!("<blockquote>{}", gap(TagEnd::BlockQuote(*kind))))
+            }
             Event::End(TagEnd::BlockQuote(_)) => out.push_str("</blockquote>\n"),
             Event::Start(Tag::CodeBlock(kind)) => {
                 code_start = out.len();
                 indented_code = matches!(kind, CodeBlockKind::Indented);
                 let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_string(),
+                    CodeBlockKind::Fenced(info) => {
+                        info.split_whitespace().next().unwrap_or("").to_string()
+                    }
                     CodeBlockKind::Indented => String::new(),
                 };
                 if lang.is_empty() {
@@ -142,7 +206,11 @@ pub fn render(source: &str) -> String {
                 }
             }
             Event::End(TagEnd::CodeBlock) => {
-                if indented_code && out.len() > code_start && !out.ends_with('\n') && !out.ends_with('>') {
+                if indented_code
+                    && out.len() > code_start
+                    && !out.ends_with('\n')
+                    && !out.ends_with('>')
+                {
                     out.push('\n');
                 }
                 out.push_str("</code></pre>\n");
@@ -152,7 +220,9 @@ pub fn render(source: &str) -> String {
                 Some(_) => out.push_str("<ol>\n"),
                 None => out.push_str("<ul>\n"),
             },
-            Event::End(TagEnd::List(ordered)) => out.push_str(if *ordered { "</ol>\n" } else { "</ul>\n" }),
+            Event::End(TagEnd::List(ordered)) => {
+                out.push_str(if *ordered { "</ol>\n" } else { "</ul>\n" })
+            }
             Event::Start(Tag::Item) => {
                 in_item += 1;
                 out.push_str(&format!("<li>{}", gap(TagEnd::Item)));
@@ -165,7 +235,11 @@ pub fn render(source: &str) -> String {
                 aligns = a.clone();
                 out.push_str("<table>\n");
             }
-            Event::End(TagEnd::Table) => out.push_str(if out.ends_with("</thead>\n") { "</table>\n" } else { "</tbody>\n</table>\n" }),
+            Event::End(TagEnd::Table) => out.push_str(if out.ends_with("</thead>\n") {
+                "</table>\n"
+            } else {
+                "</tbody>\n</table>\n"
+            }),
             Event::Start(Tag::TableHead) => {
                 in_head = true;
                 cell = 0;
@@ -201,16 +275,36 @@ pub fn render(source: &str) -> String {
                 tildes.push(double);
                 out.push_str(if double { "<s>" } else { "~" });
             }
-            Event::End(TagEnd::Strikethrough) => out.push_str(if tildes.pop() == Some(true) { "</s>" } else { "~" }),
-            Event::Start(Tag::Link { link_type, dest_url, title, .. }) => {
-                let url = if *link_type == LinkType::Email { format!("mailto:{dest_url}") } else { dest_url.to_string() };
+            Event::End(TagEnd::Strikethrough) => out.push_str(if tildes.pop() == Some(true) {
+                "</s>"
+            } else {
+                "~"
+            }),
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                ..
+            }) => {
+                let url = if *link_type == LinkType::Email {
+                    format!("mailto:{dest_url}")
+                } else {
+                    dest_url.to_string()
+                };
                 let allowed = link_allowed(&url, false);
                 link_open.push(allowed);
                 if !allowed {
                     out.push('[');
                 } else {
-                    let title = if title.is_empty() { String::new() } else { format!(" title=\"{}\"", escape(title)) };
-                    out.push_str(&format!("<a href=\"{}\"{title}>", escape(&encode_url(&url))));
+                    let title = if title.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" title=\"{}\"", escape(title))
+                    };
+                    out.push_str(&format!(
+                        "<a href=\"{}\"{title}>",
+                        escape(&encode_url(&url))
+                    ));
                 }
             }
             Event::End(TagEnd::Link) => {
@@ -222,9 +316,19 @@ pub fn render(source: &str) -> String {
                     out.push_str(&escape(raw.rfind("](").map_or("]", |at| &raw[at..])));
                 }
             }
-            Event::Start(Tag::Image { dest_url, title, .. }) => {
-                let url = if link_allowed(dest_url, true) { encode_url(dest_url) } else { String::new() };
-                image = Some(Image { url, title: title.to_string(), alt: String::new() });
+            Event::Start(Tag::Image {
+                dest_url, title, ..
+            }) => {
+                let url = if link_allowed(dest_url, true) {
+                    encode_url(dest_url)
+                } else {
+                    String::new()
+                };
+                image = Some(Image {
+                    url,
+                    title: title.to_string(),
+                    alt: String::new(),
+                });
             }
             Event::Start(Tag::HtmlBlock) => out.push_str("<p>"),
             Event::End(TagEnd::HtmlBlock) => {

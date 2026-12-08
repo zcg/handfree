@@ -5,19 +5,19 @@
 //! reports into the thread in the log, and answers the input area's questions (what the model is doing, what the
 //! footer shows, what a paste stands for).
 
-use super::{duration, style, InputArea, Line, Pick, Read, ScreenLog, Style};
-use crossterm::{cursor, queue, terminal};
-use std::io::Write;
+use super::{InputArea, Line, Pick, Read, ScreenLog, Style, duration, style};
 use crate::agent::{Agent, Stop};
 use crate::connections;
 use crate::inputs;
 use crate::meter;
-use crate::session;
 use crate::providers::ProviderKind;
+use crate::session;
 use crate::settings;
 use crate::{cancel, home, platform, pyjson, usercommands};
 use base64::Engine;
-use serde_json::{json, Map, Value};
+use crossterm::{cursor, queue, terminal};
+use serde_json::{Map, Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -144,16 +144,31 @@ pub struct Interactive {
 }
 
 impl Interactive {
-    pub fn open(dir: &Path, cwd: &Path, overrides: &Map<String, Value>, first: Option<String>) -> Result<Interactive, String> {
-        let mut agent = Agent::open(dir).map_err(|e| format!("cannot open the session {}: {e}", dir.display()))?;
+    pub fn open(
+        dir: &Path,
+        cwd: &Path,
+        overrides: &Map<String, Value>,
+        first: Option<String>,
+    ) -> Result<Interactive, String> {
+        let mut agent = Agent::open(dir)
+            .map_err(|e| format!("cannot open the session {}: {e}", dir.display()))?;
         agent.log_to_stderr = false;
         let resumed = agent.start()?;
         agent.cfg.update(overrides);
         agent.login_hint = login_hint_for(&agent.cfg).into(); // a failed sign-in is fixed from here, without leaving
         let settings = settings::load_settings();
-        let theme_setting = settings.get("theme").and_then(Value::as_str).unwrap_or("auto").to_string();
+        let theme_setting = settings
+            .get("theme")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .to_string();
         let theme = style::detect(Some(&theme_setting), None);
-        let bar_kind = settings.get("context_bar").and_then(Value::as_str).filter(|name| meter::KINDS.contains(name)).and_then(meter::Kind::parse).unwrap_or(meter::Kind::Wide);
+        let bar_kind = settings
+            .get("context_bar")
+            .and_then(Value::as_str)
+            .filter(|name| meter::KINDS.contains(name))
+            .and_then(meter::Kind::parse)
+            .unwrap_or(meter::Kind::Wide);
         let fresh = !resumed || agent.items.is_empty();
         let mut interactive = Interactive {
             dir: dir.to_path_buf(),
@@ -176,7 +191,10 @@ impl Interactive {
             context_estimate: None,
             theme,
             theme_setting,
-            mouse: settings.get("mouse").and_then(Value::as_bool).unwrap_or(true),
+            mouse: settings
+                .get("mouse")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             bar_kind,
             vim: settings.get("editor_mode").and_then(Value::as_str) == Some("vim"),
             prefill: String::new(),
@@ -199,10 +217,17 @@ impl Interactive {
     /// The commands the `/` menu lists: the session's own, then the ones that are messages (yours, the project's
     /// when it is trusted, the skills by name).
     pub fn menu_commands(&self) -> Vec<(String, String)> {
-        let mut commands = COMMANDS.iter().map(|(name, about)| (name.to_string(), about.to_string())).collect::<Vec<_>>();
+        let mut commands = COMMANDS
+            .iter()
+            .map(|(name, about)| (name.to_string(), about.to_string()))
+            .collect::<Vec<_>>();
         let taken: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
         for command in usercommands::available(&self.cwd, self.trusted(), &taken) {
-            let about = if command.kind == usercommands::Kind::Skill { format!("{} (skill)", command.description) } else { command.description };
+            let about = if command.kind == usercommands::Kind::Skill {
+                format!("{} (skill)", command.description)
+            } else {
+                command.description
+            };
             commands.push((format!("/{}", command.name), about));
         }
         commands
@@ -239,7 +264,14 @@ impl Interactive {
 
     fn user(log: &mut ScreenLog, p: &style::Palette, text: &str, labels: &[String]) {
         let mut line = Line::new();
-        line.add(&format!("{DOT} "), Style { fg: Some(p.accent.to_string()), bold: true, ..Style::default() });
+        line.add(
+            &format!("{DOT} "),
+            Style {
+                fg: Some(p.accent.to_string()),
+                bold: true,
+                ..Style::default()
+            },
+        );
         for (i, part) in text.split('\n').enumerate() {
             if i > 0 {
                 line.add(&format!("\n{PIPE} "), Style::fg(p.rule));
@@ -257,14 +289,24 @@ impl Interactive {
     fn close_turn(log: &mut ScreenLog, p: &style::Palette, text: &str, ok: bool) {
         let mut line = Line::new();
         line.add(CLOSE, Style::fg(p.rule));
-        line.add(if ok { "✓ " } else { "✗ " }, Style::fg(if ok { p.ok } else { p.err }));
+        line.add(
+            if ok { "✓ " } else { "✗ " },
+            Style::fg(if ok { p.ok } else { p.err }),
+        );
         line.add(text, Style::fg(p.dim));
         Self::print(log, &line);
     }
 
     /// What the agent reports, turned into the thread in the log. Runs on the working thread, so it only queues
     /// what to print; `drain` prints it on the thread that draws.
-    fn observe(kind: &str, data: &Value, live: &Arc<Mutex<Live>>, events: &Arc<Mutex<Vec<(String, Value)>>>, generation: u64, current: &Arc<std::sync::atomic::AtomicU64>) {
+    fn observe(
+        kind: &str,
+        data: &Value,
+        live: &Arc<Mutex<Live>>,
+        events: &Arc<Mutex<Vec<(String, Value)>>>,
+        generation: u64,
+        current: &Arc<std::sync::atomic::AtomicU64>,
+    ) {
         if current.load(Ordering::SeqCst) != generation {
             return;
         }
@@ -293,32 +335,65 @@ impl Interactive {
                 "tool_start" => {
                     let name = data["name"].as_str().unwrap_or_default().to_string();
                     let args = &data["args"];
-                    let shown = args["description"].as_str().or_else(|| args["command"].as_str()).unwrap_or(name.as_str()).to_string();
-                    live.doing = if name == "bash" { "Running a command".into() } else { format!("Calling {name}") };
+                    let shown = args["description"]
+                        .as_str()
+                        .or_else(|| args["command"].as_str())
+                        .unwrap_or(name.as_str())
+                        .to_string();
+                    live.doing = if name == "bash" {
+                        "Running a command".into()
+                    } else {
+                        format!("Calling {name}")
+                    };
                     live.tool = Some((name.clone(), shown.clone()));
                     live.writing = false;
                     live.block = None;
-                    events.lock().unwrap().push(("tool".into(), json!({"name": name, "shown": shown})));
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(("tool".into(), json!({"name": name, "shown": shown})));
                 }
                 "tool_end" => {
                     live.tool = None;
                     live.doing = "Thinking".into();
                     let result = data["result"].as_str().unwrap_or_default().to_string();
-                    events.lock().unwrap().push(("result".into(), json!(result)));
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(("result".into(), json!(result)));
                 }
                 "retry" => {
-                    live.doing = format!("Retrying: {}", data["reason"].as_str().unwrap_or_default());
+                    live.doing =
+                        format!("Retrying: {}", data["reason"].as_str().unwrap_or_default());
                     events.lock().unwrap().push(("retry".into(), data.clone()));
                 }
                 "transport_fallback" => {
                     live.doing = "Reconnecting".into();
-                    events.lock().unwrap().push(("note".into(), json!("The connection dropped; trying again.")));
+                    events.lock().unwrap().push((
+                        "note".into(),
+                        json!("The connection dropped; trying again."),
+                    ));
                 }
                 "compaction_start" => live.doing = "Compacting the context".into(),
-                "compaction" => events.lock().unwrap().push(("compaction".into(), data.clone())),
-                "compaction_failed" => events.lock().unwrap().push(("note".into(), json!(format!("Compaction failed: {}", data["error"].as_str().unwrap_or_default())))),
-                "transcript_edit" => events.lock().unwrap().push(("transcript_edit".into(), data.clone())),
-                "delivered" => events.lock().unwrap().push(("delivered".into(), data.clone())),
+                "compaction" => events
+                    .lock()
+                    .unwrap()
+                    .push(("compaction".into(), data.clone())),
+                "compaction_failed" => events.lock().unwrap().push((
+                    "note".into(),
+                    json!(format!(
+                        "Compaction failed: {}",
+                        data["error"].as_str().unwrap_or_default()
+                    )),
+                )),
+                "transcript_edit" => events
+                    .lock()
+                    .unwrap()
+                    .push(("transcript_edit".into(), data.clone())),
+                "delivered" => events
+                    .lock()
+                    .unwrap()
+                    .push(("delivered".into(), data.clone())),
                 "login" => events.lock().unwrap().push(("login".into(), data.clone())),
                 "log" => {}
                 _ => {}
@@ -334,7 +409,8 @@ impl Interactive {
         // loop is not draining while the turn runs, and the reply was never shown. That is invisible to a build and
         // to any test that does not run a turn, so make it loud in a debug build.
         debug_assert!(
-            queued.iter().any(|(kind, _)| kind == "turn") || !self.turn_finished.load(Ordering::SeqCst),
+            queued.iter().any(|(kind, _)| kind == "turn")
+                || !self.turn_finished.load(Ordering::SeqCst),
             "the turn ended but its output was never drained: `read` must call `drain` on every pass"
         );
         if queued.iter().any(|(kind, _)| kind == "turn") {
@@ -365,12 +441,18 @@ impl Interactive {
                     let first = lines.next().unwrap_or_default();
                     let mut line = Line::new();
                     line.add(CLOSE, Style::fg(p.rule));
-                    line.add(&style::fit(first, log.width.saturating_sub(6).max(10)), Style::fg(p.dim));
+                    line.add(
+                        &style::fit(first, log.width.saturating_sub(6).max(10)),
+                        Style::fg(p.dim),
+                    );
                     Self::print(log, &line);
                     for extra in lines.take(3) {
                         let mut line = Line::new();
                         line.add(&format!("{PIPE}    "), Style::fg(p.rule));
-                        line.add(&style::fit(extra, log.width.saturating_sub(8).max(10)), Style::fg(p.dim));
+                        line.add(
+                            &style::fit(extra, log.width.saturating_sub(8).max(10)),
+                            Style::fg(p.dim),
+                        );
                         Self::print(log, &line);
                     }
                 }
@@ -378,7 +460,14 @@ impl Interactive {
                     self.flush_reply(log, p);
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
-                    line.add(&format!("retrying: {} (in {}s)", data["reason"].as_str().unwrap_or_default(), pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0))), Style::fg(p.warn));
+                    line.add(
+                        &format!(
+                            "retrying: {} (in {}s)",
+                            data["reason"].as_str().unwrap_or_default(),
+                            pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0))
+                        ),
+                        Style::fg(p.warn),
+                    );
                     Self::print(log, &line);
                 }
                 "note" => {
@@ -389,7 +478,13 @@ impl Interactive {
                     self.flush_reply(log, p);
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
-                    line.add(&format!("context compacted ({} → {} items)", data["old_items"], data["new_items"]), Style::fg(p.dim));
+                    line.add(
+                        &format!(
+                            "context compacted ({} → {} items)",
+                            data["old_items"], data["new_items"]
+                        ),
+                        Style::fg(p.dim),
+                    );
                     Self::print(log, &line);
                 }
                 "login" => {
@@ -409,7 +504,15 @@ impl Interactive {
                     Self::user(log, p, &text, &[]);
                 }
                 "unsent" => {
-                    let models: Vec<String> = data.as_array().map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect()).unwrap_or_default();
+                    let models: Vec<String> = data
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let mut restored: Vec<String> = Vec::new();
                     for model in models {
                         let typed = match self.sent_as.iter().position(|(_, m)| m == &model) {
@@ -422,8 +525,23 @@ impl Interactive {
                         restored.push(typed);
                     }
                     if !restored.is_empty() {
-                        let firsts: Vec<String> = restored.iter().map(|t| t.lines().next().unwrap_or_default().chars().take(60).collect()).collect();
-                        Self::say(log, p, &format!("Not sent: {} · back in the input", firsts.join(" / ")), "dim");
+                        let firsts: Vec<String> = restored
+                            .iter()
+                            .map(|t| {
+                                t.lines()
+                                    .next()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(60)
+                                    .collect()
+                            })
+                            .collect();
+                        Self::say(
+                            log,
+                            p,
+                            &format!("Not sent: {} · back in the input", firsts.join(" / ")),
+                            "dim",
+                        );
                         self.unsent = Some(restored.join("\n\n"));
                     }
                 }
@@ -457,12 +575,27 @@ impl Interactive {
     /// The share of the context window the session is using. `None` only when no usable window is configured:
     /// before the first response this is an estimate from the transcript, so the bar is never blank.
     fn context_level(&self) -> Option<f64> {
-        let window = self.agent.cfg.number("context_window").filter(|w| *w > 0.0)?;
-        let used = self.agent.meta.get("last_context_tokens").and_then(Value::as_f64).unwrap_or(0.0);
+        let window = self
+            .agent
+            .cfg
+            .number("context_window")
+            .filter(|w| *w > 0.0)?;
+        let used = self
+            .agent
+            .meta
+            .get("last_context_tokens")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
         if let Some((share, at)) = self.context_estimate
-            && Some(at) == self.agent.meta.get("last_context_tokens").and_then(Value::as_i64) {
-                return Some(share.clamp(0.0, 1.0));
-            }
+            && Some(at)
+                == self
+                    .agent
+                    .meta
+                    .get("last_context_tokens")
+                    .and_then(Value::as_i64)
+        {
+            return Some(share.clamp(0.0, 1.0));
+        }
         if used > 0.0 {
             return Some((used / window).clamp(0.0, 1.0));
         }
@@ -477,19 +610,38 @@ impl Interactive {
         let after_tokens = data["tokens_after_est"].as_f64();
         if let (Some(before), Some(window), Some(tokens)) = (before, window, after_tokens) {
             let after = (tokens / window).min(1.0);
-            self.context_estimate = Some((after, self.agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0)));
+            self.context_estimate = Some((
+                after,
+                self.agent
+                    .meta
+                    .get("last_context_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            ));
             // A fresh session has a real baseline of 0 now, so a zero-token event must not announce an edit.
             if (after - before).abs() <= f64::EPSILON {
                 return;
             }
             let note = crate::export::edit_note(data);
             if (after - before).abs() > 0.005 && !data["viewed"].as_bool().unwrap_or(false) {
-                self.slam_request = Some((before, after, note.clone(), data["when"].as_str() != Some("between turns")));
+                self.slam_request = Some((
+                    before,
+                    after,
+                    note.clone(),
+                    data["when"].as_str() != Some("between turns"),
+                ));
             }
             let p = self.palette();
             let mut line = Line::new();
             line.add(" ◆ ", Style::fg(p.text));
-            line.add("The model edited its own context", Style { fg: Some(p.text.to_string()), bold: true, ..Style::default() });
+            line.add(
+                "The model edited its own context",
+                Style {
+                    fg: Some(p.text.to_string()),
+                    bold: true,
+                    ..Style::default()
+                },
+            );
             line.add(&format!(" · {note}"), Style::fg(p.dim));
             Self::print(log, &line);
         }
@@ -528,7 +680,10 @@ impl Interactive {
         self.busy.store(true, Ordering::SeqCst);
         self.deferred_notice = false;
         self.turn_t0 = home::now();
-        *self.live.lock().unwrap() = Live { doing: "Thinking".into(), ..Live::default() };
+        *self.live.lock().unwrap() = Live {
+            doing: "Thinking".into(),
+            ..Live::default()
+        };
         let generation = self.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let current = self.turn_gen.clone();
         let (live, events, busy) = (self.live.clone(), self.events.clone(), self.busy.clone());
@@ -539,7 +694,8 @@ impl Interactive {
         let t0 = self.turn_t0;
         let mut text = text;
         if self.fresh {
-            text = session::context_block(&self.cwd, self.trusted(), self.agent.cfg.text("shell")) + &text;
+            text = session::context_block(&self.cwd, self.trusted(), self.agent.cfg.text("shell"))
+                + &text;
             self.fresh = false;
         }
         std::thread::spawn(move || {
@@ -547,7 +703,10 @@ impl Interactive {
                 Ok(agent) => agent,
                 Err(e) => {
                     if current.load(Ordering::SeqCst) == generation {
-                        events.lock().unwrap().push(("note".into(), json!(format!("cannot open the session: {e}"))));
+                        events.lock().unwrap().push((
+                            "note".into(),
+                            json!(format!("cannot open the session: {e}")),
+                        ));
                     }
                     finished.store(false, Ordering::SeqCst);
                     busy.store(false, Ordering::SeqCst);
@@ -559,7 +718,10 @@ impl Interactive {
             agent.steerable = true;
             if agent.start().is_err() {
                 if current.load(Ordering::SeqCst) == generation {
-                    events.lock().unwrap().push(("note".into(), json!("the session could not be loaded")));
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(("note".into(), json!("the session could not be loaded")));
                 }
                 finished.store(false, Ordering::SeqCst);
                 busy.store(false, Ordering::SeqCst);
@@ -569,7 +731,9 @@ impl Interactive {
             {
                 let (live, events) = (live.clone(), events.clone());
                 let current = current.clone();
-                agent.set_observer(Box::new(move |kind, data| Interactive::observe(kind, data, &live, &events, generation, &current)));
+                agent.set_observer(Box::new(move |kind, data| {
+                    Interactive::observe(kind, data, &live, &events, generation, &current)
+                }));
             }
             // The turn goes through `submit` either way, so it takes the session lock, syncs, flushes the harness
             // notes, journals the message and saves the transcript; with images, the message is the text and then
@@ -583,7 +747,11 @@ impl Interactive {
                     parts.push(part);
                 }
             }
-            let outcome = if parts.is_empty() { agent.submit(&text) } else { agent.submit_with_images(&text, &parts) };
+            let outcome = if parts.is_empty() {
+                agent.submit(&text)
+            } else {
+                agent.submit_with_images(&text, &parts)
+            };
             if current.load(Ordering::SeqCst) == generation {
                 report(outcome, &events, t0);
             }
@@ -596,7 +764,10 @@ impl Interactive {
                 inbox.take().into_iter().map(|(text, _)| text).collect()
             };
             if !unsent.is_empty() && current.load(Ordering::SeqCst) == generation {
-                events.lock().unwrap().push(("unsent".into(), json!(unsent)));
+                events
+                    .lock()
+                    .unwrap()
+                    .push(("unsent".into(), json!(unsent)));
             }
         });
     }
@@ -634,13 +805,29 @@ impl Interactive {
     }
 
     fn add_image(&mut self, log: &mut ScreenLog, data: Vec<u8>, label: &str) -> String {
-        let limit = self.agent.cfg.number("image_max_bytes").unwrap_or(4_000_000.0) as usize;
+        let limit = self
+            .agent
+            .cfg
+            .number("image_max_bytes")
+            .unwrap_or(4_000_000.0) as usize;
         if crate::export::image_mime(&data).is_empty() {
-            Self::flash(log, self.palette(), &format!("{label} is not a png, jpeg, gif or webp image"));
+            Self::flash(
+                log,
+                self.palette(),
+                &format!("{label} is not a png, jpeg, gif or webp image"),
+            );
             return String::new();
         }
         if data.len() > limit {
-            Self::flash(log, self.palette(), &format!("{label} is {}, above the {} limit", Self::size_text(data.len()), Self::size_text(limit)));
+            Self::flash(
+                log,
+                self.palette(),
+                &format!(
+                    "{label} is {}, above the {} limit",
+                    Self::size_text(data.len()),
+                    Self::size_text(limit)
+                ),
+            );
             return String::new();
         }
         self.images.push((label.to_string(), data));
@@ -662,23 +849,37 @@ impl Interactive {
         while let Some(at) = rest.find("[Image #") {
             let tail = &rest[at + 8..];
             let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
-            let Some(n) = digits.parse::<usize>().ok().filter(|_| tail[digits.len()..].starts_with(']')) else {
+            let Some(n) = digits
+                .parse::<usize>()
+                .ok()
+                .filter(|_| tail[digits.len()..].starts_with(']'))
+            else {
                 rest = &rest[at + 8..];
                 continue;
             };
             if !seen.contains(&n) && n >= 1 && n <= self.images.len() {
                 seen.push(n);
                 let (label, data) = self.images[n - 1].clone();
-                labels.push(format!("[Image #{n}] {label} · {}", Self::size_text(data.len())));
+                labels.push(format!(
+                    "[Image #{n}] {label} · {}",
+                    Self::size_text(data.len())
+                ));
                 images.push((label, data));
             }
             rest = &rest[at + 8 + digits.len() + 1..];
         }
-        let max = self.agent.cfg.number("image_max_bytes").unwrap_or(4_000_000.0) as usize;
+        let max = self
+            .agent
+            .cfg
+            .number("image_max_bytes")
+            .unwrap_or(4_000_000.0) as usize;
         let (found, problems) = inputs::find_images(&text, &self.cwd, max);
         for (path, _) in found {
             if let Ok(data) = std::fs::read(&path) {
-                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 labels.push(format!("{name} · {}", Self::size_text(data.len())));
                 images.push((name, data));
             }
@@ -694,12 +895,23 @@ impl Interactive {
             self.shell(area, stripped);
             return None;
         }
-        let cmd = if literal || stripped.is_empty() { String::new() } else { stripped.split_whitespace().next().unwrap_or_default().to_string() };
+        let cmd = if literal || stripped.is_empty() {
+            String::new()
+        } else {
+            stripped
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
         let mut stripped = stripped.to_string();
         if let Some((alias, to)) = ALIASES.iter().find(|(a, _)| *a == cmd) {
             stripped = format!("{to}{}", &stripped[alias.len()..]);
         }
-        let cmd = ALIASES.iter().find(|(a, _)| *a == cmd).map_or(cmd, |(_, to)| to.to_string());
+        let cmd = ALIASES
+            .iter()
+            .find(|(a, _)| *a == cmd)
+            .map_or(cmd, |(_, to)| to.to_string());
         if stripped.starts_with('/') && COMMANDS.iter().any(|(name, _)| *name == cmd) {
             if self.busy() && !BUSY_OK.contains(&cmd.as_str()) {
                 // it cannot run mid-turn; back in the input, Enter runs it once the model is done. Say so once:
@@ -707,7 +919,14 @@ impl Interactive {
                 self.prefill = stripped.clone();
                 if !self.deferred_notice {
                     self.deferred_notice = true;
-                    Self::say(&mut area.log, self.palette(), &format!("{cmd} runs once the model is done; it is back in the input (esc stops the model)"), "dim");
+                    Self::say(
+                        &mut area.log,
+                        self.palette(),
+                        &format!(
+                            "{cmd} runs once the model is done; it is back in the input (esc stops the model)"
+                        ),
+                        "dim",
+                    );
                 }
                 return None;
             }
@@ -720,23 +939,45 @@ impl Interactive {
             model_text = usercommands::expand(&self.cwd, &stripped, self.trusted(), &taken);
         }
         if model_text.is_none() && is_command_name(&cmd) {
-            let near = self.menu_commands().into_iter().find(|(name, _)| name.starts_with(&cmd) || name.contains(cmd.trim_start_matches('/')));
-            Self::say(&mut area.log, self.palette(), &format!("No command {cmd}.{} /help lists them; a space first sends it to the model.", near.map_or(String::new(), |(n, _)| format!(" Did you mean {n}?"))), "warn");
+            let near = self.menu_commands().into_iter().find(|(name, _)| {
+                name.starts_with(&cmd) || name.contains(cmd.trim_start_matches('/'))
+            });
+            Self::say(
+                &mut area.log,
+                self.palette(),
+                &format!(
+                    "No command {cmd}.{} /help lists them; a space first sends it to the model.",
+                    near.map_or(String::new(), |(n, _)| format!(" Did you mean {n}?"))
+                ),
+                "warn",
+            );
             self.prefill = stripped;
             return None;
         }
         if !self.busy()
-            && let Some(problem) = settings::credentials_problem(&self.agent.cfg) {
-                // the message waits in the input while the person signs in
-                self.prefill = text.to_string();
-                Self::say(&mut area.log, self.palette(), &problem, "warn");
-                Self::say(&mut area.log, self.palette(), "Run /login here to sign in with ChatGPT, or /provider to add an API key; then press Enter to send your message.", "dim");
-                return None;
-            }
-        let (model_text, images, labels, problems) = self.compose(model_text.as_deref().unwrap_or(text));
+            && let Some(problem) = settings::credentials_problem(&self.agent.cfg)
+        {
+            // the message waits in the input while the person signs in
+            self.prefill = text.to_string();
+            Self::say(&mut area.log, self.palette(), &problem, "warn");
+            Self::say(
+                &mut area.log,
+                self.palette(),
+                "Run /login here to sign in with ChatGPT, or /provider to add an API key; then press Enter to send your message.",
+                "dim",
+            );
+            return None;
+        }
+        let (model_text, images, labels, problems) =
+            self.compose(model_text.as_deref().unwrap_or(text));
         if self.busy() {
             if !images.is_empty() {
-                Self::say(&mut area.log, self.palette(), "Images go with a new message once the model is done (esc stops it); your message is back in the input.", "warn");
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    "Images go with a new message once the model is done (esc stops it); your message is back in the input.",
+                    "warn",
+                );
                 self.prefill = text.to_string();
                 return None;
             }
@@ -754,29 +995,60 @@ impl Interactive {
     /// `!command` runs in your shell and the model gets the output with your next message; `!!command` only runs.
     fn shell(&mut self, area: &mut InputArea, text: &str) {
         let share = !text.starts_with("!!");
-        let command = if share { text[1..].trim() } else { text[2..].trim() }.to_string();
+        let command = if share {
+            text[1..].trim()
+        } else {
+            text[2..].trim()
+        }
+        .to_string();
         if command.is_empty() {
             return;
         }
-        let limit = self.agent.cfg.number("tool_output_max_chars").unwrap_or(40000.0) as usize;
+        let limit = self
+            .agent
+            .cfg
+            .number("tool_output_max_chars")
+            .unwrap_or(40000.0) as usize;
         let first = command.lines().next().unwrap_or_default();
         let label = format!("Running {}", first.chars().take(48).collect::<String>());
         let chunks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
         let tail_chunks = chunks.clone();
         let tail = Box::new(move || inputs::shown_so_far(&tail_chunks.lock().unwrap(), 200_000));
-        let (program, args) = crate::platform::shell(self.agent.cfg.text("shell")).map_or(("sh".to_string(), vec!["-c".to_string()]), |s| (s.program.display().to_string(), s.args.clone()));
+        let (program, args) = crate::platform::shell(self.agent.cfg.text("shell"))
+            .map_or(("sh".to_string(), vec!["-c".to_string()]), |s| {
+                (s.program.display().to_string(), s.args.clone())
+            });
         let work = Box::new({
             let (command, cwd, chunks) = (command.clone(), self.cwd.clone(), chunks.clone());
-            move || inputs::run_shell(&command, &cwd, None, limit, None, Some(&mut chunks.lock().unwrap()))
+            move || {
+                inputs::run_shell(
+                    &command,
+                    &cwd,
+                    None,
+                    limit,
+                    None,
+                    Some(&mut chunks.lock().unwrap()),
+                )
+            }
         });
         let (done, got) = super::wait(&mut area.log, self.palette(), &label, work, Some(tail));
         let _ = (program, args);
         if !done {
-            Self::say(&mut area.log, self.palette(), &format!("stopped: {}", first.chars().take(60).collect::<String>()), "warn");
+            Self::say(
+                &mut area.log,
+                self.palette(),
+                &format!("stopped: {}", first.chars().take(60).collect::<String>()),
+                "warn",
+            );
             return;
         }
         let Some(Ok((rc, output))) = got else {
-            Self::say(&mut area.log, self.palette(), "The command could not be run.", "err");
+            Self::say(
+                &mut area.log,
+                self.palette(),
+                "The command could not be run.",
+                "err",
+            );
             return;
         };
         let p = self.palette();
@@ -784,26 +1056,44 @@ impl Interactive {
         line.add(BRANCH, Style::fg(p.rule));
         line.add("$ ", Style::fg(p.shell));
         line.add(&command, Style::default());
-        line.add(&format!("  [exit {rc}]"), Style::fg(if rc == 0 { p.dim } else { p.err }));
+        line.add(
+            &format!("  [exit {rc}]"),
+            Style::fg(if rc == 0 { p.dim } else { p.err }),
+        );
         Self::print(&mut area.log, &line);
         for out in output.trim_end().split('\n').take(8) {
             let mut line = Line::new();
             line.add(&format!("{PIPE}    "), Style::fg(p.rule));
-            line.add(&style::fit(out, area.log.width.saturating_sub(8).max(10)), Style::fg(p.dim));
+            line.add(
+                &style::fit(out, area.log.width.saturating_sub(8).max(10)),
+                Style::fg(p.dim),
+            );
             Self::print(&mut area.log, &line);
         }
         if !share {
             return;
         }
-        let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
+        let shared = format!(
+            "I ran this command myself:\n$ {command}\n{}\n[exit {rc}]",
+            output.trim_end()
+        );
         if self.busy() {
             // the model sees the output at its next step, but it is not one of the person's queued messages
             self.inbox.lock().unwrap().push(shared.clone(), Vec::new());
         } else {
             self.agent.append_note(&shared);
         }
-        let later = if self.busy() { "at its next step" } else { "with your next message" };
-        Self::say(&mut area.log, self.palette(), &format!("The model will see this output {later} (!! runs without sharing)."), "dim");
+        let later = if self.busy() {
+            "at its next step"
+        } else {
+            "with your next message"
+        };
+        Self::say(
+            &mut area.log,
+            self.palette(),
+            &format!("The model will see this output {later} (!! runs without sharing)."),
+            "dim",
+        );
     }
 
     /// One of the session's own `/commands`. `Some(Read::Quit)` ends the session.
@@ -828,14 +1118,43 @@ impl Interactive {
                         Self::print(&mut area.log, &line);
                     }
                 }
-                Self::say(&mut area.log, self.palette(), "? on an empty input lists the keys.", "dim");
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    "? on an empty input lists the keys.",
+                    "dim",
+                );
             }
             "/status" => {
                 let m = self.agent.meta.clone();
                 let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
-                let share = self.context_level().map(|s| format!("{:.0}% of the window", s * 100.0)).unwrap_or_else(|| "not reported yet".into());
-                Self::say(&mut area.log, self.palette(), &format!("{} · {} · context {} ({share})", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none"), crate::export::kfmt(get("last_context_tokens") as f64)), "dim");
-                Self::say(&mut area.log, self.palette(), &format!("session in {} out {} · {} model calls · {} tool calls", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64), get("turn"), get("tool_calls")), "dim");
+                let share = self
+                    .context_level()
+                    .map(|s| format!("{:.0}% of the window", s * 100.0))
+                    .unwrap_or_else(|| "not reported yet".into());
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    &format!(
+                        "{} · {} · context {} ({share})",
+                        self.agent.cfg.model(),
+                        self.agent.cfg.text_or("reasoning_effort", "none"),
+                        crate::export::kfmt(get("last_context_tokens") as f64)
+                    ),
+                    "dim",
+                );
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    &format!(
+                        "session in {} out {} · {} model calls · {} tool calls",
+                        crate::export::kfmt(get("input_tokens") as f64),
+                        crate::export::kfmt(get("output_tokens") as f64),
+                        get("turn"),
+                        get("tool_calls")
+                    ),
+                    "dim",
+                );
                 if let Some(problem) = settings::credentials_problem(&self.agent.cfg) {
                     Self::say(&mut area.log, self.palette(), &problem, "warn");
                 }
@@ -843,54 +1162,167 @@ impl Interactive {
             "/usage" => {
                 let m = &self.agent.meta;
                 let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
-                let cost = if m.get("cost_known").is_none_or(crate::config::truthy) { format!(" · ${:.2}", m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)) } else { String::new() };
-                Self::say(&mut area.log, self.palette(), &format!("in {} (cached {}) · out {}{cost}", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("cached_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64)), "dim");
-                Self::say(&mut area.log, self.palette(), &format!("Your plan's usage page: {}", crate::auth::USAGE_URL), "dim");
+                let cost = if m.get("cost_known").is_none_or(crate::config::truthy) {
+                    format!(
+                        " · ${:.2}",
+                        m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)
+                    )
+                } else {
+                    String::new()
+                };
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    &format!(
+                        "in {} (cached {}) · out {}{cost}",
+                        crate::export::kfmt(get("input_tokens") as f64),
+                        crate::export::kfmt(get("cached_tokens") as f64),
+                        crate::export::kfmt(get("output_tokens") as f64)
+                    ),
+                    "dim",
+                );
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    &format!("Your plan's usage page: {}", crate::auth::USAGE_URL),
+                    "dim",
+                );
             }
             "/model" => self.model_picker(area, rest),
             "/provider" => self.provider_menu(area),
             "/effort" => {
                 let levels = ["low", "medium", "high", "xhigh", "max"];
-                let rows: Vec<(String, String)> = levels.iter().map(|l| (l.to_string(), String::new())).collect();
-                if let Pick::Row(i) = super::select(&mut area.log, p, &super::Question { title: "Reasoning effort", subtitle: "", rows: &rows, typed: None, keys: "" }, levels.iter().position(|l| *l == self.agent.cfg.text_or("reasoning_effort", "high")).unwrap_or(2), false) {
+                let rows: Vec<(String, String)> = levels
+                    .iter()
+                    .map(|l| (l.to_string(), String::new()))
+                    .collect();
+                if let Pick::Row(i) = super::select(
+                    &mut area.log,
+                    p,
+                    &super::Question {
+                        title: "Reasoning effort",
+                        subtitle: "",
+                        rows: &rows,
+                        typed: None,
+                        keys: "",
+                    },
+                    levels
+                        .iter()
+                        .position(|l| *l == self.agent.cfg.text_or("reasoning_effort", "high"))
+                        .unwrap_or(2),
+                    false,
+                ) {
                     self.set_config(area, "reasoning_effort", json!(levels[i]));
                 }
             }
             "/thinking" => {
                 let on = !self.agent.cfg.flag("show_thinking", false);
                 self.set_config(area, "show_thinking", json!(on));
-                Self::say(&mut area.log, self.palette(), if on { "Reasoning summaries are shown." } else { "Reasoning summaries are left out." }, "dim");
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    if on {
+                        "Reasoning summaries are shown."
+                    } else {
+                        "Reasoning summaries are left out."
+                    },
+                    "dim",
+                );
             }
             "/theme" => {
                 let names = style::THEMES;
-                let rows: Vec<(String, String)> = names.iter().map(|n| (n.to_string(), String::new())).collect();
-                if let Pick::Row(i) = super::select(&mut area.log, p, &super::Question { title: "Colours", subtitle: "auto follows the terminal's background", rows: &rows, typed: None, keys: "" }, names.iter().position(|n| *n == self.theme_setting.as_str()).unwrap_or(0), false) {
+                let rows: Vec<(String, String)> = names
+                    .iter()
+                    .map(|n| (n.to_string(), String::new()))
+                    .collect();
+                if let Pick::Row(i) = super::select(
+                    &mut area.log,
+                    p,
+                    &super::Question {
+                        title: "Colours",
+                        subtitle: "auto follows the terminal's background",
+                        rows: &rows,
+                        typed: None,
+                        keys: "",
+                    },
+                    names
+                        .iter()
+                        .position(|n| *n == self.theme_setting.as_str())
+                        .unwrap_or(0),
+                    false,
+                ) {
                     self.theme_setting = names[i].to_string();
                     self.theme = style::detect(Some(&self.theme_setting), None);
                     let _ = settings::save_setting("theme", json!(names[i]));
-                    Self::say(&mut area.log, self.palette(), &format!("Colours: {}", names[i]), "dim");
+                    Self::say(
+                        &mut area.log,
+                        self.palette(),
+                        &format!("Colours: {}", names[i]),
+                        "dim",
+                    );
                 }
             }
             "/vim" => {
                 self.vim = !self.vim;
-                let _ = settings::save_setting("editor_mode", json!(if self.vim { "vim" } else { "emacs" }));
-                Self::say(&mut area.log, self.palette(), if self.vim { "Vim keys in the input." } else { "The usual keys in the input." }, "dim");
+                let _ = settings::save_setting(
+                    "editor_mode",
+                    json!(if self.vim { "vim" } else { "emacs" }),
+                );
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    if self.vim {
+                        "Vim keys in the input."
+                    } else {
+                        "The usual keys in the input."
+                    },
+                    "dim",
+                );
             }
             "/mouse" => {
                 self.mouse = !self.mouse;
                 let _ = settings::save_setting("mouse", json!(self.mouse));
-                Self::say(&mut area.log, self.palette(), if self.mouse { "Mouse capture on: the wheel scrolls, a drag copies." } else { "Mouse capture off: the terminal's own selection works." }, "dim");
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    if self.mouse {
+                        "Mouse capture on: the wheel scrolls, a drag copies."
+                    } else {
+                        "Mouse capture off: the terminal's own selection works."
+                    },
+                    "dim",
+                );
             }
             "/new" => {
-                Self::say(&mut area.log, self.palette(), "Starting a new session is done from the command line: quit (Ctrl-D) and run `handfree` again.", "dim");
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    "Starting a new session is done from the command line: quit (Ctrl-D) and run `handfree` again.",
+                    "dim",
+                );
             }
             "/rename" => {
                 if rest.is_empty() {
-                    Self::say(&mut area.log, self.palette(), "Give the title after /rename.", "warn");
+                    Self::say(
+                        &mut area.log,
+                        self.palette(),
+                        "Give the title after /rename.",
+                        "warn",
+                    );
                 } else if let Err(e) = session::set_title(&self.dir, rest) {
-                    Self::say(&mut area.log, self.palette(), &format!("Not renamed: {e}"), "err");
+                    Self::say(
+                        &mut area.log,
+                        self.palette(),
+                        &format!("Not renamed: {e}"),
+                        "err",
+                    );
                 } else {
-                    Self::say(&mut area.log, self.palette(), &format!("Renamed to {rest}."), "dim");
+                    Self::say(
+                        &mut area.log,
+                        self.palette(),
+                        &format!("Renamed to {rest}."),
+                        "dim",
+                    );
                 }
             }
             "/login" => self.login(area),
@@ -900,9 +1332,24 @@ impl Interactive {
             "/export" => self.export(area, rest),
             "/copy" => self.copy_reply(area),
             "/context" => self.context(area),
-            "/mcp" => Self::say(&mut area.log, self.palette(), "MCP servers and tools: run `handfree mcp` in a terminal.", "dim"),
-            "/skills" => Self::say(&mut area.log, self.palette(), "Skills: run `handfree skills` in a terminal.", "dim"),
-            "/diff" | "/undo" => Self::say(&mut area.log, self.palette(), "File checkpoints (diff and undo) are not part of the interactive session yet; no files were touched.", "dim"),
+            "/mcp" => Self::say(
+                &mut area.log,
+                self.palette(),
+                "MCP servers and tools: run `handfree mcp` in a terminal.",
+                "dim",
+            ),
+            "/skills" => Self::say(
+                &mut area.log,
+                self.palette(),
+                "Skills: run `handfree skills` in a terminal.",
+                "dim",
+            ),
+            "/diff" | "/undo" => Self::say(
+                &mut area.log,
+                self.palette(),
+                "File checkpoints (diff and undo) are not part of the interactive session yet; no files were touched.",
+                "dim",
+            ),
             _ => {}
         }
         None
@@ -922,8 +1369,13 @@ impl Interactive {
     /// Everything the turn thread and the input area use comes from `self`, so a half switch cannot write to the old
     /// folder by accident.
     fn switch_to(&mut self, area: &mut InputArea, dir: &Path) -> Result<(), String> {
-        let info = crate::session::info(dir).ok_or_else(|| format!("{} is not a readable session", dir.display()))?;
-        let cwd = info.cwd().map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| self.cwd.clone());
+        let info = crate::session::info(dir)
+            .ok_or_else(|| format!("{} is not a readable session", dir.display()))?;
+        let cwd = info
+            .cwd()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.cwd.clone());
         let mut fresh = Interactive::open(dir, &cwd, &Map::new(), None)?;
         let (files, history, mut log) = fresh.parts();
         log.width = area.width.max(40);
@@ -975,17 +1427,38 @@ impl Interactive {
         if !rest.trim().is_empty() {
             match crate::session::find(rest.trim()) {
                 Some(dir) => {
-                    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let name = dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     match self.switch_to(area, &dir) {
-                        Ok(()) => Self::say(&mut area.log, self.palette(), &format!("Resumed {name}."), "dim"),
-                        Err(e) => Self::say(&mut area.log, self.palette(), &format!("Could not resume {name}: {e}"), "err"),
+                        Ok(()) => Self::say(
+                            &mut area.log,
+                            self.palette(),
+                            &format!("Resumed {name}."),
+                            "dim",
+                        ),
+                        Err(e) => Self::say(
+                            &mut area.log,
+                            self.palette(),
+                            &format!("Could not resume {name}: {e}"),
+                            "err",
+                        ),
                     }
                 }
-                None => Self::say(&mut area.log, p, &format!("No single session matches {rest}."), "err"),
+                None => Self::say(
+                    &mut area.log,
+                    p,
+                    &format!("No single session matches {rest}."),
+                    "err",
+                ),
             }
             return;
         }
-        let mut found: Vec<crate::session::SessionInfo> = crate::session::for_cwd(&self.cwd, true).into_iter().filter(|s| s.path != self.dir).collect();
+        let mut found: Vec<crate::session::SessionInfo> = crate::session::for_cwd(&self.cwd, true)
+            .into_iter()
+            .filter(|s| s.path != self.dir)
+            .collect();
         let local = found.len();
         let everywhere = local == 0;
         // Every folder's sessions are always offered, not only when this one is short: the browser lists them all,
@@ -1006,27 +1479,73 @@ impl Interactive {
         let rows: Vec<(String, String)> = found
             .iter()
             .map(|s| {
-                let title = if s.title.is_empty() { s.id.clone() } else { s.title.chars().take(60).collect::<String>() };
+                let title = if s.title.is_empty() {
+                    s.id.clone()
+                } else {
+                    s.title.chars().take(60).collect::<String>()
+                };
                 let when = crate::home::local_time(s.updated).minutes();
                 let place = match s.cwd() {
                     Some(c) if !crate::session::same_path(std::path::Path::new(&c), &self.cwd) => {
                         let path = std::path::Path::new(&c);
-                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.to_string());
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| c.to_string());
                         format!(" · {name}")
                     }
                     _ => String::new(),
                 };
-                (title, format!("{} · {}{} · {} turn(s)", s.id, when, place, s.turns))
+                (
+                    title,
+                    format!("{} · {}{} · {} turn(s)", s.id, when, place, s.turns),
+                )
             })
             .collect();
-        let subtitle = if everywhere { "No session in this folder: every folder's, newest first" } else if mixed { "This folder first, then other folders · Esc cancels" } else { "This folder · Esc cancels" };
-        if let Pick::Row(i) = super::select(&mut area.log, p, &super::Question { title: "Resume a session", subtitle, rows: &rows, typed: None, keys: "" }, 0, true) {
+        let subtitle = if everywhere {
+            "No session in this folder: every folder's, newest first"
+        } else if mixed {
+            "This folder first, then other folders · Esc cancels"
+        } else {
+            "This folder · Esc cancels"
+        };
+        if let Pick::Row(i) = super::select(
+            &mut area.log,
+            p,
+            &super::Question {
+                title: "Resume a session",
+                subtitle,
+                rows: &rows,
+                typed: None,
+                keys: "",
+            },
+            0,
+            true,
+        ) {
             let chosen = &found[i];
-            let name = chosen.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let title = if chosen.title.is_empty() { "untitled".to_string() } else { chosen.title.clone() };
+            let name = chosen
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let title = if chosen.title.is_empty() {
+                "untitled".to_string()
+            } else {
+                chosen.title.clone()
+            };
             match self.switch_to(area, &chosen.path) {
-                Ok(()) => Self::say(&mut area.log, self.palette(), &format!("Resumed {name} · {title}"), "dim"),
-                Err(e) => Self::say(&mut area.log, self.palette(), &format!("Could not resume {name}: {e}"), "err"),
+                Ok(()) => Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    &format!("Resumed {name} · {title}"),
+                    "dim",
+                ),
+                Err(e) => Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    &format!("Could not resume {name}: {e}"),
+                    "err",
+                ),
             }
         }
     }
@@ -1035,17 +1554,41 @@ impl Interactive {
     fn fork(&mut self, area: &mut InputArea) {
         let p = self.palette();
         if self.agent.items.is_empty() {
-            Self::say(&mut area.log, p, "Nothing to fork yet: send a message first.", "dim");
+            Self::say(
+                &mut area.log,
+                p,
+                "Nothing to fork yet: send a message first.",
+                "dim",
+            );
             return;
         }
-        let before = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let before = self
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         self.agent.save_transcript(true);
         match crate::session::fork(&self.dir) {
             Ok(dir) => {
-                let after = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let after = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 match self.switch_to(area, &dir) {
-                    Ok(()) => Self::say(&mut area.log, self.palette(), &format!("Forked into {after}; the conversation goes on here. {before} is kept as it was."), "dim"),
-                    Err(e) => Self::say(&mut area.log, self.palette(), &format!("Forked into {after}, but this session did not switch: {e}"), "err"),
+                    Ok(()) => Self::say(
+                        &mut area.log,
+                        self.palette(),
+                        &format!(
+                            "Forked into {after}; the conversation goes on here. {before} is kept as it was."
+                        ),
+                        "dim",
+                    ),
+                    Err(e) => Self::say(
+                        &mut area.log,
+                        self.palette(),
+                        &format!("Forked into {after}, but this session did not switch: {e}"),
+                        "err",
+                    ),
                 }
             }
             Err(e) => Self::say(&mut area.log, p, &format!("Could not fork: {e}"), "err"),
@@ -1055,9 +1598,16 @@ impl Interactive {
     /// /export [md|html|PATH]: the same text `handfree sessions export` writes, saved to a file.
     fn export(&mut self, area: &mut InputArea, rest: &str) {
         let p = self.palette();
-        let id = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = self
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let arg = rest.trim();
-        let mut path = if arg.is_empty() || arg.eq_ignore_ascii_case("md") || arg.eq_ignore_ascii_case("markdown") {
+        let mut path = if arg.is_empty()
+            || arg.eq_ignore_ascii_case("md")
+            || arg.eq_ignore_ascii_case("markdown")
+        {
             self.cwd.join(format!("freehand-{id}.md"))
         } else if arg.eq_ignore_ascii_case("html") {
             self.cwd.join(format!("freehand-{id}.html"))
@@ -1067,11 +1617,28 @@ impl Interactive {
         if !path.is_absolute() {
             path = self.cwd.join(path);
         }
-        let html = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
-        let text = if html { crate::export::export_html(&self.dir) } else { crate::export::export_markdown(&self.dir) };
+        let html = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+        let text = if html {
+            crate::export::export_html(&self.dir)
+        } else {
+            crate::export::export_markdown(&self.dir)
+        };
         match std::fs::write(&path, text) {
-            Ok(()) => Self::say(&mut area.log, p, &format!("Exported to {}", path.display()), "dim"),
-            Err(e) => Self::say(&mut area.log, p, &format!("Could not write {}: {e}", path.display()), "err"),
+            Ok(()) => Self::say(
+                &mut area.log,
+                p,
+                &format!("Exported to {}", path.display()),
+                "dim",
+            ),
+            Err(e) => Self::say(
+                &mut area.log,
+                p,
+                &format!("Could not write {}: {e}", path.display()),
+                "err",
+            ),
         }
     }
 
@@ -1132,7 +1699,11 @@ impl Interactive {
                         crate::export::kfmt(window as f64),
                         crate::export::kfmt(used as f64),
                         crate::export::kfmt(free as f64),
-                        if used == 0 { " · nothing sent yet" } else { "" }
+                        if used == 0 {
+                            " · nothing sent yet"
+                        } else {
+                            ""
+                        }
                     ),
                     "dim",
                 );
@@ -1150,13 +1721,26 @@ impl Interactive {
         let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
         let base = self.agent.cfg.text_or("api_base", kind.api_base());
         let token = self.agent.list_token();
-        let mut rows: Vec<(String, String)> = vec![(current.clone(), Self::model_detail("this session's model", &current))];
+        let mut rows: Vec<(String, String)> = vec![(
+            current.clone(),
+            Self::model_detail("this session's model", &current),
+        )];
         for name in connections::saved_models(&self.agent.cfg.0).unwrap_or_default() {
             if !rows.iter().any(|r| r.0 == name) {
-                rows.push((name.clone(), Self::model_detail("saved for this connection", &name)));
+                rows.push((
+                    name.clone(),
+                    Self::model_detail("saved for this connection", &name),
+                ));
             }
         }
-        let mut subtitle = format!("{provider} · {} · Enter picks · typing filters", if base.is_empty() { "the provider's address" } else { base.as_str() });
+        let mut subtitle = format!(
+            "{provider} · {} · Enter picks · typing filters",
+            if base.is_empty() {
+                "the provider's address"
+            } else {
+                base.as_str()
+            }
+        );
         match crate::models::refresh_models(token.as_deref().unwrap_or(""), &base, &provider) {
             Ok(models) => {
                 for model in models {
@@ -1175,13 +1759,29 @@ impl Interactive {
                         .filter(|s| !s.is_empty() && *s != name)
                         .unwrap_or_default()
                         .to_string();
-                    let note = if shown.is_empty() { "listed by the provider".to_string() } else { shown };
+                    let note = if shown.is_empty() {
+                        "listed by the provider".to_string()
+                    } else {
+                        shown
+                    };
                     rows.push((name.clone(), Self::model_detail(&note, &name)));
                 }
             }
             Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
         }
-        let pick = super::select(&mut area.log, p, &super::Question { title: "Switch the model", subtitle: &subtitle, rows: &rows, typed: Some(("Use “{}”", "a name the service did not list")), keys: "" }, 0, true);
+        let pick = super::select(
+            &mut area.log,
+            p,
+            &super::Question {
+                title: "Switch the model",
+                subtitle: &subtitle,
+                rows: &rows,
+                typed: Some(("Use “{}”", "a name the service did not list")),
+                keys: "",
+            },
+            0,
+            true,
+        );
         let name = match pick {
             Pick::Row(i) => rows[i].0.clone(),
             Pick::Typed(text) => text,
@@ -1192,14 +1792,24 @@ impl Interactive {
         }
         // A pick moves the session through `switch_api`, then the setting is written to this session's config.
         if let Err(e) = self.agent.switch_api(&name, &provider, &Map::new()) {
-            Self::say(&mut area.log, self.palette(), &format!("Not switched: {e}"), "err");
+            Self::say(
+                &mut area.log,
+                self.palette(),
+                &format!("Not switched: {e}"),
+                "err",
+            );
             return;
         }
         self.set_config(area, "model", json!(name));
         if let Some(window) = settings::context_window(&name) {
             self.set_config(area, "context_window", json!(window));
         }
-        Self::say(&mut area.log, self.palette(), &format!("Model: {name} (from the next turn)."), "dim");
+        Self::say(
+            &mut area.log,
+            self.palette(),
+            &format!("Model: {name} (from the next turn)."),
+            "dim",
+        );
     }
 
     /// What a model row says: its note, then the context window when a catalog knows the model.
@@ -1212,7 +1822,9 @@ impl Interactive {
 
     /// Whether an address is this machine: a local server may need no key at all, as fx allows.
     fn loopback(base: &str) -> bool {
-        let Some((scheme, rest)) = base.split_once("://") else { return false };
+        let Some((scheme, rest)) = base.split_once("://") else {
+            return false;
+        };
         if scheme != "http" && scheme != "https" {
             return false;
         }
@@ -1221,25 +1833,41 @@ impl Interactive {
             Some(open) => authority[open + 1..].split(']').next().unwrap_or(""),
             None => authority.split(':').next().unwrap_or(""),
         };
-        matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+        matches!(
+            host.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "::1"
+        )
     }
 
     /// /login: the ChatGPT browser sign-in, on a thread so the wheel, Esc and Ctrl-C keep working while it waits.
     /// The URL goes into the log as a line like any other, selectable with the mouse.
     fn login(&mut self, area: &mut InputArea) {
-        self.login_with(area, Arc::new(|url: &str| {
-            let _ = platform::open_with_default(url);
-        }));
+        self.login_with(
+            area,
+            Arc::new(|url: &str| {
+                let _ = platform::open_with_default(url);
+            }),
+        );
     }
 
     /// The sign-in itself; the opener is a parameter so the caller decides how the URL is opened.
     fn login_with(&mut self, area: &mut InputArea, open_browser: Arc<dyn Fn(&str) + Send + Sync>) {
         let p = self.palette();
         if self.logging_in.swap(true, Ordering::SeqCst) {
-            Self::say(&mut area.log, p, "A ChatGPT sign-in is already waiting for the browser.", "dim");
+            Self::say(
+                &mut area.log,
+                p,
+                "A ChatGPT sign-in is already waiting for the browser.",
+                "dim",
+            );
             return;
         }
-        Self::say(&mut area.log, p, "ChatGPT sign-in: opening the browser; the log shows the link as well.", "dim");
+        Self::say(
+            &mut area.log,
+            p,
+            "ChatGPT sign-in: opening the browser; the log shows the link as well.",
+            "dim",
+        );
         let events = self.events.clone();
         let running = self.logging_in.clone();
         std::thread::spawn(move || {
@@ -1248,13 +1876,19 @@ impl Interactive {
                 let mut message = text.to_string();
                 // The authorize URL is longer than the pane and would be clipped; a short path keeps it reachable
                 // (and copyable on a machine where the browser opened somewhere else).
-                if let Some(url) = text.lines().find(|line| line.starts_with("http://") || line.starts_with("https://")) {
+                if let Some(url) = text
+                    .lines()
+                    .find(|line| line.starts_with("http://") || line.starts_with("https://"))
+                {
                     let path = home::home().join("login-url.txt");
                     if std::fs::write(&path, format!("{url}\n")).is_ok() {
                         message.push_str(&format!("\nThe full link is also in {}", path.display()));
                     }
                 }
-                events.lock().unwrap().push(("login".into(), json!({"text": message, "role": "dim"})));
+                events
+                    .lock()
+                    .unwrap()
+                    .push(("login".into(), json!({"text": message, "role": "dim"})));
             };
             let open = |url: &str| open_browser(url);
             let options = crate::auth::LoginOptions {
@@ -1266,7 +1900,14 @@ impl Interactive {
             };
             let (role, text) = match crate::auth::login(&store, &options) {
                 Ok((acct, first)) => {
-                    let who = ["email", "subject"].iter().find_map(|k| acct.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).unwrap_or("");
+                    let who = ["email", "subject"]
+                        .iter()
+                        .find_map(|k| {
+                            acct.get(*k)
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("");
                     if !acct.get("plan_usage").is_some_and(crate::config::truthy) {
                         let text = format!(
                             "Signed in as {who}, but plan usage was not granted: the ChatGPT plan cannot be used. Run /login again and allow it, or add an API key with /provider."
@@ -1275,14 +1916,20 @@ impl Interactive {
                     } else {
                         let mut text = format!("Signed in with ChatGPT as {who}.");
                         if first {
-                            text.push_str(&format!("\nUsing ChatGPT plan · Manage usage: {}", crate::auth::USAGE_URL));
+                            text.push_str(&format!(
+                                "\nUsing ChatGPT plan · Manage usage: {}",
+                                crate::auth::USAGE_URL
+                            ));
                         }
                         ("ok", text)
                     }
                 }
                 Err(e) => ("err", format!("Sign-in failed: {e}")),
             };
-            events.lock().unwrap().push(("login".into(), json!({"text": text, "role": role})));
+            events
+                .lock()
+                .unwrap()
+                .push(("login".into(), json!({"text": text, "role": role})));
             running.store(false, Ordering::SeqCst);
         });
     }
@@ -1291,11 +1938,19 @@ impl Interactive {
     fn logout(&mut self, area: &mut InputArea) {
         let p = self.palette();
         if self.logging_in.load(Ordering::SeqCst) {
-            Self::say(&mut area.log, p, "A sign-in is waiting for the browser; finish it, or wait for it to time out.", "dim");
+            Self::say(
+                &mut area.log,
+                p,
+                "A sign-in is waiting for the browser; finish it, or wait for it to time out.",
+                "dim",
+            );
             return;
         }
         let store = crate::auth::Store::new();
-        if !store.active().is_some_and(|a| a.get("refresh_token").is_some_and(crate::config::truthy)) {
+        if !store
+            .active()
+            .is_some_and(|a| a.get("refresh_token").is_some_and(crate::config::truthy))
+        {
             Self::say(&mut area.log, p, "Not signed in with ChatGPT.", "dim");
             return;
         }
@@ -1310,40 +1965,90 @@ impl Interactive {
                 ),
                 Err(e) => ("err", format!("Sign-out failed: {e}")),
             };
-            events.lock().unwrap().push(("login".into(), json!({"text": text, "role": role})));
+            events
+                .lock()
+                .unwrap()
+                .push(("login".into(), json!({"text": text, "role": role})));
         });
     }
 
     /// The model list for a connection, offered the way `/model` offers this session's.
-    fn choose_model(&mut self, area: &mut InputArea, provider: &str, base: &str, token: Option<&str>, saved: &[String], current: Option<&str>) -> Option<String> {
+    fn choose_model(
+        &mut self,
+        area: &mut InputArea,
+        provider: &str,
+        base: &str,
+        token: Option<&str>,
+        saved: &[String],
+        current: Option<&str>,
+    ) -> Option<String> {
         let p = self.palette();
         let mut rows: Vec<(String, String)> = Vec::new();
         if let Some(current) = current.filter(|m| !m.is_empty()) {
-            rows.push((current.to_string(), Self::model_detail("this connection's model", current)));
+            rows.push((
+                current.to_string(),
+                Self::model_detail("this connection's model", current),
+            ));
         }
         for name in saved {
             if !rows.iter().any(|r| r.0 == *name) {
-                rows.push((name.clone(), Self::model_detail("saved for this connection", name)));
+                rows.push((
+                    name.clone(),
+                    Self::model_detail("saved for this connection", name),
+                ));
             }
         }
         let kind = ProviderKind::parse(Some(provider)).unwrap_or(ProviderKind::Responses);
-        let base = if base.trim().is_empty() { kind.api_base() } else { base };
-        let mut subtitle = format!("{provider} · {} · Enter picks · typing filters", if base.is_empty() { "its address" } else { base });
+        let base = if base.trim().is_empty() {
+            kind.api_base()
+        } else {
+            base
+        };
+        let mut subtitle = format!(
+            "{provider} · {} · Enter picks · typing filters",
+            if base.is_empty() { "its address" } else { base }
+        );
         match crate::models::refresh_models(token.unwrap_or(""), base, provider) {
             Ok(models) => {
                 for model in models {
-                    let name = model["slug"].as_str().or_else(|| model["id"].as_str()).or_else(|| model["name"].as_str()).unwrap_or_default().to_string();
+                    let name = model["slug"]
+                        .as_str()
+                        .or_else(|| model["id"].as_str())
+                        .or_else(|| model["name"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
                     if name.is_empty() || rows.iter().any(|r| r.0 == name) {
                         continue;
                     }
-                    let shown = model["display_name"].as_str().or_else(|| model["name"].as_str()).filter(|s| !s.is_empty() && *s != name).unwrap_or_default().to_string();
-                    let note = if shown.is_empty() { "listed by the provider".to_string() } else { shown };
+                    let shown = model["display_name"]
+                        .as_str()
+                        .or_else(|| model["name"].as_str())
+                        .filter(|s| !s.is_empty() && *s != name)
+                        .unwrap_or_default()
+                        .to_string();
+                    let note = if shown.is_empty() {
+                        "listed by the provider".to_string()
+                    } else {
+                        shown
+                    };
                     rows.push((name.clone(), Self::model_detail(&note, &name)));
                 }
             }
             Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
         }
-        let pick = super::select(&mut area.log, p, &super::Question { title: "Model", subtitle: &subtitle, rows: &rows, typed: Some(("Use “{}”", "a name the service did not list")), keys: "" }, 0, true);
+        let pick = super::select(
+            &mut area.log,
+            p,
+            &super::Question {
+                title: "Model",
+                subtitle: &subtitle,
+                rows: &rows,
+                typed: Some(("Use “{}”", "a name the service did not list")),
+                keys: "",
+            },
+            0,
+            true,
+        );
         match pick {
             Pick::Row(i) => Some(rows[i].0.clone()),
             Pick::Typed(text) => Some(text),
@@ -1357,7 +2062,12 @@ impl Interactive {
         let overview = match connections::overview() {
             Ok(overview) => overview,
             Err(e) => {
-                Self::say(&mut area.log, p, &format!("Providers cannot be read: {e}"), "err");
+                Self::say(
+                    &mut area.log,
+                    p,
+                    &format!("Providers cannot be read: {e}"),
+                    "err",
+                );
                 return;
             }
         };
@@ -1366,19 +2076,48 @@ impl Interactive {
         let mut items: Vec<Value> = Vec::new();
         for item in overview["items"].as_array().into_iter().flatten() {
             let id = item["id"].as_str().unwrap_or_default().to_string();
-            let name = item["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_string();
+            let name = item["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&id)
+                .to_string();
             let config = &item["config"];
-            let provider = config["provider"].as_str().unwrap_or(ProviderKind::Responses.name());
+            let provider = config["provider"]
+                .as_str()
+                .unwrap_or(ProviderKind::Responses.name());
             let base = config["api_base"].as_str().unwrap_or("");
             let saved = item["models"].as_array().map_or(0, |m| m.len());
-            let here = if id == current { "this session's · " } else { "" };
-            let saved = if saved == 0 { String::new() } else { format!(" · {saved} saved model(s)") };
+            let here = if id == current {
+                "this session's · "
+            } else {
+                ""
+            };
+            let saved = if saved == 0 {
+                String::new()
+            } else {
+                format!(" · {saved} saved model(s)")
+            };
             rows.push((name, format!("{here}{provider} · {base}{saved}")));
             items.push(item.clone());
         }
         let add = rows.len();
-        rows.push(("Add a provider…".to_string(), "a name, protocol, address, key and model".to_string()));
-        let pick = super::select(&mut area.log, p, &super::Question { title: "Provider", subtitle: "Enter picks · a saved connection, or a new one", rows: &rows, typed: None, keys: "" }, 0, false);
+        rows.push((
+            "Add a provider…".to_string(),
+            "a name, protocol, address, key and model".to_string(),
+        ));
+        let pick = super::select(
+            &mut area.log,
+            p,
+            &super::Question {
+                title: "Provider",
+                subtitle: "Enter picks · a saved connection, or a new one",
+                rows: &rows,
+                typed: None,
+                keys: "",
+            },
+            0,
+            false,
+        );
         match pick {
             Pick::Row(i) if i == add => self.new_provider(area),
             Pick::Row(i) => self.use_connection(area, &items[i]),
@@ -1390,30 +2129,74 @@ impl Interactive {
     /// make it this session's provider.
     fn use_connection(&mut self, area: &mut InputArea, item: &Value) {
         let config = item["config"].as_object().cloned().unwrap_or_default();
-        let provider = config.get("provider").and_then(Value::as_str).unwrap_or(ProviderKind::Responses.name()).to_string();
+        let provider = config
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(ProviderKind::Responses.name())
+            .to_string();
         let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
-        let base = config.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(kind.api_base()).to_string();
-        let env = config.get("api_key_env").and_then(Value::as_str).unwrap_or("").to_string();
+        let base = config
+            .get("api_base")
+            .and_then(Value::as_str)
+            .filter(|b| !b.is_empty())
+            .unwrap_or(kind.api_base())
+            .to_string();
+        let env = config
+            .get("api_key_env")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let auth = config.get("auth").and_then(Value::as_str).unwrap_or("auto");
         let official = base.trim_end_matches('/') == kind.api_base().trim_end_matches('/');
-        let token = if auth == "chatgpt" || (auth == "auto" && kind == ProviderKind::Responses && official && crate::auth::Store::new().has_login()) {
+        let token = if auth == "chatgpt"
+            || (auth == "auto"
+                && kind == ProviderKind::Responses
+                && official
+                && crate::auth::Store::new().has_login())
+        {
             crate::auth::Store::new().access_token(false).ok()
         } else {
             crate::auth::api_key(&env)
         };
-        let saved: Vec<String> = item["models"].as_array().map(|m| m.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let saved: Vec<String> = item["models"]
+            .as_array()
+            .map(|m| {
+                m.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         let current = config.get("model").and_then(Value::as_str);
-        let Some(model) = self.choose_model(area, &provider, &base, token.as_deref(), &saved, current) else { return };
+        let Some(model) =
+            self.choose_model(area, &provider, &base, token.as_deref(), &saved, current)
+        else {
+            return;
+        };
         let mut settings = config.clone();
         settings.remove("model");
         settings.insert("connection_id".into(), item["id"].clone());
         if let Err(e) = self.agent.switch_api(&model, &provider, &settings) {
-            Self::say(&mut area.log, self.palette(), &format!("Not switched: {e}"), "err");
+            Self::say(
+                &mut area.log,
+                self.palette(),
+                &format!("Not switched: {e}"),
+                "err",
+            );
             return;
         }
         self.persist_connection(area, &settings, &model);
-        let name = item["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&provider).to_string();
-        Self::say(&mut area.log, self.palette(), &format!("Provider: {name} · model {model} (from the next turn)."), "dim");
+        let name = item["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&provider)
+            .to_string();
+        Self::say(
+            &mut area.log,
+            self.palette(),
+            &format!("Provider: {name} · model {model} (from the next turn)."),
+            "dim",
+        );
     }
 
     /// A new connection, step by step: name, protocol, address, key and model, saved through `connections::mutate`
@@ -1421,11 +2204,25 @@ impl Interactive {
     fn new_provider(&mut self, area: &mut InputArea) {
         let p = self.palette();
         let name = loop {
-            let Some(name) = super::ask(&mut area.log, p, "New provider", "A name for this connection", "", false) else { return };
+            let Some(name) = super::ask(
+                &mut area.log,
+                p,
+                "New provider",
+                "A name for this connection",
+                "",
+                false,
+            ) else {
+                return;
+            };
             if name.chars().count() <= 80 {
                 break name;
             }
-            Self::say(&mut area.log, p, "Name the connection (1–80 characters).", "warn");
+            Self::say(
+                &mut area.log,
+                p,
+                "Name the connection (1–80 characters).",
+                "warn",
+            );
         };
         let protocols: Vec<(String, String)> = crate::providers::NAMES
             .iter()
@@ -1438,7 +2235,19 @@ impl Interactive {
                 (n.to_string(), detail.to_string())
             })
             .collect();
-        let protocol = match super::select(&mut area.log, p, &super::Question { title: "Protocol", subtitle: "What the service speaks", rows: &protocols, typed: None, keys: "" }, 0, false) {
+        let protocol = match super::select(
+            &mut area.log,
+            p,
+            &super::Question {
+                title: "Protocol",
+                subtitle: "What the service speaks",
+                rows: &protocols,
+                typed: None,
+                keys: "",
+            },
+            0,
+            false,
+        ) {
             Pick::Row(i) => protocols[i].0.clone(),
             _ => return,
         };
@@ -1451,11 +2260,31 @@ impl Interactive {
         };
         let default_base = kind.api_base();
         let base = loop {
-            let subtitle = format!("The service's http(s) address{}", if default_base.is_empty() { "" } else { " (leave empty for its default)" });
-            let Some(text) = super::ask(&mut area.log, p, "API base", &subtitle, default_base, false) else { return };
-            let base = if text.trim().is_empty() { default_base.to_string() } else { text.trim().to_string() };
+            let subtitle = format!(
+                "The service's http(s) address{}",
+                if default_base.is_empty() {
+                    ""
+                } else {
+                    " (leave empty for its default)"
+                }
+            );
+            let Some(text) =
+                super::ask(&mut area.log, p, "API base", &subtitle, default_base, false)
+            else {
+                return;
+            };
+            let base = if text.trim().is_empty() {
+                default_base.to_string()
+            } else {
+                text.trim().to_string()
+            };
             if base.is_empty() {
-                Self::say(&mut area.log, p, "An address is needed for this protocol.", "warn");
+                Self::say(
+                    &mut area.log,
+                    p,
+                    "An address is needed for this protocol.",
+                    "warn",
+                );
                 continue;
             }
             let mut probe = Map::new();
@@ -1467,7 +2296,8 @@ impl Interactive {
             }
         };
         let official = base.trim_end_matches('/') == kind.api_base().trim_end_matches('/');
-        let login = kind == ProviderKind::Responses && official && crate::auth::Store::new().has_login();
+        let login =
+            kind == ProviderKind::Responses && official && crate::auth::Store::new().has_login();
         let local = Self::loopback(&base);
         let env_default = kind.api_key_env();
         // A custom service gets a variable of its own from `connections::mutate`; borrowing OPENAI_API_KEY here
@@ -1481,25 +2311,41 @@ impl Interactive {
             } else {
                 format!("The variable the key is read from; empty uses {fallback}")
             };
-            match super::ask(&mut area.log, p, "Key environment variable", &subtitle, fallback, false) {
+            match super::ask(
+                &mut area.log,
+                p,
+                "Key environment variable",
+                &subtitle,
+                fallback,
+                false,
+            ) {
                 Some(env) if !env.trim().is_empty() => env.trim().to_string(),
                 _ => fallback.to_string(),
             }
         };
         let mut key: Option<String> = None;
-        let mut token = if login { crate::auth::Store::new().access_token(false).ok() } else { crate::auth::api_key(&env) };
+        let mut token = if login {
+            crate::auth::Store::new().access_token(false).ok()
+        } else {
+            crate::auth::api_key(&env)
+        };
         if !login && token.is_none() {
             let subtitle = if env.is_empty() {
                 "Paste it to save it with this connection; Enter skips a key".to_string()
             } else if local {
                 format!("Optional for a local server: Enter skips (a key would be read from {env})")
             } else {
-                format!("Not found in {env}: paste it to save it, or leave empty to set the variable yourself")
+                format!(
+                    "Not found in {env}: paste it to save it, or leave empty to set the variable yourself"
+                )
             };
             key = super::ask(&mut area.log, p, "API key", &subtitle, "", true);
             token = key.clone();
         }
-        let Some(model) = self.choose_model(area, &protocol, &base, token.as_deref(), &[], None) else { return };
+        let Some(model) = self.choose_model(area, &protocol, &base, token.as_deref(), &[], None)
+        else {
+            return;
+        };
         let mut config = Map::new();
         config.insert("provider".into(), json!(protocol));
         if !base.is_empty() {
@@ -1508,7 +2354,10 @@ impl Interactive {
         if !env.is_empty() {
             config.insert("api_key_env".into(), json!(env));
         }
-        config.insert("auth".into(), json!(if login { "chatgpt" } else { "api_key" }));
+        config.insert(
+            "auth".into(),
+            json!(if login { "chatgpt" } else { "api_key" }),
+        );
         config.insert("model".into(), json!(model));
         let mut request = Map::new();
         request.insert("operation".into(), json!("save"));
@@ -1531,22 +2380,40 @@ impl Interactive {
         let mut settings = connections::overview()
             .ok()
             .and_then(|overview| {
-                let item = overview["items"].as_array()?.iter().find(|item| item["id"].as_str() == Some(saved_id.as_str()))?;
+                let item = overview["items"]
+                    .as_array()?
+                    .iter()
+                    .find(|item| item["id"].as_str() == Some(saved_id.as_str()))?;
                 item["config"].as_object().cloned()
             })
             .unwrap_or(config);
         settings.remove("model");
         settings.insert("connection_id".into(), json!(saved_id));
         if let Err(e) = self.agent.switch_api(&model, &protocol, &settings) {
-            Self::say(&mut area.log, p, &format!("Saved, but this session did not switch: {e}"), "err");
+            Self::say(
+                &mut area.log,
+                p,
+                &format!("Saved, but this session did not switch: {e}"),
+                "err",
+            );
             return;
         }
         self.persist_connection(area, &settings, &model);
-        Self::say(&mut area.log, self.palette(), &format!("Provider: {name} · {protocol} · model {model} (from the next turn)."), "dim");
+        Self::say(
+            &mut area.log,
+            self.palette(),
+            &format!("Provider: {name} · {protocol} · model {model} (from the next turn)."),
+            "dim",
+        );
     }
 
     /// Write the connection's settings to this session, so the next turn opens with them.
-    fn persist_connection(&mut self, area: &mut InputArea, settings: &Map<String, Value>, model: &str) {
+    fn persist_connection(
+        &mut self,
+        area: &mut InputArea,
+        settings: &Map<String, Value>,
+        model: &str,
+    ) {
         if let Some(id) = settings.get("connection_id") {
             self.set_config(area, "connection_id", id.clone());
         }
@@ -1578,12 +2445,34 @@ impl Interactive {
         let rows: Vec<(String, String)> = sent
             .iter()
             .map(|t| {
-                let first: String = t.lines().next().unwrap_or_default().chars().take(200).collect();
-                let more = if t.contains('\n') { format!("+{} lines", t.lines().count() - 1) } else { String::new() };
+                let first: String = t
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(200)
+                    .collect();
+                let more = if t.contains('\n') {
+                    format!("+{} lines", t.lines().count() - 1)
+                } else {
+                    String::new()
+                };
                 (first, more)
             })
             .collect();
-        let pick = super::select(&mut area.log, self.palette(), &super::Question { title: "Search what you sent", subtitle: "Type to filter · Enter puts it in the input", rows: &rows, typed: None, keys: "" }, 0, true);
+        let pick = super::select(
+            &mut area.log,
+            self.palette(),
+            &super::Question {
+                title: "Search what you sent",
+                subtitle: "Type to filter · Enter puts it in the input",
+                rows: &rows,
+                typed: None,
+                keys: "",
+            },
+            0,
+            true,
+        );
         match pick {
             Pick::Row(i) => {
                 if !left.trim().is_empty() && left != sent[i] {
@@ -1601,17 +2490,32 @@ impl Interactive {
         let entries = crate::export::timeline(&self.dir);
         let mut last: Option<String> = None;
         for entry in entries {
-            if let crate::export::Entry::User { text, queued: false, .. } = entry {
+            if let crate::export::Entry::User {
+                text,
+                queued: false,
+                ..
+            } = entry
+            {
                 last = Some(crate::export::user_text(&text));
             }
         }
         match last {
             Some(text) if !text.trim().is_empty() => {
-                Self::say(&mut area.log, self.palette(), "Rewinding the conversation and the files is not part of handfree; the message is back in the input to send again.", "dim");
+                Self::say(
+                    &mut area.log,
+                    self.palette(),
+                    "Rewinding the conversation and the files is not part of handfree; the message is back in the input to send again.",
+                    "dim",
+                );
                 self.prefill = text;
                 let _ = area;
             }
-            _ => Self::say(&mut area.log, self.palette(), "Nothing to rewind yet.", "dim"),
+            _ => Self::say(
+                &mut area.log,
+                self.palette(),
+                "Nothing to rewind yet.",
+                "dim",
+            ),
         }
     }
 
@@ -1620,7 +2524,11 @@ impl Interactive {
         let p = self.palette();
         let drawn = log.width >= style::MARK_WIDTH + 24;
         let mark = style::mark(p);
-        let about = format!("{} · {}", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none"));
+        let about = format!(
+            "{} · {}",
+            self.agent.cfg.model(),
+            self.agent.cfg.text_or("reasoning_effort", "none")
+        );
         let beside: Vec<Line> = vec![
             {
                 let mut line = Line::new();
@@ -1630,7 +2538,14 @@ impl Interactive {
             },
             {
                 let mut line = Line::new();
-                line.add(style::SLOGAN, Style { fg: Some(p.dim.to_string()), italic: true, ..Style::default() });
+                line.add(
+                    style::SLOGAN,
+                    Style {
+                        fg: Some(p.dim.to_string()),
+                        italic: true,
+                        ..Style::default()
+                    },
+                );
                 line
             },
             {
@@ -1737,18 +2652,58 @@ impl Interactive {
         }
         let mut out = std::io::stdout();
         let _ = out.write_all(b"\x1b[?5522l");
-        let _ = queue!(out, crossterm::event::DisableBracketedPaste, crossterm::event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = queue!(
+            out,
+            crossterm::event::DisableBracketedPaste,
+            crossterm::event::DisableMouseCapture,
+            cursor::Show,
+            terminal::LeaveAlternateScreen
+        );
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
         // the conversation stays in the terminal's scrollback, as other coding agents leave it
-        for line in area.log.lines.iter().rev().take(SCROLLBACK_LINES).collect::<Vec<_>>().into_iter().rev() {
+        for line in area
+            .log
+            .lines
+            .iter()
+            .rev()
+            .take(SCROLLBACK_LINES)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             let plain = super::parse_ansi(line).text();
             println!("{plain}\x1b[0m");
         }
         let m = &this.agent.meta;
         let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
-        let used = if get("input_tokens") > 0 { format!("{} in · {} out", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64)) } else { String::new() };
-        println!("{}", ["Session saved".to_string(), used, format!("handfree -c resumes it here (or --resume {})", this.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
+        let used = if get("input_tokens") > 0 {
+            format!(
+                "{} in · {} out",
+                crate::export::kfmt(get("input_tokens") as f64),
+                crate::export::kfmt(get("output_tokens") as f64)
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "{}",
+            [
+                "Session saved".to_string(),
+                used,
+                format!(
+                    "handfree -c resumes it here (or --resume {})",
+                    this.dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                )
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+        );
         platform::restore_console();
         0
     }
@@ -1773,40 +2728,68 @@ impl Host for Interactive {
         let live = self.live.lock().unwrap();
         let pulse = 0.5 + 0.5 * (now * 2.0 * std::f64::consts::PI / meter::BREATH).sin();
         let mut line = Line::new();
-        line.add(&format!(" {DOT} "), Style::fg(&style::tint(p.dim, p.accent, 0.35 + 0.65 * pulse, 0.0)));
+        line.add(
+            &format!(" {DOT} "),
+            Style::fg(&style::tint(p.dim, p.accent, 0.35 + 0.65 * pulse, 0.0)),
+        );
         let mut parts = vec![duration(now - self.turn_t0)];
         let tokens = live.stream_chars / 4;
         if tokens > 0 {
-            parts.push(format!("↓ {} tokens", crate::export::kfmt(tokens as f64).to_lowercase()));
+            parts.push(format!(
+                "↓ {} tokens",
+                crate::export::kfmt(tokens as f64).to_lowercase()
+            ));
         }
         parts.push("esc to interrupt".into());
         let doing = live.doing.clone();
         let width = log.width;
-        while parts.len() > 1 && style::width(&doing) + style::width(&format!("  {}", parts.join(" · "))) + 5 > width {
+        while parts.len() > 1
+            && style::width(&doing) + style::width(&format!("  {}", parts.join(" · "))) + 5 > width
+        {
             parts.pop(); // what is being done comes before the key and the count
         }
         let tail = format!("  {}", parts.join(" · "));
-        let shown = style::fit(&doing, width.saturating_sub(style::width(&tail) + 6).max(12));
-        let text = if shown.ends_with('…') { shown } else { format!("{shown}…") };
+        let shown = style::fit(
+            &doing,
+            width.saturating_sub(style::width(&tail) + 6).max(12),
+        );
+        let text = if shown.ends_with('…') {
+            shown
+        } else {
+            format!("{shown}…")
+        };
         // one colour per character: this count is not a column count
-        for (ch, colour) in text.chars().zip(meter::shimmer(text.chars().count(), now, p)) {
+        for (ch, colour) in text
+            .chars()
+            .zip(meter::shimmer(text.chars().count(), now, p))
+        {
             line.push(ch, Style::fg(&colour));
         }
         line.add(&tail, Style::fg(p.dim));
         let mut out = vec![line];
         if let Some((name, shown)) = &live.tool
-            && name == "bash" {
-                let mut row = Line::new();
-                row.add(&format!("{PIPE}  "), Style::fg(p.rule));
-                row.add("$ ", Style::fg(p.shell));
-                row.add(&style::fit(shown, width.saturating_sub(8).max(12)), Style::default());
-                out.push(row);
-            }
+            && name == "bash"
+        {
+            let mut row = Line::new();
+            row.add(&format!("{PIPE}  "), Style::fg(p.rule));
+            row.add("$ ", Style::fg(p.shell));
+            row.add(
+                &style::fit(shown, width.saturating_sub(8).max(12)),
+                Style::default(),
+            );
+            out.push(row);
+        }
         for text in &self.queued {
             let mut row = Line::new();
             row.add(&format!("{PIPE}  "), Style::fg(p.rule));
             row.add("↳ ", Style::fg(p.accent));
-            row.add(&style::fit(text.lines().next().unwrap_or_default(), width.saturating_sub(24).max(12)), Style::fg(p.dim));
+            row.add(
+                &style::fit(
+                    text.lines().next().unwrap_or_default(),
+                    width.saturating_sub(24).max(12),
+                ),
+                Style::fg(p.dim),
+            );
             row.add(" · at the next step", Style::fg(p.dim));
             out.push(row);
         }
@@ -1814,14 +2797,43 @@ impl Host for Interactive {
     }
 
     fn activity_rows(&self) -> usize {
-        let bash = self.live.lock().unwrap().tool.as_ref().is_some_and(|(name, _)| name == "bash");
+        let bash = self
+            .live
+            .lock()
+            .unwrap()
+            .tool
+            .as_ref()
+            .is_some_and(|(name, _)| name == "bash");
         1 + self.queued.len() + usize::from(bash)
     }
 
     fn footer_parts(&self) -> (String, Option<f64>, String) {
-        let cost = self.agent.meta.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
-        let tail = if self.agent.meta.get("cost_known").is_none_or(crate::config::truthy) && cost >= 0.01 { format!("${cost:.2}") } else { String::new() };
-        (format!("{} · {}", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none")), self.context_level(), tail)
+        let cost = self
+            .agent
+            .meta
+            .get("cost_usd")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let tail = if self
+            .agent
+            .meta
+            .get("cost_known")
+            .is_none_or(crate::config::truthy)
+            && cost >= 0.01
+        {
+            format!("${cost:.2}")
+        } else {
+            String::new()
+        };
+        (
+            format!(
+                "{} · {}",
+                self.agent.cfg.model(),
+                self.agent.cfg.text_or("reasoning_effort", "none")
+            ),
+            self.context_level(),
+            tail,
+        )
     }
 
     fn interrupt(&mut self) -> Option<String> {
@@ -1863,7 +2875,9 @@ impl Host for Interactive {
         let mut replacing: Option<String> = None;
         if packet_like(data) {
             match platform::read_clipboard_text() {
-                Some(text) if !text.trim().is_empty() && !packet_like(&text) => replacing = Some(text),
+                Some(text) if !text.trim().is_empty() && !packet_like(&text) => {
+                    replacing = Some(text)
+                }
                 _ => {
                     Self::flash(log, self.palette(), "Ignored a terminal clipboard packet");
                     return String::new();
@@ -1875,33 +2889,54 @@ impl Host for Interactive {
         let data = cleaned.as_str();
         // An image copied as a data URL arrives as text; it is an attachment, not a paragraph.
         if let Some(rest) = data.strip_prefix("data:image/")
-            && let Some((_meta, payload)) = rest.split_once(";base64,") {
-                let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-                match base64::engine::general_purpose::STANDARD.decode(clean) {
-                    Ok(bytes) => {
-                        let token = self.add_image(log, bytes, "clipboard");
-                        return if token.is_empty() { String::new() } else { format!("{token} ") };
-                    }
-                    Err(_) => {
-                        Self::flash(log, self.palette(), "That image data could not be decoded");
-                        return String::new();
-                    }
+            && let Some((_meta, payload)) = rest.split_once(";base64,")
+        {
+            let clean: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+            match base64::engine::general_purpose::STANDARD.decode(clean) {
+                Ok(bytes) => {
+                    let token = self.add_image(log, bytes, "clipboard");
+                    return if token.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{token} ")
+                    };
+                }
+                Err(_) => {
+                    Self::flash(log, self.palette(), "That image data could not be decoded");
+                    return String::new();
                 }
             }
+        }
         if let Some(path) = inputs::image_path(data, &self.cwd)
-            && let Ok(bytes) = std::fs::read(&path) {
-                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let token = self.add_image(log, bytes, &name);
-                if !token.is_empty() {
-                    self.image_paths.push((self.images.len(), path.display().to_string()));
-                    return format!("{token} ");
-                }
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let token = self.add_image(log, bytes, &name);
+            if !token.is_empty() {
+                self.image_paths
+                    .push((self.images.len(), path.display().to_string()));
+                return format!("{token} ");
             }
+        }
         // A bare run of base64 is a wall of letters nobody can read, and guessing an image out of it is worse.
         let compact: String = data.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-        if compact.len() > 4096 && compact.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) {
+        if compact.len() > 4096
+            && compact
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        {
             self.pastes.push((self.pastes.len() + 1, data.to_string()));
-            Self::flash(log, self.palette(), &format!("Pasted base64 text ({} KB) — not inserted", data.len().div_ceil(1024)));
+            Self::flash(
+                log,
+                self.palette(),
+                &format!(
+                    "Pasted base64 text ({} KB) — not inserted",
+                    data.len().div_ceil(1024)
+                ),
+            );
             return String::new();
         }
         let lines = data.split('\n').count();
@@ -1974,7 +3009,9 @@ impl Host for Interactive {
                 break;
             }
             let end = at + 8 + digits.len() + 1;
-            let after = text[end..].strip_prefix(' ').map_or(end, |rest| text.len() - rest.len());
+            let after = text[end..]
+                .strip_prefix(' ')
+                .map_or(end, |rest| text.len() - rest.len());
             text.replace_range(at..after, "");
         }
         text
@@ -1988,57 +3025,113 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "Session",
         &[
-            ("/status", "model, credentials, context and cost of this session"),
+            (
+                "/status",
+                "model, credentials, context and cost of this session",
+            ),
             ("/new", "start a new session in this directory"),
             ("/rename", "give this session a title"),
             ("/quit", "leave (Ctrl-D also works)"),
         ],
     ),
-    ("Model", &[("/model", "switch the model"), ("/effort", "reasoning effort, among those the model takes"), ("/usage", "this session's tokens and cost (and your ChatGPT plan's page)")]),
+    (
+        "Model",
+        &[
+            ("/model", "switch the model"),
+            ("/effort", "reasoning effort, among those the model takes"),
+            (
+                "/usage",
+                "this session's tokens and cost (and your ChatGPT plan's page)",
+            ),
+        ],
+    ),
     (
         "Setup",
         &[
             ("/theme", "dark or light colours, or auto (the terminal's)"),
             ("/vim", "vim keys in the input, or back to the usual ones"),
-            ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
-            ("/thinking", "show the model's reasoning summaries or leave them out"),
+            (
+                "/mouse",
+                "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)",
+            ),
+            (
+                "/thinking",
+                "show the model's reasoning summaries or leave them out",
+            ),
             ("/help", "commands and keys"),
         ],
     ),
 ];
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("/status", "model, credentials, context and cost of this session"),
+    (
+        "/status",
+        "model, credentials, context and cost of this session",
+    ),
     ("/new", "start a new session in this directory"),
     ("/rename", "give this session a title"),
     ("/quit", "leave (Ctrl-D also works)"),
     ("/model", "switch the model"),
-    ("/provider", "add a provider from the interface, or switch to a saved one"),
+    (
+        "/provider",
+        "add a provider from the interface, or switch to a saved one",
+    ),
     ("/effort", "reasoning effort, among those the model takes"),
-    ("/usage", "this session's tokens and cost (and your ChatGPT plan's page)"),
+    (
+        "/usage",
+        "this session's tokens and cost (and your ChatGPT plan's page)",
+    ),
     ("/theme", "dark or light colours, or auto (the terminal's)"),
     ("/vim", "vim keys in the input, or back to the usual ones"),
-    ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
-    ("/thinking", "show the model's reasoning summaries or leave them out"),
+    (
+        "/mouse",
+        "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)",
+    ),
+    (
+        "/thinking",
+        "show the model's reasoning summaries or leave them out",
+    ),
     ("/help", "commands and keys"),
     ("/resume", "switch to an earlier session in this window"),
-    ("/fork", "copy this conversation into a new session and go on there"),
-    ("/export", "save this session as Markdown, or `/export html` / `/export notes.html`"),
+    (
+        "/fork",
+        "copy this conversation into a new session and go on there",
+    ),
+    (
+        "/export",
+        "save this session as Markdown, or `/export html` / `/export notes.html`",
+    ),
     ("/copy", "copy the model's last reply to the clipboard"),
     ("/context", "transcript size, tokens and the context window"),
-    ("/login", "ChatGPT sign-in in your browser; Claude and Gemini need API keys, see /provider"),
+    (
+        "/login",
+        "ChatGPT sign-in in your browser; Claude and Gemini need API keys, see /provider",
+    ),
     ("/logout", "sign out of ChatGPT"),
-    ("/mcp", "your MCP servers and their tools (run `handfree mcp`)"),
-    ("/skills", "the skills a new session here is told about (run `handfree skills`)"),
+    (
+        "/mcp",
+        "your MCP servers and their tools (run `handfree mcp`)",
+    ),
+    (
+        "/skills",
+        "the skills a new session here is told about (run `handfree skills`)",
+    ),
 ];
 
 /// Commands that are answered while the model works.
 const BUSY_OK: [&str; 6] = ["/help", "/status", "/usage", "/theme", "/vim", "/mouse"];
 /// The words other coding agents use for these, so that habit does not end in "no command"; not in the menu.
-const ALIASES: &[(&str, &str)] = &[("/exit", "/quit"), ("/clear", "/new"), ("/branch", "/fork"), ("/connect", "/provider")];
+const ALIASES: &[(&str, &str)] = &[
+    ("/exit", "/quit"),
+    ("/clear", "/new"),
+    ("/branch", "/fork"),
+    ("/connect", "/provider"),
+];
 
 fn is_command_name(cmd: &str) -> bool {
-    let Some(rest) = cmd.strip_prefix('/') else { return false };
+    let Some(rest) = cmd.strip_prefix('/') else {
+        return false;
+    };
     let mut chars = rest.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
@@ -2048,7 +3141,10 @@ fn is_command_name(cmd: &str) -> bool {
 /// Whether text is a terminal's clipboard-protocol packet rather than what the person copied.
 fn packet_like(text: &str) -> bool {
     let visible = text.trim_start_matches('\u{1b}');
-    if let Some(rest) = visible.strip_prefix(']').or_else(|| visible.strip_prefix('】')) {
+    if let Some(rest) = visible
+        .strip_prefix(']')
+        .or_else(|| visible.strip_prefix('】'))
+    {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
             let tail = &rest[digits.len()..];
@@ -2057,7 +3153,16 @@ fn packet_like(text: &str) -> bool {
             }
         }
     }
-    ["type=read", "status=OK", "status=DATA", "status=DONE", "pw=", "mime="].iter().any(|needle| text.contains(needle))
+    [
+        "type=read",
+        "status=OK",
+        "status=DATA",
+        "status=DONE",
+        "pw=",
+        "mime=",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 /// Removes terminal escape runs (OSC, CSI, DCS/SOS/PM/APC and their introducers) from a paste. Ordinary text,
@@ -2119,7 +3224,15 @@ fn strip_terminal_sequences(text: &str) -> String {
 fn message_text(item: &Value) -> String {
     match &item["content"] {
         Value::String(text) => text.clone(),
-        Value::Array(parts) => parts.iter().filter_map(|part| part["text"].as_str().or_else(|| part["output_text"].as_str())).collect::<Vec<_>>().join("\n"),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                part["text"]
+                    .as_str()
+                    .or_else(|| part["output_text"].as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         _ => String::new(),
     }
 }
@@ -2128,8 +3241,15 @@ fn message_text(item: &Value) -> String {
 fn login_hint_for(cfg: &crate::config::Config) -> &'static str {
     let kind = ProviderKind::of(cfg).unwrap_or(ProviderKind::Responses);
     let mode = cfg.text_or("auth", "auto");
-    let official = cfg.text_or("api_base", kind.api_base()).trim_end_matches('/') == kind.api_base().trim_end_matches('/');
-    if kind == ProviderKind::Responses && official && (mode == "auto" || mode == "chatgpt") && crate::auth::Store::new().has_login() {
+    let official = cfg
+        .text_or("api_base", kind.api_base())
+        .trim_end_matches('/')
+        == kind.api_base().trim_end_matches('/');
+    if kind == ProviderKind::Responses
+        && official
+        && (mode == "auto" || mode == "chatgpt")
+        && crate::auth::Store::new().has_login()
+    {
         "/login"
     } else {
         "/provider"
@@ -2137,16 +3257,31 @@ fn login_hint_for(cfg: &crate::config::Config) -> &'static str {
 }
 
 /// What a finished turn says in the log.
-fn report(outcome: Result<crate::agent::Outcome, Stop>, events: &Arc<Mutex<Vec<(String, Value)>>>, t0: f64) {
+fn report(
+    outcome: Result<crate::agent::Outcome, Stop>,
+    events: &Arc<Mutex<Vec<(String, Value)>>>,
+    t0: f64,
+) {
     let mut events = events.lock().unwrap();
     match outcome {
         Ok(outcome) => {
             let ok = matches!(outcome.status.as_str(), "replied" | "done");
-            let text = if ok { format!("Worked for {}", duration(home::now() - t0)) } else { format!("{}: {}", outcome.status, outcome.summary) };
+            let text = if ok {
+                format!("Worked for {}", duration(home::now() - t0))
+            } else {
+                format!("{}: {}", outcome.status, outcome.summary)
+            };
             events.push(("turn".into(), json!({"ok": ok, "text": text})));
         }
-        Err(Stop::Cancelled) => events.push(("turn".into(), json!({"ok": false, "text": "Interrupted"}))),
-        Err(Stop::Model(err)) => events.push(("turn".into(), json!({"ok": false, "text": format!("error: {err}")}))),
-        Err(Stop::NeedLogin(message)) => events.push(("turn".into(), json!({"ok": false, "text": message}))),
+        Err(Stop::Cancelled) => {
+            events.push(("turn".into(), json!({"ok": false, "text": "Interrupted"})))
+        }
+        Err(Stop::Model(err)) => events.push((
+            "turn".into(),
+            json!({"ok": false, "text": format!("error: {err}")}),
+        )),
+        Err(Stop::NeedLogin(message)) => {
+            events.push(("turn".into(), json!({"ok": false, "text": message})))
+        }
     }
 }

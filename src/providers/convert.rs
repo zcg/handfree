@@ -2,17 +2,20 @@
 //! compaction prompt, which reads every format as Responses items). Earlier reasoning is left out: it only verifies
 //! for the model that wrote it.
 
-use super::{chat, data_url, ProviderKind};
+use super::{ProviderKind, chat, data_url};
 use crate::config::truthy;
 use crate::home::sha256_hex;
 use crate::pyjson;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
-const OTHER_URL_IMAGE: &str = "[harness] an image that was not inline data was left out when the transcript changed format";
+const OTHER_URL_IMAGE: &str =
+    "[harness] an image that was not inline data was left out when the transcript changed format";
 
 fn valid_anthropic_id(s: &str) -> bool {
-    (1..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    (1..=64).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn py_str(v: &Value) -> String {
@@ -33,10 +36,31 @@ fn anthropic_id(raw: &Value, mapping: &mut HashMap<String, String>) -> String {
         mapping.insert(s.clone(), s.clone());
         return s;
     }
-    let cleaned: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
-    let stem: String = cleaned.chars().take(48).collect::<String>().trim_matches('_').to_string();
-    let stem = if stem.is_empty() { "call".to_string() } else { stem };
-    let cand: String = format!("{stem}_{}", &sha256_hex(s.as_bytes())[..12]).chars().take(64).collect();
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem: String = cleaned
+        .chars()
+        .take(48)
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    let stem = if stem.is_empty() {
+        "call".to_string()
+    } else {
+        stem
+    };
+    let cand: String = format!("{stem}_{}", &sha256_hex(s.as_bytes())[..12])
+        .chars()
+        .take(64)
+        .collect();
     mapping.insert(s, cand.clone());
     cand
 }
@@ -46,7 +70,12 @@ fn plain(content: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
             .iter()
-            .filter(|p| matches!(p["type"].as_str(), Some("text" | "input_text" | "output_text")))
+            .filter(|p| {
+                matches!(
+                    p["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                )
+            })
             .map(|p| py_str(&p["text"]))
             .collect(),
         _ => String::new(),
@@ -61,13 +90,21 @@ fn image_url(p: &Value) -> String {
 
 fn anthropic_parts(content: &Value) -> Vec<Value> {
     if let Value::String(s) = content {
-        return if s.is_empty() { Vec::new() } else { vec![json!({"type": "text", "text": s})] };
+        return if s.is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({"type": "text", "text": s})]
+        };
     }
     let mut out = Vec::new();
     for p in content.as_array().cloned().unwrap_or_default() {
         match p["type"].as_str() {
-            Some("input_text" | "output_text" | "text") if truthy(&p["text"]) => out.push(json!({"type": "text", "text": p["text"]})),
-            Some("refusal") if truthy(&p["refusal"]) => out.push(json!({"type": "text", "text": p["refusal"]})),
+            Some("input_text" | "output_text" | "text") if truthy(&p["text"]) => {
+                out.push(json!({"type": "text", "text": p["text"]}))
+            }
+            Some("refusal") if truthy(&p["refusal"]) => {
+                out.push(json!({"type": "text", "text": p["refusal"]}))
+            }
             Some("input_image" | "image_url") => {
                 let url = image_url(&p);
                 out.push(match data_url(&url) {
@@ -100,10 +137,20 @@ pub fn to_anthropic(items: &[Value]) -> Vec<Value> {
     for it in items {
         match (it["type"].as_str(), it["role"].as_str()) {
             (Some("function_call"), _) => {
-                let args = it["arguments"].as_str().filter(|a| !a.is_empty()).unwrap_or("{}");
-                let input = serde_json::from_str::<Value>(args).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+                let args = it["arguments"]
+                    .as_str()
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or("{}");
+                let input = serde_json::from_str::<Value>(args)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
                 let id = anthropic_id(&it["call_id"], &mut ids);
-                push(&mut out, "assistant", vec![json!({"type": "tool_use", "id": id, "name": it["name"], "input": input})]);
+                push(
+                    &mut out,
+                    "assistant",
+                    vec![json!({"type": "tool_use", "id": id, "name": it["name"], "input": input})],
+                );
             }
             (Some("function_call_output"), _) => {
                 let o = &it["output"];
@@ -111,14 +158,26 @@ pub fn to_anthropic(items: &[Value]) -> Vec<Value> {
                     o.clone()
                 } else {
                     let parts = anthropic_parts(o);
-                    if parts.is_empty() { json!("") } else { Value::Array(parts) }
+                    if parts.is_empty() {
+                        json!("")
+                    } else {
+                        Value::Array(parts)
+                    }
                 };
                 let id = anthropic_id(&it["call_id"], &mut ids);
-                push(&mut out, "user", vec![json!({"type": "tool_result", "tool_use_id": id, "content": content})]);
+                push(
+                    &mut out,
+                    "user",
+                    vec![json!({"type": "tool_result", "tool_use_id": id, "content": content})],
+                );
             }
             (Some("reasoning"), _) => {}
-            (_, Some("developer" | "system")) => out.push(json!({"role": "system", "content": plain(&it["content"])})),
-            (_, Some(role @ ("user" | "assistant"))) => push(&mut out, role, anthropic_parts(&it["content"])),
+            (_, Some("developer" | "system")) => {
+                out.push(json!({"role": "system", "content": plain(&it["content"])}))
+            }
+            (_, Some(role @ ("user" | "assistant"))) => {
+                push(&mut out, role, anthropic_parts(&it["content"]))
+            }
             _ => {}
         }
     }
@@ -129,7 +188,9 @@ fn responses_parts(blocks: &[Value]) -> Vec<Value> {
     let mut out = Vec::new();
     for b in blocks {
         match b["type"].as_str() {
-            Some("text" | "input_text" | "output_text") if truthy(&b["text"]) => out.push(json!({"type": "input_text", "text": b["text"]})),
+            Some("text" | "input_text" | "output_text") if truthy(&b["text"]) => {
+                out.push(json!({"type": "input_text", "text": b["text"]}))
+            }
             Some("image") => {
                 let src = &b["source"];
                 out.push(if src["type"] == "base64" {
@@ -144,7 +205,9 @@ fn responses_parts(blocks: &[Value]) -> Vec<Value> {
                     out.push(json!({"type": "input_image", "image_url": url}));
                 }
             }
-            Some("input_image") if truthy(&b["image_url"]) => out.push(json!({"type": "input_image", "image_url": py_str(&b["image_url"])})),
+            Some("input_image") if truthy(&b["image_url"]) => {
+                out.push(json!({"type": "input_image", "image_url": py_str(&b["image_url"])}))
+            }
             _ => {}
         }
     }
@@ -184,7 +247,11 @@ pub fn to_responses(items: &[Value]) -> Vec<Value> {
                     if !texts.is_empty() {
                         out.push(json!({"type": "message", "role": "assistant", "content": std::mem::take(&mut texts)}));
                     }
-                    let input = if truthy(&b["input"]) { b["input"].clone() } else { json!({}) };
+                    let input = if truthy(&b["input"]) {
+                        b["input"].clone()
+                    } else {
+                        json!({})
+                    };
                     out.push(json!({"type": "function_call", "call_id": b["id"], "name": b["name"], "arguments": pyjson::default(&input)}));
                 }
             }
@@ -201,7 +268,10 @@ pub fn to_responses(items: &[Value]) -> Vec<Value> {
                         other => (Vec::new(), py_str(other)),
                     };
                     out.push(json!({"type": "function_call_output", "call_id": b["tool_use_id"], "output": text}));
-                    let images: Vec<Value> = sub.into_iter().filter(|p| p["type"] == "input_image").collect();
+                    let images: Vec<Value> = sub
+                        .into_iter()
+                        .filter(|p| p["type"] == "input_image")
+                        .collect();
                     if !images.is_empty() {
                         out.push(json!({"type": "message", "role": "user", "content": images}));
                     }
@@ -237,14 +307,22 @@ pub fn responses_to_chat(items: &[Value]) -> Vec<Value> {
                             last["tool_calls"] = json!([call]);
                         }
                     }
-                    None => out.push(json!({"role": "assistant", "content": "", "tool_calls": [call]})),
+                    None => {
+                        out.push(json!({"role": "assistant", "content": "", "tool_calls": [call]}))
+                    }
                 }
                 continue;
             }
             Some("function_call_output") => {
                 let o = &it["output"];
-                let content = if o.is_string() { o.clone() } else { json!(plain(o)) };
-                out.push(json!({"role": "tool", "tool_call_id": it["call_id"], "content": content}));
+                let content = if o.is_string() {
+                    o.clone()
+                } else {
+                    json!(plain(o))
+                };
+                out.push(
+                    json!({"role": "tool", "tool_call_id": it["call_id"], "content": content}),
+                );
                 continue;
             }
             _ => {}
@@ -256,13 +334,18 @@ pub fn responses_to_chat(items: &[Value]) -> Vec<Value> {
                 out.push(if c.is_string() {
                     json!({"role": "user", "content": c})
                 } else {
-                    chat::user(&responses_parts(c.as_array().map(Vec::as_slice).unwrap_or_default()))
+                    chat::user(&responses_parts(
+                        c.as_array().map(Vec::as_slice).unwrap_or_default(),
+                    ))
                 });
             }
             "assistant" => {
                 let text = plain(&it["content"]);
                 if !text.is_empty() {
-                    match out.last_mut().filter(|l| l["role"] == "assistant" && !truthy(&l["tool_calls"])) {
+                    match out
+                        .last_mut()
+                        .filter(|l| l["role"] == "assistant" && !truthy(&l["tool_calls"]))
+                    {
                         Some(last) => {
                             let before = py_str(&last["content"]);
                             last["content"] = json!(before + &text);

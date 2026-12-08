@@ -5,8 +5,8 @@
 //! process tree of a killed command must be gone. They go through the same `platform` API the rest of the crate
 //! uses, so they check the wrapper and the Win32 call under it together.
 
-use super::*;
 use super::win::current_user_sid;
+use super::*;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -25,20 +25,43 @@ fn scratch(label: &str) -> PathBuf {
 fn a_file_lock_excludes_a_second_holder() {
     let dir = scratch("lock");
     let path = dir.join("lock");
-    let first = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).unwrap();
-    assert!(lock_file(&first, false).unwrap(), "the first lock is granted");
+    let first = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(
+        lock_file(&first, false).unwrap(),
+        "the first lock is granted"
+    );
 
-    let second = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
-    assert!(!lock_file(&second, false).unwrap(), "the second lock is refused without waiting");
+    let second = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(
+        !lock_file(&second, false).unwrap(),
+        "the second lock is refused without waiting"
+    );
 
     unlock_file(&first);
-    assert!(lock_file(&second, false).unwrap(), "after the first unlocks, the second is granted");
+    assert!(
+        lock_file(&second, false).unwrap(),
+        "after the first unlocks, the second is granted"
+    );
     unlock_file(&second);
 
     // The lock goes away with the handle, so a crashed process cannot wedge the file for everyone else.
     drop(first);
     drop(second);
-    let third = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let third = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
     assert!(lock_file(&third, false).unwrap());
     unlock_file(&third);
     let _ = fs::remove_dir_all(&dir);
@@ -54,15 +77,27 @@ fn a_private_file_keeps_only_the_current_user() {
     restrict_to_current_user(&path, false).unwrap();
 
     let mut text = String::new();
-    fs::File::open(&path).unwrap().read_to_string(&mut text).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
     assert_eq!(text, "{\"token\": \"x\"}");
     fs::write(&path, b"{\"token\": \"y\"}").unwrap();
 
-    let out = std::process::Command::new("icacls").arg(&path).output().unwrap();
+    let out = std::process::Command::new("icacls")
+        .arg(&path)
+        .output()
+        .unwrap();
     let listing = String::from_utf8_lossy(&out.stdout).into_owned();
-    let entries = listing.lines().filter(|l| l.contains('(') && l.contains(':')).count();
+    let entries = listing
+        .lines()
+        .filter(|l| l.contains('(') && l.contains(':'))
+        .count();
     assert_eq!(entries, 1, "one ACE expected, got:\n{listing}");
-    assert!(!listing.contains("BUILTIN\\Users"), "the Users group must not be granted access:\n{listing}");
+    assert!(
+        !listing.contains("BUILTIN\\Users"),
+        "the Users group must not be granted access:\n{listing}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -79,9 +114,15 @@ fn a_private_directory_keeps_only_the_current_user() {
     fs::write(inner.join("f"), b"x").unwrap();
     assert_eq!(fs::read(inner.join("f")).unwrap(), b"x");
 
-    let out = std::process::Command::new("icacls").arg(&inner).output().unwrap();
+    let out = std::process::Command::new("icacls")
+        .arg(&inner)
+        .output()
+        .unwrap();
     let listing = String::from_utf8_lossy(&out.stdout).into_owned();
-    let entries = listing.lines().filter(|l| l.contains('(') && l.contains(':')).count();
+    let entries = listing
+        .lines()
+        .filter(|l| l.contains('(') && l.contains(':'))
+        .count();
     assert_eq!(entries, 1, "one ACE expected, got:\n{listing}");
 
     let _ = fs::remove_dir_all(&dir);
@@ -130,7 +171,10 @@ fn a_named_pipe_carries_bytes_both_ways() {
 #[test]
 fn the_current_user_sid_is_stable() {
     let owner = current_user_sid().expect("a SID");
-    assert!(owner.starts_with("S-1-5-21-"), "a domain user SID, got {owner}");
+    assert!(
+        owner.starts_with("S-1-5-21-"),
+        "a domain user SID, got {owner}"
+    );
     assert_eq!(current_user_sid().unwrap(), owner);
 }
 
@@ -145,7 +189,11 @@ fn a_daemon_address_is_stable_per_spec() {
     let SocketAddr::Pipe(name) = &a;
     assert!(name.starts_with(r"\\.\pipe\handfree-mcp-"), "{name}");
     // The owner's SID is in the name, so two users never reach each other's daemon.
-    let owner: String = current_user_sid().unwrap().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let owner: String = current_user_sid()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     assert!(name.contains(&owner), "{name} should contain {owner}");
 }
 
@@ -185,8 +233,16 @@ fn a_command_runs_in_the_configured_shell() {
             .output()
             .unwrap_or_else(|e| panic!("{configured:?}: {e}"));
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(text.contains(want), "{configured:?} ({}) gave {text:?}", shell.label);
-        assert!(out.status.success(), "{configured:?} exited {:?}", out.status.code());
+        assert!(
+            text.contains(want),
+            "{configured:?} ({}) gave {text:?}",
+            shell.label
+        );
+        assert!(
+            out.status.success(),
+            "{configured:?} exited {:?}",
+            out.status.code()
+        );
     }
 }
 

@@ -1,6 +1,6 @@
 //! Shared helpers for the integration tests: scratch homes, running `handfree`, and a fake OpenAI auth server.
 #![allow(dead_code)]
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,7 +12,11 @@ pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new(label: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!("handfree-test-{label}-{}-{}", std::process::id(), nanos()));
+        let dir = std::env::temp_dir().join(format!(
+            "handfree-test-{label}-{}-{}",
+            std::process::id(),
+            nanos()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
     }
@@ -35,7 +39,10 @@ impl Drop for Scratch {
 }
 
 fn nanos() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
 }
 
 pub struct Output {
@@ -61,10 +68,24 @@ pub fn handfree_command(scratch: &Scratch, args: &[&str], envs: &[(&str, &str)])
 }
 
 pub fn handfree(scratch: &Scratch, args: &[&str], envs: &[(&str, &str)], stdin: &str) -> Output {
-    let mut child = handfree_command(scratch, args, envs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let mut child = handfree_command(scratch, args, envs)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
-    Output { code: out.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&out.stdout).into_owned(), stderr: String::from_utf8_lossy(&out.stderr).into_owned() }
+    Output {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
 }
 
 // ---- a minimal HTTP server -------------------------------------------------------------------------------------- //
@@ -130,10 +151,18 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         let (k, v) = h.split_once(':')?;
         headers.insert(k.to_lowercase(), v.trim().to_string());
     }
-    let length: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body).ok()?;
-    Some(Request { method, path, headers, body: String::from_utf8_lossy(&body).into_owned() })
+    Some(Request {
+        method,
+        path,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
 }
 
 impl Server {
@@ -147,11 +176,16 @@ impl Server {
                 let (handler, log) = (handler.clone(), log.clone());
                 std::thread::spawn(move || {
                     let mut stream = stream;
-                    let Some(request) = read_request(&mut stream) else { return };
+                    let Some(request) = read_request(&mut stream) else {
+                        return;
+                    };
                     let (status, body) = handler(&request);
                     log.lock().unwrap().push(request);
                     let body = body.to_string();
-                    let reply = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
                     let _ = stream.write_all(reply.as_bytes());
                 });
             }
@@ -160,7 +194,12 @@ impl Server {
     }
 
     pub fn seen(&self) -> Vec<(String, String, String)> {
-        self.requests.lock().unwrap().iter().map(|r| (r.method.clone(), r.path.clone(), r.body.clone())).collect()
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| (r.method.clone(), r.path.clone(), r.body.clone()))
+            .collect()
     }
 }
 
@@ -178,28 +217,47 @@ pub fn fake_jwt(claims: &Value) -> String {
         const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut out = String::new();
         for chunk in v.as_bytes().chunks(3) {
-            let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
             for i in 0..=chunk.len() {
                 out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
             }
         }
         out
     };
-    format!("{}.{}.sig", b64(r#"{"alg": "none"}"#), b64(&claims.to_string()))
+    format!(
+        "{}.{}.sig",
+        b64(r#"{"alg": "none"}"#),
+        b64(&claims.to_string())
+    )
 }
 
 impl FakeAuth {
     pub fn start() -> FakeAuth {
         let nonce = Arc::new(Mutex::new(String::new()));
-        let scope = Arc::new(Mutex::new("openid profile email offline_access resource.invoke chatgpt.tokens.use.direct".to_string()));
+        let scope = Arc::new(Mutex::new(
+            "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+                .to_string(),
+        ));
         let refresh_error = Arc::new(Mutex::new(None::<String>));
         let issued = Arc::new(Mutex::new(0u32));
         let base: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let (n, s, r, i, b) = (nonce.clone(), scope.clone(), refresh_error.clone(), issued.clone(), base.clone());
+        let (n, s, r, i, b) = (
+            nonce.clone(),
+            scope.clone(),
+            refresh_error.clone(),
+            issued.clone(),
+            base.clone(),
+        );
         let handler: Arc<Handler> = Arc::new(move |req: &Request| {
             let base = b.lock().unwrap().clone();
             match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/.well-known/openid-configuration") => (200, json!({"revocation_endpoint": format!("{base}/oauth/revoke")})),
+                ("GET", "/.well-known/openid-configuration") => (
+                    200,
+                    json!({"revocation_endpoint": format!("{base}/oauth/revoke")}),
+                ),
                 ("GET", "/v1/models") => (
                     200,
                     json!({"models": [
@@ -210,39 +268,66 @@ impl FakeAuth {
                 ("POST", "/api/accounts/oauth/token") => {
                     let form = req.form();
                     if form.get("grant_type").map(String::as_str) == Some("refresh_token")
-                        && let Some(error) = r.lock().unwrap().clone() {
-                            return (400, json!({"error": error}));
-                        }
+                        && let Some(error) = r.lock().unwrap().clone()
+                    {
+                        return (400, json!({"error": error}));
+                    }
                     let mut count = i.lock().unwrap();
                     *count += 1;
                     let id_token = fake_jwt(&json!({
                         "iss": base, "aud": "oaiapp_test", "sub": "user-1", "email": "dev@example.com",
                         "nonce": n.lock().unwrap().clone(), "exp": crate_now() + 3600.0
                     }));
-                    (200, json!({
-                        "access_token": format!("access-{count}"), "refresh_token": format!("refresh-{count}"), "id_token": id_token,
-                        "token_type": "Bearer", "expires_in": 3600, "scope": s.lock().unwrap().clone()
-                    }))
+                    (
+                        200,
+                        json!({
+                            "access_token": format!("access-{count}"), "refresh_token": format!("refresh-{count}"), "id_token": id_token,
+                            "token_type": "Bearer", "expires_in": 3600, "scope": s.lock().unwrap().clone()
+                        }),
+                    )
                 }
                 _ => (404, json!({"error": "not found"})),
             }
         });
         let server = Server::start(handler);
         *base.lock().unwrap() = server.url.clone();
-        FakeAuth { server, nonce, scope, refresh_error, issued }
+        FakeAuth {
+            server,
+            nonce,
+            scope,
+            refresh_error,
+            issued,
+        }
     }
 
     pub fn forms(&self) -> Vec<HashMap<String, String>> {
-        self.server.requests.lock().unwrap().iter().filter(|r| r.path == "/api/accounts/oauth/token").map(Request::form).collect()
+        self.server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/api/accounts/oauth/token")
+            .map(Request::form)
+            .collect()
     }
 
     pub fn revoked(&self) -> Vec<HashMap<String, String>> {
-        self.server.requests.lock().unwrap().iter().filter(|r| r.path == "/oauth/revoke").map(Request::form).collect()
+        self.server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path == "/oauth/revoke")
+            .map(Request::form)
+            .collect()
     }
 }
 
 fn crate_now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
 }
 
 /// What the person's browser does: reads the authorize URL `handfree login` printed and lands on the redirect URI.
@@ -255,7 +340,12 @@ pub struct Browser {
 
 impl Default for Browser {
     fn default() -> Self {
-        Browser { client_id: Some("oaiapp_test".into()), state: None, error: None, forge_first: false }
+        Browser {
+            client_id: Some("oaiapp_test".into()),
+            state: None,
+            error: None,
+            forge_first: false,
+        }
     }
 }
 
@@ -265,10 +355,19 @@ pub struct LoginRun {
     pub callback_statuses: Vec<u16>,
 }
 
-pub fn browser_login(scratch: &Scratch, auth: &FakeAuth, extra: &[&str], browser: &Browser) -> LoginRun {
+pub fn browser_login(
+    scratch: &Scratch,
+    auth: &FakeAuth,
+    extra: &[&str],
+    browser: &Browser,
+) -> LoginRun {
     let mut args = vec!["login", "--no-browser", "--port", "0"];
     args.extend_from_slice(extra);
-    let mut child = handfree_command(scratch, &args, &[("FREEHAND_AUTH_BASE", &auth.server.url)]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = handfree_command(scratch, &args, &[("FREEHAND_AUTH_BASE", &auth.server.url)])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut seen = String::new();
     let url = loop {
@@ -289,7 +388,11 @@ pub fn browser_login(scratch: &Scratch, auth: &FakeAuth, extra: &[&str], browser
             let stderr = receiver
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap_or_else(|_| "<the child kept stderr open for 5s>".to_string());
-            let code = child.try_wait().ok().flatten().and_then(|status| status.code());
+            let code = child
+                .try_wait()
+                .ok()
+                .flatten()
+                .and_then(|status| status.code());
             let _ = child.kill();
             let _ = child.wait();
             panic!(
@@ -302,12 +405,19 @@ pub fn browser_login(scratch: &Scratch, auth: &FakeAuth, extra: &[&str], browser
         }
     };
     let query = url.split_once('?').unwrap().1;
-    let authorize: HashMap<String, String> = query.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (decode(k), decode(v))).collect();
+    let authorize: HashMap<String, String> = query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (decode(k), decode(v)))
+        .collect();
     *auth.nonce.lock().unwrap() = authorize["nonce"].clone();
     let redirect = authorize["redirect_uri"].clone();
     let mut statuses = vec![];
     let mut land = |params: Vec<(&str, String)>| {
-        let query: Vec<String> = params.iter().map(|(k, v)| format!("{k}={}", v.replace(' ', "+"))).collect();
+        let query: Vec<String> = params
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.replace(' ', "+")))
+            .collect();
         let status = match ureq::get(&format!("{redirect}?{}", query.join("&"))).call() {
             Ok(r) => r.status(),
             Err(ureq::Error::Status(code, _)) => code,
@@ -318,12 +428,21 @@ pub fn browser_login(scratch: &Scratch, auth: &FakeAuth, extra: &[&str], browser
     if browser.forge_first {
         land(vec![("code", "evil".into()), ("state", "forged".into())]);
     }
-    let mut params = vec![("state", browser.state.clone().unwrap_or_else(|| authorize["state"].clone()))];
+    let mut params = vec![(
+        "state",
+        browser
+            .state
+            .clone()
+            .unwrap_or_else(|| authorize["state"].clone()),
+    )];
     match &browser.error {
         Some(e) => params.push(("error", e.clone())),
         None => params.push(("code", "code-1".into())),
     }
-    params.push(("scope", "chatgpt.tokens.use.direct email offline_access openid profile resource.invoke".into()));
+    params.push((
+        "scope",
+        "chatgpt.tokens.use.direct email offline_access openid profile resource.invoke".into(),
+    ));
     if let Some(id) = &browser.client_id {
         params.push(("client_id", id.clone()));
     }
@@ -331,9 +450,22 @@ pub fn browser_login(scratch: &Scratch, auth: &FakeAuth, extra: &[&str], browser
     let mut rest = String::new();
     stdout.read_to_string(&mut rest).unwrap();
     let mut stderr = String::new();
-    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
     let code = child.wait().unwrap().code().unwrap_or(-1);
-    LoginRun { output: Output { code, stdout: seen + &rest, stderr }, authorize, callback_statuses: statuses }
+    LoginRun {
+        output: Output {
+            code,
+            stdout: seen + &rest,
+            stderr,
+        },
+        authorize,
+        callback_statuses: statuses,
+    }
 }
 
 pub fn read_json(path: &Path) -> Value {

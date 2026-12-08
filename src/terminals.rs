@@ -6,8 +6,8 @@
 //! thread below is the only writer of that buffer.
 
 use crate::platform;
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use serde_json::{json, Value};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,7 +55,10 @@ impl Terminal {
         }
         // The machine-level shell setting is the one the shell tool and the session's environment block use;
         // without it the platform default is pwsh on Windows and bash (else sh) on Unix.
-        let configured = crate::settings::load_settings().get("shell").and_then(Value::as_str).map(str::to_string);
+        let configured = crate::settings::load_settings()
+            .get("shell")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let shell = platform::shell(configured.as_deref())
             .map_err(|e| format!("No shell to start a terminal in: {e}"))?;
         // An interactive shell, as FreeHand's terminal_child ran it: no command is handed over on the command
@@ -66,7 +69,12 @@ impl Terminal {
             platform::Family::Cmd => &[],
         };
         let pair = native_pty_system()
-            .openpty(PtySize { rows: DEFAULT_ROWS, cols: DEFAULT_COLS, pixel_width: 0, pixel_height: 0 })
+            .openpty(PtySize {
+                rows: DEFAULT_ROWS,
+                cols: DEFAULT_COLS,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .map_err(|e| format!("The terminal could not be opened ({e})."))?;
         let mut command = CommandBuilder::new(&shell.program);
         command.args(args.iter().copied());
@@ -87,7 +95,10 @@ impl Terminal {
             .master
             .take_writer()
             .map_err(|e| format!("The terminal's input could not be opened ({e})."))?;
-        let shared = Arc::new(Mutex::new(Shared { output: String::new(), offset: 0 }));
+        let shared = Arc::new(Mutex::new(Shared {
+            output: String::new(),
+            offset: 0,
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         {
             let shared = Arc::clone(&shared);
@@ -147,17 +158,24 @@ impl Terminal {
             return Err("Terminal input is limited to 64 KB.".into());
         }
         let mut guard = lock(&self.writer);
-        let Some(writer) = guard.as_mut() else { return Err("This terminal has closed.".into()) };
+        let Some(writer) = guard.as_mut() else {
+            return Err("This terminal has closed.".into());
+        };
         let deadline = Instant::now() + WRITE_DEADLINE;
         let mut left = data;
         while !left.is_empty() {
             if Instant::now() >= deadline {
-                return Err("Terminal input is blocked; only part of the paste may have been accepted.".into());
+                return Err(
+                    "Terminal input is blocked; only part of the paste may have been accepted."
+                        .into(),
+                );
             }
             match writer.write(left) {
                 Ok(0) => return Err("This terminal has closed.".into()),
                 Ok(n) => left = &left[n..],
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => return Err("This terminal has closed.".into()),
             }
@@ -184,10 +202,11 @@ impl Terminal {
         self.stop.store(true, Ordering::SeqCst);
         let mut child = lock(&self.child);
         if let Some(mut process) = child.take()
-            && !matches!(process.try_wait(), Ok(Some(_))) {
-                let _ = process.kill();
-                let _ = process.wait();
-            }
+            && !matches!(process.try_wait(), Ok(Some(_)))
+        {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
         drop(child);
         // Closing the master after the child ends the PTY session, so a shell the browser tab abandoned does
         // not keep running (and neither does anything still attached to its console).
@@ -218,7 +237,9 @@ fn read_pty(mut reader: Box<dyn Read + Send>, shared: Arc<Mutex<Shared>>, stop: 
         pending.extend_from_slice(&chunk[..n]);
         let text = match std::str::from_utf8(&pending) {
             Ok(text) => text.to_string(),
-            Err(e) if e.error_len().is_none() => std::str::from_utf8(&pending[..e.valid_up_to()]).unwrap_or("").to_string(),
+            Err(e) if e.error_len().is_none() => std::str::from_utf8(&pending[..e.valid_up_to()])
+                .unwrap_or("")
+                .to_string(),
             Err(_) => String::from_utf8_lossy(&pending).into_owned(),
         };
         pending.drain(..text.len().min(pending.len()));
@@ -237,7 +258,11 @@ fn read_pty(mut reader: Box<dyn Read + Send>, shared: Arc<Mutex<Shared>>, stop: 
         shared.output.push_str(&text);
         let excess = shared.output.chars().count().saturating_sub(OUTPUT_MAX);
         if excess > 0 {
-            let cut = shared.output.char_indices().nth(excess).map_or(shared.output.len(), |(i, _)| i);
+            let cut = shared
+                .output
+                .char_indices()
+                .nth(excess)
+                .map_or(shared.output.len(), |(i, _)| i);
             shared.output.drain(..cut);
             shared.offset += excess;
         }
@@ -252,7 +277,9 @@ mod tests {
     #[test]
     fn the_terminal_answers_in_the_shapes_the_page_reads() {
         let cwd = std::env::temp_dir();
-        let Ok(term) = Terminal::open(&cwd, "session-1") else { return };
+        let Ok(term) = Terminal::open(&cwd, "session-1") else {
+            return;
+        };
         assert_eq!(term.owner, "session-1");
         assert!(term.running());
         let first = term.read(0);
@@ -262,7 +289,10 @@ mod tests {
         let mut seen = String::new();
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(50));
-            seen = term.read(0)["output"].as_str().unwrap_or_default().to_string();
+            seen = term.read(0)["output"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             if seen.contains("handfree-terminal") {
                 break;
             }

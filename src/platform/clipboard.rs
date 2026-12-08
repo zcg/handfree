@@ -18,7 +18,14 @@ $img.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
 [Console]::Out.Write($tmp)"#;
 
     let out = Command::new("powershell")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-Command",
+            script,
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -45,12 +52,29 @@ pub fn read_clipboard_image() -> Option<Vec<u8>> {
     // Wayland first where it is the session, then X11: a tool that is not installed simply does not answer.
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let candidates: &[(&str, &[&str])] = if wayland {
-        &[("wl-paste", &["--type", "image/png"]), ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"])]
+        &[
+            ("wl-paste", &["--type", "image/png"]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "image/png", "-o"],
+            ),
+        ]
     } else {
-        &[("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"]), ("wl-paste", &["--type", "image/png"])]
+        &[
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "image/png", "-o"],
+            ),
+            ("wl-paste", &["--type", "image/png"]),
+        ]
     };
     for (program, args) in candidates {
-        let Ok(out) = Command::new(program).args(*args).stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+        let Ok(out) = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
             continue;
         };
         if out.status.success() && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -76,7 +100,15 @@ if ($null -ne $t) {
   $out.Flush()
 }"#;
     let mut command = Command::new("powershell");
-    command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]).stdin(Stdio::null());
+    command
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .stdin(Stdio::null());
     let bytes = run_bounded(command, std::time::Duration::from_secs(4))?;
     let text = String::from_utf8(bytes).ok()?;
     Some(text.replace("\r\n", "\n").replace('\r', "\n"))
@@ -105,10 +137,16 @@ pub fn read_clipboard_text() -> Option<String> {
 /// Runs a clipboard tool with a reader thread (so a large answer cannot fill the pipe and block the child), and
 /// kills it if it does not finish in time.
 #[cfg(any(windows, unix))]
-fn run_bounded(mut command: std::process::Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
+fn run_bounded(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::process::Stdio;
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -129,7 +167,9 @@ fn run_bounded(mut command: std::process::Command, timeout: std::time::Duration)
                 let out = reader.join().ok()?;
                 return status.success().then_some(out);
             }
-            Ok(None) if started.elapsed() < timeout => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -149,7 +189,10 @@ mod tests {
     fn a_clipboard_image_is_a_png_or_nothing() {
         match read_clipboard_image() {
             Some(bytes) => {
-                assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "a clipboard image is a PNG");
+                assert!(
+                    bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "a clipboard image is a PNG"
+                );
                 assert!(bytes.len() > 8, "a PNG has a body");
                 eprintln!("CLIPTEST got {} bytes of PNG", bytes.len());
             }

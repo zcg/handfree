@@ -9,9 +9,9 @@ use crate::providers::SendError;
 use base64::Engine;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -23,7 +23,10 @@ const MAX_FRAME: usize = 64 * 1024 * 1024;
 #[derive(Debug)]
 pub enum WsError {
     /// The server did not switch protocols; `status` and `body` are its HTTP answer.
-    Handshake { status: u16, body: String },
+    Handshake {
+        status: u16,
+        body: String,
+    },
     /// The connection ended (a close frame, or the socket went away).
     Closed(String),
     Io(String),
@@ -52,27 +55,49 @@ struct WsUrl {
 }
 
 fn parse_url(url: &str) -> Result<WsUrl, WsError> {
-    let (scheme, rest) = url.split_once("://").ok_or_else(|| WsError::Io(format!("not a WebSocket URL: {url}")))?;
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| WsError::Io(format!("not a WebSocket URL: {url}")))?;
     let secure = match scheme.to_ascii_lowercase().as_str() {
         "wss" | "https" => true,
         "ws" | "http" => false,
-        other => return Err(WsError::Io(format!("unsupported WebSocket scheme '{other}'"))),
+        other => {
+            return Err(WsError::Io(format!(
+                "unsupported WebSocket scheme '{other}'"
+            )));
+        }
     };
     let (authority, path) = match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, "/"),
     };
     let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() && !authority.ends_with(']') => {
-            (host, port.parse::<u16>().map_err(|_| WsError::Io(format!("bad port in {url}")))?)
+        Some((host, port))
+            if port.chars().all(|c| c.is_ascii_digit())
+                && !port.is_empty()
+                && !authority.ends_with(']') =>
+        {
+            (
+                host,
+                port.parse::<u16>()
+                    .map_err(|_| WsError::Io(format!("bad port in {url}")))?,
+            )
         }
         _ => (authority, if secure { 443 } else { 80 }),
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
     if host.is_empty() {
         return Err(WsError::Io(format!("no host in {url}")));
     }
-    Ok(WsUrl { secure, host, port, path: path.to_string() })
+    Ok(WsUrl {
+        secure,
+        host,
+        port,
+        path: path.to_string(),
+    })
 }
 
 /// A proxy for this host, from the environment, unless NO_PROXY excludes it (the same variables `ureq` reads).
@@ -80,8 +105,14 @@ fn proxy_for(scheme: &str, host: &str) -> Option<(String, String, u16)> {
     if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
         return None;
     }
-    let no_proxy = std::env::var("no_proxy").or_else(|_| std::env::var("NO_PROXY")).unwrap_or_default();
-    if no_proxy.split(',').map(str::trim).any(|p| !p.is_empty() && (p == "*" || host.ends_with(p))) {
+    let no_proxy = std::env::var("no_proxy")
+        .or_else(|_| std::env::var("NO_PROXY"))
+        .unwrap_or_default();
+    if no_proxy
+        .split(',')
+        .map(str::trim)
+        .any(|p| !p.is_empty() && (p == "*" || host.ends_with(p)))
+    {
         return None;
     }
     let names: &[&str] = if scheme == "https" {
@@ -89,7 +120,9 @@ fn proxy_for(scheme: &str, host: &str) -> Option<(String, String, u16)> {
     } else {
         &["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
     };
-    let raw = names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))?;
+    let raw = names
+        .iter()
+        .find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))?;
     let raw = raw.trim();
     let without = raw.split("://").nth(1).unwrap_or(raw);
     if raw.to_ascii_lowercase().starts_with("socks") {
@@ -103,7 +136,15 @@ fn proxy_for(scheme: &str, host: &str) -> Option<(String, String, u16)> {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().ok().unwrap_or(8080)),
         None => (authority.to_string(), 8080),
     };
-    (!host.is_empty()).then_some((host, if raw.contains("://") { raw.to_string() } else { format!("http://{raw}") }, port))
+    (!host.is_empty()).then_some((
+        host,
+        if raw.contains("://") {
+            raw.to_string()
+        } else {
+            format!("http://{raw}")
+        },
+        port,
+    ))
 }
 
 /// SHA-1, needed only for `Sec-WebSocket-Accept` (no dependency for one 20-byte digest).
@@ -132,7 +173,12 @@ pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
                 _ => (b ^ c ^ d, 0xCA62C1D6),
             };
-            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
             e = d;
             d = c;
             c = b.rotate_left(30);
@@ -157,7 +203,10 @@ fn nonce(n: usize) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let mut digest = Sha256::new();
     digest.update(nanos.to_le_bytes());
     digest.update(std::process::id().to_le_bytes());
@@ -210,7 +259,10 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, WsError> {
 }
 
 fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, WsError> {
-    let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| WsError::Io(format!("could not resolve {host}: {e}")))?.collect();
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| WsError::Io(format!("could not resolve {host}: {e}")))?
+        .collect();
     let mut last = None;
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, timeout) {
@@ -226,16 +278,22 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Ws
 
 /// Opens a proxy tunnel with CONNECT. The tunnel starts right after the proxy's header, and the next read is the
 /// server's handshake answer (the proxy sends nothing else).
-fn tunnel(mut tcp: TcpStream, proxy: &(String, String, u16), target: &str, timeout: Duration) -> Result<TcpStream, WsError> {
+fn tunnel(
+    mut tcp: TcpStream,
+    proxy: &(String, String, u16),
+    target: &str,
+    timeout: Duration,
+) -> Result<TcpStream, WsError> {
     let authority = target.to_string();
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     // http://user:pass@host:port — the userinfo is the only part of the URL used here.
     if let Some(rest) = proxy.1.split_once("://").map(|(_, rest)| rest)
-        && let Some((userinfo, _)) = rest.rsplit_once('@') {
-            let decoded = percent_decode(userinfo);
-            let encoded = base64::engine::general_purpose::STANDARD.encode(decoded);
-            request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
-        }
+        && let Some((userinfo, _)) = rest.rsplit_once('@')
+    {
+        let decoded = percent_decode(userinfo);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(decoded);
+        request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    }
     request.push_str("\r\n");
     tcp.set_write_timeout(Some(timeout))?;
     tcp.write_all(request.as_bytes())?;
@@ -250,18 +308,36 @@ fn tunnel(mut tcp: TcpStream, proxy: &(String, String, u16), target: &str, timeo
         }
         head.push(byte[0]);
         if head.len() > 65536 {
-            return Err(WsError::Io("the proxy's CONNECT answer was too large".into()));
+            return Err(WsError::Io(
+                "the proxy's CONNECT answer was too large".into(),
+            ));
         }
     }
-    let first = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
-    let status = first.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let first = String::from_utf8_lossy(&head)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let status = first
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
     if status != 200 {
-        return Err(WsError::Handshake { status: if status == 0 { 502 } else { status }, body: first });
+        return Err(WsError::Handshake {
+            status: if status == 0 { 502 } else { status },
+            body: first,
+        });
     }
     Ok(tcp)
 }
 
-fn handshake(stream: &mut Stream, url: &WsUrl, headers: &[(String, String)], timeout: Duration) -> Result<(), WsError> {
+fn handshake(
+    stream: &mut Stream,
+    url: &WsUrl,
+    headers: &[(String, String)],
+    timeout: Duration,
+) -> Result<(), WsError> {
     stream.write_timeout(timeout)?;
     let key = base64::engine::general_purpose::STANDARD.encode(nonce(16));
     let mut request = format!(
@@ -277,9 +353,13 @@ fn handshake(stream: &mut Stream, url: &WsUrl, headers: &[(String, String)], tim
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        let n = stream.read(&mut byte).map_err(|e| WsError::Io(format!("the handshake failed ({e})")))?;
+        let n = stream
+            .read(&mut byte)
+            .map_err(|e| WsError::Io(format!("the handshake failed ({e})")))?;
         if n == 0 {
-            return Err(WsError::Closed("the connection closed during the handshake".into()));
+            return Err(WsError::Closed(
+                "the connection closed during the handshake".into(),
+            ));
         }
         head.push(byte[0]);
         if head.len() > 65536 {
@@ -289,7 +369,11 @@ fn handshake(stream: &mut Stream, url: &WsUrl, headers: &[(String, String)], tim
     let text = String::from_utf8_lossy(&head).into_owned();
     let mut lines = text.split("\r\n");
     let first = lines.next().unwrap_or_default();
-    let status = first.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let status = first
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
     let mut got = std::collections::HashMap::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
@@ -297,17 +381,23 @@ fn handshake(stream: &mut Stream, url: &WsUrl, headers: &[(String, String)], tim
         }
     }
     if status != 101 {
-        let body = got.get("content-length").and_then(|n| n.parse::<usize>().ok()).map(|want| {
-            let mut body = vec![0u8; want.min(10_000_000)];
-            let _ = stream.read_exact(&mut body);
-            String::from_utf8_lossy(&body).into_owned()
-        }).unwrap_or_default();
+        let body = got
+            .get("content-length")
+            .and_then(|n| n.parse::<usize>().ok())
+            .map(|want| {
+                let mut body = vec![0u8; want.min(10_000_000)];
+                let _ = stream.read_exact(&mut body);
+                String::from_utf8_lossy(&body).into_owned()
+            })
+            .unwrap_or_default();
         return Err(WsError::Handshake { status, body });
     }
-    let expect = base64::engine::general_purpose::STANDARD
-        .encode(sha1(format!("{key}{GUID}").as_bytes()));
+    let expect =
+        base64::engine::general_purpose::STANDARD.encode(sha1(format!("{key}{GUID}").as_bytes()));
     if got.get("sec-websocket-accept") != Some(&expect) {
-        return Err(WsError::Closed("the server's handshake did not match".into()));
+        return Err(WsError::Closed(
+            "the server's handshake did not match".into(),
+        ));
     }
     Ok(())
 }
@@ -327,14 +417,20 @@ impl Ws {
         let parsed = parse_url(url)?;
         let timeout = Duration::from_secs_f64(timeout_s.max(1.0));
         let handshake_timeout = timeout.min(Duration::from_secs_f64(HANDSHAKE_TIMEOUT_S));
-        let (connect_host, connect_port) = match proxy_for(if parsed.secure { "https" } else { "http" }, &parsed.host) {
-            Some(proxy) => (proxy.0.clone(), proxy.2),
-            None => (parsed.host.clone(), parsed.port),
-        };
+        let (connect_host, connect_port) =
+            match proxy_for(if parsed.secure { "https" } else { "http" }, &parsed.host) {
+                Some(proxy) => (proxy.0.clone(), proxy.2),
+                None => (parsed.host.clone(), parsed.port),
+            };
         let mut tcp = connect_tcp(&connect_host, connect_port, handshake_timeout)?;
         tcp.set_nodelay(true).ok();
         if let Some(proxy) = proxy_for(if parsed.secure { "https" } else { "http" }, &parsed.host) {
-            tcp = tunnel(tcp, &proxy, &format!("{}:{}", parsed.host, parsed.port), handshake_timeout)?;
+            tcp = tunnel(
+                tcp,
+                &proxy,
+                &format!("{}:{}", parsed.host, parsed.port),
+                handshake_timeout,
+            )?;
         }
         tcp.set_read_timeout(Some(handshake_timeout))?;
         let mut stream = if parsed.secure {
@@ -359,7 +455,11 @@ impl Ws {
             .name("handfree-ws".into())
             .spawn(move || run_io(stream, out_rx, in_tx, flag))
             .map_err(|e| WsError::Io(format!("could not start the WebSocket thread: {e}")))?;
-        Ok(Ws { tx: out_tx, rx: std::sync::Mutex::new(in_rx), done })
+        Ok(Ws {
+            tx: out_tx,
+            rx: std::sync::Mutex::new(in_rx),
+            done,
+        })
     }
 
     pub fn send_json(&self, value: &serde_json::Value) -> bool {
@@ -377,7 +477,6 @@ impl Ws {
             }
         }
     }
-
 }
 
 impl Drop for Ws {
@@ -413,19 +512,20 @@ impl StreamTimeouts for Stream {
     }
 }
 
-
 /// `%XX` in a proxy URL's userinfo.
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let Ok(v) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -502,7 +602,12 @@ fn take_frame(buf: &mut Vec<u8>) -> Result<Option<(bool, u8, Vec<u8>)>, WsError>
     Ok(Some((fin, opcode, payload)))
 }
 
-fn run_io(mut stream: Stream, outgoing: Receiver<String>, incoming: Sender<Result<String, WsError>>, done: Arc<AtomicBool>) {
+fn run_io(
+    mut stream: Stream,
+    outgoing: Receiver<String>,
+    incoming: Sender<Result<String, WsError>>,
+    done: Arc<AtomicBool>,
+) {
     let mut buf = Vec::new();
     let mut message = Vec::new();
     let mut opcode = 0u8;
@@ -515,7 +620,9 @@ fn run_io(mut stream: Stream, outgoing: Receiver<String>, incoming: Sender<Resul
         loop {
             match outgoing.try_recv() {
                 Ok(text) => {
-                    if stream.write_all(&frame(0x1, text.as_bytes())).is_err() || stream.flush().is_err() {
+                    if stream.write_all(&frame(0x1, text.as_bytes())).is_err()
+                        || stream.flush().is_err()
+                    {
                         let _ = incoming.send(Err(WsError::Closed("the connection closed".into())));
                         return;
                     }
@@ -557,9 +664,18 @@ fn run_io(mut stream: Stream, outgoing: Receiver<String>, incoming: Sender<Resul
                 }
                 0xA => {}
                 0x8 => {
-                    let code = if payload.len() >= 2 { u16::from_be_bytes([payload[0], payload[1]]) } else { 0 };
-                    let reason = String::from_utf8_lossy(&payload[payload.len().min(2)..]).into_owned();
-                    let _ = incoming.send(Err(WsError::Closed(format!("closed by the server ({code}) {reason}").trim_end().into())));
+                    let code = if payload.len() >= 2 {
+                        u16::from_be_bytes([payload[0], payload[1]])
+                    } else {
+                        0
+                    };
+                    let reason =
+                        String::from_utf8_lossy(&payload[payload.len().min(2)..]).into_owned();
+                    let _ = incoming.send(Err(WsError::Closed(
+                        format!("closed by the server ({code}) {reason}")
+                            .trim_end()
+                            .into(),
+                    )));
                     return;
                 }
                 0x1 | 0x2 => {
@@ -589,7 +705,14 @@ fn read_some(stream: &mut Stream, buf: &mut Vec<u8>) -> Result<bool, WsError> {
             buf.extend_from_slice(&chunk[..n]);
             Ok(true)
         }
-        Err(err) if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(false),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(false)
+        }
         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(false),
         Err(err) => Err(WsError::Io(err.to_string())),
     }
@@ -600,7 +723,11 @@ pub type SteerFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 pub fn to_send_error(err: WsError) -> SendError {
     match err {
-        WsError::Handshake { status, body } => SendError::Status { status, body, retry_after: None },
+        WsError::Handshake { status, body } => SendError::Status {
+            status,
+            body,
+            retry_after: None,
+        },
         other => SendError::WsFallback(other.to_string()),
     }
 }
@@ -612,9 +739,15 @@ mod tests {
     #[test]
     fn sha1_matches_known_vectors() {
         assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(hex(&sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
         // 1000 zero bytes: the padded block boundary is where a hand-rolled SHA-1 usually goes wrong.
-        assert_eq!(hex(&sha1(&[0u8; 1000])), "c577f7a37657053275f3e3ecc06ec22e6b909366");
+        assert_eq!(
+            hex(&sha1(&[0u8; 1000])),
+            "c577f7a37657053275f3e3ecc06ec22e6b909366"
+        );
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -657,6 +790,3 @@ mod tests {
         assert_eq!(u.path, "/x?y=1");
     }
 }
-
-
-

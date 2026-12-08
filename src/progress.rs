@@ -34,7 +34,12 @@ impl Reminder {
 
     pub fn with_clock(clock: Box<dyn Fn() -> f64>) -> Reminder {
         let since = clock();
-        Reminder { clock, since, silent: 0, sent: 0 }
+        Reminder {
+            clock,
+            since,
+            silent: 0,
+            sent: 0,
+        }
     }
 
     pub fn observe(&mut self, text: &str) {

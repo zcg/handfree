@@ -3,11 +3,11 @@
 //! The journal records everything that happened, including what the model later cut from its own context. Attached
 //! images are stored in the session's `images/` directory in the order they were sent.
 use crate::config::{int_of, truthy};
-use crate::{config, home, pyjson};
-use base64::Engine;
 use crate::markdown;
 use crate::session;
-use serde_json::{json, Map, Value};
+use crate::{config, home, pyjson};
+use base64::Engine;
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,18 @@ pub fn splitlines(text: &str) -> Vec<&str> {
     let mut start = 0;
     let mut chars = text.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if !matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+        if !matches!(
+            c,
+            '\n' | '\r'
+                | '\u{b}'
+                | '\u{c}'
+                | '\u{1c}'
+                | '\u{1d}'
+                | '\u{1e}'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
+        ) {
             continue;
         }
         lines.push(&text[start..i]);
@@ -40,12 +51,17 @@ pub fn splitlines(text: &str) -> Vec<&str> {
 }
 
 fn read_lossy(path: &Path) -> Option<String> {
-    fs::read(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    fs::read(path)
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 pub fn journal(dir: &Path) -> Vec<Value> {
     let text = read_lossy(&dir.join("log").join("journal.jsonl")).unwrap_or_default();
-    splitlines(&text).into_iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    splitlines(&text)
+        .into_iter()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
 }
 
 fn char_prefix(text: &str, n: usize) -> &str {
@@ -64,12 +80,22 @@ pub fn call_args(raw: &str, known: &HashMap<String, Value>) -> Map<String, Value
         return args.as_object().cloned().unwrap_or_default();
     }
     if let Some(rest) = raw.strip_prefix("{\"") {
-        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-        if let Some(body) = rest[name.len()..].strip_prefix("\": \"").filter(|_| !name.is_empty()) {
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if let Some(body) = rest[name.len()..]
+            .strip_prefix("\": \"")
+            .filter(|_| !name.is_empty())
+        {
             let total = body.chars().count();
             for cut in 0..8 {
-                let Some(keep) = total.checked_sub(cut) else { break };
-                if let Ok(value) = serde_json::from_str::<String>(&format!("\"{}\"", char_prefix(body, keep))) {
+                let Some(keep) = total.checked_sub(cut) else {
+                    break;
+                };
+                if let Ok(value) =
+                    serde_json::from_str::<String>(&format!("\"{}\"", char_prefix(body, keep)))
+                {
                     let mut args = Map::new();
                     args.insert(name.clone(), json!(value));
                     args.insert("_partial".into(), json!(true));
@@ -86,7 +112,11 @@ pub fn call_args(raw: &str, known: &HashMap<String, Value>) -> Map<String, Value
 /// A message as the person wrote it: without the project context FreeHand put before the first one.
 pub fn user_text(text: &str) -> String {
     match text.strip_prefix("<context>") {
-        Some(after) => after.split_once("</context>").map_or("", |(_, rest)| rest).trim().to_string(),
+        Some(after) => after
+            .split_once("</context>")
+            .map_or("", |(_, rest)| rest)
+            .trim()
+            .to_string(),
         None => text.trim().to_string(),
     }
 }
@@ -94,20 +124,40 @@ pub fn user_text(text: &str) -> String {
 /// Tool calls and replies still in transcript.json, keyed the way the old journal cut them, to restore them.
 pub fn known_calls(dir: &Path) -> HashMap<String, Value> {
     let mut out = HashMap::new();
-    let Some(data) = home::read_json(&dir.join("transcript.json")) else { return out };
-    let items = if data.is_object() { &data["items"] } else { &data };
+    let Some(data) = home::read_json(&dir.join("transcript.json")) else {
+        return out;
+    };
+    let items = if data.is_object() {
+        &data["items"]
+    } else {
+        &data
+    };
     for item in items.as_array().into_iter().flatten() {
         if item["role"] == "assistant"
-            && let Some(content) = item["content"].as_array() {
-                let text: String = content.iter().filter(|c| c.is_object()).map(|c| pystr_or_empty(&c["text"])).collect();
-                if text.chars().count() > OLD_TEXT_CUT {
-                    out.insert(format!("text:{}", char_prefix(&text, OLD_TEXT_CUT)), json!(text));
-                }
+            && let Some(content) = item["content"].as_array()
+        {
+            let text: String = content
+                .iter()
+                .filter(|c| c.is_object())
+                .map(|c| pystr_or_empty(&c["text"]))
+                .collect();
+            if text.chars().count() > OLD_TEXT_CUT {
+                out.insert(
+                    format!("text:{}", char_prefix(&text, OLD_TEXT_CUT)),
+                    json!(text),
+                );
             }
-        if let Some(Ok(args)) = item["arguments"].as_str().map(serde_json::from_str::<Value>)
-            && args.is_object() {
-                out.insert(char_prefix(&pyjson::default(&args), OLD_ARGS_CUT).to_string(), args);
-            }
+        }
+        if let Some(Ok(args)) = item["arguments"]
+            .as_str()
+            .map(serde_json::from_str::<Value>)
+            && args.is_object()
+        {
+            out.insert(
+                char_prefix(&pyjson::default(&args), OLD_ARGS_CUT).to_string(),
+                args,
+            );
+        }
     }
     out
 }
@@ -135,11 +185,20 @@ pub struct ToolEntry {
 }
 
 pub enum Entry {
-    User { text: String, queued: bool, images: usize },
+    User {
+        text: String,
+        queued: bool,
+        images: usize,
+    },
     Shared(String),
-    Assistant { text: String },
+    Assistant {
+        text: String,
+    },
     Tool(ToolEntry),
-    Finish { summary: String, partial: bool },
+    Finish {
+        summary: String,
+        partial: bool,
+    },
     Edit(Value),
     Compaction(Value),
     Interrupt,
@@ -221,7 +280,12 @@ pub fn timeline(dir: &Path) -> Vec<Entry> {
         match item {
             Raw::Entry(e) => out.push(e),
             Raw::Rewind(n) => {
-                let starts: Vec<usize> = out.iter().enumerate().filter(|(_, e)| is_user_start(e)).map(|(i, _)| i).collect();
+                let starts: Vec<usize> = out
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| is_user_start(e))
+                    .map(|(i, _)| i)
+                    .collect();
                 out.truncate(starts.get(n).copied().unwrap_or(out.len()));
             }
         }
@@ -231,16 +295,32 @@ pub fn timeline(dir: &Path) -> Vec<Entry> {
 
 /// The command's full output from its output file, without the `$ command` line the file starts with.
 fn bash_output(entry: &ToolEntry) -> String {
-    let Some(result) = &entry.result else { return String::new() };
-    let Some(text) = read_lossy(Path::new(&pystr(&result["output"]))) else { return String::new() };
-    match entry.args.get("command").and_then(Value::as_str).map(|c| format!("$ {c}\n")) {
+    let Some(result) = &entry.result else {
+        return String::new();
+    };
+    let Some(text) = read_lossy(Path::new(&pystr(&result["output"]))) else {
+        return String::new();
+    };
+    match entry
+        .args
+        .get("command")
+        .and_then(Value::as_str)
+        .map(|c| format!("$ {c}\n"))
+    {
         Some(prefix) if text.starts_with(&prefix) => text[prefix.len()..].to_string(),
-        _ => text.split_once('\n').map_or(text.clone(), |(_, rest)| rest.to_string()),
+        _ => text
+            .split_once('\n')
+            .map_or(text.clone(), |(_, rest)| rest.to_string()),
     }
 }
 
 pub fn stored_images(dir: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = fs::read_dir(dir.join("images")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let mut found: Vec<PathBuf> = fs::read_dir(dir.join("images"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
     found.sort();
     found
 }
@@ -263,14 +343,25 @@ pub fn store_image(dir: &Path, data: &[u8]) -> PathBuf {
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| e.file_name().to_string_lossy().split('.').next()?.parse::<u64>().ok())
+        .filter_map(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .split('.')
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
         .max()
         .unwrap_or(0)
         + 1;
     let mut n = number;
     loop {
         let path = folder.join(format!("{n:04}{ext}"));
-        match fs::OpenOptions::new().create_new(true).write(true).open(&path) {
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+        {
             Ok(mut file) => {
                 use std::io::Write;
                 let _ = file.write_all(data);
@@ -304,13 +395,22 @@ fn esc(text: &str) -> String {
 }
 
 fn img(path: &Path) -> String {
-    let Ok(data) = fs::read(path) else { return String::new() };
+    let Ok(data) = fs::read(path) else {
+        return String::new();
+    };
     let mime = image_mime(&data);
     if mime.is_empty() || data.len() > 8_000_000 {
         return String::new();
     }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("<img class=\"att\" alt=\"{}\" src=\"data:{mime};base64,{}\">", esc(&name), base64::engine::general_purpose::STANDARD.encode(&data))
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!(
+        "<img class=\"att\" alt=\"{}\" src=\"data:{mime};base64,{}\">",
+        esc(&name),
+        base64::engine::general_purpose::STANDARD.encode(&data)
+    )
 }
 
 fn tool_block(class: &str, name: &str, arg: &str, side: &str, body: &str) -> String {
@@ -337,7 +437,10 @@ fn diff_block(patch: &str) -> String {
                 ""
             };
             let text = esc(line);
-            format!("<div class=\"{class}\">{}</div>", if text.is_empty() { " " } else { &text })
+            format!(
+                "<div class=\"{class}\">{}</div>",
+                if text.is_empty() { " " } else { &text }
+            )
         })
         .collect();
     format!("<div class=\"diff\">{rows}</div>")
@@ -358,13 +461,21 @@ pub fn edit_note(d: &Value) -> String {
     let t0 = int_of(&d["tokens_before"]);
     let mut note = if t0 != 0 && !d["tokens_after_est"].is_null() {
         let t1 = config::number(&d["tokens_after_est"]).unwrap_or(0.0);
-        format!("{} → ≈{} tokens ({:+.0}%)", kfmt(t0 as f64), kfmt(t1), 100.0 * (t1 - t0 as f64) / t0 as f64)
+        format!(
+            "{} → ≈{} tokens ({:+.0}%)",
+            kfmt(t0 as f64),
+            kfmt(t1),
+            100.0 * (t1 - t0 as f64) / t0 as f64
+        )
     } else {
         format!("{} → {} items", pystr(&d["before"]), pystr(&d["after"]))
     };
     let images = int_of(&d["images_after"]) - int_of(&d["images_before"]);
     if images != 0 {
-        note.push_str(&format!(" · {images:+} image{}", if images.abs() != 1 { "s" } else { "" }));
+        note.push_str(&format!(
+            " · {images:+} image{}",
+            if images.abs() != 1 { "s" } else { "" }
+        ));
     }
     note
 }
@@ -373,13 +484,30 @@ pub fn edit_note(d: &Value) -> String {
 pub fn viewed_note(viewed: &[Value]) -> String {
     let sizes: Vec<String> = viewed
         .iter()
-        .map(|v| if truthy(&v["w"]) { format!("{}×{}", pystr(&v["w"]), pystr(&v["h"])) } else { format!("{} KB", if v["kb"].is_null() { "0".to_string() } else { pystr(&v["kb"]) }) })
+        .map(|v| {
+            if truthy(&v["w"]) {
+                format!("{}×{}", pystr(&v["w"]), pystr(&v["h"]))
+            } else {
+                format!(
+                    "{} KB",
+                    if v["kb"].is_null() {
+                        "0".to_string()
+                    } else {
+                        pystr(&v["kb"])
+                    }
+                )
+            }
+        })
         .collect();
     let mut shown = sizes.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
     if sizes.len() > 3 {
         shown.push_str(&format!(", +{}", sizes.len() - 3));
     }
-    format!("{} image{} · {shown}", viewed.len(), if viewed.len() != 1 { "s" } else { "" })
+    format!(
+        "{} image{} · {shown}",
+        viewed.len(),
+        if viewed.len() != 1 { "s" } else { "" }
+    )
 }
 
 pub fn compaction_note(d: &Value) -> String {
@@ -399,7 +527,11 @@ fn relative(path: &str, cwd: &Path) -> String {
     let p = Path::new(path);
     match p.strip_prefix(cwd) {
         Ok(rest) if p.is_absolute() => {
-            if rest.as_os_str().is_empty() { ".".to_string() } else { rest.display().to_string() }
+            if rest.as_os_str().is_empty() {
+                ".".to_string()
+            } else {
+                rest.display().to_string()
+            }
         }
         _ => path.to_string(),
     }
@@ -408,11 +540,23 @@ fn relative(path: &str, cwd: &Path) -> String {
 pub fn export_html(dir: &Path) -> String {
     let info = session::info(dir);
     let (title, meta, cwd_text, created) = match &info {
-        Some(s) => (s.title.clone(), s.meta.clone(), s.cwd().unwrap_or("").to_string(), s.data.get("created").map(pystr).unwrap_or_default()),
+        Some(s) => (
+            s.title.clone(),
+            s.meta.clone(),
+            s.cwd().unwrap_or("").to_string(),
+            s.data.get("created").map(pystr).unwrap_or_default(),
+        ),
         None => (String::new(), json!({}), String::new(), String::new()),
     };
-    let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let title = if title.is_empty() { dir_name.clone() } else { title };
+    let dir_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let title = if title.is_empty() {
+        dir_name.clone()
+    } else {
+        title
+    };
     let cfg = home::read_json(&dir.join("config.json")).unwrap_or(json!({}));
     let mut images = stored_images(dir).into_iter();
     let cwd = PathBuf::from(if cwd_text.is_empty() { "/" } else { &cwd_text });
@@ -501,27 +645,63 @@ pub fn export_html(dir: &Path) -> String {
     let mut stats: Vec<(&str, String)> = vec![];
     if meta.as_object().is_some_and(|m| !m.is_empty()) {
         let input = int_of(&meta["input_tokens"]);
-        let cached = if input != 0 { format!("{:.0}%", 100.0 * int_of(&meta["cached_tokens"]) as f64 / input as f64) } else { "–".to_string() };
+        let cached = if input != 0 {
+            format!(
+                "{:.0}%",
+                100.0 * int_of(&meta["cached_tokens"]) as f64 / input as f64
+            )
+        } else {
+            "–".to_string()
+        };
         let chatgpt = meta["auth"] == "chatgpt";
         let cost = if meta.get("cost_known").is_none_or(truthy) {
-            format!("{}${:.2}", if chatgpt { "≈" } else { "" }, config::number(&meta["cost_usd"]).unwrap_or(0.0))
+            format!(
+                "{}${:.2}",
+                if chatgpt { "≈" } else { "" },
+                config::number(&meta["cost_usd"]).unwrap_or(0.0)
+            )
         } else {
             "unknown".to_string()
         };
-        let count = |key: &str| if meta[key].is_null() { "0".to_string() } else { pystr(&meta[key]) };
+        let count = |key: &str| {
+            if meta[key].is_null() {
+                "0".to_string()
+            } else {
+                pystr(&meta[key])
+            }
+        };
         stats = vec![
             ("Model calls", count("model_calls")),
             ("Tool calls", count("tool_calls")),
             ("Input tokens", crate::tracecmd::thousands(input)),
             ("Cached", cached),
-            ("Output tokens", crate::tracecmd::thousands(int_of(&meta["output_tokens"]))),
-            (if chatgpt { "Cost at API prices" } else { "Cost" }, cost),
+            (
+                "Output tokens",
+                crate::tracecmd::thousands(int_of(&meta["output_tokens"])),
+            ),
+            (
+                if chatgpt {
+                    "Cost at API prices"
+                } else {
+                    "Cost"
+                },
+                cost,
+            ),
             ("Context edits", count("transcript_edits")),
         ];
     }
     let started: String = created.replace('T', " ").chars().take(16).collect();
-    let text = |key: &str| if cfg[key].is_null() { String::new() } else { pystr(&cfg[key]) };
-    let stat_html: String = stats.iter().map(|(k, v)| format!("<div class=\"stat\"><b>{}</b>{}</div>", esc(v), esc(k))).collect();
+    let text = |key: &str| {
+        if cfg[key].is_null() {
+            String::new()
+        } else {
+            pystr(&cfg[key])
+        }
+    };
+    let stat_html: String = stats
+        .iter()
+        .map(|(k, v)| format!("<div class=\"stat\"><b>{}</b>{}</div>", esc(v), esc(k)))
+        .collect();
     let head = format!(
         "<header><h1>{}</h1><div class=\"meta\">{} · {} · {} · started {}</div></header><div class=\"stats\">{stat_html}</div>",
         esc(&title),
@@ -545,16 +725,38 @@ pub fn export_html(dir: &Path) -> String {
 pub fn export_markdown(dir: &Path) -> String {
     const MAX_OUTPUT_LINES: usize = 60;
     let info = session::info(dir);
-    let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let meta = info.as_ref().map_or(json!({}), |s| s.meta.clone());
-    let title = info.as_ref().map(|s| s.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| dir_name.clone());
-    let cfg = home::read_json(dir.join("config.json").as_path()).filter(Value::is_object).unwrap_or(json!({}));
-    let data = |key: &str| info.as_ref().and_then(|s| s.data.get(key)).map_or("None".to_string(), pystr);
-    let provider = if cfg["provider"].is_null() { "openai-responses".to_string() } else { pystr(&cfg["provider"]) };
+    let title = info
+        .as_ref()
+        .map(|s| s.title.clone())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| dir_name.clone());
+    let cfg = home::read_json(dir.join("config.json").as_path())
+        .filter(Value::is_object)
+        .unwrap_or(json!({}));
+    let data = |key: &str| {
+        info.as_ref()
+            .and_then(|s| s.data.get(key))
+            .map_or("None".to_string(), pystr)
+    };
+    let provider = if cfg["provider"].is_null() {
+        "openai-responses".to_string()
+    } else {
+        pystr(&cfg["provider"])
+    };
     let mut out: Vec<String> = vec![
         format!("# {title}"),
         String::new(),
-        format!("Freehand session `{dir_name}` · {} · {provider} {} · started {}", data("cwd"), pystr(&cfg["model"]), data("created")),
+        format!(
+            "Freehand session `{dir_name}` · {} · {provider} {} · started {}",
+            data("cwd"),
+            pystr(&cfg["model"]),
+            data("created")
+        ),
         String::new(),
     ];
     let fence = "````";
@@ -562,24 +764,68 @@ pub fn export_markdown(dir: &Path) -> String {
     for ev in journal(dir) {
         match ev["kind"].as_str().unwrap_or("") {
             "user" if !truthy(&ev["context_only"]) => {
-                let queued = if truthy(&ev["queued"]) { " (queued while the model worked)" } else { "" };
-                out.extend([format!("## You{queued}"), String::new(), user_text(&pystr_or_none(&ev["text"])), String::new()]);
+                let queued = if truthy(&ev["queued"]) {
+                    " (queued while the model worked)"
+                } else {
+                    ""
+                };
+                out.extend([
+                    format!("## You{queued}"),
+                    String::new(),
+                    user_text(&pystr_or_none(&ev["text"])),
+                    String::new(),
+                ]);
             }
-            "user" => out.extend(["## You (shared)".to_string(), String::new(), format!("{fence}text"), pystr_or_none(&ev["text"]), fence.to_string(), String::new()]),
-            "assistant" if truthy(&ev["text"]) => out.extend(["## Model".to_string(), String::new(), pystr(&ev["text"]), String::new()]),
+            "user" => out.extend([
+                "## You (shared)".to_string(),
+                String::new(),
+                format!("{fence}text"),
+                pystr_or_none(&ev["text"]),
+                fence.to_string(),
+                String::new(),
+            ]),
+            "assistant" if truthy(&ev["text"]) => out.extend([
+                "## Model".to_string(),
+                String::new(),
+                pystr(&ev["text"]),
+                String::new(),
+            ]),
             "tool_call" => {
                 let args = call_args(ev["args"].as_str().unwrap_or(""), &known);
                 let arg = |k: &str, default: &str| args.get(k).map_or(default.to_string(), pystr);
                 match ev["tool"].as_str() {
-                    Some("bash") => out.extend([format!("{fence}console"), format!("$ {}", arg("command", ""))]),
-                    Some("apply_patch") => out.extend([format!("{fence}diff"), arg("patch", "").trim().to_string(), fence.to_string(), String::new()]),
-                    Some("finish") => out.extend([format!("**Finished:** {}", arg("summary", "")), String::new()]),
-                    _ => out.extend([format!("`{}` {}", pystr(&ev["tool"]), pyjson::default(&Value::Object(args))), String::new()]),
+                    Some("bash") => out.extend([
+                        format!("{fence}console"),
+                        format!("$ {}", arg("command", "")),
+                    ]),
+                    Some("apply_patch") => out.extend([
+                        format!("{fence}diff"),
+                        arg("patch", "").trim().to_string(),
+                        fence.to_string(),
+                        String::new(),
+                    ]),
+                    Some("finish") => out.extend([
+                        format!("**Finished:** {}", arg("summary", "")),
+                        String::new(),
+                    ]),
+                    _ => out.extend([
+                        format!(
+                            "`{}` {}",
+                            pystr(&ev["tool"]),
+                            pyjson::default(&Value::Object(args))
+                        ),
+                        String::new(),
+                    ]),
                 }
             }
             "tool_result" if ev["tool"] == "bash" => {
-                let text = read_lossy(Path::new(&pystr(&ev["output"]))).map(|t| t.split_once('\n').map_or(t.clone(), |(_, r)| r.to_string())).unwrap_or_default();
-                let mut body: Vec<String> = splitlines(text.trim_end_matches('\n')).into_iter().map(str::to_string).collect();
+                let text = read_lossy(Path::new(&pystr(&ev["output"])))
+                    .map(|t| t.split_once('\n').map_or(t.clone(), |(_, r)| r.to_string()))
+                    .unwrap_or_default();
+                let mut body: Vec<String> = splitlines(text.trim_end_matches('\n'))
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
                 if body.len() > MAX_OUTPUT_LINES {
                     let hidden = format!("… {} lines …", body.len() - MAX_OUTPUT_LINES);
                     let tail = body.split_off(body.len() - MAX_OUTPUT_LINES / 2);
@@ -587,15 +833,33 @@ pub fn export_markdown(dir: &Path) -> String {
                     body.push(hidden);
                     body.extend(tail);
                 }
-                let status = if truthy(&ev["killed"]) { "killed (timeout)".to_string() } else { format!("exit {}", pystr(&ev["exit_code"])) };
+                let status = if truthy(&ev["killed"]) {
+                    "killed (timeout)".to_string()
+                } else {
+                    format!("exit {}", pystr(&ev["exit_code"]))
+                };
                 out.extend(body);
-                out.extend([format!("[{status}, {}s]", pystr(&ev["duration_s"])), fence.to_string(), String::new()]);
+                out.extend([
+                    format!("[{status}, {}s]", pystr(&ev["duration_s"])),
+                    fence.to_string(),
+                    String::new(),
+                ]);
             }
             "transcript_edit" if ev["viewed"].as_array().is_some_and(|v| !v.is_empty()) => {
-                out.extend([format!("> ◉ The model viewed {}", viewed_note(ev["viewed"].as_array().expect("checked above"))), String::new()]);
+                out.extend([
+                    format!(
+                        "> ◉ The model viewed {}",
+                        viewed_note(ev["viewed"].as_array().expect("checked above"))
+                    ),
+                    String::new(),
+                ]);
             }
             "transcript_edit" => {
-                let who = if ev["when"] == "between turns" { "You edited" } else { "The model edited" };
+                let who = if ev["when"] == "between turns" {
+                    "You edited"
+                } else {
+                    "The model edited"
+                };
                 let note = edit_note(&json!({
                     "tokens_before": ev["tokens_before"], "tokens_after_est": ev["tokens_after_est"], "images_before": ev["images_before"],
                     "images_after": ev["images_after"], "before": ev["items_before"], "after": ev["items_after"],
@@ -608,10 +872,27 @@ pub fn export_markdown(dir: &Path) -> String {
     }
     if meta.as_object().is_some_and(|m| !m.is_empty()) {
         let input = int_of(&meta["input_tokens"]);
-        let cached = if input != 0 { 100.0 * int_of(&meta["cached_tokens"]) as f64 / input as f64 } else { 0.0 };
-        let count = |key: &str| if meta[key].is_null() { "0".to_string() } else { pystr(&meta[key]) };
+        let cached = if input != 0 {
+            100.0 * int_of(&meta["cached_tokens"]) as f64 / input as f64
+        } else {
+            0.0
+        };
+        let count = |key: &str| {
+            if meta[key].is_null() {
+                "0".to_string()
+            } else {
+                pystr(&meta[key])
+            }
+        };
         let cost = if meta.get("cost_known").is_none_or(truthy) {
-            format!("${:.2} at API prices", if meta["cost_usd"].is_null() { 0.0 } else { config::number(&meta["cost_usd"]).unwrap_or(0.0) })
+            format!(
+                "${:.2} at API prices",
+                if meta["cost_usd"].is_null() {
+                    0.0
+                } else {
+                    config::number(&meta["cost_usd"]).unwrap_or(0.0)
+                }
+            )
         } else {
             "cost unknown".to_string()
         };
@@ -641,9 +922,11 @@ mod tests {
 
     #[test]
     fn splitlines_follows_python() {
-        assert_eq!(splitlines("a\nb\r\nc\rd\u{2028}e\n"), ["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            splitlines("a\nb\r\nc\rd\u{2028}e\n"),
+            ["a", "b", "c", "d", "e"]
+        );
         assert_eq!(splitlines("x\n\ny"), ["x", "", "y"]);
         assert!(splitlines("").is_empty());
     }
 }
-

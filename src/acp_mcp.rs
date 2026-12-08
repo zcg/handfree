@@ -12,7 +12,7 @@ use crate::home;
 use crate::mcp::{self, McpError, McpSession, Result};
 use crate::platform::{self, SocketAddr};
 use crate::pyjson;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,7 +39,9 @@ fn invalid<T>(message: impl Into<String>) -> std::result::Result<T, String> {
 /// `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`
 pub fn name_is_valid(name: &str) -> bool {
     let mut chars = name.chars();
-    let Some(first) = chars.next() else { return false };
+    let Some(first) = chars.next() else {
+        return false;
+    };
     first.is_ascii_alphanumeric()
         && name.chars().count() <= 128
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
@@ -50,7 +52,23 @@ fn header_name_is_valid(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
             b.is_ascii_alphanumeric()
-                || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~' | b'-')
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                        | b'-'
+                )
         })
 }
 
@@ -72,7 +90,10 @@ fn urlsplit(url: &str) -> Option<UrlParts> {
     if scheme.is_empty() || !scheme.bytes().next()?.is_ascii_alphabetic() {
         return None;
     }
-    if !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+    if !scheme
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
         return None;
     }
     // Without `//` there is no authority, which leaves no host to speak of.
@@ -81,7 +102,10 @@ fn urlsplit(url: &str) -> Option<UrlParts> {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, ""),
     };
-    let fragment = after.split_once('#').map(|(_, f)| f.to_string()).unwrap_or_default();
+    let fragment = after
+        .split_once('#')
+        .map(|(_, f)| f.to_string())
+        .unwrap_or_default();
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((user, host)) => (Some(user), host),
         None => (None, authority),
@@ -113,7 +137,14 @@ fn urlsplit(url: &str) -> Option<UrlParts> {
             None => (hostport.to_string(), None),
         }
     };
-    Some(UrlParts { scheme: scheme.to_ascii_lowercase(), hostname, username, password, port, fragment })
+    Some(UrlParts {
+        scheme: scheme.to_ascii_lowercase(),
+        hostname,
+        username,
+        password,
+        port,
+        fragment,
+    })
 }
 
 /// The client-supplied servers, checked: names unique and not shadowing a global server, values taken literally.
@@ -125,9 +156,14 @@ pub fn validate(raw: &Value, cwd: &Path) -> std::result::Result<Map<String, Valu
         return invalid("mcpServers must be a list of at most 64 servers.");
     }
     let mut out = Map::new();
-    let global: Vec<String> = mcp::servers(&crate::settings::load_settings()).into_iter().map(|(n, _)| n).collect();
+    let global: Vec<String> = mcp::servers(&crate::settings::load_settings())
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
     for item in items {
-        let Some(item) = item.as_object() else { return invalid("Each MCP server must be an object.") };
+        let Some(item) = item.as_object() else {
+            return invalid("Each MCP server must be an object.");
+        };
         let name = match item.get("name") {
             Some(Value::String(name)) if name_is_valid(name) => name.clone(),
             _ => return invalid("MCP names must use letters, digits, underscore, dot or hyphen."),
@@ -150,10 +186,16 @@ pub fn validate(raw: &Value, cwd: &Path) -> std::result::Result<Map<String, Valu
             if !pair.is_object() {
                 return invalid("Invalid MCP env/header pair.");
             }
-            let (Some(Value::String(key)), Some(Value::String(value))) = (pair.get("name"), pair.get("value")) else {
+            let (Some(Value::String(key)), Some(Value::String(value))) =
+                (pair.get("name"), pair.get("value"))
+            else {
                 return invalid("Invalid MCP env/header pair.");
             };
-            if key.is_empty() || values.contains_key(key) || key.contains('\0') || value.contains('\0') {
+            if key.is_empty()
+                || values.contains_key(key)
+                || key.contains('\0')
+                || value.contains('\0')
+            {
                 return invalid("Invalid MCP env/header pair.");
             }
             if kind == "http" && (!header_name_is_valid(key) || value.contains(['\r', '\n'])) {
@@ -163,7 +205,9 @@ pub fn validate(raw: &Value, cwd: &Path) -> std::result::Result<Map<String, Valu
         }
         let mut spec = Map::new();
         if kind == "http" {
-            let Some(Value::String(url)) = item.get("url") else { return invalid("MCP HTTP servers require a URL.") };
+            let Some(Value::String(url)) = item.get("url") else {
+                return invalid("MCP HTTP servers require a URL.");
+            };
             let valid = urlsplit(url).is_some_and(|p| {
                 (p.scheme == "http" || p.scheme == "https")
                     && !p.hostname.is_empty()
@@ -179,10 +223,10 @@ pub fn validate(raw: &Value, cwd: &Path) -> std::result::Result<Map<String, Valu
             spec.insert("headers".into(), Value::Object(values));
         } else if kind == "stdio" {
             let command_ok = matches!(item.get("command"), Some(Value::String(c)) if !c.is_empty() && !c.contains('\0'));
-            let args_ok = item
-                .get("args")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.iter().all(|x| matches!(x, Value::String(s) if !s.contains('\0'))));
+            let args_ok = item.get("args").and_then(Value::as_array).is_some_and(|a| {
+                a.iter()
+                    .all(|x| matches!(x, Value::String(s) if !s.contains('\0')))
+            });
             if !command_ok || !args_ok || values.keys().any(|k| k.contains('=')) {
                 return invalid("MCP stdio servers require command, args and env.");
             }
@@ -221,7 +265,8 @@ pub struct Binding {
 /// Reads the binding. `None` when this session never had one; an error when it had one and the record is gone or
 /// unreadable. With `reconnect` a missing marker is a fresh binding, because a new broker is about to take over.
 pub fn binding(directory: &Path, reconnect: bool) -> Result<Option<Binding>> {
-    let unreadable = || McpError("The session MCP binding is unreadable; reconnect the ACP client.".into());
+    let unreadable =
+        || McpError("The session MCP binding is unreadable; reconnect the ACP client.".into());
     let info = metadata(directory).map_err(|_| unreadable())?;
     let historic: Vec<Value> = match info.get("acp_mcp_names") {
         None => Vec::new(),
@@ -241,8 +286,12 @@ pub fn binding(directory: &Path, reconnect: bool) -> Result<Option<Binding>> {
         }
         Err(_) => return Err(unreadable()),
     };
-    let Some(obj) = data.as_object() else { return Err(unreadable()) };
-    let (Some(Value::Array(names)), Some(Value::String(socket))) = (obj.get("names"), obj.get("socket")) else {
+    let Some(obj) = data.as_object() else {
+        return Err(unreadable());
+    };
+    let (Some(Value::Array(names)), Some(Value::String(socket))) =
+        (obj.get("names"), obj.get("socket"))
+    else {
         return Err(unreadable());
     };
     let removed = match obj.get("removed") {
@@ -257,11 +306,19 @@ pub fn binding(directory: &Path, reconnect: bool) -> Result<Option<Binding>> {
             _ => return Err(unreadable()),
         }
     }
-    let live: Vec<String> = names.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    let live: Vec<String> = names
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
     let mut gone: Vec<String> = all.into_iter().filter(|n| !live.contains(n)).collect();
     gone.sort();
     gone.dedup();
-    Ok(Some(Binding { socket: socket.clone(), names: live, removed: gone }))
+    Ok(Some(Binding {
+        socket: socket.clone(),
+        names: live,
+        removed: gone,
+    }))
 }
 
 /// The servers a session in `directory` can reach: the global ones, plus what the ACP client supplies through its
@@ -270,7 +327,10 @@ pub fn servers(settings: &Map<String, Value>, directory: &Path) -> Result<Vec<(S
     let mut known: Map<String, Value> = mcp::servers(settings).into_iter().collect();
     if let Some(bound) = binding(directory, false)? {
         for name in bound.names.iter().chain(bound.removed.iter()) {
-            known.insert(name.clone(), json!({"_acp_socket": bound.socket, "_acp_removed": !bound.names.contains(name)}));
+            known.insert(
+                name.clone(),
+                json!({"_acp_socket": bound.socket, "_acp_removed": !bound.names.contains(name)}),
+            );
         }
     }
     Ok(known.into_iter().collect())
@@ -299,8 +359,10 @@ fn addr_text(addr: &SocketAddr) -> String {
 
 /// One request to a session's broker, answered with its `result`.
 fn sock_call(socket: &str, payload: &Value, timeout: Duration) -> Result<Value> {
-    let disconnected = || McpError("Session MCP request failed or disconnected; reconnect the ACP client.".into());
-    let mut stream = platform::connect(&socket_addr(socket), timeout).map_err(|_| disconnected())?;
+    let disconnected =
+        || McpError("Session MCP request failed or disconnected; reconnect the ACP client.".into());
+    let mut stream =
+        platform::connect(&socket_addr(socket), timeout).map_err(|_| disconnected())?;
     stream.set_timeout(timeout);
     stream.write_all(format!("{}\n", pyjson::unicode(payload)).as_bytes());
     let raw = stream.read_request();
@@ -329,12 +391,18 @@ pub struct Remote {
 
 impl Remote {
     pub fn new(name: &str, spec: &Value, timeout: f64) -> Remote {
-        Remote { name: name.to_string(), spec: spec.clone(), timeout }
+        Remote {
+            name: name.to_string(),
+            spec: spec.clone(),
+            timeout,
+        }
     }
 
     fn request(&self, method: &str, params: &[(&str, Value)]) -> Result<Value> {
         if truthy(&self.spec["_acp_removed"]) {
-            return Err(McpError("This MCP server is no longer supplied by the ACP client.".into()));
+            return Err(McpError(
+                "This MCP server is no longer supplied by the ACP client.".into(),
+            ));
         }
         let mut payload = Map::new();
         payload.insert("name".into(), json!(self.name));
@@ -343,17 +411,28 @@ impl Remote {
         for (k, v) in params {
             payload.insert((*k).to_string(), v.clone());
         }
-        sock_call(self.spec["_acp_socket"].as_str().unwrap_or_default(), &Value::Object(payload), mcp::seconds(self.timeout + 2.0))
+        sock_call(
+            self.spec["_acp_socket"].as_str().unwrap_or_default(),
+            &Value::Object(payload),
+            mcp::seconds(self.timeout + 2.0),
+        )
     }
 }
 
 impl McpSession for Remote {
     fn tools(&mut self) -> Result<Vec<Value>> {
-        Ok(self.request("tools", &[])?.as_array().cloned().unwrap_or_default())
+        Ok(self
+            .request("tools", &[])?
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn call(&mut self, tool: &str, arguments: &Value) -> Result<Value> {
-        self.request("call", &[("tool", json!(tool)), ("arguments", arguments.clone())])
+        self.request(
+            "call",
+            &[("tool", json!(tool)), ("arguments", arguments.clone())],
+        )
     }
 }
 
@@ -386,7 +465,13 @@ struct Slot {
 
 impl Slot {
     fn new(name: &str, spec: &Value) -> Slot {
-        Slot { name: name.to_string(), spec: spec.clone(), busy: AtomicBool::new(false), active: AtomicBool::new(false), inner: Mutex::new(None) }
+        Slot {
+            name: name.to_string(),
+            spec: spec.clone(),
+            busy: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            inner: Mutex::new(None),
+        }
     }
 
     /// Stops the worker and everything it started: killing the whole group also closes any browser/MCP descendants.
@@ -432,16 +517,23 @@ impl Slot {
             let stdin = worker.stdin.as_mut().ok_or_else(failed)?;
             let line = format!("{}\n", pyjson::unicode(msg));
             use std::io::Write;
-            if stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).is_err() {
+            if stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| stdin.flush())
+                .is_err()
+            {
                 return Err(failed());
             }
             worker.replies.clone()
         };
         // The worker is not held while the answer is waited for: cancel() takes it and kills the process.
-        let raw = match lock(&replies).recv_timeout(Duration::from_secs_f64(timeout.clamp(0.1, 120.0))) {
-            Ok(Some(raw)) => raw,
-            Ok(None) | Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => return Err(failed()),
-        };
+        let raw =
+            match lock(&replies).recv_timeout(Duration::from_secs_f64(timeout.clamp(0.1, 120.0))) {
+                Ok(Some(raw)) => raw,
+                Ok(None) | Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
+                    return Err(failed());
+                }
+            };
         let result: Value = serde_json::from_slice(&raw).map_err(|_| failed())?;
         if result.get("error").is_some() {
             return Err(failed());
@@ -454,17 +546,33 @@ fn start_worker(name: &str, spec: &Value) -> Result<Worker> {
     let failed = || McpError("Session MCP request failed.".into());
     let exe = std::env::current_exe().map_err(|_| failed())?;
     let mut command = Command::new(exe);
-    command.arg(WORKER).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+        .arg(WORKER)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     platform::detach_process_group(&mut command);
     let mut child = command.spawn().map_err(|_| failed())?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or_else(failed)?;
     let (sender, replies) = mpsc::channel::<Option<Vec<u8>>>();
     std::thread::spawn(move || read_lines(stdout, sender));
-    let mut worker = Worker { child, stdin, replies: Arc::new(Mutex::new(replies)) };
-    let line = format!("{}\n", pyjson::unicode(&json!({"name": name, "spec": spec})));
+    let mut worker = Worker {
+        child,
+        stdin,
+        replies: Arc::new(Mutex::new(replies)),
+    };
+    let line = format!(
+        "{}\n",
+        pyjson::unicode(&json!({"name": name, "spec": spec}))
+    );
     use std::io::Write;
-    let wrote = worker.stdin.as_mut().is_some_and(|stdin| stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).is_ok());
+    let wrote = worker.stdin.as_mut().is_some_and(|stdin| {
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.flush())
+            .is_ok()
+    });
     if !wrote {
         return Err(failed());
     }
@@ -505,18 +613,30 @@ pub struct Broker {
 
 impl Broker {
     /// Takes the session's ACP lease and starts serving. Fails when another ACP client already holds the lease.
-    pub fn new(directory: &Path, specs: &Map<String, Value>) -> std::result::Result<Broker, String> {
+    pub fn new(
+        directory: &Path,
+        specs: &Map<String, Value>,
+    ) -> std::result::Result<Broker, String> {
         let state = directory.join(".state");
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
         let lease = match home::FileLock::acquire(&state.join("acp.lock"), false) {
             Ok(Some(lease)) => lease,
-            Ok(None) => return Err("This session is already connected to another ACP client.".into()),
-            Err(e) => return Err(format!("This session is already connected to another ACP client ({e}).")),
+            Ok(None) => {
+                return Err("This session is already connected to another ACP client.".into());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "This session is already connected to another ACP client ({e})."
+                ));
+            }
         };
         let mut broker = Broker {
             lease: Some(lease),
             addr: None,
-            slots: specs.iter().map(|(name, spec)| Arc::new(Slot::new(name, spec))).collect(),
+            slots: specs
+                .iter()
+                .map(|(name, spec)| Arc::new(Slot::new(name, spec)))
+                .collect(),
             closed: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(AtomicU64::new(0)),
             capacity: Arc::new(Mutex::new(CAPACITY)),
@@ -534,40 +654,68 @@ impl Broker {
         }
     }
 
-    fn serve(&mut self, directory: &Path, specs: &Map<String, Value>) -> std::result::Result<(), String> {
+    fn serve(
+        &mut self,
+        directory: &Path,
+        specs: &Map<String, Value>,
+    ) -> std::result::Result<(), String> {
         let old = binding(directory, true)
             .map_err(|e| e.0)?
-            .unwrap_or(Binding { socket: String::new(), names: Vec::new(), removed: Vec::new() });
+            .unwrap_or(Binding {
+                socket: String::new(),
+                names: Vec::new(),
+                removed: Vec::new(),
+            });
         // Private to the user who started it, and named for this session and this connection only.
         let sid: String = directory
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .take(20)
             .collect();
         let addr = platform::daemon_addr(&format!("acp-{sid}"), &home::random_hex(6));
         addr.remove();
-        let listener = platform::Listener::bind(&addr).ok_or_else(|| "The session MCP socket could not be created.".to_string())?;
+        let listener = platform::Listener::bind(&addr)
+            .ok_or_else(|| "The session MCP socket could not be created.".to_string())?;
         self.addr = Some(addr.clone());
         self.path = addr_text(&addr);
-        let mut removed: Vec<String> = old.names.iter().chain(old.removed.iter()).filter(|n| !specs.contains_key(*n)).cloned().collect();
+        let mut removed: Vec<String> = old
+            .names
+            .iter()
+            .chain(old.removed.iter())
+            .filter(|n| !specs.contains_key(*n))
+            .cloned()
+            .collect();
         removed.sort();
         removed.dedup();
         // Keep names outside transient state too: losing the socket marker must not enable global fallback.
-        let mut info = metadata(directory).map_err(|_| "session.json is not a JSON object.".to_string())?;
+        let mut info =
+            metadata(directory).map_err(|_| "session.json is not a JSON object.".to_string())?;
         let mut all: Vec<String> = removed.iter().chain(specs.keys()).cloned().collect();
         all.sort();
         all.dedup();
         info.insert("acp_mcp_names".into(), json!(all));
-        home::atomic_write_json(&directory.join("session.json"), &Value::Object(info)).map_err(|e| e.to_string())?;
+        home::atomic_write_json(&directory.join("session.json"), &Value::Object(info))
+            .map_err(|e| e.to_string())?;
         home::atomic_write_json(
             &directory.join(MARKER),
             &json!({"socket": self.path, "names": specs.keys().collect::<Vec<_>>(), "removed": removed}),
         )
         .map_err(|e| e.to_string())?;
-        let shared = Shared { closed: self.closed.clone(), epoch: self.epoch.clone(), capacity: self.capacity.clone(), slots: self.slots.clone() };
+        let shared = Shared {
+            closed: self.closed.clone(),
+            epoch: self.epoch.clone(),
+            capacity: self.capacity.clone(),
+            slots: self.slots.clone(),
+        };
         let listener = SendListener(listener);
         self.thread = Some(
             std::thread::Builder::new()
@@ -631,7 +779,9 @@ struct Shared {
 
 fn serve_loop(mut listener: SendListener, shared: Shared) {
     while !shared.closed.load(Ordering::SeqCst) {
-        let Some(conn) = listener.0.accept(Duration::from_millis(100)) else { continue };
+        let Some(conn) = listener.0.accept(Duration::from_millis(100)) else {
+            continue;
+        };
         {
             let mut free = lock(&shared.capacity);
             if *free == 0 {
@@ -652,7 +802,13 @@ fn serve_loop(mut listener: SendListener, shared: Shared) {
     }
 }
 
-fn handle(mut conn: SendStream, slots: &[Arc<Slot>], closed: &AtomicBool, current: &AtomicU64, epoch: u64) {
+fn handle(
+    mut conn: SendStream,
+    slots: &[Arc<Slot>],
+    closed: &AtomicBool,
+    current: &AtomicU64,
+    epoch: u64,
+) {
     let conn = &mut conn.0;
     conn.set_timeout(Duration::from_secs(5));
     let raw = conn.read_request();
@@ -663,7 +819,9 @@ fn handle(mut conn: SendStream, slots: &[Arc<Slot>], closed: &AtomicBool, curren
             let name = msg["name"].as_str().unwrap_or_default();
             match slots.iter().find(|slot| slot.name == name) {
                 Some(slot) => {
-                    let allowed = || !closed.load(Ordering::SeqCst) && current.load(Ordering::SeqCst) == epoch;
+                    let allowed = || {
+                        !closed.load(Ordering::SeqCst) && current.load(Ordering::SeqCst) == epoch
+                    };
                     match slot.request(&msg, &allowed) {
                         Ok(result) => json!({"result": result}),
                         Err(_) => failed,
@@ -686,10 +844,18 @@ pub fn run_worker(_args: &[String]) -> i32 {
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let mut hello = Vec::new();
-    if reader.by_ref().take(MAX_BYTES as u64 + 1).read_until(b'\n', &mut hello).unwrap_or(0) == 0 {
+    if reader
+        .by_ref()
+        .take(MAX_BYTES as u64 + 1)
+        .read_until(b'\n', &mut hello)
+        .unwrap_or(0)
+        == 0
+    {
         return 1;
     }
-    let Ok(hello) = serde_json::from_slice::<Value>(&hello) else { return 1 };
+    let Ok(hello) = serde_json::from_slice::<Value>(&hello) else {
+        return 1;
+    };
     let mut spec = hello["spec"].clone();
     // What the client sent is literal: `${NAME}` in an env value or a header is not expanded here.
     spec["_literal"] = json!(true);
@@ -708,7 +874,11 @@ pub fn run_worker(_args: &[String]) -> i32 {
                 let outcome = if msg["method"] == "tools" {
                     client.tools().map(Value::Array)
                 } else {
-                    let arguments = if msg["arguments"].is_object() { msg["arguments"].clone() } else { json!({}) };
+                    let arguments = if msg["arguments"].is_object() {
+                        msg["arguments"].clone()
+                    } else {
+                        json!({})
+                    };
                     client.call(msg["tool"].as_str().unwrap_or_default(), &arguments)
                 };
                 match outcome {
@@ -718,7 +888,10 @@ pub fn run_worker(_args: &[String]) -> i32 {
             }
             Err(_) => json!({"error": "Session MCP request failed."}),
         };
-        if writeln!(out, "{}", pyjson::unicode(&reply)).and_then(|_| out.flush()).is_err() {
+        if writeln!(out, "{}", pyjson::unicode(&reply))
+            .and_then(|_| out.flush())
+            .is_err()
+        {
             return 1;
         }
     }

@@ -1,7 +1,7 @@
 //! Server-sent events.
 
-use super::http::read_failure;
 use super::SendError;
+use super::http::read_failure;
 use std::io::BufRead;
 
 /// Reads (event, data) pairs from a server-sent-events stream and hands each to `each`; `each` returns `Ok(true)`
@@ -61,7 +61,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             seen,
-            vec![(Some("a".into()), "1\n2".into()), (None, "3".into()), (None, "tail".into())]
+            vec![
+                (Some("a".into()), "1\n2".into()),
+                (None, "3".into()),
+                (None, "tail".into())
+            ]
         );
     }
 }

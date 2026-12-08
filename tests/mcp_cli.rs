@@ -1,6 +1,6 @@
 //! `handfree mcp` and `handfree skills` as a user runs them, against fake servers over both transports.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -34,12 +34,18 @@ impl Home {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
         child.wait_with_output().unwrap()
     }
 
     fn config(&self) -> Value {
-        serde_json::from_str(&std::fs::read_to_string(self.0.join("home/config.json")).unwrap()).unwrap()
+        serde_json::from_str(&std::fs::read_to_string(self.0.join("home/config.json")).unwrap())
+            .unwrap()
     }
 }
 
@@ -79,7 +85,11 @@ fn pipe_name(home: &Home, name: &str) -> String {
     // The pipe name carries the user's SID, the spec hash and the server's short name; find it by listing the
     // machine's pipes and matching the short name.
     let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", "[System.IO.Directory]::GetFiles('\\\\.\\pipe\\')"])
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[System.IO.Directory]::GetFiles('\\\\.\\pipe\\')",
+        ])
         .output()
         .expect("list pipes");
     let text = String::from_utf8_lossy(&out.stdout);
@@ -94,7 +104,11 @@ fn pipe_name(home: &Home, name: &str) -> String {
 #[cfg(windows)]
 fn pipe_call(pipe: &str, request: &[u8]) -> String {
     use std::fs::OpenOptions;
-    let mut file = OpenOptions::new().read(true).write(true).open(pipe).expect("connect to the pipe");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe)
+        .expect("connect to the pipe");
     file.write_all(request).unwrap();
     // The daemon answers and closes its end at once. On Windows that is not an end of stream but an error on
     // the read that follows the reply (ERROR_BROKEN_PIPE, or ERROR_PIPE_NOT_CONNECTED when the peer has already
@@ -131,12 +145,27 @@ fn a_server_is_added_listed_and_removed_in_config_json() {
         json!({"command": "python3", "args": [FAKE_STDIO_SERVER], "env": {"FAKE_TOKEN": "${MY_SECRET}"}})
     );
     let text = std::fs::read_to_string(home.0.join("home/config.json")).unwrap();
-    assert!(text.starts_with("{\n \"mcp_servers\": {\n  \"files\": {\n"), "indent of one space, as FreeHand writes: {text}");
+    assert!(
+        text.starts_with("{\n \"mcp_servers\": {\n  \"files\": {\n"),
+        "indent of one space, as FreeHand writes: {text}"
+    );
     assert!(text.ends_with("}\n"));
-    assert_eq!(out(&home.handfree(&["mcp"])), format!("files  python3 {FAKE_STDIO_SERVER}\n"));
-    assert_eq!(code(&home.handfree(&["mcp", "add", "both", "--url", "http://x", "--", "cmd"])), 2);
-    assert_eq!(code(&home.handfree(&["mcp", "add", "bad name", "--url", "http://x"])), 2);
-    assert_eq!(code(&home.handfree(&["mcp", "add", "x", "--env", "NOEQUALS", "--", "cmd"])), 2);
+    assert_eq!(
+        out(&home.handfree(&["mcp"])),
+        format!("files  python3 {FAKE_STDIO_SERVER}\n")
+    );
+    assert_eq!(
+        code(&home.handfree(&["mcp", "add", "both", "--url", "http://x", "--", "cmd"])),
+        2
+    );
+    assert_eq!(
+        code(&home.handfree(&["mcp", "add", "bad name", "--url", "http://x"])),
+        2
+    );
+    assert_eq!(
+        code(&home.handfree(&["mcp", "add", "x", "--env", "NOEQUALS", "--", "cmd"])),
+        2
+    );
     assert_eq!(code(&home.handfree(&["mcp", "remove", "files"])), 0);
     assert_eq!(home.config()["mcp_servers"], json!({}));
     assert_eq!(code(&home.handfree(&["mcp", "remove", "files"])), 1);
@@ -149,8 +178,15 @@ fn a_server_is_added_listed_and_removed_in_config_json() {
 fn adding_a_server_keeps_the_other_settings_and_their_order() {
     let home = Home::new("order");
     std::fs::create_dir_all(home.0.join("home")).unwrap();
-    std::fs::write(home.0.join("home/config.json"), "{\"zeta\": 1, \"model\": \"m\", \"alpha\": [1]}").unwrap();
-    assert_eq!(code(&home.handfree(&["mcp", "add", "d", "--url", "http://x/mcp"])), 0);
+    std::fs::write(
+        home.0.join("home/config.json"),
+        "{\"zeta\": 1, \"model\": \"m\", \"alpha\": [1]}",
+    )
+    .unwrap();
+    assert_eq!(
+        code(&home.handfree(&["mcp", "add", "d", "--url", "http://x/mcp"])),
+        0
+    );
     let text = std::fs::read_to_string(home.0.join("home/config.json")).unwrap();
     assert!(text.find("zeta").unwrap() < text.find("model").unwrap());
     assert!(text.find("model").unwrap() < text.find("alpha").unwrap());
@@ -166,30 +202,56 @@ fn tools_are_listed_and_called_over_standard_input_and_output() {
     let listed = home.handfree(&["mcp", "tools", "files"]);
     assert_eq!(out(&listed), "echo  Say it back.\nfail  Always fails.\n");
     let one = out(&home.handfree(&["mcp", "tools", "files", "echo"]));
-    assert!(one.contains("Second line.") && one.contains("\"required\": [\n  \"text\"\n ]"), "{one}");
+    assert!(
+        one.contains("Second line.") && one.contains("\"required\": [\n  \"text\"\n ]"),
+        "{one}"
+    );
     let missing = home.handfree(&["mcp", "tools", "files", "nope"]);
     assert_eq!(code(&missing), 1);
     assert!(err(&missing).contains("it has: echo, fail"));
     let json_listing = out(&home.handfree(&["mcp", "tools", "files", "--json"]));
-    assert_eq!(serde_json::from_str::<Value>(&json_listing).unwrap().as_array().unwrap().len(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&json_listing)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     let called = home.handfree(&["mcp", "call", "files", "echo", "{\"text\": \"hi\"}"]);
-    assert_eq!((code(&called), out(&called)), (0, "hi | roots: -32601 | token: secret-1\n".to_string()));
-    let piped = home.handfree_in(&home.0, &["mcp", "call", "files", "echo", "-"], "{\"text\": \"from stdin\"}");
+    assert_eq!(
+        (code(&called), out(&called)),
+        (0, "hi | roots: -32601 | token: secret-1\n".to_string())
+    );
+    let piped = home.handfree_in(
+        &home.0,
+        &["mcp", "call", "files", "echo", "-"],
+        "{\"text\": \"from stdin\"}",
+    );
     assert!(out(&piped).starts_with("from stdin |"));
     let failed = home.handfree(&["mcp", "call", "files", "fail"]);
     assert_eq!((code(&failed), out(&failed)), (1, "it broke\n".to_string()));
     let unknown = home.handfree(&["mcp", "call", "files", "nope"]);
     assert_eq!(code(&unknown), 1);
     assert!(err(&unknown).contains("files: Unknown tool: nope"));
-    assert_eq!(code(&home.handfree(&["mcp", "call", "files", "echo", "[1]"])), 2);
-    assert_eq!(code(&home.handfree(&["mcp", "call", "files", "echo", "{not json"])), 2);
+    assert_eq!(
+        code(&home.handfree(&["mcp", "call", "files", "echo", "[1]"])),
+        2
+    );
+    assert_eq!(
+        code(&home.handfree(&["mcp", "call", "files", "echo", "{not json"])),
+        2
+    );
 }
 
 #[test]
 fn a_server_that_does_not_start_or_dies_says_why() {
     let home = Home::new("dies");
-    assert_eq!(code(&home.handfree(&["mcp", "add", "gone", "--", "/no-such-command"])), 0);
+    assert_eq!(
+        code(&home.handfree(&["mcp", "add", "gone", "--", "/no-such-command"])),
+        0
+    );
     let gone = home.handfree(&["mcp", "tools", "gone"]);
     assert_eq!(code(&gone), 1);
     // What the OS answers is in the language of the system, so on Windows only FreeHand's own words are
@@ -200,12 +262,30 @@ fn a_server_that_does_not_start_or_dies_says_why() {
     let why = "gone: could not start `/no-such-command` (";
     assert!(err(&gone).contains(why), "{}", err(&gone));
     let script = home.0.join("dies.py");
-    std::fs::write(&script, "import sys\nprint('missing API key', file=sys.stderr)\nsys.exit(3)\n").unwrap();
-    assert_eq!(code(&home.handfree(&["mcp", "add", "dies", "--", "python3", script.to_str().unwrap()])), 0);
+    std::fs::write(
+        &script,
+        "import sys\nprint('missing API key', file=sys.stderr)\nsys.exit(3)\n",
+    )
+    .unwrap();
+    assert_eq!(
+        code(&home.handfree(&[
+            "mcp",
+            "add",
+            "dies",
+            "--",
+            "python3",
+            script.to_str().unwrap()
+        ])),
+        0
+    );
     let dies = home.handfree(&["mcp", "tools", "dies"]);
     assert_eq!(code(&dies), 1);
     let message = err(&dies);
-    assert!(message.contains("dies: the server stopped (exit status 3)") && message.contains("missing API key"), "{message}");
+    assert!(
+        message.contains("dies: the server stopped (exit status 3)")
+            && message.contains("missing API key"),
+        "{message}"
+    );
 }
 
 struct FakeHttpServer {
@@ -224,7 +304,10 @@ fn respond(stream: &mut std::net::TcpStream, status: &str, kind: &str, body: &st
 
 fn fake_http_server() -> FakeHttpServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://127.0.0.1:{}/mcp", listener.local_addr().unwrap().port());
+    let url = format!(
+        "http://127.0.0.1:{}/mcp",
+        listener.local_addr().unwrap().port()
+    );
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     std::thread::spawn(move || {
@@ -253,24 +336,45 @@ fn fake_http_server() -> FakeHttpServer {
                 "method": m["method"], "auth": headers.get("authorization"),
                 "session": headers.get("mcp-session-id"), "version": headers.get("mcp-protocol-version")}));
             if headers.get("authorization").map(String::as_str) != Some("Bearer tok-9") {
-                respond(&mut stream, "401 Unauthorized", "application/json", "{\"error\": \"no\"}", "");
+                respond(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json",
+                    "{\"error\": \"no\"}",
+                    "",
+                );
             } else if m["method"] == "initialize" {
                 let reply = json!({"jsonrpc": "2.0", "id": m["id"],
                                    "result": {"protocolVersion": "2025-03-26", "capabilities": {}}});
-                respond(&mut stream, "200 OK", "application/json", &reply.to_string(), "Mcp-Session-Id: s-1\r\n");
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    &reply.to_string(),
+                    "Mcp-Session-Id: s-1\r\n",
+                );
             } else if m.get("id").is_none() {
                 respond(&mut stream, "202 Accepted", "text/plain", "", "");
             } else if m["method"] == "tools/list" {
                 let reply = json!({"jsonrpc": "2.0", "id": m["id"],
                                    "result": {"tools": [{"name": "search", "description": "Search the docs."}]}});
-                respond(&mut stream, "200 OK", "application/json", &reply.to_string(), "");
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    &reply.to_string(),
+                    "",
+                );
             } else {
                 let events = [
                     json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}),
                     json!({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [
                         {"type": "text", "text": format!("found: {}", m["params"]["arguments"]["q"].as_str().unwrap())}]}}),
                 ];
-                let body: String = events.iter().map(|e| format!("event: message\ndata: {e}\n\n")).collect();
+                let body: String = events
+                    .iter()
+                    .map(|e| format!("event: message\ndata: {e}\n\n"))
+                    .collect();
                 respond(&mut stream, "200 OK", "text/event-stream", &body, "");
             }
         }
@@ -282,11 +386,23 @@ fn fake_http_server() -> FakeHttpServer {
 fn tools_are_listed_and_called_over_http_with_json_and_event_stream_answers() {
     let home = Home::new("http");
     let server = fake_http_server();
-    let added = home.handfree(&["mcp", "add", "docs", "--url", &server.url, "--header", "Authorization=Bearer ${DOCS_TOKEN}"]);
+    let added = home.handfree(&[
+        "mcp",
+        "add",
+        "docs",
+        "--url",
+        &server.url,
+        "--header",
+        "Authorization=Bearer ${DOCS_TOKEN}",
+    ]);
     assert_eq!(code(&added), 0);
     let denied = home.handfree(&["mcp", "tools", "docs"]);
     assert_eq!(code(&denied), 1);
-    assert!(err(&denied).contains("docs: the server answered HTTP 401"), "{}", err(&denied));
+    assert!(
+        err(&denied).contains("docs: the server answered HTTP 401"),
+        "{}",
+        err(&denied)
+    );
 
     let run_with_token = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_handfree"))
@@ -297,10 +413,19 @@ fn tools_are_listed_and_called_over_http_with_json_and_event_stream_answers() {
             .unwrap()
     };
     let listed = run_with_token(&["mcp", "tools", "docs"]);
-    assert_eq!(out(&listed), "search  Search the docs.\n", "{}", err(&listed));
+    assert_eq!(
+        out(&listed),
+        "search  Search the docs.\n",
+        "{}",
+        err(&listed)
+    );
     let called = run_with_token(&["mcp", "call", "docs", "search", "{\"q\": \"sandbox\"}"]);
     assert_eq!(out(&called), "found: sandbox\n", "{}", err(&called));
-    assert!(!std::fs::read_to_string(home.0.join("home/config.json")).unwrap().contains("tok-9"));
+    assert!(
+        !std::fs::read_to_string(home.0.join("home/config.json"))
+            .unwrap()
+            .contains("tok-9")
+    );
     let seen = server.seen.lock().unwrap();
     let last = seen.last().unwrap();
     assert_eq!(last["method"], "tools/call");
@@ -312,12 +437,22 @@ fn tools_are_listed_and_called_over_http_with_json_and_event_stream_answers() {
 fn a_persistent_server_stays_up_between_calls_until_told_to_stop() {
     let home = Home::new("persistent");
     add_stdio_server(&home, &["--persistent"]);
-    assert_eq!(out(&home.handfree(&["mcp"])), format!("files  python3 {FAKE_STDIO_SERVER} (persistent)\n"));
+    assert_eq!(
+        out(&home.handfree(&["mcp"])),
+        format!("files  python3 {FAKE_STDIO_SERVER} (persistent)\n")
+    );
     let first = home.handfree(&["mcp", "call", "files", "pid"]);
     assert_eq!(code(&first), 0, "{}", err(&first));
     let second = home.handfree(&["mcp", "call", "files", "pid"]);
-    assert_eq!(out(&first), out(&second), "both calls reach the same server process");
-    assert_eq!(out(&home.handfree(&["mcp", "tools", "files"])), "echo  Say it back.\nfail  Always fails.\n");
+    assert_eq!(
+        out(&first),
+        out(&second),
+        "both calls reach the same server process"
+    );
+    assert_eq!(
+        out(&home.handfree(&["mcp", "tools", "files"])),
+        "echo  Say it back.\nfail  Always fails.\n"
+    );
     let echoed = home.handfree(&["mcp", "call", "files", "echo", "{\"text\": \"hi\"}"]);
     assert_eq!(out(&echoed), "hi | roots: -32601 | token: secret-1\n");
 
@@ -335,10 +470,19 @@ fn a_persistent_server_stays_up_between_calls_until_told_to_stop() {
             .filter(|p| p.extension().is_some_and(|e| e == "addr"))
             .collect();
         assert_eq!(recorded.len(), 1, "the daemon records one address");
-        let sockets: Vec<PathBuf> = vec![PathBuf::from(std::fs::read_to_string(&recorded[0]).unwrap().trim())];
-        assert!(sockets[0].exists(), "the recorded socket exists: {}", sockets[0].display());
+        let sockets: Vec<PathBuf> = vec![PathBuf::from(
+            std::fs::read_to_string(&recorded[0]).unwrap().trim(),
+        )];
+        assert!(
+            sockets[0].exists(),
+            "the recorded socket exists: {}",
+            sockets[0].display()
+        );
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&sockets[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&sockets[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let mut stream = std::os::unix::net::UnixStream::connect(&sockets[0]).unwrap();
         stream.write_all(b"{\"op\": \"stop\"}\n").unwrap();
@@ -358,7 +502,10 @@ fn a_persistent_server_stays_up_between_calls_until_told_to_stop() {
     {
         // A named pipe has no file and no mode bits: the daemon answers `stop`, then the server process is gone.
         let pipe = pipe_name(&home, "files");
-        assert!(pipe.starts_with(r"\\.\pipe\handfree-mcp-"), "the daemon listens on a named pipe: {pipe}");
+        assert!(
+            pipe.starts_with(r"\\.\pipe\handfree-mcp-"),
+            "the daemon listens on a named pipe: {pipe}"
+        );
         let reply = pipe_call(&pipe, b"{\"op\": \"stop\"}\n");
         assert_eq!(reply.trim(), "{\"ok\":true}");
         for _ in 0..100 {
@@ -387,7 +534,11 @@ fn skills_are_listed_from_the_persons_directory_and_a_trusted_project() {
     let skill = |root: &Path, name: &str, description: &str| {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\ndescription: {description}\n---\nsteps")).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\nsteps"),
+        )
+        .unwrap();
     };
     skill(&home.0.join("home/skills"), "mine", "my own");
     let project = home.0.join("proj").canonicalize().unwrap_or_else(|_| {
@@ -398,11 +549,17 @@ fn skills_are_listed_from_the_persons_directory_and_a_trusted_project() {
 
     let untrusted = home.handfree_in(&project, &["skills"], "");
     let text = out(&untrusted);
-    assert!(text.contains("mine  my own\n") && !text.contains("theirs"), "{text}");
+    assert!(
+        text.contains("mine  my own\n") && !text.contains("theirs"),
+        "{text}"
+    );
     assert!(text.contains("This folder is not trusted, so its own skills are left out."));
 
     let config = json!({"projects": {project.to_str().unwrap(): "trusted"}});
     std::fs::write(home.0.join("home/config.json"), config.to_string()).unwrap();
     let trusted = out(&home.handfree_in(&project, &["skills"], ""));
-    assert!(trusted.contains("theirs  the project's\n") && !trusted.contains("not trusted"), "{trusted}");
+    assert!(
+        trusted.contains("theirs  the project's\n") && !trusted.contains("not trusted"),
+        "{trusted}"
+    );
 }

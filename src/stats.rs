@@ -1,8 +1,8 @@
 //! `handfree stats`: token use over a period, from FreeHand sessions and (for comparison) Codex and Claude Code logs.
 use crate::config::{int_of, truthy};
-use crate::{config, home};
 use crate::pricing;
 use crate::session;
+use crate::{config, home};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
@@ -40,7 +40,10 @@ impl Totals {
         self.cached += u.cached;
         self.written += u.written;
         self.output += u.output;
-        match u.cost.or_else(|| pricing::estimate(u.model, u.input, u.cached, u.written, u.output)) {
+        match u
+            .cost
+            .or_else(|| pricing::estimate(u.model, u.input, u.cached, u.written, u.output))
+        {
             Some(cost) => self.cost += cost,
             None => self.unpriced += u.input,
         }
@@ -53,10 +56,14 @@ pub struct ByKey(Vec<(String, Totals)>);
 
 impl ByKey {
     fn entry(&mut self, key: String) -> &mut Totals {
-        let at = self.0.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
-            self.0.push((key, Totals::default()));
-            self.0.len() - 1
-        });
+        let at = self
+            .0
+            .iter()
+            .position(|(k, _)| *k == key)
+            .unwrap_or_else(|| {
+                self.0.push((key, Totals::default()));
+                self.0.len() - 1
+            });
         &mut self.0[at].1
     }
 
@@ -67,7 +74,10 @@ impl ByKey {
 
 fn json_lines(path: &Path) -> Vec<Value> {
     let bytes = fs::read(path).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
 }
 
 fn model_name(v: &Value) -> String {
@@ -84,8 +94,14 @@ fn freehand(since: f64, by: &mut ByKey) {
             continue;
         }
         let meta = &s.meta;
-        let model = home::read_json(&s.path.join("config.json")).map(|c| c["model"].clone()).unwrap_or(Value::Null);
-        let cost = if meta.get("cost_known").is_none_or(truthy) { Some(config::number(&meta["cost_usd"]).unwrap_or(0.0)) } else { None };
+        let model = home::read_json(&s.path.join("config.json"))
+            .map(|c| c["model"].clone())
+            .unwrap_or(Value::Null);
+        let cost = if meta.get("cost_known").is_none_or(truthy) {
+            Some(config::number(&meta["cost_usd"]).unwrap_or(0.0))
+        } else {
+            None
+        };
         let name = model_name(&model);
         by.entry(format!("Freehand|{name}")).add(Usage {
             session: &s.id,
@@ -101,7 +117,9 @@ fn freehand(since: f64, by: &mut ByKey) {
 }
 
 fn walk(dir: &Path, found: &mut Vec<PathBuf>, matches: &dyn Fn(&str) -> bool) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -115,12 +133,16 @@ fn walk(dir: &Path, found: &mut Vec<PathBuf>, matches: &dyn Fn(&str) -> bool) {
 }
 
 fn stem(path: &Path) -> String {
-    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn codex(since: f64, by: &mut ByKey, root: &Path) {
     let mut paths = vec![];
-    walk(root, &mut paths, &|name| name.starts_with("rollout-") && name.ends_with(".jsonl"));
+    walk(root, &mut paths, &|name| {
+        name.starts_with("rollout-") && name.ends_with(".jsonl")
+    });
     for path in paths {
         if home::mtime(&path).unwrap_or(0.0) < since {
             continue;
@@ -130,7 +152,10 @@ fn codex(since: f64, by: &mut ByKey, root: &Path) {
             let payload = &ev["payload"];
             if ev["type"] == "turn_context" && truthy(&payload["model"]) {
                 model = payload["model"].clone();
-            } else if ev["type"] == "event_msg" && payload["type"] == "token_count" && truthy(&payload["info"]) {
+            } else if ev["type"] == "event_msg"
+                && payload["type"] == "token_count"
+                && truthy(&payload["info"])
+            {
                 calls += 1;
                 if truthy(&payload["info"]["total_token_usage"]) {
                     total = Some(payload["info"]["total_token_usage"].clone());
@@ -154,14 +179,29 @@ fn codex(since: f64, by: &mut ByKey, root: &Path) {
 }
 
 fn claude_code(since: f64, by: &mut ByKey, root: &Path) {
-    let Ok(projects) = fs::read_dir(root) else { return };
+    let Ok(projects) = fs::read_dir(root) else {
+        return;
+    };
     let mut paths = vec![];
-    let mut dirs: Vec<_> = projects.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let mut dirs: Vec<_> = projects
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     dirs.sort();
     for dir in dirs {
-        let mut files: Vec<_> = fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        let mut files: Vec<_> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         files.sort();
-        paths.extend(files.into_iter().filter(|p| p.extension().is_some_and(|e| e == "jsonl") && p.is_file()));
+        paths.extend(
+            files
+                .into_iter()
+                .filter(|p| p.extension().is_some_and(|e| e == "jsonl") && p.is_file()),
+        );
     }
     for path in paths {
         if home::mtime(&path).unwrap_or(0.0) < since {
@@ -176,7 +216,10 @@ fn claude_code(since: f64, by: &mut ByKey, root: &Path) {
             if !seen.insert((msg["id"].to_string(), ev["requestId"].to_string())) {
                 continue;
             }
-            let (read, written) = (int_of(&usage["cache_read_input_tokens"]), int_of(&usage["cache_creation_input_tokens"]));
+            let (read, written) = (
+                int_of(&usage["cache_read_input_tokens"]),
+                int_of(&usage["cache_creation_input_tokens"]),
+            );
             let name = model_name(&msg["model"]);
             by.entry(format!("Claude Code|{name}")).add(Usage {
                 session: &stem(&path),
@@ -221,11 +264,18 @@ pub fn report(by: &ByKey, by_model: bool) -> Vec<String> {
     let mut groups: Vec<(String, Totals)> = vec![];
     for (key, t) in &by.0 {
         let (tool, model) = key.split_once('|').expect("keys hold a tool and a model");
-        let name = if by_model { format!("{tool} · {model}") } else { tool.to_string() };
-        let at = groups.iter().position(|(n, _)| *n == name).unwrap_or_else(|| {
-            groups.push((name, Totals::default()));
-            groups.len() - 1
-        });
+        let name = if by_model {
+            format!("{tool} · {model}")
+        } else {
+            tool.to_string()
+        };
+        let at = groups
+            .iter()
+            .position(|(n, _)| *n == name)
+            .unwrap_or_else(|| {
+                groups.push((name, Totals::default()));
+                groups.len() - 1
+            });
         let g = &mut groups[at].1;
         g.sessions.extend(t.sessions.iter().cloned());
         g.calls += t.calls;
@@ -236,12 +286,28 @@ pub fn report(by: &ByKey, by_model: bool) -> Vec<String> {
         g.cost += t.cost;
         g.unpriced += t.unpriced;
     }
-    let width = groups.iter().map(|(n, _)| n.chars().count()).chain([8]).max().unwrap_or(8);
-    let mut rows = vec![format!("{:width$}  sessions   calls     input  cached    output  est. cost at API prices", "")];
+    let width = groups
+        .iter()
+        .map(|(n, _)| n.chars().count())
+        .chain([8])
+        .max()
+        .unwrap_or(8);
+    let mut rows = vec![format!(
+        "{:width$}  sessions   calls     input  cached    output  est. cost at API prices",
+        ""
+    )];
     groups.sort_by_key(|(_, g)| std::cmp::Reverse(g.input));
     for (name, g) in &groups {
-        let cached = if g.input != 0 { format!("{:.0}%", 100.0 * g.cached as f64 / g.input as f64) } else { "-".to_string() };
-        let cost = format!("${}{}", dollars(g.cost), if g.unpriced != 0 { " + unpriced" } else { "" });
+        let cached = if g.input != 0 {
+            format!("{:.0}%", 100.0 * g.cached as f64 / g.input as f64)
+        } else {
+            "-".to_string()
+        };
+        let cost = format!(
+            "${}{}",
+            dollars(g.cost),
+            if g.unpriced != 0 { " + unpriced" } else { "" }
+        );
         let pad = width.saturating_sub(name.chars().count());
         rows.push(format!(
             "{name}{}  {:>8}  {:>6}  {:>7.2}M  {cached:>6}  {:>7.3}M  {cost}",
@@ -263,11 +329,22 @@ fn general(x: f64) -> String {
     let sci = format!("{x:.5e}");
     let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
-    let trim = |s: String| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
+    let trim = |s: String| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s
+        }
+    };
     if (-4..6).contains(&exp) {
         trim(format!("{:.*}", (5 - exp).max(0) as usize, x))
     } else {
-        format!("{}e{}{:02}", trim(mantissa.to_string()), if exp < 0 { '-' } else { '+' }, exp.abs())
+        format!(
+            "{}e{}{:02}",
+            trim(mantissa.to_string()),
+            if exp < 0 { '-' } else { '+' },
+            exp.abs()
+        )
     }
 }
 
@@ -279,12 +356,20 @@ pub fn run(args: &[String]) -> i32 {
     let days = match parsed.value("--days") {
         Some(text) => match text.parse::<f64>() {
             Ok(days) => days,
-            Err(_) => return crate::cliargs::usage_error("stats", &format!("argument --days: invalid float value: '{text}'")),
+            Err(_) => {
+                return crate::cliargs::usage_error(
+                    "stats",
+                    &format!("argument --days: invalid float value: '{text}'"),
+                );
+            }
         },
         None => 7.0,
     };
     let by = collect(days);
-    println!("Token use in the last {} days (Freehand sessions; Codex and Claude Code from their local logs)", general(days));
+    println!(
+        "Token use in the last {} days (Freehand sessions; Codex and Claude Code from their local logs)",
+        general(days)
+    );
     for line in report(&by, parsed.flag("--by-model")) {
         println!("{line}");
     }

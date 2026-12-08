@@ -5,22 +5,37 @@
 //! Adaptive thinking, the model's maximum output, harness notes as mid-conversation system messages where the model
 //! takes them, and prompt-cache breakpoints where the last requests ended.
 
-use super::{data_url, deployment, http, response_timeout, Digest, Exchange, Request, SendError, ToolCall, IMAGE_REMOVED};
+use super::{
+    Digest, Exchange, IMAGE_REMOVED, Request, SendError, ToolCall, data_url, deployment, http,
+    response_timeout,
+};
 use crate::calltrace::mark_cache_points;
 use crate::config::truthy;
 use crate::pyjson;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 const MAX_TOKENS: i64 = 128000;
 const CACHE_BREAKPOINTS: usize = 4;
 const VERSION: &str = "2023-06-01";
 const SYSTEM_MESSAGES: [&str; 9] = [
-    "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2",
-    "claude-fable-5-1", "claude-fable-5", "claude-mythos",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-opus-4-8",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-fable-5",
+    "claude-mythos",
 ];
 const NO_ADAPTIVE_THINKING: [&str; 7] = [
-    "claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-1", "claude-opus-4-0", "claude-sonnet-4-0",
+    "claude-haiku-4-5",
+    "claude-sonnet-4-5",
+    "claude-opus-4-5",
+    "claude-opus-4-1",
+    "claude-opus-4-0",
+    "claude-sonnet-4-0",
     "claude-3",
 ];
 
@@ -35,7 +50,12 @@ pub fn takes_system(model: &str) -> bool {
     if SYSTEM_MESSAGES.iter().any(|p| name.starts_with(p)) {
         return true;
     }
-    for family in ["claude-opus-", "claude-sonnet-", "claude-haiku-", "claude-fable-"] {
+    for family in [
+        "claude-opus-",
+        "claude-sonnet-",
+        "claude-haiku-",
+        "claude-fable-",
+    ] {
         if let Some(rest) = name.strip_prefix(family) {
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             return digits.len() >= 2 || digits.chars().next().is_some_and(|c| c >= '6');
@@ -61,7 +81,10 @@ pub fn user(parts: &[Value]) -> Value {
 /// system message is merged into it). Anywhere else the note is user text.
 pub fn add_note(items: &mut Vec<Value>, model: &str, text: &str) {
     let system = takes_system(model);
-    let last_role = items.last().map(|l| l["role"].clone()).unwrap_or(Value::Null);
+    let last_role = items
+        .last()
+        .map(|l| l["role"].clone())
+        .unwrap_or(Value::Null);
     if system && last_role == "system" && items.last().is_some_and(|l| l["content"].is_string()) {
         if let Some(last) = items.last_mut() {
             let before = last["content"].as_str().unwrap_or_default().to_string();
@@ -80,7 +103,12 @@ fn tool_use_ids(item: &Value) -> Vec<Value> {
     }
     item["content"]
         .as_array()
-        .map(|c| c.iter().filter(|b| b["type"] == "tool_use").map(|b| b["id"].clone()).collect())
+        .map(|c| {
+            c.iter()
+                .filter(|b| b["type"] == "tool_use")
+                .map(|b| b["id"].clone())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -114,7 +142,11 @@ pub fn open_calls(items: &[Value]) -> Vec<Value> {
         .filter(|b| b["type"] == "tool_result")
         .map(|b| pyjson::default(&b["tool_use_id"]))
         .collect();
-    items.iter().flat_map(tool_use_ids).filter(|id| !answered.contains(&pyjson::default(id))).collect()
+    items
+        .iter()
+        .flat_map(tool_use_ids)
+        .filter(|id| !answered.contains(&pyjson::default(id)))
+        .collect()
 }
 
 /// Messages that get an explicit prompt-cache breakpoint: where each of the last three requests ended. A read only
@@ -122,13 +154,18 @@ pub fn open_calls(items: &[Value]) -> Vec<Value> {
 /// end, a breakpoint where an earlier request ended leaves an entry from before the edit.
 pub fn cache_points(ends: &[usize], messages: &[Value]) -> Vec<usize> {
     let cacheable = |m: &Value| {
-        let Some(c) = m["content"].as_array().filter(|c| !c.is_empty()) else { return false };
+        let Some(c) = m["content"].as_array().filter(|c| !c.is_empty()) else {
+            return false;
+        };
         if !matches!(m["role"].as_str(), Some("user" | "assistant")) {
             return false;
         }
         let last = &c[c.len() - 1];
         last.is_object()
-            && !matches!(last["type"].as_str(), Some("thinking" | "redacted_thinking"))
+            && !matches!(
+                last["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            )
             && !(last["type"] == "text" && !truthy(&last["text"]))
             && last.get("cache_control").is_none()
     };
@@ -137,7 +174,12 @@ pub fn cache_points(ends: &[usize], messages: &[Value]) -> Vec<usize> {
         .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
         .filter(|b| b.get("cache_control").is_some())
         .count();
-    let mut sorted: Vec<usize> = ends.iter().copied().collect::<HashSet<_>>().into_iter().collect();
+    let mut sorted: Vec<usize> = ends
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let mut points: Vec<usize> = Vec::new();
     for end in sorted {
@@ -158,7 +200,12 @@ pub fn cache_points(ends: &[usize], messages: &[Value]) -> Vec<usize> {
 
 fn clean_block(block: &Value) -> Value {
     match block {
-        Value::Object(obj) => Value::Object(obj.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect()),
+        Value::Object(obj) => Value::Object(
+            obj.iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -169,10 +216,16 @@ pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
         .cloned()
         .unwrap_or_default()
         .iter()
-        .filter(|b| keep_reasoning || !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+        .filter(|b| {
+            keep_reasoning || !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+        })
         .map(clean_block)
         .collect();
-    let text: String = blocks.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or_default()).collect();
+    let text: String = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .map(|b| b["text"].as_str().unwrap_or_default())
+        .collect();
     let cut = matches!(resp["stop_reason"].as_str(), Some("max_tokens" | "refusal"));
     let calls = blocks
         .iter()
@@ -181,10 +234,16 @@ pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
             call_id: b["id"].clone(),
             name: b["name"].clone(),
             arguments: pyjson::default(&b["input"]),
-            invalid: cut.then(|| "the response was cut off before this call was complete; it was not run".to_string()),
+            invalid: cut.then(|| {
+                "the response was cut off before this call was complete; it was not run".to_string()
+            }),
         })
         .collect();
-    let items = if blocks.is_empty() { Vec::new() } else { vec![json!({"role": "assistant", "content": blocks})] };
+    let items = if blocks.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({"role": "assistant", "content": blocks})]
+    };
     Digest { items, calls, text }
 }
 
@@ -197,7 +256,13 @@ fn strip_image_blocks(content: &[Value], removed: &mut usize) -> Vec<Value> {
                 json!({"type": "text", "text": IMAGE_REMOVED})
             } else if b["type"] == "tool_result" && b["content"].is_array() {
                 let mut b = b.clone();
-                b["content"] = Value::Array(strip_image_blocks(b["content"].as_array().map(Vec::as_slice).unwrap_or_default(), removed));
+                b["content"] = Value::Array(strip_image_blocks(
+                    b["content"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                    removed,
+                ));
                 b
             } else {
                 b.clone()
@@ -224,7 +289,8 @@ pub fn strip_reasoning(items: &mut [Value]) -> usize {
         }
         if let Some(content) = it.get_mut("content").and_then(Value::as_array_mut) {
             let before = content.len();
-            content.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+            content
+                .retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
             removed += before - content.len();
         }
     }
@@ -281,8 +347,12 @@ pub fn tools(specs: &Value) -> Value {
 pub fn params(req: &Request) -> Value {
     let cfg = req.cfg;
     let model = cfg.model();
-    let old = NO_ADAPTIVE_THINKING.iter().any(|p| claude_name(&model).starts_with(p));
-    let max_tokens = cfg.number("max_output_tokens").map_or(if old { 64000 } else { MAX_TOKENS }, |n| n as i64);
+    let old = NO_ADAPTIVE_THINKING
+        .iter()
+        .any(|p| claude_name(&model).starts_with(p));
+    let max_tokens = cfg
+        .number("max_output_tokens")
+        .map_or(if old { 64000 } else { MAX_TOKENS }, |n| n as i64);
     let messages = sendable(req.items);
     let system = takes_system(&model);
     // A system message must precede an assistant message or end the list; any other goes as user text on the wire.
@@ -290,7 +360,8 @@ pub fn params(req: &Request) -> Value {
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let stays = system && (i + 1 == messages.len() || messages[i + 1]["role"] == "assistant");
+            let stays =
+                system && (i + 1 == messages.len() || messages[i + 1]["role"] == "assistant");
             if m["role"] == "system" && !stays {
                 let mut m = m.clone();
                 m["role"] = json!("user");
@@ -355,13 +426,17 @@ impl Snapshot {
             Some("content_block_delta") => {
                 let index = event["index"].as_u64().unwrap_or(0) as usize;
                 let delta = &event["delta"];
-                let Some(content) = self.message["content"].get_mut(index) else { return };
+                let Some(content) = self.message["content"].get_mut(index) else {
+                    return;
+                };
                 let append = |content: &mut Value, key: &str, piece: &Value| {
                     let before = content[key].as_str().unwrap_or_default().to_string();
                     content[key] = json!(before + piece.as_str().unwrap_or_default());
                 };
                 match delta["type"].as_str() {
-                    Some("text_delta") if content["type"] == "text" => append(content, "text", &delta["text"]),
+                    Some("text_delta") if content["type"] == "text" => {
+                        append(content, "text", &delta["text"])
+                    }
                     Some("input_json_delta") => {
                         let buf = self.json_bufs.entry(index).or_default();
                         buf.push_str(delta["partial_json"].as_str().unwrap_or_default());
@@ -376,8 +451,12 @@ impl Snapshot {
                             content["citations"] = json!([delta["citation"]]);
                         }
                     }
-                    Some("thinking_delta") if content["type"] == "thinking" => append(content, "thinking", &delta["thinking"]),
-                    Some("signature_delta") if content["type"] == "thinking" => content["signature"] = delta["signature"].clone(),
+                    Some("thinking_delta") if content["type"] == "thinking" => {
+                        append(content, "thinking", &delta["thinking"])
+                    }
+                    Some("signature_delta") if content["type"] == "thinking" => {
+                        content["signature"] = delta["signature"].clone()
+                    }
                     Some("compaction_delta") if content["type"] == "compaction" => {
                         content["content"] = delta["content"].clone();
                         content["encrypted_content"] = delta["encrypted_content"].clone();
@@ -403,8 +482,13 @@ impl Snapshot {
                     m["input_transformations"] = event["input_transformations"].clone();
                 }
                 for key in [
-                    "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "server_tool_use",
-                    "output_tokens_details", "iterations", "fallback_credit",
+                    "input_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_read_input_tokens",
+                    "server_tool_use",
+                    "output_tokens_details",
+                    "iterations",
+                    "fallback_credit",
                 ] {
                     if !usage[key].is_null() {
                         m["usage"][key] = usage[key].clone();
@@ -417,21 +501,32 @@ impl Snapshot {
 }
 
 /// Passes streamed events on in the Responses event names the display understands.
-fn relay(ex: &mut dyn Exchange, event: &Value, kinds: &mut BTreeMap<i64, String>) -> Result<(), SendError> {
+fn relay(
+    ex: &mut dyn Exchange,
+    event: &Value,
+    kinds: &mut BTreeMap<i64, String>,
+) -> Result<(), SendError> {
     let index = event["index"].as_i64().unwrap_or(0);
     match event["type"].as_str() {
         Some("content_block_start") => {
-            let kind = event["content_block"]["type"].as_str().unwrap_or_default().to_string();
+            let kind = event["content_block"]["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             if kind == "thinking" {
                 ex.on_stream("response.reasoning_summary_part.added", &json!({}))?;
             }
             kinds.insert(index, kind);
         }
         Some("content_block_delta") => match event["delta"]["type"].as_str() {
-            Some("text_delta") => ex.on_stream("response.output_text.delta", &json!({"delta": event["delta"]["text"]}))?,
-            Some("thinking_delta") => {
-                ex.on_stream("response.reasoning_summary_text.delta", &json!({"delta": event["delta"]["thinking"]}))?
-            }
+            Some("text_delta") => ex.on_stream(
+                "response.output_text.delta",
+                &json!({"delta": event["delta"]["text"]}),
+            )?,
+            Some("thinking_delta") => ex.on_stream(
+                "response.reasoning_summary_text.delta",
+                &json!({"delta": event["delta"]["thinking"]}),
+            )?,
             _ => {}
         },
         Some("content_block_stop") => {
@@ -459,31 +554,44 @@ fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<V
             None | Some("ping") => return Ok(false),
             Some("error") => {
                 let body = sdk_body(data);
-                return Err(SendError::Status { status: 200, body, retry_after: None });
+                return Err(SendError::Status {
+                    status: 200,
+                    body,
+                    retry_after: None,
+                });
             }
             _ => {}
         }
         if data.is_empty() {
             return Ok(false);
         }
-        let parsed: Value = serde_json::from_str(data).map_err(|e| SendError::Interrupted(format!("an event could not be read ({e})")))?;
+        let parsed: Value = serde_json::from_str(data)
+            .map_err(|e| SendError::Interrupted(format!("an event could not be read ({e})")))?;
         match snapshot.as_mut() {
             None if parsed["type"] == "message_start" => {
                 let mut message = parsed["message"].clone();
                 if !message["content"].is_array() {
                     message["content"] = json!([]);
                 }
-                snapshot = Some(Snapshot { message, json_bufs: BTreeMap::new() });
+                snapshot = Some(Snapshot {
+                    message,
+                    json_bufs: BTreeMap::new(),
+                });
             }
             None => {
-                return Err(SendError::Interrupted(format!("unexpected event order, got {} before \"message_start\"", parsed["type"])));
+                return Err(SendError::Interrupted(format!(
+                    "unexpected event order, got {} before \"message_start\"",
+                    parsed["type"]
+                )));
             }
             Some(s) => s.apply(&parsed),
         }
         relay(ex, &parsed, &mut kinds)?;
         Ok(false)
     })?;
-    let mut message = snapshot.map(|s| s.message).ok_or_else(|| SendError::Interrupted("the stream ended before message_start".into()))?;
+    let mut message = snapshot
+        .map(|s| s.message)
+        .ok_or_else(|| SendError::Interrupted("the stream ended before message_start".into()))?;
     // The SDK hands its models on with their fields in declaration order, which is alphabetical.
     if let Some(blocks) = message["content"].as_array_mut() {
         for block in blocks.iter_mut() {
@@ -499,7 +607,11 @@ fn sorted_fields(value: &Value) -> Value {
         Value::Object(obj) => {
             let mut keys: Vec<&String> = obj.keys().collect();
             keys.sort();
-            Value::Object(keys.into_iter().map(|k| (k.clone(), obj[k].clone())).collect())
+            Value::Object(
+                keys.into_iter()
+                    .map(|k| (k.clone(), obj[k].clone()))
+                    .collect(),
+            )
         }
         other => other.clone(),
     }
@@ -511,14 +623,24 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
         let env = cfg.text_or("api_key_env", "ANTHROPIC_API_KEY");
         return Err(SendError::Status {
             status: 401,
-            body: pyjson::default(&json!({"error": {"type": "authentication_error", "message": format!("set {env}")}})),
+            body: pyjson::default(
+                &json!({"error": {"type": "authentication_error", "message": format!("set {env}")}}),
+            ),
             retry_after: None,
         });
     };
     let params = params(&req);
     let messages = params["messages"].as_array().cloned().unwrap_or_default();
     let points = cache_points(req.request_ends, &messages);
-    ex.sending(&params, "messages", if points.is_empty() { None } else { Some(&points) });
+    ex.sending(
+        &params,
+        "messages",
+        if points.is_empty() {
+            None
+        } else {
+            Some(&points)
+        },
+    );
     let mut wire = params.clone();
     wire["messages"] = Value::Array(mark_cache_points(&messages, &points));
     wire["stream"] = json!(true);
@@ -530,9 +652,22 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
         ("x-api-key".into(), token.to_string()),
         ("anthropic-version".into(), VERSION.into()),
     ];
-    let mut resp = match http::post(&url, &headers, pyjson::default(&wire).as_bytes(), response_timeout(cfg)) {
-        Err(SendError::Status { status, body, retry_after }) => {
-            return Err(SendError::Status { status, body: sdk_body(&body), retry_after })
+    let mut resp = match http::post(
+        &url,
+        &headers,
+        pyjson::default(&wire).as_bytes(),
+        response_timeout(cfg),
+    ) {
+        Err(SendError::Status {
+            status,
+            body,
+            retry_after,
+        }) => {
+            return Err(SendError::Status {
+                status,
+                body: sdk_body(&body),
+                retry_after,
+            });
         }
         other => other?,
     };
@@ -540,14 +675,19 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
     if !truthy(&data["stop_reason"]) {
         // A stream cut before message_delta / message_stop (a dropped connection, a proxy that closes cleanly on an
         // upstream failure) leaves a message with no stop reason, often a thinking block without its signature.
-        return Err(SendError::Interrupted("the stream ended before message_stop (no stop_reason)".into()));
+        return Err(SendError::Interrupted(
+            "the stream ended before message_stop (no stop_reason)".into(),
+        ));
     }
     req.request_ends.push(messages.len());
     let excess = req.request_ends.len().saturating_sub(3);
     req.request_ends.drain(..excess);
     let u = &data["usage"];
     let int = |v: &Value| v.as_i64().unwrap_or(0);
-    let (read, written) = (int(&u["cache_read_input_tokens"]), int(&u["cache_creation_input_tokens"]));
+    let (read, written) = (
+        int(&u["cache_read_input_tokens"]),
+        int(&u["cache_creation_input_tokens"]),
+    );
     let stop = data["stop_reason"].as_str().unwrap_or_default();
     let mut details = Map::new();
     details.insert("reason".into(), json!(stop));
@@ -555,7 +695,11 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
         details.insert("stop_details".into(), data["stop_details"].clone());
     }
     let refusal = if stop == "refusal" {
-        if truthy(&data["stop_details"]) { data["stop_details"].clone() } else { json!({"type": "refusal"}) }
+        if truthy(&data["stop_details"]) {
+            data["stop_details"].clone()
+        } else {
+            json!({"type": "refusal"})
+        }
     } else {
         Value::Null
     };

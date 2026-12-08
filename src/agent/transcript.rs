@@ -1,7 +1,7 @@
 //! What the agent reads out of transcript items: images, sizes, and what an edit did.
 
 use base64::Engine;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
 const IMAGE_TOKENS_EST: i64 = 1500;
@@ -16,10 +16,15 @@ pub fn truncate_middle(text: &str, limit: usize, full_path: Option<&str>) -> Str
     }
     let head = limit / 2;
     let tail = limit - head;
-    let where_ = full_path.map(|p| format!("; full output: {p}")).unwrap_or_default();
+    let where_ = full_path
+        .map(|p| format!("; full output: {p}"))
+        .unwrap_or_default();
     let head_text: String = text.chars().take(head).collect();
     let tail_text: String = text.chars().skip(total - tail).collect();
-    format!("{head_text}\n…[{} chars truncated{where_}]…\n{tail_text}", total - head - tail)
+    format!(
+        "{head_text}\n…[{} chars truncated{where_}]…\n{tail_text}",
+        total - head - tail
+    )
 }
 
 /// The one tool, bash; its description names the account commands run as.
@@ -51,16 +56,22 @@ pub fn tool_specs(user: &str, configured_shell: Option<&str>) -> Value {
 /// Why a tool call cannot run as given. Streamed tool inputs can arrive truncated or mistyped.
 pub fn invalid_arguments(name: &str, args: &Value) -> Option<String> {
     let Value::Object(map) = args else {
-        return Some(format!("{name}: arguments must be a JSON object; nothing was run"));
+        return Some(format!(
+            "{name}: arguments must be a JSON object; nothing was run"
+        ));
     };
     if name == "bash" && !map.get("command").is_some_and(Value::is_string) {
         let received: String = crate::pyjson::default(args).chars().take(500).collect();
-        return Some(format!("{name}: missing or invalid argument(s) command; nothing was run. Received: {received}"));
+        return Some(format!(
+            "{name}: missing or invalid argument(s) command; nothing was run. Received: {received}"
+        ));
     }
     if name == "bash" {
         let ok = match map.get("timeout_s") {
             None | Some(Value::Null) | Some(Value::Number(_)) | Some(Value::Bool(_)) => true,
-            Some(Value::String(s)) => !s.trim().is_empty() && s.trim().chars().all(|c| c.is_ascii_digit()),
+            Some(Value::String(s)) => {
+                !s.trim().is_empty() && s.trim().chars().all(|c| c.is_ascii_digit())
+            }
             _ => false,
         };
         if !ok {
@@ -73,13 +84,23 @@ pub fn invalid_arguments(name: &str, args: &Value) -> Option<String> {
 fn strip_images(v: &Value, images: &mut i64) -> Value {
     match v {
         Value::Object(obj) => {
-            if obj.get("type").and_then(Value::as_str).is_some_and(|t| IMAGE_TYPES.contains(&t)) {
+            if obj
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| IMAGE_TYPES.contains(&t))
+            {
                 *images += 1;
                 return json!({"type": obj["type"]});
             }
-            Value::Object(obj.iter().map(|(k, x)| (k.clone(), strip_images(x, images))).collect())
+            Value::Object(
+                obj.iter()
+                    .map(|(k, x)| (k.clone(), strip_images(x, images)))
+                    .collect(),
+            )
         }
-        Value::Array(items) => Value::Array(items.iter().map(|x| strip_images(x, images)).collect()),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|x| strip_images(x, images)).collect())
+        }
         other => other.clone(),
     }
 }
@@ -121,7 +142,11 @@ pub fn image_payload(part: &Map<String, Value>) -> String {
     };
     if part.get("type").and_then(Value::as_str) == Some("image") {
         let src = part.get("source").cloned().unwrap_or(Value::Null);
-        return if crate::config::truthy(&src["data"]) { text(&src["data"]) } else { text(&src["url"]) };
+        return if crate::config::truthy(&src["data"]) {
+            text(&src["data"])
+        } else {
+            text(&src["url"])
+        };
     }
     let url = part.get("image_url").cloned().unwrap_or(Value::Null);
     if url.is_object() {
@@ -133,7 +158,11 @@ pub fn image_payload(part: &Map<String, Value>) -> String {
 
 /// {"kb", "w", "h"} of a base64 image (width and height when its header gives them).
 pub fn image_size(payload: &str) -> Value {
-    let b64 = if payload.starts_with("data:") { payload.split_once("base64,").map_or(payload, |(_, d)| d) } else { payload };
+    let b64 = if payload.starts_with("data:") {
+        payload.split_once("base64,").map_or(payload, |(_, d)| d)
+    } else {
+        payload
+    };
     // Python's `len(b64)` and `b64[:87_384]` both count characters; a byte count here misreports a payload that
     // is not ASCII and, worse, cuts a multi-byte character in half at the 87_384 mark (a panic).
     let mut out = json!({"kb": b64.chars().count() * 3 / 4 / 1024});
@@ -141,7 +170,9 @@ pub fn image_size(payload: &str) -> Value {
     while !head_b64.len().is_multiple_of(4) {
         head_b64.push('=');
     }
-    let Ok(head) = base64::engine::general_purpose::STANDARD.decode(head_b64.as_bytes()) else { return out };
+    let Ok(head) = base64::engine::general_purpose::STANDARD.decode(head_b64.as_bytes()) else {
+        return out;
+    };
     let be = |s: &[u8]| s.iter().fold(0u64, |acc, b| acc << 8 | u64::from(*b));
     let le = |s: &[u8]| s.iter().rev().fold(0u64, |acc, b| acc << 8 | u64::from(*b));
     if head.starts_with(b"\x89PNG\r\n\x1a\n") && head.len() >= 24 {
@@ -185,9 +216,12 @@ fn edit_tokens(value: &Value, out: &mut Vec<Token>) {
             let kind_str = kind.and_then(Value::as_str);
             if kind_str.is_some_and(|t| IMAGE_TYPES.contains(&t)) {
                 out.push(Token::Image(image_payload(obj)));
-            } else if matches!(kind, None | Some(Value::Null)) || matches!(kind_str, Some("text" | "input_text" | "output_text"))
+            } else if matches!(kind, None | Some(Value::Null))
+                || matches!(kind_str, Some("text" | "input_text" | "output_text"))
             {
-                if let (Some(Value::String(text)), false) = (obj.get("text"), obj.contains_key("content")) {
+                if let (Some(Value::String(text)), false) =
+                    (obj.get("text"), obj.contains_key("content"))
+                {
                     out.push(Token::Text(text.clone()));
                     return;
                 }
@@ -202,14 +236,22 @@ fn edit_tokens(value: &Value, out: &mut Vec<Token>) {
 }
 
 fn own_fields(obj: &Map<String, Value>, out: &mut Vec<Token>) {
-    let own: Map<String, Value> = obj.iter().filter(|(k, _)| *k != "content").map(|(k, v)| (k.clone(), v.clone())).collect();
+    let own: Map<String, Value> = obj
+        .iter()
+        .filter(|(k, _)| *k != "content")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let text = crate::pyjson::unicode(&crate::compaction::sorted_keys(&Value::Object(own.clone())));
     let message = match own.get("type") {
         None | Some(Value::Null) => true,
         Some(t) => t == "message",
     };
     let user = own.get("role").and_then(Value::as_str) == Some("user") && message;
-    out.push(if user { Token::UserFields(text) } else { Token::Other(text) });
+    out.push(if user {
+        Token::UserFields(text)
+    } else {
+        Token::Other(text)
+    });
     edit_tokens(obj.get("content").unwrap_or(&Value::Null), out);
 }
 
@@ -219,9 +261,28 @@ pub fn viewed_images(before: &[Value], after: &[Value]) -> Option<Vec<Value>> {
     let (mut a, mut b) = (Vec::new(), Vec::new());
     edit_tokens(&Value::Array(before.to_vec()), &mut a);
     edit_tokens(&Value::Array(after.to_vec()), &mut b);
-    let had: HashSet<&String> = a.iter().filter_map(|t| if let Token::Image(d) = t { Some(d) } else { None }).collect();
-    let added: Vec<String> =
-        b.iter().filter_map(|t| if let Token::Image(d) = t { Some(d) } else { None }).filter(|d| !had.contains(d)).cloned().collect();
+    let had: HashSet<&String> = a
+        .iter()
+        .filter_map(|t| {
+            if let Token::Image(d) = t {
+                Some(d)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let added: Vec<String> = b
+        .iter()
+        .filter_map(|t| {
+            if let Token::Image(d) = t {
+                Some(d)
+            } else {
+                None
+            }
+        })
+        .filter(|d| !had.contains(d))
+        .cloned()
+        .collect();
     if added.is_empty() {
         return None;
     }
@@ -250,7 +311,10 @@ mod tests {
     const PNG_1X2: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x02\x08\x02\0\0\0";
 
     fn png_url() -> String {
-        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(PNG_1X2))
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(PNG_1X2)
+        )
     }
 
     #[test]
@@ -265,15 +329,28 @@ mod tests {
         let msg = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]});
         let image = json!({"type": "input_image", "image_url": png_url()});
         let viewed = json!({"type": "message", "role": "user", "content": [image, {"type": "input_text", "text": "[shot]"}]});
-        assert_eq!(viewed_images(std::slice::from_ref(&msg), &[msg.clone(), viewed]).unwrap().len(), 1);
+        assert_eq!(
+            viewed_images(std::slice::from_ref(&msg), &[msg.clone(), viewed])
+                .unwrap()
+                .len(),
+            1
+        );
         let edited = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "bye"}]});
         assert!(viewed_images(std::slice::from_ref(&msg), &[edited]).is_none());
     }
 
     #[test]
     fn invalid_arguments_name_the_problem() {
-        assert!(invalid_arguments("bash", &json!([])).unwrap().contains("must be a JSON object"));
-        assert!(invalid_arguments("bash", &json!({"command": 1})).unwrap().contains("command"));
+        assert!(
+            invalid_arguments("bash", &json!([]))
+                .unwrap()
+                .contains("must be a JSON object")
+        );
+        assert!(
+            invalid_arguments("bash", &json!({"command": 1}))
+                .unwrap()
+                .contains("command")
+        );
         assert!(invalid_arguments("bash", &json!({"command": "ls", "timeout_s": "x"})).is_some());
         assert!(invalid_arguments("bash", &json!({"command": "ls", "timeout_s": "30"})).is_none());
     }
@@ -289,7 +366,10 @@ mod tests {
     /// The description promises the shell the command really runs in, and the background-job idiom of that shell.
     #[test]
     fn the_description_follows_the_configured_shell() {
-        let ps = tool_specs("me", Some("pwsh"))[0]["description"].as_str().unwrap().to_string();
+        let ps = tool_specs("me", Some("pwsh"))[0]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
         // `pwsh` and `cmd` are found through the PATH, so on a system without them the description names the shell
         // the command really runs in, which is the POSIX one. The PowerShell and cmd wording is Windows-only.
         if cfg!(windows) {
@@ -298,22 +378,34 @@ mod tests {
             assert!(!ps.contains("nohup"), "{ps}");
         }
 
-        let bash = tool_specs("me", Some("bash"))[0]["description"].as_str().unwrap().to_string();
+        let bash = tool_specs("me", Some("bash"))[0]["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(bash.contains("bash -lc"), "{bash}");
         assert!(bash.contains("nohup CMD > LOG 2>&1 &"), "{bash}");
 
         if cfg!(windows) {
-            let cmd = tool_specs("me", Some("cmd"))[0]["description"].as_str().unwrap().to_string();
+            let cmd = tool_specs("me", Some("cmd"))[0]["description"]
+                .as_str()
+                .unwrap()
+                .to_string();
             assert!(cmd.contains("cmd /c"), "{cmd}");
             assert!(cmd.contains("start /b"), "{cmd}");
         }
 
         // The tool keeps its name, and the rest of the wording is FreeHand's.
-        for spec in [tool_specs("me", Some("pwsh")), tool_specs("me", Some("bash"))] {
+        for spec in [
+            tool_specs("me", Some("pwsh")),
+            tool_specs("me", Some("bash")),
+        ] {
             assert_eq!(spec[0]["name"], "bash");
             let d = spec[0]["description"].as_str().unwrap();
             assert!(d.contains("as me in the workdir from config.json"), "{d}");
-            assert!(d.contains("combined stdout+stderr and the exit code"), "{d}");
+            assert!(
+                d.contains("combined stdout+stderr and the exit code"),
+                "{d}"
+            );
         }
     }
 }

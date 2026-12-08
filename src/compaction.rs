@@ -4,10 +4,10 @@
 //! way of FreeHand's runtime/compaction.py.
 
 use crate::config::Config;
-use crate::providers::{convert, ProviderKind};
+use crate::providers::{ProviderKind, convert};
 use crate::pyjson;
 use regex_lite::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -53,7 +53,11 @@ fn check_budgets(obj: &Map<String, Value>) -> Result<(), String> {
         let low = if key == "threshold_tokens" { 1 } else { 0 };
         let ok = n.as_i64().is_some_and(|n| (low..=MAX_SAFE).contains(&n)) && !n.is_f64();
         if !ok {
-            let label = if key == "threshold_tokens" { "positive" } else { "non-negative" };
+            let label = if key == "threshold_tokens" {
+                "positive"
+            } else {
+                "non-negative"
+            };
             return Err(format!("compaction.{key} must be a {label} safe integer"));
         }
     }
@@ -67,7 +71,13 @@ pub fn validate(value: &Value) -> Result<(), String> {
         Value::Object(obj) => obj,
         _ => return Err("compaction must be a JSON object".into()),
     };
-    let known = ["enabled", "threshold_tokens", "reserve_tokens", "keep_recent_tokens", "model_overrides"];
+    let known = [
+        "enabled",
+        "threshold_tokens",
+        "reserve_tokens",
+        "keep_recent_tokens",
+        "model_overrides",
+    ];
     if obj.keys().any(|k| !known.contains(&k.as_str())) {
         return Err("unknown compaction setting".into());
     }
@@ -75,16 +85,23 @@ pub fn validate(value: &Value) -> Result<(), String> {
         return Err("compaction.enabled must be true or false".into());
     }
     check_budgets(obj)?;
-    let overrides = obj.get("model_overrides").cloned().unwrap_or_else(|| json!({}));
+    let overrides = obj
+        .get("model_overrides")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let Value::Object(overrides) = overrides else {
         return Err("compaction.model_overrides must be an object".into());
     };
     for (key, entry) in &overrides {
         let Value::Object(entry) = entry else {
-            return Err("compaction.model_overrides uses provider/model keys and object values".into());
+            return Err(
+                "compaction.model_overrides uses provider/model keys and object values".into(),
+            );
         };
         if !key.contains('/') {
-            return Err("compaction.model_overrides uses provider/model keys and object values".into());
+            return Err(
+                "compaction.model_overrides uses provider/model keys and object values".into(),
+            );
         }
         if entry.keys().any(|k| !BUDGETS.contains(&k.as_str())) {
             return Err("model compaction overrides only accept token budgets".into());
@@ -98,29 +115,33 @@ pub fn settings(cfg: &Config) -> Settings {
     let value = cfg.get("compaction");
     let mut merged = defaults().as_object().cloned().unwrap_or_default();
     if validate(value).is_ok()
-        && let Value::Object(obj) = value {
-            for (k, v) in obj {
-                if k != "model_overrides" {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-            let provider = match cfg.0.get("provider") {
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => pyjson::default(other),
-                None => "openai-responses".into(),
-            };
-            let model = match cfg.0.get("model") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Null) => "None".into(),
-                Some(other) => pyjson::default(other),
-                None => String::new(),
-            };
-            if let Some(Value::Object(entry)) = obj.get("model_overrides").and_then(|o| o.get(format!("{provider}/{model}"))) {
-                for (k, v) in entry {
-                    merged.insert(k.clone(), v.clone());
-                }
+        && let Value::Object(obj) = value
+    {
+        for (k, v) in obj {
+            if k != "model_overrides" {
+                merged.insert(k.clone(), v.clone());
             }
         }
+        let provider = match cfg.0.get("provider") {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => pyjson::default(other),
+            None => "openai-responses".into(),
+        };
+        let model = match cfg.0.get("model") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) => "None".into(),
+            Some(other) => pyjson::default(other),
+            None => String::new(),
+        };
+        if let Some(Value::Object(entry)) = obj
+            .get("model_overrides")
+            .and_then(|o| o.get(format!("{provider}/{model}")))
+        {
+            for (k, v) in entry {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
     Settings {
         enabled: merged["enabled"].as_bool().unwrap_or(false),
         threshold_tokens: merged["threshold_tokens"].as_i64(),
@@ -130,10 +151,18 @@ pub fn settings(cfg: &Config) -> Settings {
 }
 
 pub fn threshold(cfg: &Config, resolved: &Settings) -> Option<i64> {
-    match cfg.get("context_window").as_i64().filter(|w| *w > 0 && !cfg.get("context_window").is_f64()) {
+    match cfg
+        .get("context_window")
+        .as_i64()
+        .filter(|w| *w > 0 && !cfg.get("context_window").is_f64())
+    {
         Some(window) => {
             let limit = (window - resolved.reserve_tokens).max(1);
-            Some(resolved.threshold_tokens.map_or(limit, |fixed| fixed.min(limit)))
+            Some(
+                resolved
+                    .threshold_tokens
+                    .map_or(limit, |fixed| fixed.min(limit)),
+            )
         }
         None => resolved.threshold_tokens,
     }
@@ -144,7 +173,12 @@ pub fn text(content: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
             .iter()
-            .filter(|p| matches!(p["type"].as_str(), Some("text" | "input_text" | "output_text")))
+            .filter(|p| {
+                matches!(
+                    p["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                )
+            })
             .map(|p| match &p["text"] {
                 Value::String(s) => s.clone(),
                 v if !crate::config::truthy(v) => String::new(),
@@ -160,11 +194,19 @@ fn chars(value: &Value) -> usize {
         Value::String(s) => s.chars().count(),
         Value::Array(items) => items.iter().map(chars).sum(),
         Value::Object(obj) => {
-            if matches!(obj.get("type").and_then(Value::as_str), Some("image" | "input_image" | "image_url")) {
+            if matches!(
+                obj.get("type").and_then(Value::as_str),
+                Some("image" | "input_image" | "image_url")
+            ) {
                 return 4800;
             }
             obj.iter()
-                .filter(|(k, _)| !matches!(k.as_str(), "id" | "signature" | "encrypted_content" | "thought_signature"))
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "id" | "signature" | "encrypted_content" | "thought_signature"
+                    )
+                })
                 .map(|(_, v)| chars(v))
                 .sum()
         }
@@ -186,7 +228,11 @@ pub fn sorted_keys(value: &Value) -> Value {
         Value::Object(obj) => {
             let mut keys: Vec<&String> = obj.keys().collect();
             keys.sort();
-            Value::Object(keys.into_iter().map(|k| (k.clone(), sorted_keys(&obj[k]))).collect())
+            Value::Object(
+                keys.into_iter()
+                    .map(|k| (k.clone(), sorted_keys(&obj[k])))
+                    .collect(),
+            )
         }
         Value::Array(items) => Value::Array(items.iter().map(sorted_keys).collect()),
         other => other.clone(),
@@ -198,7 +244,12 @@ pub fn fingerprint(value: &Value) -> String {
 }
 
 /// What a request is besides its items: when this changes, an earlier request's token count says nothing.
-pub fn request_fingerprint(cfg: &Config, provider: ProviderKind, prompt: &str, tools: &Value) -> String {
+pub fn request_fingerprint(
+    cfg: &Config,
+    provider: ProviderKind,
+    prompt: &str,
+    tools: &Value,
+) -> String {
     fingerprint(&json!([cfg.get("model"), provider.name(), prompt, tools]))
 }
 
@@ -208,12 +259,19 @@ pub fn usage_checkpoint(items: &[Value], request: String) -> Value {
 
 /// The context's size: the last request's real count plus an estimate of what was added since, while that request
 /// still describes the start of the transcript; otherwise an estimate of the whole.
-pub fn context_tokens(baseline: &Value, items: &[Value], request: &str, prompt: &str, tools: &Value) -> i64 {
+pub fn context_tokens(
+    baseline: &Value,
+    items: &[Value],
+    request: &str,
+    prompt: &str,
+    tools: &Value,
+) -> i64 {
     let count = baseline["count"].as_u64().unwrap_or(0) as usize;
     let tokens = baseline["tokens"].as_i64().unwrap_or(0);
     if tokens > 0
         && count <= items.len()
-        && baseline["prefix"].as_str() == Some(fingerprint(&Value::Array(items[..count].to_vec())).as_str())
+        && baseline["prefix"].as_str()
+            == Some(fingerprint(&Value::Array(items[..count].to_vec())).as_str())
         && baseline["request"].as_str() == Some(request)
     {
         return tokens + estimate_items(&items[count..]);
@@ -250,7 +308,10 @@ fn calls_and_results(item: &Value) -> (Vec<String>, Vec<String>) {
 
 fn user_start(item: &Value) -> bool {
     let body = text(&item["content"]);
-    item["role"] == "user" && calls_and_results(item).1.is_empty() && !body.starts_with("[harness]") && !body.starts_with(PREFIX)
+    item["role"] == "user"
+        && calls_and_results(item).1.is_empty()
+        && !body.starts_with("[harness]")
+        && !body.starts_with(PREFIX)
 }
 
 pub struct Prepared {
@@ -263,17 +324,30 @@ pub struct Prepared {
 /// Where to cut: the oldest point that keeps about `keep_tokens` of recent context, at the start of a user turn or
 /// an assistant reply, never between a tool call and its result. None when there is nothing to summarize.
 pub fn prepare(items: &[Value], keep_tokens: i64) -> Option<Prepared> {
-    let first = items.first().map(|it| text(&it["content"])).unwrap_or_default();
+    let first = items
+        .first()
+        .map(|it| text(&it["content"]))
+        .unwrap_or_default();
     let start = usize::from(first.starts_with(PREFIX) && first.ends_with(SUFFIX));
-    let previous = if start == 1 { first[PREFIX.len()..first.len() - SUFFIX.len()].to_string() } else { String::new() };
+    let previous = if start == 1 {
+        first[PREFIX.len()..first.len() - SUFFIX.len()].to_string()
+    } else {
+        String::new()
+    };
     let mut pending: HashSet<String> = HashSet::new();
     let mut valid = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let (calls, results) = calls_and_results(item);
         let before = if i > 0 { &items[i - 1] } else { &Value::Null };
-        let assistant = item["role"] == "assistant" || matches!(item["type"].as_str(), Some("reasoning" | "function_call"));
-        let continuation = matches!(before["type"].as_str(), Some("reasoning" | "function_call")) || before["role"] == "assistant";
-        if i >= start && pending.is_empty() && results.is_empty() && (user_start(item) || (assistant && !continuation)) {
+        let assistant = item["role"] == "assistant"
+            || matches!(item["type"].as_str(), Some("reasoning" | "function_call"));
+        let continuation = matches!(before["type"].as_str(), Some("reasoning" | "function_call"))
+            || before["role"] == "assistant";
+        if i >= start
+            && pending.is_empty()
+            && results.is_empty()
+            && (user_start(item) || (assistant && !continuation))
+        {
             valid.push(i);
         }
         pending.extend(calls);
@@ -294,12 +368,19 @@ pub fn prepare(items: &[Value], keep_tokens: i64) -> Option<Prepared> {
         }
     }
     let cut = *valid.iter().rfind(|&&i| start < i && i <= target)?;
-    let turn_start = (start..=cut).filter(|&i| user_start(&items[i])).max().unwrap_or(start);
+    let turn_start = (start..=cut)
+        .filter(|&i| user_start(&items[i]))
+        .max()
+        .unwrap_or(start);
     let split = !user_start(&items[cut]) && turn_start < cut;
     Some(Prepared {
         previous,
         history: items[start..if split { turn_start } else { cut }].to_vec(),
-        prefix: if split { items[turn_start..cut].to_vec() } else { Vec::new() },
+        prefix: if split {
+            items[turn_start..cut].to_vec()
+        } else {
+            Vec::new()
+        },
         kept: items[cut..].to_vec(),
     })
 }
@@ -334,8 +415,13 @@ fn serialize(items: &[Value], provider: ProviderKind) -> String {
         match item["type"].as_str() {
             Some("reasoning") => {}
             Some("function_call") => {
-                let args = item["arguments"].as_str().filter(|a| !a.is_empty()).unwrap_or("{}");
-                let name = item["name"].as_str().map_or_else(|| "None".to_string(), str::to_string);
+                let args = item["arguments"]
+                    .as_str()
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or("{}");
+                let name = item["name"]
+                    .as_str()
+                    .map_or_else(|| "None".to_string(), str::to_string);
                 lines.push(format!("[Assistant tool call]: {name}({args})"));
             }
             Some("function_call_output") => {
@@ -345,7 +431,8 @@ fn serialize(items: &[Value], provider: ProviderKind) -> String {
                 };
                 let n = output.chars().count();
                 if n > 2000 {
-                    output = output.chars().take(2000).collect::<String>() + &format!("\n[... {} more characters truncated]", n - 2000);
+                    output = output.chars().take(2000).collect::<String>()
+                        + &format!("\n[... {} more characters truncated]", n - 2000);
                 }
                 lines.push(format!("[Tool result]: {output}"));
             }
@@ -362,7 +449,10 @@ fn serialize(items: &[Value], provider: ProviderKind) -> String {
 }
 
 pub fn prompt(items: &[Value], provider: ProviderKind, previous: &str, split: bool) -> String {
-    let mut result = format!("<conversation>\n{}\n</conversation>\n\n", serialize(items, provider));
+    let mut result = format!(
+        "<conversation>\n{}\n</conversation>\n\n",
+        serialize(items, provider)
+    );
     if !previous.is_empty() {
         result += &format!("<previous-summary>\n{previous}\n</previous-summary>\n\n");
     }
@@ -403,8 +493,14 @@ mod tests {
     #[test]
     fn validation_names_the_bad_setting() {
         assert!(validate(&json!({"enabled": true, "threshold_tokens": 100})).is_ok());
-        assert_eq!(validate(&json!({"enabled": 1})).unwrap_err(), "compaction.enabled must be true or false");
-        assert_eq!(validate(&json!({"bogus": 1})).unwrap_err(), "unknown compaction setting");
+        assert_eq!(
+            validate(&json!({"enabled": 1})).unwrap_err(),
+            "compaction.enabled must be true or false"
+        );
+        assert_eq!(
+            validate(&json!({"bogus": 1})).unwrap_err(),
+            "unknown compaction setting"
+        );
         assert_eq!(
             validate(&json!({"threshold_tokens": 0})).unwrap_err(),
             "compaction.threshold_tokens must be a positive safe integer"
@@ -434,7 +530,14 @@ mod tests {
     #[test]
     fn prepare_keeps_the_recent_part_and_splits_the_turn_it_cuts() {
         let long = "x".repeat(400);
-        let items = vec![user("first"), reply(&long), user("second"), reply(&long), user("third"), reply("ok")];
+        let items = vec![
+            user("first"),
+            reply(&long),
+            user("second"),
+            reply(&long),
+            user("third"),
+            reply("ok"),
+        ];
         let p = prepare(&items, 50).unwrap();
         // As FreeHand cuts it: at the last reply, with the turn it answers summarized as the task's start.
         assert_eq!(p.kept.first().unwrap(), &items[3]);
@@ -450,14 +553,21 @@ mod tests {
 
     #[test]
     fn overflow_recognizes_context_errors_but_not_rate_limits() {
-        assert!(overflow(400, None, "This model's maximum context length is 8192 tokens"));
+        assert!(overflow(
+            400,
+            None,
+            "This model's maximum context length is 8192 tokens"
+        ));
         assert!(overflow(413, None, ""));
         assert!(!overflow(429, None, "rate limit: maximum context"));
     }
 
     #[test]
     fn estimate_counts_images_as_fixed_size() {
-        assert_eq!(estimate(&json!({"type": "input_image", "image_url": "data:..."})), 1200);
+        assert_eq!(
+            estimate(&json!({"type": "input_image", "image_url": "data:..."})),
+            1200
+        );
         assert_eq!(estimate(&json!("abcd")), 1);
     }
 }

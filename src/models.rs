@@ -4,13 +4,17 @@ use crate::auth::{self, HttpFail};
 use crate::config::truthy;
 use crate::providers::ProviderKind;
 use crate::{home, pyjson, settings};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
 
 fn known_models(cache: &Map<String, Value>) -> Map<String, Value> {
-    cache.get("models").and_then(Value::as_object).cloned().unwrap_or_default()
+    cache
+        .get("models")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn merge(prev: Option<&Value>, update: impl IntoIterator<Item = (String, Value)>) -> Value {
@@ -27,7 +31,8 @@ fn http_text(e: HttpFail) -> String {
 
 fn write_cache(data: &Value) -> Result<(), String> {
     let path = home::home().join("models.json");
-    home::atomic_write_json(&path, data).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    home::atomic_write_json(&path, data)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// What the Anthropic SDK that FreeHand uses sends: a Bearer key and this API version.
@@ -41,11 +46,24 @@ fn anthropic_models(key: &str, base: &str) -> Result<Vec<Value>, String> {
         if let Some(id) = &after {
             url.push_str(&format!("?after_id={id}"));
         }
-        let page = auth::http_agent(FETCH_TIMEOUT).get(&url).set("Authorization", &format!("Bearer {key}")).set("anthropic-version", ANTHROPIC_VERSION).call();
+        let page = auth::http_agent(FETCH_TIMEOUT)
+            .get(&url)
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("anthropic-version", ANTHROPIC_VERSION)
+            .call();
         let page = match page {
-            Ok(r) => serde_json::from_str::<Value>(&r.into_string().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?,
-            Err(ureq::Error::Status(code, r)) => return Err(http_text(HttpFail::Status { code, reason: r.status_text().to_string(), body: String::new() })),
-            Err(ureq::Error::Transport(t)) => return Err(http_text(HttpFail::Transport(t.to_string()))),
+            Ok(r) => serde_json::from_str::<Value>(&r.into_string().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?,
+            Err(ureq::Error::Status(code, r)) => {
+                return Err(http_text(HttpFail::Status {
+                    code,
+                    reason: r.status_text().to_string(),
+                    body: String::new(),
+                }));
+            }
+            Err(ureq::Error::Transport(t)) => {
+                return Err(http_text(HttpFail::Transport(t.to_string())));
+            }
         };
         for m in page["data"].as_array().into_iter().flatten() {
             models.push(json!({"slug": m["id"], "display_name": m["display_name"], "context_window": m["max_input_tokens"], "visibility": "list"}));
@@ -58,11 +76,20 @@ fn anthropic_models(key: &str, base: &str) -> Result<Vec<Value>, String> {
 }
 
 /// Fetches the model list with its metadata (context windows) and caches it in `$FREEHAND_HOME/models.json`.
-pub fn refresh_models(token: &str, api_base: &str, provider_name: &str) -> Result<Vec<Value>, String> {
+pub fn refresh_models(
+    token: &str,
+    api_base: &str,
+    provider_name: &str,
+) -> Result<Vec<Value>, String> {
     let models: Vec<Value> = if provider_name == ProviderKind::Anthropic.name() {
         anthropic_models(token, api_base)?
     } else {
-        let data = auth::get_json(&format!("{}/models", api_base.trim_end_matches('/')), (!token.is_empty()).then_some(token), FETCH_TIMEOUT).map_err(http_text)?;
+        let data = auth::get_json(
+            &format!("{}/models", api_base.trim_end_matches('/')),
+            (!token.is_empty()).then_some(token),
+            FETCH_TIMEOUT,
+        )
+        .map_err(http_text)?;
         match data["models"].as_array().filter(|m| !m.is_empty()) {
             Some(models) => models.clone(),
             None => data["data"]
@@ -81,18 +108,32 @@ pub fn refresh_models(token: &str, api_base: &str, provider_name: &str) -> Resul
                 .collect(),
         }
     };
-    let _lock = settings::lock().map_err(|e| format!("cannot lock {}: {e}", home::home().display()))?;
+    let _lock =
+        settings::lock().map_err(|e| format!("cannot lock {}: {e}", home::home().display()))?;
     let cached = settings::models_cache();
     let mut known = known_models(&cached);
     for m in &models {
-        let Some(slug) = m["slug"].as_str().filter(|s| !s.is_empty()) else { continue };
-        let update = ["display_name", "context_window", "visibility", "input_modalities"].iter().filter(|k| !m[**k].is_null()).map(|k| (k.to_string(), m[*k].clone()));
+        let Some(slug) = m["slug"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let update = [
+            "display_name",
+            "context_window",
+            "visibility",
+            "input_modalities",
+        ]
+        .iter()
+        .filter(|k| !m[**k].is_null())
+        .map(|k| (k.to_string(), m[*k].clone()));
         let merged = merge(known.get(slug), update);
         known.insert(slug.to_string(), merged);
     }
     // Only when the list taught the cache something: opening the picker twice must not rewrite models.json or move
     // the time it was fetched.
-    let same = cached.get("models").and_then(Value::as_object).is_some_and(|old| *old == known);
+    let same = cached
+        .get("models")
+        .and_then(Value::as_object)
+        .is_some_and(|old| *old == known);
     if !same {
         write_cache(&json!({"fetched": home::now(), "models": known}))?;
     }
@@ -112,33 +153,59 @@ pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
         None => match settings.get("model_catalog_url") {
             None => DEFAULT_CATALOG_URL.to_string(),
             Some(v) if !truthy(v) => return Ok(0),
-            Some(v) => v.as_str().map_or_else(|| pyjson::default(v), str::to_string),
+            Some(v) => v
+                .as_str()
+                .map_or_else(|| pyjson::default(v), str::to_string),
         },
     };
     if target.is_empty() {
         return Ok(0);
     }
     let raw = auth::get_json(&target, None, Duration::from_secs(15)).map_err(http_text)?;
-    let Some(raw) = raw.as_object() else { return Ok(0) };
+    let Some(raw) = raw.as_object() else {
+        return Ok(0);
+    };
     let mut updates: Map<String, Value> = Map::new();
     for prov in raw.values() {
-        let Some(models) = prov.get("models").and_then(Value::as_object) else { continue };
+        let Some(models) = prov.get("models").and_then(Value::as_object) else {
+            continue;
+        };
         for (slug, info) in models {
-            let Some(info) = info.as_object() else { continue };
+            let Some(info) = info.as_object() else {
+                continue;
+            };
             let mut entry = Map::new();
             if let Some(name) = info.get("name").filter(|v| truthy(v)) {
-                entry.insert("display_name".into(), json!(name.as_str().map_or_else(|| pyjson::default(name), str::to_string)));
+                entry.insert(
+                    "display_name".into(),
+                    json!(
+                        name.as_str()
+                            .map_or_else(|| pyjson::default(name), str::to_string)
+                    ),
+                );
             }
-            if let Some(ctx) = info.get("limit").and_then(|l| l.get("context")).and_then(number).filter(|c| *c > 0.0) {
+            if let Some(ctx) = info
+                .get("limit")
+                .and_then(|l| l.get("context"))
+                .and_then(number)
+                .filter(|c| *c > 0.0)
+            {
                 entry.insert("context_window".into(), json!(ctx as i64));
             }
             if let Some(cost) = info.get("cost").and_then(Value::as_object)
-                && let (Some(input), Some(output)) = (cost.get("input").and_then(number), cost.get("output").and_then(number)) {
-                    let (input, output) = (input / 1e6, output / 1e6);
-                    let cache_read = cost.get("cache_read").and_then(number).unwrap_or(0.0) / 1e6;
-                    let cache_write = cost.get("cache_write").and_then(number).map_or(input, |w| w / 1e6);
-                    entry.insert("pricing".into(), json!({"input": input, "cached_input": cache_read, "cache_write": cache_write, "output": output}));
-                }
+                && let (Some(input), Some(output)) = (
+                    cost.get("input").and_then(number),
+                    cost.get("output").and_then(number),
+                )
+            {
+                let (input, output) = (input / 1e6, output / 1e6);
+                let cache_read = cost.get("cache_read").and_then(number).unwrap_or(0.0) / 1e6;
+                let cache_write = cost
+                    .get("cache_write")
+                    .and_then(number)
+                    .map_or(input, |w| w / 1e6);
+                entry.insert("pricing".into(), json!({"input": input, "cached_input": cache_read, "cache_write": cache_write, "output": output}));
+            }
             if !entry.is_empty() {
                 let short = slug.rsplit('/').next().unwrap_or(slug);
                 for key in [slug.as_str(), short] {
@@ -150,10 +217,14 @@ pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
     if updates.is_empty() {
         return Ok(0);
     }
-    let _lock = settings::lock().map_err(|e| format!("cannot lock {}: {e}", home::home().display()))?;
+    let _lock =
+        settings::lock().map_err(|e| format!("cannot lock {}: {e}", home::home().display()))?;
     let mut known = known_models(&settings::models_cache());
     for (slug, entry) in &updates {
-        let merged = merge(known.get(slug), entry.as_object().cloned().unwrap_or_default());
+        let merged = merge(
+            known.get(slug),
+            entry.as_object().cloned().unwrap_or_default(),
+        );
         known.insert(slug.clone(), merged);
     }
     let now = home::now();

@@ -2,7 +2,7 @@
 //! because FreeHand and its interfaces put keys in it the runtime never reads, and they must survive a rewrite.
 
 use crate::compaction;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 pub fn default_config() -> Map<String, Value> {
     let value = json!({
@@ -93,7 +93,10 @@ pub fn truthy(value: &Value) -> bool {
 /// Python's `int(x or 0)` over a count FreeHand wrote (a number, or a numeric string).
 pub fn int_of(value: &Value) -> i64 {
     match value {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
         Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
         Value::Bool(b) => i64::from(*b),
         _ => 0,
@@ -118,9 +121,13 @@ static NULL: Value = Value::Null;
 /// Whether a model slug names the GPT-6 family or later (`gpt-6`, `gpt-6.1`, `gpt-6-mini`, `gpt-10`): the models
 /// whose Responses endpoint takes a `response.steer` frame.
 fn is_gpt6_family(slug: &str) -> bool {
-    let Some(rest) = slug.strip_prefix("gpt-") else { return false };
+    let Some(rest) = slug.strip_prefix("gpt-") else {
+        return false;
+    };
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    let Ok(major) = digits.parse::<u32>() else { return false };
+    let Ok(major) = digits.parse::<u32>() else {
+        return false;
+    };
     let tail = &rest[digits.len()..];
     major >= 6 && (tail.is_empty() || tail.starts_with('.') || tail.starts_with('-'))
 }
@@ -161,11 +168,7 @@ impl Config {
 
     pub fn number(&self, key: &str) -> Option<f64> {
         let v = self.get(key);
-        if truthy(v) {
-            number(v)
-        } else {
-            None
-        }
+        if truthy(v) { number(v) } else { None }
     }
 
     /// `bool(cfg.get(key, default))`: a missing key takes the default, a present null is false.
@@ -178,7 +181,8 @@ impl Config {
         if !typed_into || ws_off {
             return false;
         }
-        if crate::providers::ProviderKind::of(self) != Ok(crate::providers::ProviderKind::Responses) {
+        if crate::providers::ProviderKind::of(self) != Ok(crate::providers::ProviderKind::Responses)
+        {
             return false;
         }
         let setting = self.get("mid_turn_steering");
@@ -189,8 +193,20 @@ impl Config {
             return true;
         }
         let base = self.text_or("api_base", "");
-        let host = base.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").to_ascii_lowercase();
-        let slug = self.model().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        let host = base
+            .split("://")
+            .nth(1)
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let slug = self
+            .model()
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         host == "api.openai.com" && is_gpt6_family(&slug)
     }
 
