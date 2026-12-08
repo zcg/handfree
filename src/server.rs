@@ -261,6 +261,24 @@ fn percent_encode(text: &str, keep: &str) -> String {
 /// Resolve symlinks before checking the same roots and registered Git worktrees used for reply images.
 /// A link in a reply is not permission to read or open unrelated files elsewhere on the machine.
 fn linked_file(controller: &Controller, raw: &str) -> Api<PathBuf> {
+    resolve_linked(&controller.workdir(), &controller.dir, raw)
+}
+
+/// The roots a reply may reach: the workdir, the session's own directory and the temporary directory, which is
+/// where a screenshot the model just took lives.
+fn resolve_linked(workdir: &Path, session_dir: &Path, raw: &str) -> Api<PathBuf> {
+    let workdir = workdir.canonicalize().unwrap_or_else(|_| workdir.to_path_buf());
+    let roots = [
+        workdir.clone(),
+        session_dir.canonicalize().unwrap_or_else(|_| session_dir.to_path_buf()),
+        std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir()),
+        PathBuf::from("/tmp"),
+    ];
+    resolve_linked_in(&workdir, &roots, raw)
+}
+
+/// `resolve_linked` with the roots spelled out, so the check itself can be exercised without a session.
+fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBuf> {
     let bad = || ApiError::new(400, "That is not a local file path.");
     if raw.is_empty() || raw.chars().any(|c| (c as u32) < 32) {
         return Err(bad());
@@ -296,14 +314,6 @@ fn linked_file(controller: &Controller, raw: &str) -> Api<PathBuf> {
     if raw.starts_with("//") || raw.starts_with('\\') || raw.chars().any(|c| (c as u32) < 32) {
         return Err(bad());
     }
-    let workdir = controller.workdir();
-    let workdir = workdir.canonicalize().unwrap_or(workdir);
-    let roots = [
-        workdir.clone(),
-        controller.dir.canonicalize().unwrap_or_else(|_| controller.dir.clone()),
-        std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir()),
-        PathBuf::from("/tmp"),
-    ];
     let path = workbench::expand_user(&raw);
     let path = if path.is_absolute() { path } else { workdir.join(path) };
     // Resolve before checking, and refuse what cannot be resolved: the root test below is textual, so a literal
@@ -314,7 +324,7 @@ fn linked_file(controller: &Controller, raw: &str) -> Api<PathBuf> {
         Ok(path) => path,
         Err(_) => return Err(ApiError::new(404, "This file no longer exists, or is not a regular file.")),
     };
-    if !roots.iter().any(|r| path == *r || path.starts_with(r)) && !workbench::in_related_worktree(&workdir, &path) {
+    if !roots.iter().any(|r| path == *r || path.starts_with(r)) && !workbench::in_related_worktree(workdir, &path) {
         return Err(ApiError::new(404, "This file is outside the session's working directory, its Git worktrees, and the session or temporary directories."));
     }
     if !path.is_file() {
@@ -2134,3 +2144,4 @@ pub fn run(args: &[String]) -> i32 {
     running.close();
     0
 }
+
