@@ -3,7 +3,7 @@
 //! | capability          | Unix                                 | Windows                                              |
 //! |---------------------|--------------------------------------|------------------------------------------------------|
 //! | shell for a command | `bash -lc`, else `sh -lc`            | `pwsh -NoProfile -Command`, else `powershell`         |
-//! | stop a command      | SIGKILL to the child's process group | `taskkill /T /F` on the child (the whole tree)        |
+//! | stop a command      | SIGKILL to the child's process group | `TerminateJobObject`, Toolhelp32 tree as fallback    |
 //! | Ctrl-C              | SIGINT handler                       | `SetConsoleCtrlHandler`                               |
 //! | exclusive file lock | `flock`                              | `LockFileEx`                                          |
 //! | private file        | mode 0600                            | an ACL that grants the current user alone             |
@@ -57,6 +57,8 @@ pub fn user_home() -> PathBuf {
 /// `%PATHEXT%` when `name` has none.
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    // `mut` is for the Windows branch below, which adds the `%PATHEXT%` spellings; Unix has one name.
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut names: Vec<String> = vec![name.to_string()];
     #[cfg(windows)]
     if Path::new(name).extension().is_none() {
@@ -258,7 +260,7 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
 }
 
 /// Puts the child in a process group of its own on Unix, so a timeout can reach everything it started. Windows
-/// needs nothing here: `taskkill /T` walks the tree from the child.
+/// needs nothing here: the spawn sites call `contain`, which puts the child in a job object.
 pub fn detach_process_group(command: &mut Command) {
     #[cfg(unix)]
     {
@@ -269,7 +271,8 @@ pub fn detach_process_group(command: &mut Command) {
     let _ = command;
 }
 
-/// Stops `child` and everything it started.
+/// Stops `child` and everything it started, through the job object `contain` assigned when it was spawned, or a
+/// tree walk when it had none.
 pub fn kill_tree(child: &Child) {
     #[cfg(unix)]
     {
@@ -278,13 +281,41 @@ pub fn kill_tree(child: &Child) {
     }
     #[cfg(windows)]
     {
-        // `taskkill /T` reaches the child and every process below it, which is what a process group is on Unix.
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        // The job object reaches the child and every process below it, including one created after this call
+        // started; the kernel, not an enumeration, decides who is in the tree. `win::kill_tree` walks the tree
+        // with Toolhelp32 only when no job could be assigned.
+        win::kill_tree(child);
+    }
+}
+
+/// Records `child` as a tree `kill_tree` must reach: a job object on Windows, the process group the command
+/// already leads on Unix. Call it immediately after `spawn`.
+///
+/// On Windows a false answer means the job could not be assigned (a policy, a parent job without nesting); the
+/// child is still killable, because `kill_tree` falls back to walking the parent→child map with Toolhelp32.
+pub fn contain(child: &Child) -> bool {
+    #[cfg(windows)]
+    {
+        win::contain(child)
+    }
+    #[cfg(unix)]
+    {
+        let _ = child;
+        true
+    }
+}
+
+/// Drops the containment record of a child that ended on its own, so its handle is not kept for the life of the
+/// process. On Windows this closes the job and lets a background process the command left behind keep running;
+/// on Unix the process group disappears with its leader.
+pub fn release_tree(child: &Child) {
+    #[cfg(windows)]
+    {
+        win::release(child);
+    }
+    #[cfg(unix)]
+    {
+        let _ = child;
     }
 }
 
@@ -344,6 +375,10 @@ pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
         let sealed = win::SealedStdHandles::new();
         detach_session(command);
         let spawned = command.spawn();
+        if let Ok(child) = &spawned {
+            // Contained so `kill_tree` can still find it, but not kill-on-close: this child outlives the harness.
+            win::contain_detached(child);
+        }
         drop(sealed);
         spawned
     }
@@ -729,17 +764,6 @@ pub enum SocketAddr {
 }
 
 impl SocketAddr {
-    /// Whether a daemon started earlier may still be listening here.
-    #[allow(dead_code)] // part of the layer's API; the daemon reaches its own by pinging, not by probing
-    pub fn exists(&self) -> bool {
-        match self {
-            #[cfg(unix)]
-            SocketAddr::Unix(path) => path.exists(),
-            #[cfg(windows)]
-            SocketAddr::Pipe(name) => win::pipe_exists(name),
-        }
-    }
-
     /// A file name that belongs to this address and to no other, for the lock that decides which process starts
     /// the daemon behind it. On Windows the pipe itself lives in the pipe namespace and has no file, so the
     /// name is derived from it; on Unix it is the socket's own path.

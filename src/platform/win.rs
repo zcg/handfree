@@ -2,12 +2,15 @@
 //! constants and entry points the rest of the crate needs, and nothing else. Every function here has a Unix
 //! counterpart in the parent module with the same contract.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::process::Child;
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -26,9 +29,16 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, GetFullPathNameW,
+    CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_OVERLAPPED, GetFullPathNameW,
     LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
     UnlockFileEx, WriteFile,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, SetConsoleCtrlHandler, SetConsoleMode, CTRL_BREAK_EVENT, CTRL_C_EVENT,
@@ -37,14 +47,15 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Environment::SetEnvironmentVariableW;
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GetWindowsDirectoryW, OSVERSIONINFOW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    TerminateProcess, WaitForSingleObject,
 };
 
 type PCWSTR = *const u16;
@@ -489,42 +500,6 @@ pub fn winsock_environment() -> String {
 
 // -- named pipes ----------------------------------------------------------------------------------------------- //
 
-/// Whether a daemon is listening on `name`.
-///
-/// A named pipe has no file to stat, so this has to open it, and opening a pipe *connects* to the instance that is
-/// waiting for a client. Closing that handle at once therefore takes the daemon's only free instance and throws it
-/// away, which is why nothing may call this just to find out whether a daemon is there: a caller that wants to talk
-/// to the daemon has to connect and use the connection (`PipeStream::connect`). This stays for a caller that only
-/// needs the answer, and it reports `true` only when a client can really be served, i.e. when an instance is free
-/// or `WaitNamedPipe` says one will be in a moment.
-#[allow(dead_code)] // part of the layer's API; nothing calls it, and a caller that only probes wastes an instance
-pub fn pipe_exists(name: &str) -> bool {
-    let wide_name = wide(name);
-    // ERROR_PIPE_BUSY: the daemon is there, every instance is taken. That is "it exists", not "it is missing".
-    if unsafe { WaitNamedPipeW(wide_name.as_ptr() as PCWSTR, 0) } != 0 {
-        return true;
-    }
-    if raw_error() == ERROR_SEM_TIMEOUT {
-        return true;
-    }
-    let handle = unsafe {
-        CreateFileW(
-            wide_name.as_ptr() as PCWSTR,
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return raw_error() == ERROR_PIPE_BUSY;
-    }
-    unsafe { CloseHandle(handle) };
-    true
-}
-
 /// A named pipe the daemon listens on. The instance waiting for a client is created before it is needed and its
 /// `ConnectNamedPipe` is already pending, so a client that arrives between two polls is not refused.
 pub struct PipeListener {
@@ -804,20 +779,6 @@ impl PipeStream {
         }
         Ok(transferred as usize)
     }
-
-    /// Everything the peer has sent, for a reply that is not newline-framed.
-    #[allow(dead_code)] // part of the layer's API; one request is one line, so nothing needs the whole stream
-    pub fn read_to_end(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while let Ok(n) = self.handle_read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&chunk[..n]);
-        }
-        out
-    }
 }
 
 impl Read for PipeStream {
@@ -885,12 +846,186 @@ impl Drop for SealedStdHandles {
     }
 }
 
-// -- the process ----------------------------------------------------------------------------------------------- //
+// -- job objects: a process tree the kernel keeps together ----------------------------------------------------- //
 
-/// The id of this process, for a name that has to be unique to it.
-#[allow(dead_code)] // part of the layer's API; the pipe name uses the user's SID instead
-pub fn process_id() -> u32 {
-    unsafe { GetCurrentProcessId() }
+/// A job object handle. Closing the last handle of a job created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// terminates every process still in it, which is the backstop for a harness that dies before it can kill
+/// anything itself.
+struct JobHandle(HANDLE);
+
+// SAFETY: a HANDLE is a reference to a kernel object and is not tied to the thread that obtained it; the job API
+// may be called from any thread.
+unsafe impl Send for JobHandle {}
+unsafe impl Sync for JobHandle {}
+
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        // SAFETY: this is the handle `CreateJobObjectW` returned and `JobHandle` owns it exclusively.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// The job each contained child belongs to, by pid, so `kill_tree(&Child)` finds it again without carrying a
+/// wrapper type through every caller.
+///
+/// A pid is reused once its process is gone, so every path that reaps a child must also remove its entry:
+/// `kill_tree` does, and `release` does for a command that ended on its own.
+fn jobs() -> &'static Mutex<HashMap<u32, JobHandle>> {
+    static JOBS: OnceLock<Mutex<HashMap<u32, JobHandle>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Sets (or clears) the one limit this module uses: kill every process in the job when its last handle closes.
+fn set_kill_on_close(job: &JobHandle, on: bool) -> bool {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    if on {
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    }
+    let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    // SAFETY: `limits` is exactly the structure the class names, and `size` is its size.
+    unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size,
+        ) != 0
+    }
+}
+
+/// An empty job, optionally armed to kill its members when the last handle closes.
+fn create_job(kill_on_close: bool) -> Option<JobHandle> {
+    // SAFETY: a null security descriptor asks for the default (current user, no inheritance); a null name asks
+    // for an anonymous job.
+    let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    if raw.is_null() {
+        return None;
+    }
+    let job = JobHandle(raw);
+    set_kill_on_close(&job, kill_on_close).then_some(job)
+}
+
+/// Puts `child` in a job of its own and records it, returning false when the kernel refused (a policy, a parent
+/// job that does not allow nesting) so the caller can fall back to the snapshot walk.
+fn contain_with(child: &Child, kill_on_close: bool) -> bool {
+    let Some(job) = create_job(kill_on_close) else { return false };
+    // SAFETY: the job and the process handle are both open, and the handle is valid for the life of `child`.
+    if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) } == 0 {
+        // `job` drops here, closing the handle of a job that has no members.
+        return false;
+    }
+    let mut table = jobs().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = table.insert(child.id(), job) {
+        // The pid was reused while a stale entry survived: that job can only hold dead processes now.
+        drop(previous);
+    }
+    true
+}
+
+/// Puts `child` in a job object of its own, with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and records it under its
+/// pid for `kill_tree`. Every process the child creates joins the job too, without the child having to do
+/// anything, and a process created just as the tree is being torn down is caught by the kernel rather than by an
+/// enumeration that has already run.
+///
+/// Returns false when the job could not be created or the assignment was refused; `kill_tree` then falls back to
+/// the Toolhelp32 walk, so a false here is not a failure to kill.
+pub fn contain(child: &Child) -> bool {
+    contain_with(child, true)
+}
+
+/// The same containment for a child that is meant to outlive this process (the persistent MCP daemon): it stays
+/// in a job, so `kill_tree` can still reach it, but without `KILL_ON_JOB_CLOSE`. That flag means "leave nothing
+/// behind when the harness dies", and the one process that must serve the next invocation is the exception.
+pub fn contain_detached(child: &Child) -> bool {
+    contain_with(child, false)
+}
+
+/// Forgets the job of a child that has been reaped normally. The kill-on-close limit is cleared first: a command
+/// that ended on its own may have left a background process behind on purpose, and `proc::output` returns without
+/// waiting for one. Closing the job handle then leaves that process alone, exactly as the Unix process group
+/// does; the job object itself lives until its last member exits.
+pub fn release(child: &Child) {
+    let job = jobs().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&child.id());
+    if let Some(job) = job {
+        set_kill_on_close(&job, false);
+    }
+}
+
+/// Stops `child` and every process in its tree. True when the job did it; false when there was no job and the
+/// parent→child snapshot was used instead.
+pub fn kill_tree(child: &Child) -> bool {
+    let job = jobs().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&child.id());
+    if let Some(job) = job {
+        // SAFETY: `job` owns a live job handle; terminating a job never affects a process outside it.
+        let terminated = unsafe { TerminateJobObject(job.0, 1) } != 0;
+        // `job` drops here. For a kill-on-close job that also ends the members; for the detached daemon's job it
+        // does not, which is why a failed call still gets the walk below rather than no kill at all.
+        drop(job);
+        if terminated {
+            return true;
+        }
+        terminate_tree(child.id());
+        return false;
+    }
+    terminate_tree(child.id());
+    false
+}
+
+/// The fallback: the parent→child map from one Toolhelp32 snapshot, terminated deepest first.
+fn terminate_tree(root: u32) {
+    // SAFETY: a snapshot handle is closed below on every path; the process id is only a filter.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        // Without a snapshot the root is still worth killing: never return having done nothing.
+        terminate_process(root);
+        return;
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    // SAFETY: `entry.dwSize` is set, which is the contract of both calls; the snapshot stays open until below.
+    unsafe {
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID != 0 {
+                    children.entry(entry.th32ParentProcessID).or_default().push(entry.th32ProcessID);
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+    // A parent is pushed before its children, so reversing the list terminates the deepest processes first: a
+    // parent that dies first would only orphan the children, not stop them.
+    let mut order = Vec::new();
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        order.push(pid);
+        if let Some(kids) = children.get(&pid) {
+            pending.extend(kids);
+        }
+    }
+    for pid in order.into_iter().rev() {
+        terminate_process(pid);
+    }
+}
+
+/// Opens one process with the two rights the fallback needs and ends it. A process that exited or cannot be
+/// opened is left alone: the tree is walked best-effort.
+fn terminate_process(pid: u32) {
+    // SAFETY: no handle is inherited; the returned handle is checked and closed on every path.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `handle` is a live process handle with PROCESS_TERMINATE. Waiting (bounded) means the process is
+    // gone when the caller returns, rather than a kill that is merely queued.
+    unsafe {
+        TerminateProcess(handle, 1);
+        WaitForSingleObject(handle, 2_000);
+        CloseHandle(handle);
+    }
 }
 
 // Keep the two console events named: a handler that ignores them would stop Ctrl-Break from reaching the runtime.

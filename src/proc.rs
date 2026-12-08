@@ -42,6 +42,9 @@ pub fn output(mut command: Command, timeout: Duration) -> Result<Output, RunErro
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     platform::detach_process_group(&mut command);
     let mut child = command.spawn().map_err(RunError::Io)?;
+    // Immediately, before the program has started anything of its own: the job then covers every descendant
+    // for the rest of its life. A false answer is not fatal, because kill_tree walks the tree instead.
+    platform::contain(&child);
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
     // Both pipes are drained in threads of their own, and each hands its bytes over when it reaches the end: a
@@ -81,6 +84,9 @@ pub fn output(mut command: Command, timeout: Duration) -> Result<Output, RunErro
     // knows nothing about, so what has been read is taken and the readers are given a moment to finish rather
     // than all the time in the world. Joining them instead cost 20 seconds for a command that exits at once,
     // against a deadline of three.
+    // The command is over and nothing needs its job any more: drop it so the handle does not stay open for the
+    // life of the process. A background process it left behind keeps running, as it does on Unix.
+    platform::release_tree(&child);
     let stdout = out_rx.recv_timeout(PIPE_GRACE).unwrap_or_default();
     let stderr = err_rx.recv_timeout(PIPE_GRACE).unwrap_or_default();
     Ok(Output { status, stdout, stderr })

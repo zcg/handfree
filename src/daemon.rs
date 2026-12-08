@@ -7,6 +7,7 @@
 
 use crate::mcp::{expand, Client, McpError, McpSession, Result, TIMEOUT_S};
 use crate::config::truthy;
+#[cfg(windows)]
 use crate::home;
 use crate::platform::{self, FileLock, SocketAddr};
 use crate::pyjson::unicode;
