@@ -1170,6 +1170,10 @@ impl<'a> InputArea<'a> {
             if let Some(done) = self.done.take() {
                 return done;
             }
+            // The turn's thread only queues what it prints; this is where that reaches the log, and so the screen.
+            // It must run on EVERY pass, before the redraw is decided: without it the reply sits in the queue until
+            // the next message is sent, while the activity line keeps moving. Do not move it below the fingerprint.
+            self.host.drain(&mut self.log);
             // How long to wait for a key. `event::poll` returns the moment a key arrives, so this is only how
             // often the screen is looked at when nothing is being typed — and a half second there is felt as the
             // terminal hanging. The animation still needs its frames; everything else wakes on a key instead.
@@ -1199,8 +1203,8 @@ impl<'a> InputArea<'a> {
                 self.flash(&format!("Copied {} characters", text.chars().count()), 2.0);
                 moved = true;
             }
-            // The turn prints into the log from its own thread, so a pass that saw no key can still have something
-            // new to show; compare what the log holds with what was last drawn rather than assuming it is unchanged.
+            // `drain` above has just written into the log, so a pass that saw no key can still have something new
+            // to show: compare what the log holds with what was last drawn rather than assuming it is unchanged.
             let printed = (self.log.count(), self.log.last_len());
             let log_moved = printed != drawn;
             drawn = printed;
@@ -1229,7 +1233,7 @@ impl<'a> InputArea<'a> {
                     self.find.push_str(&data.replace('\n', " "));
                     self.find_changed();
                 } else {
-                    let text = self.host.on_paste(&data);
+                    let text = self.host.on_paste(&mut self.log, &data);
                     self.buffer.insert(&text);
                     self.text_changed();
                 }
@@ -1344,7 +1348,7 @@ impl<'a> InputArea<'a> {
                 }
             }
             KeyCode::Char('g') if ctrl && !menu => self.edit_in_editor(),
-            KeyCode::Char('v') if ctrl => match self.host.paste_image() {
+            KeyCode::Char('v') if ctrl => match self.host.paste_image(&mut self.log) {
                 Some(token) if !token.is_empty() => {
                     self.buffer.insert(&token);
                     self.text_changed();
@@ -1907,7 +1911,7 @@ impl<'a> InputArea<'a> {
                 row += 1;
             }
         } else if self.host.busy() {
-            for line in self.host.activity() {
+            for line in self.host.activity(&self.log) {
                 self.put(&mut out, row, &line);
                 row += 1;
             }

@@ -30,17 +30,20 @@ const SCROLLBACK_LINES: usize = 5000;
 pub trait Host {
     fn busy(&self) -> bool;
     fn palette(&self) -> &'static style::Palette;
-    /// The activity line while the model works.
-    fn activity(&mut self) -> Vec<Line>;
+    /// Print what the turn's thread has queued into `log`, the log the input area draws. This is the only path
+    /// from the model to the screen, so the input loop calls it on every pass while a turn runs.
+    fn drain(&mut self, log: &mut ScreenLog);
+    /// The activity line while the model works, laid out for `log`'s width.
+    fn activity(&mut self, log: &ScreenLog) -> Vec<Line>;
     /// How many rows the activity line takes.
     fn activity_rows(&self) -> usize;
     /// (model and effort, share of the context window, what follows the bar).
     fn footer_parts(&self) -> (String, Option<f64>, String);
     fn interrupt(&mut self);
-    fn on_paste(&mut self, data: &str) -> String;
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String;
     /// Ctrl-V: the token to insert for the image on the clipboard. `None` when the clipboard holds no image (the
     /// input area says so); an empty token when the image was refused, which the session has already said why.
-    fn paste_image(&mut self) -> Option<String>;
+    fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String>;
     fn expand_last(&mut self);
     fn take_back(&mut self) -> Option<String>;
     fn queued(&self) -> usize;
@@ -75,10 +78,14 @@ pub struct Interactive {
     dir: PathBuf,
     cwd: PathBuf,
     agent: Agent,
-    log: ScreenLog,
+    /// The screen's log lives in the input area, which is what draws it; the session prints into it by being
+    /// handed it (`print`, `drain`, and every method that takes `log`). One log, as FreeHand has one: what the
+    /// model prints and what the person sees cannot then be two different things.
     live: Arc<Mutex<Live>>,
     /// Printed by the working thread, read by the one that draws.
     events: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Set by the working thread once the turn is over, cleared by `drain` when it has shown the closing line.
+    turn_finished: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     turn_t0: f64,
@@ -120,9 +127,9 @@ impl Interactive {
             dir: dir.to_path_buf(),
             cwd: cwd.to_path_buf(),
             agent,
-            log: ScreenLog::new(),
             live: Arc::new(Mutex::new(Live::default())),
             events: Arc::new(Mutex::new(Vec::new())),
+            turn_finished: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             turn_t0: 0.0,
@@ -166,7 +173,7 @@ impl Interactive {
         self.agent.cfg.get("project_instructions") != &Value::Bool(false)
     }
 
-    fn print(&mut self, line: &Line) {
+    fn print(log: &mut ScreenLog, line: &Line) {
         let mut text = String::new();
         for (st, part) in &line.parts {
             text.push_str(&st.ansi());
@@ -174,11 +181,10 @@ impl Interactive {
             text.push_str("\x1b[0m");
         }
         text.push('\n');
-        self.log.write(&text);
+        log.write(&text);
     }
 
-    fn say(&mut self, text: &str, role: &str) {
-        let p = self.palette();
+    fn say(log: &mut ScreenLog, p: &style::Palette, text: &str, role: &str) {
         let colour = match role {
             "err" => p.err,
             "warn" => p.warn,
@@ -189,11 +195,10 @@ impl Interactive {
         let mut line = Line::new();
         line.add(" ", Style::default());
         line.add(text, Style::fg(colour));
-        self.print(&line);
+        Self::print(log, &line);
     }
 
-    fn user(&mut self, text: &str, labels: &[String]) {
-        let p = self.palette();
+    fn user(log: &mut ScreenLog, p: &style::Palette, text: &str, labels: &[String]) {
         let mut line = Line::new();
         line.add(&format!("{DOT} "), Style { fg: Some(p.accent.to_string()), bold: true, ..Style::default() });
         for (i, part) in text.split('\n').enumerate() {
@@ -206,17 +211,16 @@ impl Interactive {
             line.add(&format!("\n{PIPE} "), Style::fg(p.rule));
             line.add(&format!("[{label}]"), Style::fg(p.dim));
         }
-        self.print(&line);
-        self.log.marks.push(self.log.mark() - 1);
+        Self::print(log, &line);
+        log.marks.push(log.mark() - 1);
     }
 
-    fn close_turn(&mut self, text: &str, ok: bool) {
-        let p = self.palette();
+    fn close_turn(log: &mut ScreenLog, p: &style::Palette, text: &str, ok: bool) {
         let mut line = Line::new();
         line.add(CLOSE, Style::fg(p.rule));
         line.add(if ok { "✓ " } else { "✗ " }, Style::fg(if ok { p.ok } else { p.err }));
         line.add(text, Style::fg(p.dim));
-        self.print(&line);
+        Self::print(log, &line);
     }
 
     /// What the agent reports, turned into the thread in the log. Runs on the working thread, so it only queues
@@ -278,28 +282,39 @@ impl Interactive {
         }
     }
 
-    /// Print what the working thread queued, in order.
-    fn drain(&mut self) {
+    /// Print what the working thread queued, in order, into `log` — the one the input area draws, which is not
+    /// the session's own. Everything the model does reaches the screen only here.
+    fn drain(&mut self, log: &mut ScreenLog) {
         let queued = std::mem::take(&mut *self.events.lock().unwrap());
+        // The turn's last word is `turn`: if the thread has finished and its closing line is not in this batch, the
+        // loop is not draining while the turn runs, and the reply was never shown. That is invisible to a build and
+        // to any test that does not run a turn, so make it loud in a debug build.
+        debug_assert!(
+            queued.iter().any(|(kind, _)| kind == "turn") || !self.turn_finished.load(Ordering::SeqCst),
+            "the turn ended but its output was never drained: `read` must call `drain` on every pass"
+        );
+        if queued.iter().any(|(kind, _)| kind == "turn") {
+            self.turn_finished.store(false, Ordering::SeqCst);
+        }
         let p = self.palette();
         for (kind, data) in queued {
             match kind.as_str() {
                 "text" => {
                     let delta = data.as_str().unwrap_or_default();
-                    if self.log.lines.last().is_some_and(|l| l.is_empty()) {
-                        self.log.write(&format!("{PIPE} "));
+                    if log.lines.last().is_some_and(|l| l.is_empty()) {
+                        log.write(&format!("{PIPE} "));
                     }
                     let mut line = Line::new();
                     line.add(delta, Style::default());
                     let text = line.text();
-                    self.log.write(&text);
+                    log.write(&text);
                 }
                 "tool" => {
                     let name = data["name"].as_str().unwrap_or_default();
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
                     line.add(&data["shown"].as_str().unwrap_or_default().to_string(), Style::default());
-                    self.print(&line);
+                    Self::print(log, &line);
                     let _ = name;
                 }
                 "result" => {
@@ -308,32 +323,32 @@ impl Interactive {
                     let first = lines.next().unwrap_or_default();
                     let mut line = Line::new();
                     line.add(CLOSE, Style::fg(p.rule));
-                    line.add(&style::fit(first, self.log.width.saturating_sub(6).max(10)), Style::fg(p.dim));
-                    self.print(&line);
+                    line.add(&style::fit(first, log.width.saturating_sub(6).max(10)), Style::fg(p.dim));
+                    Self::print(log, &line);
                     for extra in lines.take(3) {
                         let mut line = Line::new();
                         line.add(&format!("{PIPE}    "), Style::fg(p.rule));
-                        line.add(&style::fit(extra, self.log.width.saturating_sub(8).max(10)), Style::fg(p.dim));
-                        self.print(&line);
+                        line.add(&style::fit(extra, log.width.saturating_sub(8).max(10)), Style::fg(p.dim));
+                        Self::print(log, &line);
                     }
                 }
                 "retry" => {
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
                     line.add(&format!("retrying: {} (in {}s)", data["reason"].as_str().unwrap_or_default(), pyjson::fmt_g(data["wait_s"].as_f64().unwrap_or(0.0))), Style::fg(p.warn));
-                    self.print(&line);
+                    Self::print(log, &line);
                 }
-                "note" => self.say(data.as_str().unwrap_or_default(), "dim"),
+                "note" => Self::say(log, p, data.as_str().unwrap_or_default(), "dim"),
                 "compaction" => {
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
                     line.add(&format!("context compacted ({} → {} items)", data["old_items"], data["new_items"]), Style::fg(p.dim));
-                    self.print(&line);
+                    Self::print(log, &line);
                 }
                 "turn" => {
                     let ok = data["ok"].as_bool().unwrap_or(false);
                     let text = data["text"].as_str().unwrap_or_default().to_string();
-                    self.close_turn(&text, ok);
+                    Self::close_turn(log, p, &text, ok);
                     if ok && !self.titling && session::auto_titles() {
                         // one small call of its own, in a thread: the session goes on meanwhile
                         self.titling = true;
@@ -343,7 +358,7 @@ impl Interactive {
                         });
                     }
                 }
-                "transcript_edit" => self.context_edited(&data),
+                "transcript_edit" => self.context_edited(log, &data),
                 _ => {}
             }
         }
@@ -366,7 +381,7 @@ impl Interactive {
 
     /// A context edit: the bar shows the runtime's token estimate until the next request reports real usage, and
     /// the stage plays when the move is big enough to see it.
-    fn context_edited(&mut self, data: &Value) {
+    fn context_edited(&mut self, log: &mut ScreenLog, data: &Value) {
         let before = self.context_level();
         let window = self.agent.cfg.number("context_window");
         let after_tokens = data["tokens_after_est"].as_f64();
@@ -374,11 +389,12 @@ impl Interactive {
             let after = (tokens / window).min(1.0);
             self.context_estimate = Some((after, self.agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0)));
             let note = crate::export::edit_note(data);
+            let p = self.palette();
             let mut line = Line::new();
-            line.add(" ◆ ", Style::fg(self.palette().text));
-            line.add("The model edited its own context", Style { fg: Some(self.palette().text.to_string()), bold: true, ..Style::default() });
-            line.add(&format!(" · {note}"), Style::fg(self.palette().dim));
-            self.print(&line);
+            line.add(" ◆ ", Style::fg(p.text));
+            line.add("The model edited its own context", Style { fg: Some(p.text.to_string()), bold: true, ..Style::default() });
+            line.add(&format!(" · {note}"), Style::fg(p.dim));
+            Self::print(log, &line);
         }
     }
 
@@ -390,6 +406,8 @@ impl Interactive {
         self.turn_t0 = home::now();
         *self.live.lock().unwrap() = Live { doing: "Thinking".into(), ..Live::default() };
         let (live, events, busy, stopping) = (self.live.clone(), self.events.clone(), self.busy.clone(), self.stopping.clone());
+        self.turn_finished.store(false, Ordering::SeqCst);
+        let finished = self.turn_finished.clone();
         let dir = self.dir.clone();
         let t0 = self.turn_t0;
         let mut text = text;
@@ -402,6 +420,7 @@ impl Interactive {
                 Ok(agent) => agent,
                 Err(e) => {
                     events.lock().unwrap().push(("note".into(), json!(format!("cannot open the session: {e}"))));
+                    finished.store(true, Ordering::SeqCst);
                     busy.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -410,6 +429,7 @@ impl Interactive {
             agent.login_hint = "/login".into();
             if agent.start().is_err() {
                 events.lock().unwrap().push(("note".into(), json!("the session could not be loaded")));
+                finished.store(true, Ordering::SeqCst);
                 busy.store(false, Ordering::SeqCst);
                 return;
             }
@@ -431,6 +451,7 @@ impl Interactive {
             }
             let outcome = if parts.is_empty() { agent.submit(&text) } else { agent.submit_with_images(&text, &parts) };
             report(outcome, &events, &stopping, t0);
+            finished.store(true, Ordering::SeqCst);
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -440,6 +461,8 @@ impl Interactive {
     }
 
     /// What the input area is built from: the file index, the history file and the log.
+    /// The pieces the input area is built from. Its log is the one log: the session prints into it, the area
+    /// draws it.
     pub fn parts(&self) -> (inputs::FileIndex, inputs::ProjectHistory, ScreenLog) {
         (
             inputs::FileIndex::new(&self.cwd),
@@ -464,22 +487,22 @@ impl Interactive {
         }
     }
 
-    fn add_image(&mut self, data: Vec<u8>, label: &str) -> String {
+    fn add_image(&mut self, log: &mut ScreenLog, data: Vec<u8>, label: &str) -> String {
         let limit = self.agent.cfg.number("image_max_bytes").unwrap_or(4_000_000.0) as usize;
         if crate::export::image_mime(&data).is_empty() {
-            self.flash(&format!("{label} is not a png, jpeg, gif or webp image"));
+            Self::flash(log, self.palette(), &format!("{label} is not a png, jpeg, gif or webp image"));
             return String::new();
         }
         if data.len() > limit {
-            self.flash(&format!("{label} is {}, above the {} limit", Self::size_text(data.len()), Self::size_text(limit)));
+            Self::flash(log, self.palette(), &format!("{label} is {}, above the {} limit", Self::size_text(data.len()), Self::size_text(limit)));
             return String::new();
         }
         self.images.push((label.to_string(), data));
         format!("[Image #{}]", self.images.len())
     }
 
-    fn flash(&mut self, text: &str) {
-        self.say(text, "warn");
+    fn flash(log: &mut ScreenLog, p: &style::Palette, text: &str) {
+        Self::say(log, p, text, "warn");
     }
 
     /// What the model receives: pasted text expanded, `[Image #n]` and named image files attached. Returns
@@ -535,7 +558,7 @@ impl Interactive {
             if self.busy() && !BUSY_OK.contains(&cmd.as_str()) {
                 // it cannot run mid-turn; back in the input, Enter runs it once the model is done
                 self.prefill = stripped.clone();
-                self.say(&format!("{cmd} runs once the model is done; it is back in the input (esc stops the model)"), "dim");
+                Self::say(&mut area.log, self.palette(), &format!("{cmd} runs once the model is done; it is back in the input (esc stops the model)"), "dim");
                 return None;
             }
             return self.command(area, &stripped, &cmd);
@@ -548,7 +571,7 @@ impl Interactive {
         }
         if model_text.is_none() && is_command_name(&cmd) {
             let near = self.menu_commands().into_iter().find(|(name, _)| name.starts_with(&cmd) || name.contains(cmd.trim_start_matches('/')));
-            self.say(&format!("No command {cmd}.{} /help lists them; a space first sends it to the model.", near.map_or(String::new(), |(n, _)| format!(" Did you mean {n}?"))), "warn");
+            Self::say(&mut area.log, self.palette(), &format!("No command {cmd}.{} /help lists them; a space first sends it to the model.", near.map_or(String::new(), |(n, _)| format!(" Did you mean {n}?"))), "warn");
             self.prefill = stripped;
             return None;
         }
@@ -556,24 +579,24 @@ impl Interactive {
             if let Some(problem) = settings::credentials_problem(&self.agent.cfg) {
                 // the message waits in the input while the person signs in
                 self.prefill = text.to_string();
-                self.say(&problem, "warn");
-                self.say("Run `tokencode login` in another terminal, then press Enter to send your message.", "dim");
+                Self::say(&mut area.log, self.palette(), &problem, "warn");
+                Self::say(&mut area.log, self.palette(), "Run `tokencode login` in another terminal, then press Enter to send your message.", "dim");
                 return None;
             }
         }
         let (model_text, images, labels, problems) = self.compose(model_text.as_deref().unwrap_or(text));
         if self.busy() {
             if !images.is_empty() {
-                self.say("Images go with a new message once the model is done (esc stops it); your message is back in the input.", "warn");
+                Self::say(&mut area.log, self.palette(), "Images go with a new message once the model is done (esc stops it); your message is back in the input.", "warn");
                 self.prefill = text.to_string();
                 return None;
             }
             self.queue(model_text);
             return None;
         }
-        self.user(&stripped, &labels);
+        Self::user(&mut area.log, self.palette(), &stripped, &labels);
         for note in problems {
-            self.say(&note, "warn");
+            Self::say(&mut area.log, self.palette(), &note, "warn");
         }
         self.start_turn(model_text, images);
         None
@@ -600,11 +623,11 @@ impl Interactive {
         let (done, got) = super::wait(&mut area.log, self.palette(), &label, work, Some(tail));
         let _ = (program, args);
         if !done {
-            self.say(&format!("stopped: {}", first.chars().take(60).collect::<String>()), "warn");
+            Self::say(&mut area.log, self.palette(), &format!("stopped: {}", first.chars().take(60).collect::<String>()), "warn");
             return;
         }
         let Some(Ok((rc, output))) = got else {
-            self.say("The command could not be run.", "err");
+            Self::say(&mut area.log, self.palette(), "The command could not be run.", "err");
             return;
         };
         let p = self.palette();
@@ -613,12 +636,12 @@ impl Interactive {
         line.add("$ ", Style::fg(p.shell));
         line.add(&command, Style::default());
         line.add(&format!("  [exit {rc}]"), Style::fg(if rc == 0 { p.dim } else { p.err }));
-        self.print(&line);
+        Self::print(&mut area.log, &line);
         for out in output.trim_end().split('\n').take(8) {
             let mut line = Line::new();
             line.add(&format!("{PIPE}    "), Style::fg(p.rule));
-            line.add(&style::fit(out, self.log.width.saturating_sub(8).max(10)), Style::fg(p.dim));
-            self.print(&line);
+            line.add(&style::fit(out, area.log.width.saturating_sub(8).max(10)), Style::fg(p.dim));
+            Self::print(&mut area.log, &line);
         }
         if !share {
             return;
@@ -630,7 +653,7 @@ impl Interactive {
             self.agent.append_note(&shared);
         }
         let later = if self.busy() { "at its next step" } else { "with your next message" };
-        self.say(&format!("The model will see this output {later} (!! runs without sharing)."), "dim");
+        Self::say(&mut area.log, self.palette(), &format!("The model will see this output {later} (!! runs without sharing)."), "dim");
     }
 
     /// One of the session's own `/commands`. `Some(Read::Quit)` ends the session.
@@ -640,39 +663,39 @@ impl Interactive {
         let mut echo = Line::new();
         echo.add(" ", Style::default());
         echo.add(text, Style::fg(p.dim));
-        self.print(&echo);
+        Self::print(&mut area.log, &echo);
         match cmd {
             "/quit" => return Some(Read::Quit),
             "/help" => {
                 for (group, items) in COMMAND_GROUPS.iter() {
                     let mut line = Line::new();
                     line.add(&format!(" {group}"), Style::bold());
-                    self.print(&line);
+                    Self::print(&mut area.log, &line);
                     for (name, about) in items.iter() {
                         let mut line = Line::new();
                         line.add(&format!("   {name}  "), Style::fg(p.accent));
                         line.add(about, Style::fg(p.dim));
-                        self.print(&line);
+                        Self::print(&mut area.log, &line);
                     }
                 }
-                self.say("? on an empty input lists the keys.", "dim");
+                Self::say(&mut area.log, self.palette(), "? on an empty input lists the keys.", "dim");
             }
             "/status" => {
                 let m = self.agent.meta.clone();
                 let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
                 let share = self.context_level().map(|s| format!("{:.0}% of the window", s * 100.0)).unwrap_or_else(|| "not reported yet".into());
-                self.say(&format!("{} · {} · context {} ({share})", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none"), crate::export::kfmt(get("last_context_tokens") as f64)), "dim");
-                self.say(&format!("session in {} out {} · {} model calls · {} tool calls", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64), get("turn"), get("tool_calls")), "dim");
+                Self::say(&mut area.log, self.palette(), &format!("{} · {} · context {} ({share})", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none"), crate::export::kfmt(get("last_context_tokens") as f64)), "dim");
+                Self::say(&mut area.log, self.palette(), &format!("session in {} out {} · {} model calls · {} tool calls", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64), get("turn"), get("tool_calls")), "dim");
                 if let Some(problem) = settings::credentials_problem(&self.agent.cfg) {
-                    self.say(&problem, "warn");
+                    Self::say(&mut area.log, self.palette(), &problem, "warn");
                 }
             }
             "/usage" => {
                 let m = &self.agent.meta;
                 let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
                 let cost = if m.get("cost_known").map_or(true, crate::config::truthy) { format!(" · ${:.2}", m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0)) } else { String::new() };
-                self.say(&format!("in {} (cached {}) · out {}{cost}", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("cached_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64)), "dim");
-                self.say(&format!("Your plan's usage page: {}", crate::auth::USAGE_URL), "dim");
+                Self::say(&mut area.log, self.palette(), &format!("in {} (cached {}) · out {}{cost}", crate::export::kfmt(get("input_tokens") as f64), crate::export::kfmt(get("cached_tokens") as f64), crate::export::kfmt(get("output_tokens") as f64)), "dim");
+                Self::say(&mut area.log, self.palette(), &format!("Your plan's usage page: {}", crate::auth::USAGE_URL), "dim");
             }
             "/model" => self.model_picker(area, rest),
             "/effort" => {
@@ -685,7 +708,7 @@ impl Interactive {
             "/thinking" => {
                 let on = !self.agent.cfg.flag("show_thinking", false);
                 self.set_config(area, "show_thinking", json!(on));
-                self.say(if on { "Reasoning summaries are shown." } else { "Reasoning summaries are left out." }, "dim");
+                Self::say(&mut area.log, self.palette(), if on { "Reasoning summaries are shown." } else { "Reasoning summaries are left out." }, "dim");
             }
             "/theme" => {
                 let names = ["auto", "dark", "light"];
@@ -694,33 +717,33 @@ impl Interactive {
                     self.theme_setting = names[i].to_string();
                     self.theme = style::detect(Some(&self.theme_setting), None);
                     let _ = settings::save_setting("theme", json!(names[i]));
-                    self.say(&format!("Colours: {}", names[i]), "dim");
+                    Self::say(&mut area.log, self.palette(), &format!("Colours: {}", names[i]), "dim");
                 }
             }
             "/vim" => {
                 self.vim = !self.vim;
                 let _ = settings::save_setting("editor_mode", json!(if self.vim { "vim" } else { "emacs" }));
-                self.say(if self.vim { "Vim keys in the input." } else { "The usual keys in the input." }, "dim");
+                Self::say(&mut area.log, self.palette(), if self.vim { "Vim keys in the input." } else { "The usual keys in the input." }, "dim");
             }
             "/mouse" => {
                 self.mouse = !self.mouse;
                 let _ = settings::save_setting("mouse", json!(self.mouse));
-                self.say(if self.mouse { "Mouse capture on: the wheel scrolls, a drag copies." } else { "Mouse capture off: the terminal's own selection works." }, "dim");
+                Self::say(&mut area.log, self.palette(), if self.mouse { "Mouse capture on: the wheel scrolls, a drag copies." } else { "Mouse capture off: the terminal's own selection works." }, "dim");
             }
             "/new" => {
-                self.say("Starting a new session is done from the command line: quit (Ctrl-D) and run `tokencode` again.", "dim");
+                Self::say(&mut area.log, self.palette(), "Starting a new session is done from the command line: quit (Ctrl-D) and run `tokencode` again.", "dim");
             }
             "/rename" => {
                 if rest.is_empty() {
-                    self.say("Give the title after /rename.", "warn");
+                    Self::say(&mut area.log, self.palette(), "Give the title after /rename.", "warn");
                 } else if let Err(e) = session::set_title(&self.dir, rest) {
-                    self.say(&format!("Not renamed: {e}"), "err");
+                    Self::say(&mut area.log, self.palette(), &format!("Not renamed: {e}"), "err");
                 } else {
-                    self.say(&format!("Renamed to {rest}."), "dim");
+                    Self::say(&mut area.log, self.palette(), &format!("Renamed to {rest}."), "dim");
                 }
             }
             "/resume" | "/fork" | "/export" | "/diff" | "/undo" | "/copy" | "/context" | "/login" | "/logout" | "/mcp" | "/skills" => {
-                self.say(&format!("{cmd} is not part of the interactive session; run `tokencode {}` in a terminal.", cmd.trim_start_matches('/')), "dim");
+                Self::say(&mut area.log, self.palette(), &format!("{cmd} is not part of the interactive session; run `tokencode {}` in a terminal.", cmd.trim_start_matches('/')), "dim");
             }
             _ => {}
         }
@@ -764,7 +787,7 @@ impl Interactive {
         if let Some(window) = window {
             self.set_config(area, "context_window", json!(window));
         }
-        self.say(&format!("Model: {name} (from the next turn)."), "dim");
+        Self::say(&mut area.log, self.palette(), &format!("Model: {name} (from the next turn)."), "dim");
     }
 
     /// Ctrl-R: what was sent, newest first, filtered by typing; the pick goes in the input, else what was there.
@@ -813,18 +836,18 @@ impl Interactive {
         }
         match last {
             Some(text) if !text.trim().is_empty() => {
-                self.say("Rewinding the conversation and the files is not part of tokencode; the message is back in the input to send again.", "dim");
+                Self::say(&mut area.log, self.palette(), "Rewinding the conversation and the files is not part of tokencode; the message is back in the input to send again.", "dim");
                 self.prefill = text;
                 let _ = area;
             }
-            _ => self.say("Nothing to rewind yet.", "dim"),
+            _ => Self::say(&mut area.log, self.palette(), "Nothing to rewind yet.", "dim"),
         }
     }
 
     /// The welcome at the top of a clean page.
-    fn banner(&mut self) {
+    fn banner(&mut self, log: &mut ScreenLog) {
         let p = self.palette();
-        let drawn = self.log.width >= style::MARK_WIDTH + 24;
+        let drawn = log.width >= style::MARK_WIDTH + 24;
         let mark = style::mark(&p);
         let about = format!("{} · {}", self.agent.cfg.model(), self.agent.cfg.text_or("reasoning_effort", "none"));
         let beside: Vec<Line> = vec![
@@ -864,7 +887,7 @@ impl Interactive {
                     line.add(part, st.clone());
                 }
             }
-            self.print(&line);
+            Self::print(log, &line);
         }
         for text in beside.iter().skip(mark.len()) {
             let mut line = Line::new();
@@ -875,7 +898,7 @@ impl Interactive {
             for (st, part) in &text.parts {
                 line.add(part, st.clone());
             }
-            self.print(&line);
+            Self::print(log, &line);
         }
     }
 
@@ -886,14 +909,16 @@ impl Interactive {
         let _ = queue!(out, terminal::EnterAlternateScreen, terminal::Clear(terminal::ClearType::All), cursor::Hide);
         let _ = out.flush();
         let (width, height) = terminal::size().unwrap_or((80, 24));
-        this.log.width = width as usize;
-        this.log.height = height as usize;
+        area.log.width = width as usize;
+        area.log.height = height as usize;
         area.width = width as usize;
         area.height = height as usize;
-        this.banner();
+        this.banner(&mut area.log);
         let mut quit = false;
         loop {
-            this.drain();
+            // Between messages: anything the turn's thread queued while `read` was not looking. `read` drains on
+            // every pass of its own; this is only for the moments it is not running (a picker, a command).
+            this.drain(&mut area.log);
             let prefill = std::mem::take(&mut this.prefill);
             let first = this.first.take();
             area.commands = this.menu_commands();
@@ -936,7 +961,7 @@ impl Interactive {
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
         // the conversation stays in the terminal's scrollback, as other coding agents leave it
-        for line in this.log.lines.iter().rev().take(SCROLLBACK_LINES).collect::<Vec<_>>().into_iter().rev() {
+        for line in area.log.lines.iter().rev().take(SCROLLBACK_LINES).collect::<Vec<_>>().into_iter().rev() {
             let plain = super::parse_ansi(line).text();
             println!("{plain}\x1b[0m");
         }
@@ -953,11 +978,15 @@ impl Host for Interactive {
         self.busy()
     }
 
+    fn drain(&mut self, log: &mut ScreenLog) {
+        Interactive::drain(self, log)
+    }
+
     fn palette(&self) -> &'static style::Palette {
         style::palette(self.theme)
     }
 
-    fn activity(&mut self) -> Vec<Line> {
+    fn activity(&mut self, log: &ScreenLog) -> Vec<Line> {
         let p = self.palette();
         let now = home::now();
         let live = self.live.lock().unwrap();
@@ -973,7 +1002,7 @@ impl Host for Interactive {
             parts.push("esc to interrupt".into());
         }
         let doing = if self.stopping.load(Ordering::SeqCst) { "Stopping".to_string() } else { live.doing.clone() };
-        let width = self.log.width;
+        let width = log.width;
         while parts.len() > 1 && style::width(&doing) + format!("  {}", parts.join(" · ")).chars().count() + 5 > width {
             parts.pop(); // what is being done comes before the key and the count
         }
@@ -1022,11 +1051,11 @@ impl Host for Interactive {
         }
     }
 
-    fn on_paste(&mut self, data: &str) -> String {
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String {
         if let Some(path) = inputs::image_path(data, &self.cwd) {
             if let Ok(bytes) = std::fs::read(&path) {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let token = self.add_image(bytes, &name);
+                let token = self.add_image(log, bytes, &name);
                 if !token.is_empty() {
                     self.image_paths.push((self.images.len(), path.display().to_string()));
                     return format!("{token} ");
@@ -1041,10 +1070,10 @@ impl Host for Interactive {
         data.to_string()
     }
 
-    fn paste_image(&mut self) -> Option<String> {
+    fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String> {
         // nothing on the clipboard: the input area says so, as FreeHand's brief notice does
         let data = platform::read_clipboard_image()?;
-        let token = self.add_image(data, "clipboard");
+        let token = self.add_image(log, data, "clipboard");
         if token.is_empty() {
             return Some(String::new()); // not an image, or above the limit: said in the log
         }
@@ -1093,9 +1122,7 @@ impl Host for Interactive {
         text
     }
 
-    fn reflow(&mut self, width: usize) {
-        self.log.width = width;
-    }
+    fn reflow(&mut self, _width: usize) {}
 }
 
 /// The commands as /help groups them; the `/` menu lists them in this order.
