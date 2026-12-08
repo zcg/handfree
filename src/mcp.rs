@@ -425,7 +425,7 @@ impl Client {
         let hello = self.request(
             "initialize",
             json!({"protocolVersion": PROTOCOL, "capabilities": {},
-                   "clientInfo": {"name": "freehand", "version": env!("CARGO_PKG_VERSION")}}),
+                   "clientInfo": {"name": "handfree", "version": env!("CARGO_PKG_VERSION")}}),
         )?;
         if let Transport::Http(http) = &mut self.transport {
             http.version = Some(hello["protocolVersion"].as_str().filter(|v| !v.is_empty()).unwrap_or(PROTOCOL).into());
