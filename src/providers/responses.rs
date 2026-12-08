@@ -293,7 +293,18 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
         response_timeout(cfg),
     )?;
     let streamed = truthy(&body["stream"]);
-    let out = read_reply(resp, streamed, |r| read_stream(&mut r.body, ex))?;
+    let out = read_reply(resp, streamed, |r| {
+        let out = read_stream(&mut r.body, ex);
+        // The stream ends at its completion event, and the rest of the response is the end of the connection:
+        // reading it frees the socket (and, with the shared agent, lets the next call reuse it) instead of
+        // leaving a reader thread to hold it until the read timeout.
+        if out.is_ok() {
+            r.body
+                .get_mut()
+                .drain_briefly(std::time::Duration::from_millis(200));
+        }
+        out
+    })?;
     check_json_reply(out, |d| {
         matches!(d["status"].as_str(), Some("completed" | "incomplete"))
             && (d.get("output").is_none() || d["output"].is_array())

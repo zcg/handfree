@@ -1024,8 +1024,16 @@ impl Agent {
                         return Ok(Err(SendError::Network(net)));
                     }
                     let max = if local { limit.min(2) } else { limit };
+                    // No socket to give is a machine-level condition that clears in seconds; the stream schedule
+                    // (0.2 s, 0.4 s, 0.9 s ...) retried inside the window where it is still true.
+                    let no_sockets = net.kind == providers::http::NetKind::LocalSockets;
+                    let wait = if no_sockets {
+                        (CONNECTION_RETRY_DELAY_S * 2f64.powi(attempt.min(3) as i32)).min(60.0)
+                    } else {
+                        retry_delay(attempt)
+                    };
                     if !self.backoff(&Retry {
-                        wait: retry_delay(attempt),
+                        wait,
                         reason: &net.problem(),
                         attempt,
                         status: None,
@@ -1215,6 +1223,26 @@ impl Agent {
                             break;
                         }
                         connection_retries += 1;
+                        continue;
+                    }
+                    if net.kind == providers::http::NetKind::LocalSockets {
+                        // Nothing reached the service, and the reason is this machine: wait long enough for
+                        // whatever is holding the sockets to let go, instead of burning the budget in two seconds.
+                        // The reason was set at the top of this arm, and it is the same string.
+                        last = Failure::Net(net);
+                        if !self.backoff(&Retry {
+                            wait: (CONNECTION_RETRY_DELAY_S * 2f64.powi(retries.min(3) as i32))
+                                .min(60.0),
+                            reason: &reason,
+                            attempt: retries,
+                            status: None,
+                            detail: "",
+                            layer: "sockets",
+                            max_retries: Some(limit),
+                        })? {
+                            break;
+                        }
+                        retries += 1;
                         continue;
                     }
                     last = Failure::Net(net);

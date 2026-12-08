@@ -16,6 +16,9 @@ pub enum NetKind {
     Timeout,
     /// The HTTP exchange itself broke (a malformed status line or header).
     Protocol,
+    /// The machine had no socket to give — no free local port, no buffer, no handle. The service was never
+    /// reached, and waiting a moment is what fixes it; retrying at once just hammers the same wall.
+    LocalSockets,
     Other,
 }
 
@@ -45,6 +48,13 @@ impl NetError {
                     .into()
             }
             NetKind::Timeout => "the service did not answer in time".into(),
+            NetKind::LocalSockets if self.detail.is_empty() => {
+                "this machine has no free local socket or port (nothing reached the service)".into()
+            }
+            NetKind::LocalSockets => format!(
+                "this machine has no free local socket or port ({}); nothing reached the service",
+                self.detail
+            ),
             NetKind::Connection if self.detail.is_empty() => "the connection failed".into(),
             NetKind::Connection | NetKind::Protocol => {
                 format!("the connection failed ({})", self.detail)
@@ -65,6 +75,9 @@ pub struct Response {
 /// Turns a read interrupted by Ctrl-C into an error instead of the retry `BufRead` would do.
 pub struct CancelReader {
     chunks: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    /// The thread that owns the socket. Joined once the body has ended: the connection goes back to the pool when
+    /// that thread drops the reader, and until it does the next call has to open a new one.
+    reader: Option<std::thread::JoinHandle<()>>,
     current: Vec<u8>,
     at: usize,
     done: bool,
@@ -73,7 +86,7 @@ pub struct CancelReader {
 impl CancelReader {
     fn new(reader: Box<dyn Read + Send>) -> CancelReader {
         let (tx, chunks) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             let mut reader = reader;
             let mut buf = vec![0u8; 32 * 1024];
             loop {
@@ -101,6 +114,7 @@ impl CancelReader {
         });
         CancelReader {
             chunks,
+            reader: Some(reader),
             current: Vec::new(),
             at: 0,
             done: false,
@@ -109,6 +123,29 @@ impl CancelReader {
 
     fn cancelled() -> std::io::Error {
         std::io::Error::other("cancelled")
+    }
+}
+
+impl CancelReader {
+    /// Reads and discards the tail so the connection can go back to the pool, waiting at most `wait`. Called once
+    /// the reply is complete: a stream is ended by its last event, and what follows is the end of the response.
+    pub fn drain_briefly(&mut self, wait: Duration) {
+        let deadline = std::time::Instant::now() + wait;
+        while !self.done {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            match self.chunks.recv_timeout(left) {
+                Ok(Ok(chunk)) if chunk.is_empty() => self.done = true,
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => self.done = true,
+                Err(_) => return,
+            }
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -157,8 +194,29 @@ impl Read for CancelReader {
     }
 }
 
+/// The error numbers that mean "no socket to give" rather than "the service is down". On Windows these are the
+/// WSA codes; on Unix the C ones. They are named here because both platforms report them, and `io::ErrorKind`
+/// lumps them into `Other`.
+fn local_socket_failure(code: i32) -> bool {
+    #[cfg(windows)]
+    {
+        // WSAEADDRINUSE, WSAEADDRNOTAVAIL, WSAENOBUFS, WSAEMFILE.
+        matches!(code, 10048 | 10049 | 10055 | 10024)
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(
+            code,
+            libc::EADDRINUSE | libc::EADDRNOTAVAIL | libc::ENOBUFS | libc::EMFILE | libc::ENFILE
+        )
+    }
+}
+
 fn classify_io(err: &std::io::Error) -> NetKind {
     use std::io::ErrorKind::*;
+    if err.raw_os_error().is_some_and(local_socket_failure) {
+        return NetKind::LocalSockets;
+    }
     match err.raw_os_error() {
         Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN) => {
             return NetKind::Unreachable;
@@ -290,7 +348,7 @@ pub fn host_of(url: &str) -> String {
 }
 
 /// The proxy the environment names for `url`, as Python's urllib picks it: none for loopback or a NO_PROXY match.
-fn proxy_for(url: &str) -> Option<ureq::Proxy> {
+fn proxy_url(url: &str) -> Option<String> {
     let host = host_of(url);
     if is_loopback(&host) {
         return None;
@@ -313,7 +371,39 @@ fn proxy_for(url: &str) -> Option<ureq::Proxy> {
     } else {
         &["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
     };
-    ureq::Proxy::new(env(names)?).ok()
+    env(names)
+}
+
+/// One agent per (proxy, timeout), kept for the life of the process. Building one per request meant a new TCP and
+/// TLS connection per request, and every abandoned read then held its own socket until the read timeout; reusing
+/// the agent keeps connections alive between calls and makes a retry cost nothing.
+fn agent_for(url: &str, timeout: Duration) -> std::sync::Arc<ureq::Agent> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static AGENTS: OnceLock<Mutex<HashMap<String, Arc<ureq::Agent>>>> = OnceLock::new();
+    let proxy = proxy_url(url);
+    let key = format!("{}|{}", timeout.as_millis(), proxy.as_deref().unwrap_or(""));
+    let cache = AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(agent) = cache.get(&key) {
+        return Arc::clone(agent);
+    }
+    let mut builder = ureq::AgentBuilder::new()
+        .user_agent(crate::agent::USER_AGENT)
+        // A connect that has not answered in thirty seconds is a dead address, and this thread is the one a
+        // cancelled turn walks away from: bounding it bounds how long an abandoned socket lives.
+        .timeout_connect(timeout.min(Duration::from_secs(30)))
+        .timeout_read(timeout)
+        .timeout_write(timeout)
+        .redirects(0);
+    if let Some(url) = proxy
+        && let Ok(proxy) = ureq::Proxy::new(&url)
+    {
+        builder = builder.proxy(proxy);
+    }
+    let agent = Arc::new(builder.build());
+    cache.insert(key, Arc::clone(&agent));
+    agent
 }
 
 /// POSTs `body`; returns once the status and headers have arrived.
@@ -327,16 +417,7 @@ pub fn post(
         return Err(SendError::Cancelled);
     }
     let timeout = Duration::from_secs_f64(timeout_s);
-    let mut builder = ureq::AgentBuilder::new()
-        .user_agent(crate::agent::USER_AGENT)
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .timeout_write(timeout)
-        .redirects(0);
-    if let Some(proxy) = proxy_for(url) {
-        builder = builder.proxy(proxy);
-    }
-    let mut request = builder.build().post(url);
+    let mut request = agent_for(url, timeout).post(url);
     for (name, value) in headers {
         request = request.set(name, value);
     }
