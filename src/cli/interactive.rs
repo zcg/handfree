@@ -156,10 +156,7 @@ pub fn resume(args: &[String]) -> i32 {
             let cwd = std::env::current_dir().unwrap_or_default();
             let rows = listed(&cwd);
             if rows.is_empty() {
-                eprintln!(
-                    "{}",
-                    "No sessions yet; `handfree` starts one."
-                );
+                eprintln!("No sessions yet; `handfree` starts one.");
                 return 1;
             }
             // As `handfree` itself does: no terminal, no interface. The ids are the way in from a script.
