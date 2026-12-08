@@ -990,17 +990,14 @@ impl Interactive {
         let mut found: Vec<crate::session::SessionInfo> = crate::session::for_cwd(&self.cwd, true).into_iter().filter(|s| s.path != self.dir).collect();
         let local = found.len();
         let everywhere = local == 0;
-        if everywhere {
-            found = crate::session::all_sessions().into_iter().filter(|s| s.path != self.dir).take(50).collect();
-        } else if local < 3 {
-            // A short list in this folder: the other folders' sessions are worth offering too.
-            for s in crate::session::all_sessions() {
-                if found.len() >= 50 {
-                    break;
-                }
-                if s.path != self.dir && !found.iter().any(|f| f.path == s.path) {
-                    found.push(s);
-                }
+        // Every folder's sessions are always offered, not only when this one is short: the browser lists them all,
+        // and a session begun there is exactly the one a person looks for here.
+        for s in crate::session::all_sessions() {
+            if found.len() >= 50 {
+                break;
+            }
+            if s.path != self.dir && !found.iter().any(|f| f.path == s.path) {
+                found.push(s);
             }
         }
         let mixed = !everywhere && found.len() > local;
@@ -1013,7 +1010,15 @@ impl Interactive {
             .map(|s| {
                 let title = if s.title.is_empty() { s.id.clone() } else { s.title.chars().take(60).collect::<String>() };
                 let when = crate::home::local_time(s.updated).minutes();
-                (title, format!("{} · {} · {} turn(s)", s.id, when, s.turns))
+                let place = match s.cwd() {
+                    Some(c) if !crate::session::same_path(std::path::Path::new(&c), &self.cwd) => {
+                        let path = std::path::Path::new(&c);
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.to_string());
+                        format!(" · {name}")
+                    }
+                    _ => String::new(),
+                };
+                (title, format!("{} · {}{} · {} turn(s)", s.id, when, place, s.turns))
             })
             .collect();
         let subtitle = if everywhere { "No session in this folder: every folder's, newest first" } else if mixed { "This folder first, then other folders · Esc cancels" } else { "This folder · Esc cancels" };
