@@ -209,11 +209,10 @@ impl FakeAuth {
                 ("POST", "/oauth/revoke") => (200, json!({})),
                 ("POST", "/api/accounts/oauth/token") => {
                     let form = req.form();
-                    if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
-                        if let Some(error) = r.lock().unwrap().clone() {
+                    if form.get("grant_type").map(String::as_str) == Some("refresh_token")
+                        && let Some(error) = r.lock().unwrap().clone() {
                             return (400, json!({"error": error}));
                         }
-                    }
                     let mut count = i.lock().unwrap();
                     *count += 1;
                     let id_token = fake_jwt(&json!({

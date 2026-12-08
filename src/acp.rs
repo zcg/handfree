@@ -125,12 +125,11 @@ pub fn content(blocks: &Value) -> Rpc<Prompt> {
                     }
                 };
                 let label = if kind == "image" { "image".to_string() } else { string(resource, "uri")? };
-                if kind == "resource" {
-                    if let Some(Value::String(text)) = resource.get("text") {
+                if kind == "resource"
+                    && let Some(Value::String(text)) = resource.get("text") {
                         texts.push(format!("{label}:\n{text}"));
                         continue;
                     }
-                }
                 let field = if kind == "image" { "data" } else { "blob" };
                 let Some(data) = base64_decode(&string(resource, field)?) else {
                     return invalid_params("Invalid base64 content.");
@@ -289,12 +288,11 @@ pub fn history(dir: &Path) -> Vec<HistoryEvent> {
                     HistoryEvent::Tool { name, .. } => Value::String(name.clone()) == ev["tool"],
                     _ => false,
                 });
-                if matches {
-                    if let Some(HistoryEvent::Tool { name, args, .. }) = pending.take() {
+                if matches
+                    && let Some(HistoryEvent::Tool { name, args, .. }) = pending.take() {
                         let (output, ok) = tool_output(&name, &args, ev);
                         raw.push(Raw::Entry(HistoryEvent::Tool { name, args, output, ok }));
                     }
-                }
             }
             "rewind" => raw.push(Raw::Rewind(int_of(&ev["users"]).max(0) as usize)),
             _ => {}
@@ -712,12 +710,11 @@ fn turn(
                 let s = lock(state);
                 (s.partial.trim().to_string(), s.said_at)
             };
-            if !partial.is_empty() && agent.items.len() == said_at {
-                if let Some(kept) = said_item(&agent, &partial) {
+            if !partial.is_empty() && agent.items.len() == said_at
+                && let Some(kept) = said_item(&agent, &partial) {
                     agent.items.push(kept);
                     agent.journal("assistant", json!({"text": partial}));
                 }
-            }
             agent.interrupted();
             ("interrupted".to_string(), String::new())
         }

@@ -230,13 +230,12 @@ fn tunnel(mut tcp: TcpStream, proxy: &(String, String, u16), target: &str, timeo
     let authority = target.to_string();
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     // http://user:pass@host:port — the userinfo is the only part of the URL used here.
-    if let Some(rest) = proxy.1.split_once("://").map(|(_, rest)| rest) {
-        if let Some((userinfo, _)) = rest.rsplit_once('@') {
+    if let Some(rest) = proxy.1.split_once("://").map(|(_, rest)| rest)
+        && let Some((userinfo, _)) = rest.rsplit_once('@') {
             let decoded = percent_decode(userinfo);
             let encoded = base64::engine::general_purpose::STANDARD.encode(decoded);
             request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
         }
-    }
     request.push_str("\r\n");
     tcp.set_write_timeout(Some(timeout))?;
     tcp.write_all(request.as_bytes())?;
@@ -421,13 +420,12 @@ fn percent_decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
                 continue;
             }
-        }
         out.push(bytes[i]);
         i += 1;
     }

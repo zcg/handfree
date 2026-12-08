@@ -300,11 +300,10 @@ pub fn bar(pct: f64, n: usize, p: &Palette, heat: f64, head: f64, trail: f64, gl
     if glint > 0.05 {
         for (k, cell) in cells.iter_mut().enumerate() {
             let g = glint * (1.0 - (k as f64 + 0.5 - ke).abs() / 4.0).max(0.0);
-            if g > 0.05 {
-                if let Some(fg) = cell.fg.clone() {
+            if g > 0.05
+                && let Some(fg) = cell.fg.clone() {
                     cell.fg = Some(style::blend(&fg, WHITE, g));
                 }
-            }
         }
     }
     cells

@@ -69,11 +69,10 @@ impl Trace {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
                 // The hash is 64 hex characters at a fixed byte offset, but a hand-edited or truncated line can put
                 // a multi-byte character across byte 70, and slicing there panics while the trace is opened.
-                if line.starts_with("{\"h\":\"") {
-                    if let Some(h) = line.get(6..70) {
+                if line.starts_with("{\"h\":\"")
+                    && let Some(h) = line.get(6..70) {
                         seen.insert(h.to_string());
                     }
-                }
             }
         }
         let (mut n, mut last) = (0, Vec::new());

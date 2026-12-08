@@ -1,7 +1,7 @@
 [package]
 name = "handfree"
 version = "0.1.5"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 description = "Rust port of the FreeHand agent core: one loop, one bash tool"
 
@@ -16,6 +16,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 base64 = "0.22"
+unicode-width = "0.2"
 regex-lite = "0.1"
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
 # The Responses API's WebSocket mode: rustls is the same TLS stack and the same ring backend `ureq` already builds,
@@ -28,7 +29,7 @@ rustls = { version = "=0.23.47", default-features = false, features = ["std", "t
 rustls-native-certs = "0.7"
 # The interactive terminal: raw mode, key and mouse events, and ANSI output. Its default features are the
 # windows, events and bracketed-paste ones, which is all the terminal layer needs.
-crossterm = "0.29"
+crossterm = { git = "https://github.com/crossterm-rs/crossterm", branch = "master", default-features = false, features = ["bracketed-paste", "events", "osc52"] }
 # The workbench's terminal: a real PTY on both platforms (ConPTY on Windows, forkpty on Unix), so editors,
 # pagers and top work in the page and resizes reach the shell. Default features are empty; serde support is unused.
 portable-pty = { version = "0.9", default-features = false }

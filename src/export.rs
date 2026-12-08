@@ -97,19 +97,17 @@ pub fn known_calls(dir: &Path) -> HashMap<String, Value> {
     let Some(data) = home::read_json(&dir.join("transcript.json")) else { return out };
     let items = if data.is_object() { &data["items"] } else { &data };
     for item in items.as_array().into_iter().flatten() {
-        if item["role"] == "assistant" {
-            if let Some(content) = item["content"].as_array() {
+        if item["role"] == "assistant"
+            && let Some(content) = item["content"].as_array() {
                 let text: String = content.iter().filter(|c| c.is_object()).map(|c| pystr_or_empty(&c["text"])).collect();
                 if text.chars().count() > OLD_TEXT_CUT {
                     out.insert(format!("text:{}", char_prefix(&text, OLD_TEXT_CUT)), json!(text));
                 }
             }
-        }
-        if let Some(Ok(args)) = item["arguments"].as_str().map(serde_json::from_str::<Value>) {
-            if args.is_object() {
+        if let Some(Ok(args)) = item["arguments"].as_str().map(serde_json::from_str::<Value>)
+            && args.is_object() {
                 out.insert(char_prefix(&pyjson::default(&args), OLD_ARGS_CUT).to_string(), args);
             }
-        }
     }
     out
 }

@@ -132,11 +132,10 @@ fn rpc(command: &[&str], calls: &[(&str, Option<Value>)], timeout: Duration) -> 
                 Err(e) => return Err(e.to_string()),
             }
             // Notifications arrive between replies, and a line that is not JSON is noise: both are skipped.
-            if let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&line) {
-                if data.get("id").and_then(Value::as_i64) == Some(want) {
+            if let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&line)
+                && data.get("id").and_then(Value::as_i64) == Some(want) {
                     return Ok(Value::Object(data));
                 }
-            }
         }
     };
     let result = (|| {
@@ -274,13 +273,11 @@ pub fn read(service: &str, fresh: bool) -> Value {
         return Value::Null;
     }
     let now = Instant::now();
-    if !fresh {
-        if let Some((at, value)) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(service) {
-            if now.duration_since(*at).as_secs_f64() < CACHE_S {
+    if !fresh
+        && let Some((at, value)) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(service)
+            && now.duration_since(*at).as_secs_f64() < CACHE_S {
                 return value.clone();
             }
-        }
-    }
     let mut value = chatgpt();
     if let Some(map) = value.as_object_mut() {
         map.insert("checked".into(), json!(home::now()));

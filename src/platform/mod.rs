@@ -39,11 +39,10 @@ pub fn user_home() -> PathBuf {
     #[cfg(windows)]
     let candidates = ["USERPROFILE", "HOME"];
     for var in candidates {
-        if let Ok(dir) = std::env::var(var) {
-            if !dir.is_empty() {
+        if let Ok(dir) = std::env::var(var)
+            && !dir.is_empty() {
                 return PathBuf::from(dir);
             }
-        }
     }
     #[cfg(unix)]
     return PathBuf::from("/root");
@@ -420,11 +419,10 @@ pub fn open_with_default(target: &str) -> io::Result<()> {
 /// The user name a command runs as, for the tool description.
 pub fn user_name() -> String {
     for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
-        if let Ok(name) = std::env::var(var) {
-            if !name.is_empty() {
+        if let Ok(name) = std::env::var(var)
+            && !name.is_empty() {
                 return name;
             }
-        }
     }
     #[cfg(unix)]
     {

@@ -774,11 +774,9 @@ impl Hub {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
-        {
-            if out.status.success() {
+            && out.status.success() {
                 names = Some(String::from_utf8_lossy(&out.stdout).split('\0').filter(|n| !n.is_empty()).map(str::to_string).collect());
             }
-        }
         let names = names.unwrap_or_else(|| {
             let mut all = vec![];
             let mut stack = vec![cwd.to_path_buf()];
@@ -856,21 +854,19 @@ impl Hub {
         if Workbench::config_problem().is_some() {
             return Err(ApiError::new(409, "Fix the invalid configuration in Service health before starting a conversation."));
         }
-        if let Some(cwd) = cwd {
-            if settings::trust(cwd).is_none() {
+        if let Some(cwd) = cwd
+            && settings::trust(cwd).is_none() {
                 return Err(ApiError::with(409, "Do you trust the files in this folder?", "needs_trust", &[("project", json!(settings::project_key(cwd)))]));
             }
-        }
         if worktree.is_some_and(truthy) {
             return Err(ApiError::coded(501, "Git worktrees are not part of handfree.", "unsupported"));
         }
         let d = session::create(cwd.unwrap_or(&self.cwd), true, &Map::new(), cwd.is_some()).map_err(ApiError::from)?;
         let hidden = settings::load_settings().get("web_projects").and_then(|p| p.get("hidden")).and_then(Value::as_array).is_some_and(|h| h.iter().any(|p| p.as_str() == cwd.map(|c| c.display().to_string()).as_deref()));
-        if hidden {
-            if let Some(cwd) = cwd {
+        if hidden
+            && let Some(cwd) = cwd {
                 let _ = hub_list_project(&cwd.display().to_string(), true);
             }
-        }
         let info = session::info(&d).ok_or_else(|| ApiError::new(409, "The session could not be created."))?;
         let cwd = info.cwd().map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
         let controller = Controller::open(&d, &cwd)?;
@@ -1077,11 +1073,10 @@ impl Hub {
             Some((k, _)) => k.clone(),
             None => {
                 let grant = token_urlsafe(24);
-                if previews.len() >= 128 {
-                    if let Some(first) = previews.keys().next().cloned() {
+                if previews.len() >= 128
+                    && let Some(first) = previews.keys().next().cloned() {
                         previews.remove(&first);
                     }
-                }
                 previews.insert(grant.clone(), root);
                 grant
             }
@@ -1242,11 +1237,10 @@ fn models_reply(cfg: &Map<String, Value>) -> Api<Value> {
     let config = crate::config::Config(cfg.clone());
     let mut models = crate::connections::saved_models(cfg).unwrap_or_default();
     // The model a connection is set to is one it offers, even when no list was saved for it.
-    if let Some(current) = cfg.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
-        if !models.iter().any(|m| m == current) {
+    if let Some(current) = cfg.get("model").and_then(Value::as_str).filter(|m| !m.is_empty())
+        && !models.iter().any(|m| m == current) {
             models.push(current.to_string());
         }
-    }
     let mut efforts = Map::new();
     for name in &models {
         efforts.insert(name.clone(), json!(control::model_efforts(&config, Some(name))));
@@ -1354,11 +1348,10 @@ impl Server {
         if !self.own_origin().iter().any(|o| o == &format!("http://{host}")) {
             return false;
         }
-        if let Some(origin) = request.headers.get("origin") {
-            if !self.own_origin().contains(origin) {
+        if let Some(origin) = request.headers.get("origin")
+            && !self.own_origin().contains(origin) {
                 return false;
             }
-        }
         if changing && request.headers.get("content-type").map(|c| c.split(';').next().unwrap_or("").trim()).unwrap_or_default() != "application/json" {
             return false; // a plain form posted from another page cannot be JSON
         }

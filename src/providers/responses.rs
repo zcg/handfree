@@ -103,11 +103,10 @@ fn sendable(items: &[Value]) -> Vec<Value> {
         .filter(|it| !(it["type"] == "reasoning" && !truthy(&it["encrypted_content"])))
         .map(|it| {
             let mut it = it.clone();
-            if matches!(it["type"].as_str(), Some("message" | "reasoning" | "function_call")) {
-                if let Some(obj) = it.as_object_mut() {
+            if matches!(it["type"].as_str(), Some("message" | "reasoning" | "function_call"))
+                && let Some(obj) = it.as_object_mut() {
                     obj.shift_remove("id");
                 }
-            }
             it
         })
         .collect()
@@ -133,11 +132,10 @@ pub fn body(req: &Request, plan: bool) -> Value {
     if cfg.flag("prompt_cache_key", true) {
         body["prompt_cache_key"] = json!(req.session_id);
     }
-    if !plan {
-        if let Some(n) = cfg.number("max_output_tokens") {
+    if !plan
+        && let Some(n) = cfg.number("max_output_tokens") {
             body["max_output_tokens"] = json!(n as i64);
         }
-    }
     body
 }
 

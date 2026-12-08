@@ -621,11 +621,10 @@ impl Agent {
         if self.cfg.text_or("api_base", default.api_base()).trim_end_matches('/') != default.api_base() {
             return false;
         }
-        if let Some(env) = self.cfg.text("api_key_env") {
-            if env != default.api_key_env() && auth::api_key(env).is_some() {
+        if let Some(env) = self.cfg.text("api_key_env")
+            && env != default.api_key_env() && auth::api_key(env).is_some() {
                 return false;
             }
-        }
         auth::Store::new().has_login()
     }
 
@@ -669,11 +668,10 @@ impl Agent {
     fn backoff(&mut self, failure: &Retry) -> Result<bool, Stop> {
         let Retry { wait, reason, attempt, status, detail, layer, max_retries } = *failure;
         // An explicitly configured budget caps the waits, not the request time.
-        if let Some(budget) = number(self.cfg.get("retry_budget_s")) {
-            if !self.cfg.get("retry_budget_s").is_null() && self.retry_waited + wait > budget {
+        if let Some(budget) = number(self.cfg.get("retry_budget_s"))
+            && !self.cfg.get("retry_budget_s").is_null() && self.retry_waited + wait > budget {
                 return Ok(false);
             }
-        }
         self.log(&format!("model call failed ({reason}); retrying in {}s ({layer} retry {})", pyjson::fmt_g(wait), attempt + 1));
         let detail: String = detail.chars().take(2000).collect();
         self.observe(

@@ -152,8 +152,8 @@ pub fn realpath(path: &Path) -> PathBuf {
 /// Windows canonical paths start with `\\?\` (and `\\?\UNC\` for a share); Python takes that prefix off again
 /// unless the path it was given already had it.
 fn strip_verbatim(original: &Path, resolved: PathBuf) -> PathBuf {
-    if cfg!(windows) && !original.to_string_lossy().starts_with(r"\\?\") {
-        if let Some(text) = resolved.to_str() {
+    if cfg!(windows) && !original.to_string_lossy().starts_with(r"\\?\")
+        && let Some(text) = resolved.to_str() {
             if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
                 return PathBuf::from(format!(r"\\{rest}"));
             }
@@ -161,7 +161,6 @@ fn strip_verbatim(original: &Path, resolved: PathBuf) -> PathBuf {
                 return PathBuf::from(rest);
             }
         }
-    }
     resolved
 }
 

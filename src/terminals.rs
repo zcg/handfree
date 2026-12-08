@@ -183,12 +183,11 @@ impl Terminal {
     pub fn close(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let mut child = lock(&self.child);
-        if let Some(mut process) = child.take() {
-            if !matches!(process.try_wait(), Ok(Some(_))) {
+        if let Some(mut process) = child.take()
+            && !matches!(process.try_wait(), Ok(Some(_))) {
                 let _ = process.kill();
                 let _ = process.wait();
             }
-        }
         drop(child);
         // Closing the master after the child ends the PTY session, so a shell the browser tab abandoned does
         // not keep running (and neither does anything still attached to its console).

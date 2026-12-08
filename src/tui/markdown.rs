@@ -564,14 +564,13 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
     }
 
     // the first row carries the reply's branch instead of the thread
-    if let Some(first_row) = rows.first_mut() {
-        if let Some((st, part)) = first_row.parts.first_mut() {
+    if let Some(first_row) = rows.first_mut()
+        && let Some((st, part)) = first_row.parts.first_mut() {
             if part == rest {
                 *part = first.to_string();
             }
             let _ = st;
         }
-    }
     rows
 }
 

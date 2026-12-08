@@ -383,7 +383,8 @@ pub mod test_home {
         let dir = std::env::temp_dir().join(format!("handfree-unit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home")).unwrap();
-        std::env::set_var("FREEHAND_HOME", dir.join("home"));
+        // SAFETY: a test sets one variable before it starts any thread that reads the environment.
+        unsafe { std::env::set_var("FREEHAND_HOME", dir.join("home")) };
         ScratchHome { dir, _guard: guard }
     }
 }

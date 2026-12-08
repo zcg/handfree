@@ -123,11 +123,10 @@ pub fn pull_request(root: &Path, branch: &str) -> Option<Value> {
         return None;
     }
     let key = (root.to_string_lossy().into_owned(), branch.to_string());
-    if let Some((at, found)) = prs().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        if at.elapsed().as_secs_f64() < PR_TTL_S {
+    if let Some((at, found)) = prs().lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && at.elapsed().as_secs_f64() < PR_TTL_S {
             return found.clone();
         }
-    }
     let found = run(root, "gh", &["pr", "view", branch, "--json", "number,url,state,title"], PR_TIMEOUT_S)
         .ok()
         .and_then(|out| serde_json::from_str::<Value>(&out).ok())

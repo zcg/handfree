@@ -141,11 +141,10 @@ fn result_lines(result: &str) -> Vec<String> {
         None => (&[][..], None),
     };
     let mut shown: Vec<String> = body.iter().take(BODY).map(|line| line.to_string()).collect();
-    if body.len() > BODY {
-        if let Some(last) = shown.last_mut() {
+    if body.len() > BODY
+        && let Some(last) = shown.last_mut() {
             last.push_str(" …");
         }
-    }
     match (shown.is_empty(), tail) {
         (true, Some(tail)) => vec![tail.to_string()],
         (false, Some(tail)) => {

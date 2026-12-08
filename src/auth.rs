@@ -208,11 +208,10 @@ impl Store {
     /// An opaque, stable, per-install ID (`urn:uuid:` form), created once before the first sign-in.
     pub fn host_id(&self) -> Result<String, String> {
         let path = self.root.join("host_id");
-        if let Ok(value) = fs::read_to_string(&path) {
-            if value.trim().starts_with("urn:uuid:") {
+        if let Ok(value) = fs::read_to_string(&path)
+            && value.trim().starts_with("urn:uuid:") {
                 return Ok(value.trim().to_string());
             }
-        }
         let value = format!("urn:uuid:{}", home::dashed_uuid(&home::uuid4_hex()));
         self.write_private(&path, &(value.clone() + "\n"))?;
         Ok(value)
@@ -619,11 +618,10 @@ pub fn login(store: &Store, opts: &LoginOptions) -> Result<(Record, bool), AuthE
     };
     let claims = check_id_token(id_token, &issued, &nonce)?;
     let subject = claims["sub"].as_str().unwrap_or_default().to_string();
-    if let Some(known) = existing.as_ref().and_then(|e| text(e, "subject")).filter(|_| reauth) {
-        if known != subject {
+    if let Some(known) = existing.as_ref().and_then(|e| text(e, "subject")).filter(|_| reauth)
+        && known != subject {
             return failed("signed in as a different account; use `handfree login --new-account` to add it");
         }
-    }
     let mut data = store.load().map_err(AuthError::Failed)?;
     let mut acct = data["accounts"][&subject].as_object().cloned().unwrap_or_default();
     let first = text(&acct, "client_id").is_none();

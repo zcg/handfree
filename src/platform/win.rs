@@ -134,7 +134,7 @@ pub fn random_bytes(buf: &mut [u8]) -> bool {
     }
     // RtlGenRandom is the documented system generator behind `BCryptGenRandom`; it takes a `ULONG` length.
     #[link(name = "advapi32")]
-    extern "system" {
+    unsafe extern "system" {
         fn SystemFunction036(buffer: *mut u8, length: u32) -> u8;
     }
     unsafe { SystemFunction036(buf.as_mut_ptr(), buf.len() as u32) != 0 }
@@ -469,12 +469,12 @@ pub fn os_info() -> (String, String, String) {
 // Declared by hand rather than through windows-sys, because the shell API is not in the feature set the platform
 // layer enables; it is the one entry point here that comes from outside it.
 #[link(name = "ntdll")]
-extern "system" {
+unsafe extern "system" {
     fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
 }
 
 #[link(name = "shell32")]
-extern "system" {
+unsafe extern "system" {
     pub fn ShellExecuteW(
         hwnd: *mut core::ffi::c_void,
         operation: *const u16,

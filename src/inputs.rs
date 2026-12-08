@@ -229,14 +229,12 @@ impl FileIndex {
             .current_dir(&self.root)
             .stderr(Stdio::null())
             .output()
-        {
-            if out.status.success() {
+            && out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let mut files: Vec<String> = text.split('\0').filter(|f| !f.is_empty() && !generated(f)).map(str::to_string).collect();
                 files.truncate(MAX_FILES);
                 return files;
             }
-        }
         let mut found: Vec<String> = Vec::new();
         let mut stack = vec![self.root.clone()];
         while let Some(dir) = stack.pop() {

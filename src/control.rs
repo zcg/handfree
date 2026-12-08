@@ -86,11 +86,10 @@ pub fn doing(event: &Value, was: Option<&Value>) -> Option<Value> {
         "turn_end" | "idle" | "interrupt" => return None,
         _ => return was.cloned(),
     };
-    if let Some(map) = out.as_object_mut() {
-        if let Some(l) = label.get("label") {
+    if let Some(map) = out.as_object_mut()
+        && let Some(l) = label.get("label") {
             map.insert("label".into(), l.clone());
         }
-    }
     Some(out)
 }
 
@@ -185,11 +184,10 @@ pub fn history(d: &Path) -> Vec<Value> {
             Entry::Edit(data) => out.push(edit_event(&data, data["you"].as_bool().unwrap_or(false))),
             Entry::Compaction(data) => out.push(json!({"type": "compaction", "note": export::compaction_note(&data)})),
             Entry::Interrupt { at } => {
-                if let Some(last) = out.last_mut() {
-                    if last["type"] == "assistant" {
+                if let Some(last) = out.last_mut()
+                    && last["type"] == "assistant" {
                         last["cut"] = json!(true); // what the model was writing when it was stopped
                     }
-                }
                 out.push(json!({"type": "interrupt", "at": at}));
             }
             Entry::Refusal => out.push(json!({"type": "turn_end", "status": "stopped_refusal", "summary": ""})),
@@ -1726,11 +1724,10 @@ impl Controller {
         let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut changes: Vec<(String, String)> = vec![];
         let commit = record.as_ref().map(|r| r["commit"].as_str().unwrap_or_default().to_string()).filter(|c| !c.is_empty());
-        if let Some(commit) = &commit {
-            if snaps.disabled.is_none() {
+        if let Some(commit) = &commit
+            && snaps.disabled.is_none() {
                 changes = snaps.changes_since(commit).unwrap_or_default();
             }
-        }
         let code = matches!(what, "code" | "both");
         let talk = matches!(what, "conversation" | "both");
         if talk && cut.is_none() {
@@ -1744,14 +1741,13 @@ impl Controller {
             changes.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ") + &more
         };
         let mut overwritten: Vec<String> = vec![];
-        if code {
-            if let (Some(commit), false) = (&commit, changes.is_empty()) {
+        if code
+            && let (Some(commit), false) = (&commit, changes.is_empty()) {
                 changes = snaps
                     .restore_to(commit, true, force)
                     .map_err(|e| ControlError::new(format!("The files could not be restored: {e}")))?;
                 overwritten = snaps.overwritten().map(|(_, paths)| paths).unwrap_or_default();
             }
-        }
         drop(snaps);
         if talk {
             if let Some(cut) = cut {
@@ -2053,11 +2049,10 @@ fn timeline(d: &Path) -> Vec<Entry> {
     let mut pending: Option<(String, Map<String, Value>)> = None;
     for ev in export::journal(d) {
         let kind = ev["kind"].as_str().unwrap_or_default();
-        if matches!(kind, "user" | "interrupt" | "assistant" | "rewind") {
-            if let Some((tool, args)) = pending.take() {
+        if matches!(kind, "user" | "interrupt" | "assistant" | "rewind")
+            && let Some((tool, args)) = pending.take() {
                 raw.push(entry(Entry::Tool { kind: tool, args, result: None, stopped: kind == "interrupt" }));
             }
-        }
         match kind {
             "user" => {
                 let text = export::pystr(&ev["text"]);
@@ -2129,19 +2124,17 @@ fn known_calls(dir: &Path) -> HashMap<String, Value> {
     let Some(data) = read_json(&dir.join("transcript.json")) else { return out };
     let items = if data.is_object() { &data["items"] } else { &data };
     for item in items.as_array().into_iter().flatten() {
-        if item["role"] == "assistant" {
-            if let Some(content) = item["content"].as_array() {
+        if item["role"] == "assistant"
+            && let Some(content) = item["content"].as_array() {
                 let text: String = content.iter().filter(|c| c.is_object()).map(|c| export::pystr(&c["text"])).collect();
                 if text.chars().count() > 4000 {
                     out.insert(format!("text:{}", text.chars().take(4000).collect::<String>()), json!(text));
                 }
             }
-        }
-        if let Some(Ok(args)) = item["arguments"].as_str().map(serde_json::from_str::<Value>) {
-            if args.is_object() {
+        if let Some(Ok(args)) = item["arguments"].as_str().map(serde_json::from_str::<Value>)
+            && args.is_object() {
                 out.insert(pyjson::default(&args).chars().take(3000).collect::<String>(), args);
             }
-        }
     }
     out
 }

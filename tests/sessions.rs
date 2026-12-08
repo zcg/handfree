@@ -83,13 +83,12 @@ fn replace_in_value(value: &mut serde_json::Value, home: &str) {
         // `args`. The home inside that text belongs to the inner document, so it is escaped for it: recurse, then
         // re-encode. A string that is not JSON is replaced as it stands.
         serde_json::Value::String(text) if text.contains("@HOME@") => {
-            if let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(text) {
-                if inner.is_object() || inner.is_array() {
+            if let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(text)
+                && (inner.is_object() || inner.is_array()) {
                     replace_in_value(&mut inner, home);
                     *text = serde_json::to_string(&inner).unwrap();
                     return;
                 }
-            }
             *text = text.replace("@HOME@", home);
         }
         serde_json::Value::Array(items) => items.iter_mut().for_each(|item| replace_in_value(item, home)),

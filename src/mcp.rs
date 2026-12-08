@@ -902,7 +902,8 @@ mod tests {
 
     #[test]
     fn expand_takes_names_from_the_environment_and_blanks_unset_ones() {
-        std::env::set_var("HANDFREE_TEST_EXPAND", "secret-1");
+        // SAFETY: a test sets one variable before it starts any thread that reads the environment.
+        unsafe { std::env::set_var("HANDFREE_TEST_EXPAND", "secret-1") };
         assert_eq!(expand(&json!("Bearer ${HANDFREE_TEST_EXPAND}!")), "Bearer secret-1!");
         assert_eq!(expand(&json!("a${HANDFREE_TEST_SURELY_UNSET}b")), "ab");
         assert_eq!(expand(&json!("${1bad} ${ }")), "${1bad} ${ }");

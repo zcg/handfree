@@ -175,16 +175,14 @@ pub fn run(args: &[String]) -> i32 {
         return cliargs::usage_error("check", &format!("unrecognized arguments: {}", parsed.positional[1..].join(" ")));
     }
     let service = parsed.positional.first().map(String::as_str).unwrap_or("");
-    if !service.is_empty() {
-        if let Err(code) = cliargs::choice("check", "service", service, &service_choices()) {
+    if !service.is_empty()
+        && let Err(code) = cliargs::choice("check", "service", service, &service_choices()) {
             return code;
         }
-    }
-    if let Some(p) = parsed.value("--provider") {
-        if let Err(code) = cliargs::choice("check", "--provider", p, &providers::NAMES) {
+    if let Some(p) = parsed.value("--provider")
+        && let Err(code) = cliargs::choice("check", "--provider", p, &providers::NAMES) {
             return code;
         }
-    }
     let effort = parsed.value("--effort").unwrap_or("low");
     if let Err(code) = cliargs::choice("check", "--effort", effort, &EFFORTS) {
         return code;
@@ -310,11 +308,10 @@ pub fn run(args: &[String]) -> i32 {
     agent.hooks = Some(crate::hooks::SessionHooks::attach(&check.dir, &check.work));
     let counted = Rc::clone(&events);
     agent.set_observer(Box::new(move |kind, data| {
-        if kind == "stream" {
-            if let Some(name) = data["event"].as_str() {
+        if kind == "stream"
+            && let Some(name) = data["event"].as_str() {
                 *counted.borrow_mut().entry(name.to_string()).or_insert(0) += 1;
             }
-        }
     }));
     let rc = match agent.run() {
         Ok(rc) => rc,

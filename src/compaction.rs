@@ -97,8 +97,8 @@ pub fn validate(value: &Value) -> Result<(), String> {
 pub fn settings(cfg: &Config) -> Settings {
     let value = cfg.get("compaction");
     let mut merged = defaults().as_object().cloned().unwrap_or_default();
-    if validate(value).is_ok() {
-        if let Value::Object(obj) = value {
+    if validate(value).is_ok()
+        && let Value::Object(obj) = value {
             for (k, v) in obj {
                 if k != "model_overrides" {
                     merged.insert(k.clone(), v.clone());
@@ -121,7 +121,6 @@ pub fn settings(cfg: &Config) -> Settings {
                 }
             }
         }
-    }
     Settings {
         enabled: merged["enabled"].as_bool().unwrap_or(false),
         threshold_tokens: merged["threshold_tokens"].as_i64(),

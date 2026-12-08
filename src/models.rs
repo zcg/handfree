@@ -132,14 +132,13 @@ pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
             if let Some(ctx) = info.get("limit").and_then(|l| l.get("context")).and_then(number).filter(|c| *c > 0.0) {
                 entry.insert("context_window".into(), json!(ctx as i64));
             }
-            if let Some(cost) = info.get("cost").and_then(Value::as_object) {
-                if let (Some(input), Some(output)) = (cost.get("input").and_then(number), cost.get("output").and_then(number)) {
+            if let Some(cost) = info.get("cost").and_then(Value::as_object)
+                && let (Some(input), Some(output)) = (cost.get("input").and_then(number), cost.get("output").and_then(number)) {
                     let (input, output) = (input / 1e6, output / 1e6);
                     let cache_read = cost.get("cache_read").and_then(number).unwrap_or(0.0) / 1e6;
                     let cache_write = cost.get("cache_write").and_then(number).map_or(input, |w| w / 1e6);
                     entry.insert("pricing".into(), json!({"input": input, "cached_input": cache_read, "cache_write": cache_write, "output": output}));
                 }
-            }
             if !entry.is_empty() {
                 let short = slug.rsplit('/').next().unwrap_or(slug);
                 for key in [slug.as_str(), short] {

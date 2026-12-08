@@ -77,11 +77,10 @@ pub fn command_dirs(cwd: &Path, project: bool) -> Vec<PathBuf> {
 
 fn without_front_matter(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    if lines.first().map(|l| l.trim()) == Some("---") {
-        if let Some(end) = lines[1..].iter().position(|l| l.trim() == "---") {
+    if lines.first().map(|l| l.trim()) == Some("---")
+        && let Some(end) = lines[1..].iter().position(|l| l.trim() == "---") {
             return lines[end + 2..].join("\n");
         }
-    }
     text.to_string()
 }
 

@@ -80,11 +80,10 @@ pub fn clip_title(line: &str, limit: usize) -> String {
         return line.to_string();
     }
     let mut cut: Vec<char> = chars[..limit - 1].to_vec();
-    if let Some(space) = cut.iter().rposition(|c| *c == ' ') {
-        if space > limit / 2 {
+    if let Some(space) = cut.iter().rposition(|c| *c == ' ')
+        && space > limit / 2 {
             cut.truncate(space);
         }
-    }
     let cut: String = cut.into_iter().collect();
     format!("{}…", cut.trim_end_matches([' ', ',', ';', ':', '-']))
 }

@@ -990,11 +990,10 @@ impl Workbench {
                         }
                     };
                     // A configured model is one the connection offers, even when no list was saved for it.
-                    if let Some(current) = config.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
-                        if !models.iter().any(|m| m == current) {
+                    if let Some(current) = config.get("model").and_then(Value::as_str).filter(|m| !m.is_empty())
+                        && !models.iter().any(|m| m == current) {
                             models.push(current.to_string());
                         }
-                    }
                     // What the service itself lists, asked with the credential a request would use. A check is
                     // not a save: a refusal or an unreachable service leaves the saved list to show instead.
                     let provider = crate::providers::ProviderKind::parse(config.get("provider").and_then(Value::as_str))
@@ -1017,11 +1016,10 @@ impl Workbench {
                         if let Ok(listed) = crate::models::refresh_models(&token, &base, provider.name()) {
                             for model in listed {
                                 let id = model.get("slug").or_else(|| model.get("id")).and_then(Value::as_str);
-                                if let Some(id) = id.filter(|id| !id.is_empty()) {
-                                    if !models.iter().any(|m| m == id) {
+                                if let Some(id) = id.filter(|id| !id.is_empty())
+                                    && !models.iter().any(|m| m == id) {
                                         models.push(id.to_string());
                                     }
-                                }
                             }
                         }
                     }
@@ -1032,11 +1030,10 @@ impl Workbench {
                 let mut request = data.as_object().cloned().unwrap_or_default();
                 if request.get("operation").and_then(Value::as_str).unwrap_or("save") == "save" {
                     let model = request.get("model").filter(|m| m.is_string()).cloned();
-                    if let (Some(model), Some(config)) = (model, request.get_mut("config").and_then(Value::as_object_mut)) {
-                        if !config.get("model").is_some_and(truthy) {
+                    if let (Some(model), Some(config)) = (model, request.get_mut("config").and_then(Value::as_object_mut))
+                        && !config.get("model").is_some_and(truthy) {
                             config.insert("model".into(), model);
                         }
-                    }
                 }
                 let done = crate::connections::mutate(&request)
                     .map_err(|e| WorkbenchError::coded(e.message, e.status, e.code))?;
@@ -1434,11 +1431,10 @@ fn nanos() -> u128 {
 }
 
 pub fn expand_user(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix('~') {
-        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+    if let Some(rest) = raw.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\')) {
             return home::user_home().join(rest.trim_start_matches(['/', '\\']));
         }
-    }
     PathBuf::from(raw)
 }
 

@@ -45,11 +45,10 @@ pub fn clean(value: &Value) -> Map<String, Value> {
             result.insert(key.to_string(), json!(n));
         }
     }
-    if let Some(modalities) = source.get("input_modalities").and_then(Value::as_array) {
-        if !modalities.is_empty() && modalities.iter().all(|m| m.as_str().is_some_and(|m| !m.is_empty())) {
+    if let Some(modalities) = source.get("input_modalities").and_then(Value::as_array)
+        && !modalities.is_empty() && modalities.iter().all(|m| m.as_str().is_some_and(|m| !m.is_empty())) {
             result.insert("input_modalities".into(), json!(sorted_set(modalities.iter().filter_map(Value::as_str).map(str::to_string))));
         }
-    }
     if let Some(Value::Bool(reasoning)) = source.get("reasoning") {
         result.insert("reasoning".into(), json!(reasoning));
     }
@@ -68,11 +67,10 @@ pub fn clean_efforts(value: &Value) -> Efforts {
         let Some(models) = models.as_object() else { continue };
         let mut kept = BTreeMap::new();
         for (name, levels) in models {
-            if let Some(levels) = levels.as_str() {
-                if levels.split_whitespace().all(|level| LEVELS.contains(&level)) {
+            if let Some(levels) = levels.as_str()
+                && levels.split_whitespace().all(|level| LEVELS.contains(&level)) {
                     kept.insert(name.clone(), levels.to_string());
                 }
-            }
         }
         result.insert(service.clone(), kept);
     }

@@ -177,12 +177,11 @@ pub fn run_login(args: &[String]) -> i32 {
         );
     }
     println!("{}", plan_line());
-    if parsed.flag("--default") {
-        if let Err(e) = connections::set_default_provider(ProviderKind::Responses.name(), &Map::new()) {
+    if parsed.flag("--default")
+        && let Err(e) = connections::set_default_provider(ProviderKind::Responses.name(), &Map::new()) {
             eprintln!("{e}");
             return 1;
         }
-    }
     0
 }
 
@@ -271,11 +270,10 @@ pub fn run_models(args: &[String]) -> i32 {
         Ok(p) => p,
         Err(code) => return code,
     };
-    if let Some(p) = parsed.value("--provider") {
-        if let Err(code) = cliargs::choice("models", "--provider", p, &providers::NAMES) {
+    if let Some(p) = parsed.value("--provider")
+        && let Err(code) = cliargs::choice("models", "--provider", p, &providers::NAMES) {
             return code;
         }
-    }
     if parsed.flag("--sync") {
         let url = parsed.value("--catalog-url").filter(|u| !u.is_empty());
         return match models::sync_catalog(url) {

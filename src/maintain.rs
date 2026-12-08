@@ -94,23 +94,19 @@ fn update_command(exe: &Path) -> Option<Vec<String>> {
 /// Unix is the `bin` (or `Scripts`) directory above `site-packages`. Nothing is guessed on Windows, where the layout
 /// differs: `$FREEHAND_PYTHON` names it, else `python` on the PATH.
 fn python_beside(prefix: &Path) -> String {
-    if let Ok(named) = std::env::var("FREEHAND_PYTHON") {
-        if !named.is_empty() {
+    if let Ok(named) = std::env::var("FREEHAND_PYTHON")
+        && !named.is_empty() {
             return named;
         }
-    }
-    if cfg!(unix) {
-        if let Some(bin) = prefix.parent().and_then(Path::parent).and_then(|env| env.file_name()).map(|n| n.to_string_lossy().into_owned()) {
-            if bin == "bin" || bin == "Scripts" {
-                if let Some(env) = prefix.parent().and_then(Path::parent).and_then(Path::parent) {
+    if cfg!(unix)
+        && let Some(bin) = prefix.parent().and_then(Path::parent).and_then(|env| env.file_name()).map(|n| n.to_string_lossy().into_owned())
+            && (bin == "bin" || bin == "Scripts")
+                && let Some(env) = prefix.parent().and_then(Path::parent).and_then(Path::parent) {
                     let candidate = env.join("bin").join("python3");
                     if candidate.is_file() {
                         return candidate.display().to_string();
                     }
                 }
-            }
-        }
-    }
     "python".to_string()
 }
 
@@ -281,11 +277,10 @@ pub fn run_gc(args: &[String]) -> i32 {
                 // A session in the trash can still be moved back, so its trace stays with it. A name clash in
                 // the trash adds "-<unix time>" to the session's name.
                 trashed_ids.push(name.clone());
-                if let Some((head, tail)) = name.rsplit_once('-') {
-                    if !head.is_empty() && tail.len() == 10 && tail.chars().all(|c| c.is_ascii_digit()) {
+                if let Some((head, tail)) = name.rsplit_once('-')
+                    && !head.is_empty() && tail.len() == 10 && tail.chars().all(|c| c.is_ascii_digit()) {
                         trashed_ids.push(head.to_string());
                     }
-                }
             }
         }
     }
