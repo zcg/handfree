@@ -241,6 +241,8 @@ pub fn set_echo(on: bool) -> bool {
 
 // The process token and the buffer its `TOKEN_USER` is read into.
 fn token_user() -> Option<(HANDLE, Vec<u8>)> {
+    // SAFETY: each call either writes into a buffer sized by the size Windows reported first, or into a local the
+    // call is documented to fill; every handle this opens is closed on every path that leaves the function.
     unsafe {
         let mut token: HANDLE = ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), 0x0008 /* TOKEN_QUERY */, &mut token) == 0 {
@@ -265,6 +267,7 @@ fn token_user() -> Option<(HANDLE, Vec<u8>)> {
 /// The current user's SID in its text form, e.g. `S-1-5-21-…-1001`.
 pub fn current_user_sid() -> Option<String> {
     let (token, buffer) = token_user()?;
+    // SAFETY: `token_user` filled `buffer` as a `TOKEN_USER` and keeps it alive here.
     let sid: PSID = unsafe { (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
     let text = unsafe {
         if IsValidSid(sid) == 0 {
@@ -275,6 +278,8 @@ pub fn current_user_sid() -> Option<String> {
             // big-endian), then the sub-authorities. The authority therefore starts at offset 2, not at the end
             // of an 8-byte header: reading it from offset 6 walks into the first sub-authority and prints a
             // nonsense authority, which is what once made every pipe name and lock owner wrong.
+            // SAFETY: a valid SID is at least 8 bytes — revision, count, then the 6-byte authority — and
+            // `IsValidSid` has just checked it, so the six bytes from offset 2 are inside it.
             let bytes = std::slice::from_raw_parts((sid as *const u8).add(2), 6);
             let authority = bytes.iter().fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
             let mut text = format!("S-1-{authority}");
@@ -300,6 +305,9 @@ pub fn restrict_to_current_user(path: &Path, directory: bool) -> io::Result<()> 
     let (token, buffer) = token_user().ok_or_else(|| io::Error::other("cannot read the current user's token"))?;
     let sid: PSID = unsafe { (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
     let ace_flags = if directory { OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE } else { 0 };
+    // SAFETY: `acl` is allocated for one `ACCESS_ALLOWED_ACE` plus the SID `GetLengthSid` reports, which is what
+    // `InitializeAcl` and `AddAccessAllowedAceEx` write into it; `sid` outlives the call because `token` is closed
+    // only after it.
     let result = unsafe {
         let sid_len = GetLengthSid(sid) as usize;
         // One ACCESS_ALLOWED_ACE whose variable-length SID starts at `SidStart`.
@@ -373,8 +381,11 @@ pub fn is_private_to_current_user(path: &Path) -> bool {
     let mut private = false;
     if status == 0 && !dacl.is_null() {
         // windows-sys 0.101 has no `GetAceCount` binding; `AceCount` is the header field the Win32 macro reads.
+        // SAFETY: a DACL returned with status 0 lives in the security descriptor freed at the end of this
+        // function, and `AceCount` is the header field of that structure.
         let count = unsafe { (*dacl).AceCount };
         private = count == 1 && unsafe {
+            // SAFETY: `GetAce` writes a pointer to ACE 0 inside that same DACL, and `count == 1` says there is one.
             let mut ace: *mut _ = ptr::null_mut();
             if GetAce(dacl, 0, &mut ace) == 0 {
                 false
