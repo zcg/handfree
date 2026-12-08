@@ -1,17 +1,15 @@
 //! User-operated terminals of the workbench. They do not send commands or output to the agent.
 //!
-//! FreeHand's terminals.py opens a PTY (`os.openpty`) and runs the shell in it through terminal_child.py, which
-//! acquires the PTY in a fresh interpreter. Windows has no PTY in the standard library and this port adds no
-//! dependency, so there the terminal is a pipe: the shell's stdout and stderr are captured and stdin is written
-//! to, which means the interactive programs a terminal is mostly for (pagers, editors, `top`) do not work there
-//! and the screen is a plain transcript of what the shell printed. `read`, `write`, `resize` and `close` keep
-//! the same shapes and limits, so the page does not care.
+//! The shell runs on a real PTY on every platform: ConPTY on Windows and forkpty on Unix, through wezterm's
+//! `portable-pty`. That is what makes an interactive program (an editor, a pager, `top`) work in the page, and what
+//! lets a resize reach the running program. The page reads the PTY's output as text by character index; the reader
+//! thread below is the only writer of that buffer.
 
 use crate::platform;
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,13 +17,14 @@ use std::time::{Duration, Instant};
 const OUTPUT_MAX: usize = 1_000_000;
 const INPUT_MAX: usize = 65536;
 const WRITE_DEADLINE: Duration = Duration::from_secs(2);
+const DEFAULT_ROWS: u16 = 30;
+const DEFAULT_COLS: u16 = 100;
 
 /// The state a reader thread and the HTTP threads share.
 struct Shared {
     output: String,
     /// Characters dropped from the front of `output` to keep it within OUTPUT_MAX.
     offset: usize,
-    exited: bool,
 }
 
 /// One shell the person opened, owned by one conversation.
@@ -35,8 +34,11 @@ pub struct Terminal {
     pub cwd: String,
     pub name: String,
     started: f64,
-    child: Mutex<Option<Child>>,
-    stdin: Mutex<Option<std::process::ChildStdin>>,
+    child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+    /// Kept for the terminal's lifetime: dropping it closes the PTY and hangs up what the shell started.
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    /// Taken once at open: a second `take_writer` is invalid, and the page writes to this one.
+    writer: Mutex<Option<Box<dyn Write + Send>>>,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
 }
@@ -46,45 +48,51 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Terminal {
-    /// Starts the shell in `cwd`. On Windows this is a pipe, not a PTY (see the module comment).
+    /// Starts the configured shell in `cwd`, on a PTY.
     pub fn open(cwd: &Path, owner: &str) -> Result<Terminal, String> {
         if !cwd.is_dir() {
             return Err("The working folder is missing.".into());
         }
-        let shell = platform::shell(None).map_err(|e| format!("No shell to start a terminal in: {e}"))?;
-        // The shell reads its commands from the pipe, as FreeHand's terminal_child runs `shell -i`.
-        let args: &[&str] = match platform::shell_family(None) {
+        // The machine-level shell setting is the one the shell tool and the session's environment block use;
+        // without it the platform default is pwsh on Windows and bash (else sh) on Unix.
+        let configured = crate::settings::load_settings().get("shell").and_then(Value::as_str).map(str::to_string);
+        let shell = platform::shell(configured.as_deref())
+            .map_err(|e| format!("No shell to start a terminal in: {e}"))?;
+        // An interactive shell, as FreeHand's terminal_child ran it: no command is handed over on the command
+        // line, and the person (or a saved script) types the first one.
+        let args: &[&str] = match platform::shell_family(configured.as_deref()) {
             platform::Family::Posix => &["-i"],
             platform::Family::PowerShell => &["-NoLogo", "-NoProfile"],
             platform::Family::Cmd => &[],
         };
-        let mut command = Command::new(&shell.program);
-        command
-            .args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("TERM", "xterm-256color")
-            .env("COLORTERM", "truecolor");
-        platform::detach_process_group(&mut command);
-        let mut child = command.spawn().map_err(|e| format!("The terminal could not be started ({e})."))?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let shared = Arc::new(Mutex::new(Shared { output: String::new(), offset: 0, exited: false }));
+        let pair = native_pty_system()
+            .openpty(PtySize { rows: DEFAULT_ROWS, cols: DEFAULT_COLS, pixel_width: 0, pixel_height: 0 })
+            .map_err(|e| format!("The terminal could not be opened ({e})."))?;
+        let mut command = CommandBuilder::new(&shell.program);
+        command.args(args.iter().copied());
+        command.cwd(cwd);
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|e| format!("The terminal could not be started ({e})."))?;
+        // The slave's only job was to give the shell its terminal; the master stays with this Terminal.
+        drop(pair.slave);
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("The terminal's output could not be read ({e})."))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("The terminal's input could not be opened ({e})."))?;
+        let shared = Arc::new(Mutex::new(Shared { output: String::new(), offset: 0 }));
         let stop = Arc::new(AtomicBool::new(false));
-        let pipes: Vec<Box<dyn Read + Send>> = [
-            stdout.map(|p| Box::new(p) as Box<dyn Read + Send>),
-            stderr.map(|p| Box::new(p) as Box<dyn Read + Send>),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        for pipe in pipes {
+        {
             let shared = Arc::clone(&shared);
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || read_pipe(pipe, shared, stop));
+            std::thread::spawn(move || read_pty(reader, shared, stop));
         }
         Ok(Terminal {
             id: crate::home::uuid4_hex(),
@@ -93,7 +101,8 @@ impl Terminal {
             name: String::new(),
             started: crate::home::now(),
             child: Mutex::new(Some(child)),
-            stdin: Mutex::new(stdin),
+            master: Mutex::new(Some(pair.master)),
+            writer: Mutex::new(Some(writer)),
             shared,
             stop,
         })
@@ -109,7 +118,7 @@ impl Terminal {
         let mut child = lock(&self.child);
         match child.as_mut() {
             Some(process) => match process.try_wait() {
-                Ok(Some(status)) => Some(platform::exit_code(status)),
+                Ok(Some(status)) => Some(status.exit_code() as i32),
                 Ok(None) => None,
                 Err(_) => Some(0),
             },
@@ -118,13 +127,14 @@ impl Terminal {
     }
 
     pub fn read(&self, after: usize) -> Value {
+        let exit = self.poll();
         let shared = lock(&self.shared);
         let skip = after.saturating_sub(shared.offset);
         let output: String = shared.output.chars().skip(skip).collect();
         json!({
             "id": self.id, "cwd": self.cwd, "owner": self.owner, "started": self.started, "name": self.name,
             "output": output, "reset": after < shared.offset, "cursor": shared.offset + shared.output.chars().count(),
-            "exit": self.poll(),
+            "exit": exit,
         })
     }
 
@@ -136,15 +146,15 @@ impl Terminal {
         if data.len() > INPUT_MAX {
             return Err("Terminal input is limited to 64 KB.".into());
         }
-        let mut guard = lock(&self.stdin);
-        let Some(pipe) = guard.as_mut() else { return Err("This terminal has closed.".into()) };
+        let mut guard = lock(&self.writer);
+        let Some(writer) = guard.as_mut() else { return Err("This terminal has closed.".into()) };
         let deadline = Instant::now() + WRITE_DEADLINE;
         let mut left = data;
         while !left.is_empty() {
             if Instant::now() >= deadline {
                 return Err("Terminal input is blocked; only part of the paste may have been accepted.".into());
             }
-            match pipe.write(left) {
+            match writer.write(left) {
                 Ok(0) => return Err("This terminal has closed.".into()),
                 Ok(n) => left = &left[n..],
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(100)),
@@ -152,22 +162,38 @@ impl Terminal {
                 Err(_) => return Err("This terminal has closed.".into()),
             }
         }
-        let _ = pipe.flush();
+        let _ = writer.flush();
         Ok(())
     }
 
-    /// There is no window size to set without a PTY; the page's request is accepted and changes nothing.
-    pub fn resize(&self, _rows: i64, _cols: i64) {}
+    /// Tells the PTY the page's terminal is this size, so the shell and full-screen programs reflow.
+    pub fn resize(&self, rows: i64, cols: i64) {
+        let size = PtySize {
+            rows: rows.clamp(1, u16::MAX as i64) as u16,
+            cols: cols.clamp(1, u16::MAX as i64) as u16,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let master = lock(&self.master);
+        if let Some(master) = master.as_ref() {
+            let _ = master.resize(size);
+        }
+    }
 
     pub fn close(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let mut child = lock(&self.child);
-        let Some(mut process) = child.take() else { return };
-        if matches!(process.try_wait(), Ok(Some(_))) {
-            return;
+        if let Some(mut process) = child.take() {
+            if !matches!(process.try_wait(), Ok(Some(_))) {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
         }
-        platform::kill_tree(&process);
-        let _ = process.wait();
+        drop(child);
+        // Closing the master after the child ends the PTY session, so a shell the browser tab abandoned does
+        // not keep running (and neither does anything still attached to its console).
+        let _ = lock(&self.master).take();
+        let _ = lock(&self.writer).take();
     }
 }
 
@@ -177,16 +203,20 @@ impl Drop for Terminal {
     }
 }
 
-fn read_pipe(mut pipe: Box<dyn Read + Send>, shared: Arc<Mutex<Shared>>, _stop: Arc<AtomicBool>) {
+/// Reads the PTY until it closes, appending text to the buffer the page reads by index. Only whole UTF-8
+/// sequences are shown: a character split across two reads waits for its last byte.
+fn read_pty(mut reader: Box<dyn Read + Send>, shared: Arc<Mutex<Shared>>, stop: Arc<AtomicBool>) {
     let mut chunk = [0u8; 16384];
     let mut pending: Vec<u8> = Vec::new();
     loop {
-        let n = match pipe.read(&mut chunk) {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let n = match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
         pending.extend_from_slice(&chunk[..n]);
-        // Only whole UTF-8 sequences are shown: a character split across two reads waits for its last byte.
         let text = match std::str::from_utf8(&pending) {
             Ok(text) => text.to_string(),
             Err(e) if e.error_len().is_none() => std::str::from_utf8(&pending[..e.valid_up_to()]).unwrap_or("").to_string(),
@@ -213,7 +243,6 @@ fn read_pipe(mut pipe: Box<dyn Read + Send>, shared: Arc<Mutex<Shared>>, _stop: 
             shared.offset += excess;
         }
     }
-    lock(&shared).exited = true;
 }
 
 #[cfg(test)]

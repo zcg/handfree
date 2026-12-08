@@ -29,6 +29,9 @@ rustls-native-certs = "0.7"
 # The interactive terminal: raw mode, key and mouse events, and ANSI output. Its default features are the
 # windows, events and bracketed-paste ones, which is all the terminal layer needs.
 crossterm = "0.29"
+# The workbench's terminal: a real PTY on both platforms (ConPTY on Windows, forkpty on Unix), so editors,
+# pagers and top work in the page and resizes reach the shell. Default features are empty; serde support is unused.
+portable-pty = { version = "0.9", default-features = false }
 # SIGINT and SIGTERM (and the console closing on Windows) stop a running turn: `handfree acp` must not be killed
 # mid-turn by an editor that stops it with SIGTERM. `termination` is what adds SIGTERM to Ctrl-C.
 ctrlc = { version = "3", features = ["termination"] }

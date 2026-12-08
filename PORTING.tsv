@@ -27,7 +27,7 @@ workbench.py	722	src/workbench.rs	web	done: files, Git, terminals, settings, con
 workbench_state.py	77	src/workbench.rs	web	done: one JSON file (workbench_state.json) where FreeHand keeps SQLite, with the same revisions map
 snapshots.py	493	src/snapshots.rs	web	done: a checkpoint before every turn in one private repository per folder, undo, rewind and the changed-files list
 gitflow.py	198	src/gitflow.rs	web	done: the header's one-click commit, push and pull request, the branch, and a worktree of its own for a new conversation
-terminals.py	100	src/terminals.rs	web	done: Unix runs the shell on a PTY; Windows has no PTY in the standard library, so there the terminal is a pipe and interactive programs (pagers, editors) do not work
+terminals.py	100	src/terminals.rs	web	done: the shell runs on a real PTY on both platforms through portable-pty (ConPTY on Windows 10 1809+, forkpty on Unix), so editors, pagers, top and resizes work in the page; terminal_child.py stays folded in, and what still differs is the browser-side emulator: this port renders with its own small VT parser (src/web/terminal.js), not a full xterm.js
 terminal_child.py	12	src/terminals.rs	web	done: folded in; nothing to run in a fresh interpreter where the shell keeps the PTY
 tui.py	1511	src/tui/	tui	done: the thread, the activity line, the input between two rules, pickers, the footer, scrollback, search and the mouse; Esc Esc puts the last message back (file undo is the browser page's)
 suggestions.py	138	src/suggestions.rs	tui	done: one paid request per completed turn, cached in .state/suggestion.json; the page asks for it
