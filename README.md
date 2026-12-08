@@ -77,12 +77,12 @@ Prebuilt archives, one per platform:
 |---|---|
 | Linux x64 | `handfree-linux-x64.tar.gz` |
 | Linux arm64 | `handfree-linux-arm64.tar.gz` |
-| macOS Intel | `handfree-macos-x64.tar.gz` |
 | macOS Apple silicon | `handfree-macos-arm64.tar.gz` |
 | Windows x64 | `handfree-windows-x64.zip` |
 | Windows arm64 | `handfree-windows-arm64.zip` |
 
 Every archive is a `cargo build --release` artifact, and each release carries a `SHA256SUMS` file beside them.
+Intel Macs are not built: use the source build below.
 
 ### From source
 

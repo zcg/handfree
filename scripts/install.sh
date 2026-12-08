@@ -36,6 +36,10 @@ case "$machine" in
   i386|i486|i586|i686|x86) die "32-bit x86 is not built; the releases are x64 and arm64" ;;
   *) die "unsupported machine: $machine" ;;
 esac
+# Apple silicon is the only macOS build: the Intel image is retired, so an Intel Mac builds from source.
+if [ "$os" = macos ] && [ "$arch" = x64 ]; then
+  die "no prebuilt binary for Intel Macs. Build it with: git clone https://github.com/$REPO && cd handfree && cargo build --release"
+fi
 name="$os-$arch"
 
 # ---- where it goes ------------------------------------------------------------------------------------ #

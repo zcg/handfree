@@ -70,12 +70,12 @@ Windows 上依次看 `~/.local/bin`、`~/bin`、Rust 自己的 `$CARGO_HOME/bin`
 |---|---|
 | Linux x64 | `handfree-linux-x64.tar.gz` |
 | Linux arm64 | `handfree-linux-arm64.tar.gz` |
-| macOS Intel | `handfree-macos-x64.tar.gz` |
 | macOS Apple silicon | `handfree-macos-arm64.tar.gz` |
 | Windows x64 | `handfree-windows-x64.zip` |
 | Windows arm64 | `handfree-windows-arm64.zip` |
 
-每个压缩包都是 `cargo build --release` 的产物，每个 Release 旁边都带一个 `SHA256SUMS`。
+每个压缩包都是 `cargo build --release` 的产物，每个 Release 旁边都带一个 `SHA256SUMS`。Intel Mac 不提供预编译包，
+用下面的源码构建。
 
 ### 从源码
 
