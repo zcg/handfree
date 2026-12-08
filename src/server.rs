@@ -1373,7 +1373,7 @@ impl Server {
             return;
         }
         if !self.allowed(&request, false) {
-            self.reply(stream, Response::text(403, "Open Freehand with the address `handfree web` printed; this one carries no sign-in.\n"), request.close);
+            self.reply(stream, Response::text(403, "Open handfree with the address `handfree web` printed; this one carries no sign-in.\n"), request.close);
             return;
         }
         if let Some((kind, data)) = self.assets.get(&request.path) {
@@ -2085,7 +2085,7 @@ pub fn run(args: &[String]) -> i32 {
         println!("{}", pyjson::unicode(&json!({"url": url, "version": crate::cli::VERSION})));
     } else {
         println!(
-            "Handfree {} is at {url}\nIt answers this machine only, and only someone with this address. Ctrl-C stops it.",
+            "handfree {} is at {url}\nIt answers this machine only, and only someone with this address. Ctrl-C stops it.",
             crate::cli::VERSION
         );
         if !parsed.flag("--no-open") {
