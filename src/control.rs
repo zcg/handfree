@@ -585,6 +585,24 @@ thread_local! {
     static RUNNING: std::cell::Cell<*mut Agent> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
+/// Points this thread's `RUNNING` at the agent for as long as this lives, and empties it on the way out — including
+/// while a panic unwinds. The pointer is only sound while the mutex guard around the agent is held, so it has to be
+/// cleared by something that runs exactly when that guard is dropped, not by a statement the unwind steps over.
+struct RunningAgent;
+
+impl RunningAgent {
+    fn set(agent: &mut Agent) -> RunningAgent {
+        RUNNING.with(|r| r.set(agent as *mut Agent));
+        RunningAgent
+    }
+}
+
+impl Drop for RunningAgent {
+    fn drop(&mut self) {
+        RUNNING.with(|r| r.set(std::ptr::null_mut()));
+    }
+}
+
 impl Controller {
     /// What `state()` reads of the agent: this thread's running agent when it holds one, else the locked one.
     fn agent_view(&self) -> (Config, Map<String, Value>, usize) {
@@ -1416,10 +1434,10 @@ impl Controller {
             // Someone types into this page: a message can steer a running response.
             agent.steerable = true;
             agent.set_observer(Box::new(move |kind, data| me.observe(kind, data)));
-            // The observer runs inside `submit`, on this thread, with the agent's lock held.
-            RUNNING.with(|r| r.set(&mut *agent as *mut Agent));
+            // The observer runs inside `submit`, on this thread, with the agent's lock held. The guard is declared
+            // after the guard around `agent`, so it is dropped before that one: the pointer never outlives it.
+            let _running = RunningAgent::set(&mut agent);
             let outcome = agent.submit_with_images(&text, &parts);
-            RUNNING.with(|r| r.set(std::ptr::null_mut()));
             agent.set_observer(Box::new(|_, _| {}));
             outcome
         };
