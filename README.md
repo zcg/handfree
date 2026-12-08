@@ -11,7 +11,7 @@ embedded, about 3 MB statically linked on Linux — that starts in milliseconds 
 file to.
 
 ```
-  ⢰⠋⢳       handfree v0.1.3
+  ⢰⠋⢳       handfree v0.1.4
   ⢸ ⡼       Give the model a freehand!
   ⣼⠞⠁       auto/deepseek-v4.1-flash · high
   ⣠⠴⠚⣇⣠⠤⠖⠒⠂    D:\Projects\my-project
