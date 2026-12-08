@@ -139,7 +139,7 @@ pub fn run_doctor(args: &[String]) -> i32 {
     }
     let mut ok = true;
     let mut lines: Vec<String> = vec![];
-    lines.push(format!("Freehand {} doctor ({})", crate::cli::VERSION, platform_name()));
+    lines.push(format!("handfree {} doctor ({})", crate::cli::VERSION, platform_name()));
     // 1. Git (needed for /undo snapshots and @file indexing)
     match platform::which("git") {
         Some(git_bin) => {
@@ -185,7 +185,7 @@ pub fn run_doctor(args: &[String]) -> i32 {
     lines.push(row(
         if prob.is_none() { "✓" } else { "✗" },
         "credentials",
-        if prob.is_none() { "configured" } else { "not configured — run `freehand login` or set an API key" },
+        if prob.is_none() { "configured" } else { "not configured — run `handfree login` or set an API key" },
     ));
     let home = home::home();
     for fname in ["auth.json", "web.json"] {
@@ -227,7 +227,7 @@ pub fn run_doctor(args: &[String]) -> i32 {
     let parts: Vec<String> = sizes.iter().filter(|(_, v)| *v > 0).map(|(k, v)| format!("{k} {}", fmt_bytes(*v))).collect();
     let detail = if parts.is_empty() { "0 B (empty)".to_string() } else { format!("{} ({})", fmt_bytes(total), parts.join(", ")) };
     let over = total as f64 > 1e9;
-    lines.push(row(if over { "!" } else { "✓" }, "disk", &format!("{detail}{}", if over { " — run `freehand gc`" } else { "" })));
+    lines.push(row(if over { "!" } else { "✓" }, "disk", &format!("{detail}{}", if over { " — run `handfree gc`" } else { "" })));
     for line in &lines {
         println!("{line}");
     }
@@ -377,15 +377,15 @@ pub fn run_update(args: &[String]) -> i32 {
     let Some(cmd) = update_command(&exe) else {
         // Where the checkout is: the directory that holds `target/<profile>/`.
         let root = exe.parent().and_then(Path::parent).and_then(Path::parent).map(|p| p.display().to_string()).unwrap_or_else(|| ".".to_string());
-        println!("Freehand {} runs from a source checkout at {root}; update it with git pull.", crate::cli::VERSION);
+        println!("handfree {} runs from a source checkout at {root}; update it with git pull.", crate::cli::VERSION);
         return 0;
     };
     let program = &cmd[0];
     if platform::which(program).is_none() && !Path::new(program).is_absolute() {
-        eprintln!("Freehand was installed with {program}, which is not on PATH. Run: {}", cmd.join(" "));
+        eprintln!("handfree was installed with {program}, which is not on PATH. Run: {}", cmd.join(" "));
         return 1;
     }
-    println!("Freehand {}: {}", crate::cli::VERSION, cmd.join(" "));
+    println!("handfree {}: {}", crate::cli::VERSION, cmd.join(" "));
     match Command::new(program).args(&cmd[1..]).status() {
         Ok(status) => platform::exit_code(status),
         Err(e) => {

@@ -380,7 +380,7 @@ pub const MARK: [&str; 6] = ["   ⢰⠋⢳", "   ⢸ ⡼", "   ⣼⠞⠁", "⣠�
 /// How far along the stroke each cell of `MARK` is: 0 the left tip, z the right one.
 pub const ALONG: [&str; 6] = ["   eca", "   g 7", "   i55", "123wwxyzz", " tvv", " ro"];
 pub const MARK_WIDTH: usize = 10;
-pub const NAME: &str = "Freehand";
+pub const NAME: &str = "handfree";
 pub const SLOGAN: &str = "Give the model a freehand!";
 const SCALE: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
 

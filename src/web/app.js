@@ -1,4 +1,4 @@
-// The page of `freehand web` and of the desktop app. No dependencies: it talks to server.py with fetch and one
+// The page of `handfree web` and of the desktop app. No dependencies: it talks to server.py with fetch and one
 // EventSource per open session, and draws what control.py reports. md.js turns text into markup.
 "use strict";
 
@@ -124,8 +124,8 @@ async function api(path, body) {
   }
   return readResponse(response);
 }
-const GONE = "Freehand's server cannot be reached. Is `freehand web` still running? What you typed is kept.";
-const STALE = "This page is from a server that has since restarted. Open the address `freehand web` printed "
+const GONE = "Freehand's server cannot be reached. Is `handfree web` still running? What you typed is kept.";
+const STALE = "This page is from a server that has since restarted. Open the address `handfree web` printed "
   + "(running it again prints it); what you typed is kept.";
 const at = (path) => `/api/sessions/${view.session}/${path}`;
 const locationBody = () => view.cwd === null ? { project: null } : { cwd: view.cwd };
@@ -4042,7 +4042,7 @@ async function send(mode = "steer") {
     view.sentPics = null;
     giveBack();
     notice(err.message);
-    if (/freehand login/.test(err.message)) connect("chatgpt");
+    if (/handfree login/.test(err.message)) connect("chatgpt");
   } finally {
     view.sending = false;
   }
@@ -5251,7 +5251,7 @@ const SETTINGS_HEADS = {
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
   connections: ["Connections", "The services that run your models. Keys stay on this computer."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
-  mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
+  mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with handfree mcp."],
   skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
   usage: ["Usage", "What your conversations cost, estimated from the tokens they used."],
   workspaces: ["Workspaces", "Folders Freehand made so a conversation could work apart from your checkout."],
@@ -5457,7 +5457,7 @@ async function openSettings(tab = null, adding = null) {
               });
             } else {
               shown = el("span", "hand", "Restart required");
-              detail += " Stop and restart freehand web, then reopen its address.";
+              detail += " Stop and restart handfree web, then reopen its address.";
             }
           }
           const row = card(words.title, detail, shown);

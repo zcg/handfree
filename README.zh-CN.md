@@ -179,18 +179,18 @@ Windows 是一等目标，不是兼容层。
 
 ## 与 FreeHand 兼容
 
-handfree 的家在 `~/.handfree`（`$HANDFREE_HOME` 可覆盖），布局与 FreeHand 相同 —— `sessions/<id>/` 下的
-`prompt.md`、`config.json`、`transcript.json`、`log/journal.jsonl`、`.state/meta.json`，以及旁边的调用轨迹 ——
-文件写法也一致。**首次运行会把已有的 `~/.freehand` 整体搬过来**，会话、配置、登录状态一起走。把
-`FREEHAND_HOME` 指向旧目录，两个程序就能共用同一批会话；线上仍然自称 `freehand`，FreeHand 的轨迹读取器
-也仍然能重建 handfree 记录的每一次请求 —— 因为**布局本身就是兼容性**。
+handfree 把会话放在 FreeHand 放的地方 —— `$FREEHAND_HOME/sessions/`，默认 `~/.freehand` —— 文件写法也一致：
+`prompt.md`、`config.json`、`transcript.json`、`log/journal.jsonl`、`.state/meta.json`，以及旁边的调用轨迹。
+`freehand` 和 `handfree` 能互相续接彼此的会话，FreeHand 的轨迹读取器也仍然能重建 handfree 记录的每一次请求。
+**不搬家、不迁移**：共用同一个家，本身就是兼容性。
 
 - 同一套 `config.json` 键、连接配置、可信目录、hooks、skills 与 MCP 服务器列表；
 - 同一个 `auth.json`，ChatGPT 登录由先发现到期的那一个刷新；
 - 两边都说 ACP v1，谁都可以作为编辑器运行的代理；
 - 同一份提示词（`src/prompt.md` 就是 FreeHand 的系统提示词，一字未改）。
 
-`HANDFREE_HOME` 未设时仍读 `FREEHAND_HOME`。
+`FREEHAND_HOME` 设置时优先；`HANDFREE_HOME` 是给「想把两者分开」的机器的别名。两个都没设时，两边都用
+`~/.freehand`。
 
 ---
 
@@ -216,7 +216,7 @@ handfree 的家在 `~/.handfree`（`$HANDFREE_HOME` 可覆盖），布局与 Fre
 cargo test                                    # 单元测试，加上假的 MCP / auth / 模型服务与金标准输出
 cargo zigbuild --target x86_64-unknown-linux-gnu --tests   # 在 Windows 上也能对 Unix 半边做类型检查
 python3 tests/differential/diff.py --freehand PATH/TO/FreeHand --python PATH/TO/venv/bin/python \
-                                   --tokencode target/debug/handfree
+                                   --handfree target/debug/handfree
 ```
 
 `diff.py` 让两个实现跑同一套脚本化模型 API（FreeHand 自己的假服务），逐个比较请求、转写、`meta.json`、
@@ -231,7 +231,7 @@ python3 tests/differential/diff.py --freehand PATH/TO/FreeHand --python PATH/TO/
 - 页面里的模型品牌图标；`/api/model-icons` 一律不返回。
 - Electron 桌面版（`desktop/`），以及 FreeHand 的 `integrations/harbor.py` 基准适配器。
 - Copilot provider：它是围绕私有 SDK 的厂商桥，上面三种协议已经覆盖了人们真正会指向的服务。
-- 文件撤销与回滚是页面的能力；终端的 `/undo` 与 `Esc Esc` 负责把上一条消息放回输入框。
+- 文件撤销与回滚是页面的能力；终端里用 `Esc Esc` 把上一条消息放回输入框。
 
 `PORTING.tsv` 列出 FreeHand 每个模块的状态与缺口。
 

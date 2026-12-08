@@ -108,7 +108,7 @@ pub fn base_model(model: &str) -> String {
         .map_or_else(|| slug.to_string(), str::to_string)
 }
 
-/// Pricing from models.json (`freehand models --sync`), for a model the table does not have.
+/// Pricing from models.json (`handfree models --sync`), for a model the table does not have.
 pub fn cached_pricing(model: &str) -> Option<Value> {
     let data = crate::home::read_json(&crate::home::home().join("models.json"))?;
     let models = data.get("models")?.as_object()?;

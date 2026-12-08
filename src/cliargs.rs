@@ -28,7 +28,7 @@ pub fn command_word_refusal(word: &str) -> Option<String> {
     let hint = match word {
         "fork" => "`--fork` goes with `--resume` or `-c`.",
         "export" => "`handfree sessions export <id>`.",
-        "undo" => "It is not part of handfree; the TUI has `/undo`.",
+        "undo" => "File checkpoints are the browser page's; in the TUI, Esc Esc puts the last message back.",
         "copy" => "It is not part of handfree; the TUI has `/copy`.",
         "context" | "diff" => "It is not part of handfree.",
         "new" => "`handfree` alone starts a new session.",

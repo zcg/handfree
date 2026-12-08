@@ -27,7 +27,7 @@
     irm https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-    .\install.ps1 -Version v0.1.0 -Prefix D:\tools\handfree
+    .\install.ps1 -Prefix D:\tools\handfree
 #>
 param(
     [string] $Repo    = $(if ($env:HANDFREE_REPO)    { $env:HANDFREE_REPO }    else { 'zcg/handfree' }),

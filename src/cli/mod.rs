@@ -42,7 +42,7 @@ commands (each takes --help):
   web                    the interface in a browser window, served to this machine only
   doctor                 offline environment and security self-check (no API calls)
   gc                     reclaim disk space under ~/.freehand (old trash, orphan traces, snapshots)
-  update                 upgrade Freehand with the tool that installed it (uv, pipx or pip)
+  update                 upgrade a FreeHand install (uv, pipx or pip); an installed handfree is upgraded by its installer
   check [SERVICE]        live check of a provider or sign-in with a tiny agent run
   web                    the interface in a browser window, served to this machine only
   runtime                run the session in $FREEHAND_SESSION, as FreeHand's task container does";

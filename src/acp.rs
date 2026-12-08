@@ -35,7 +35,9 @@ const OUTPUT_MAX: usize = 20000;
 const IMAGES_MAX: usize = 8;
 /// How long a closing connection waits for the turn it cancelled.
 const TURN_JOIN_S: f64 = 10.0;
-const AGENT_NAME: &str = "handfree";
+// ACP identity, not branding: FreeHand announces the same name, and an editor that recognises it keeps
+// working when either binary is the agent.
+const AGENT_NAME: &str = "freehand";
 
 pub const USAGE: &str = "usage: handfree acp [--model MODEL] [--effort LEVEL] [--provider NAME] [--api-base URL] [--api-key-env NAME]
 

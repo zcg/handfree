@@ -295,9 +295,9 @@
     ["Defaults for new conversations. Existing conversations keep their configuration. Keys stay in Account "
       + "settings or environment variables, never in the endpoint URL."]:
       "新会话的默认配置，已有会话保持各自的配置。密钥只保存在“账户”设置或环境变量中，不会写进服务地址。",
-    ["A session is told their names; the model reaches them from bash with `freehand mcp`, and lists a server's "
+    ["A session is told their names; the model reaches them from bash with `handfree mcp`, and lists a server's "
       + "tools only when it wants them."]:
-      "会话只会被告知这些服务的名称；模型在 bash 中通过 `freehand mcp` 访问它们，需要时才列出某个服务的工具。",
+      "会话只会被告知这些服务的名称；模型在 bash 中通过 `handfree mcp` 访问它们，需要时才列出某个服务的工具。",
     ["Instructions you keep for particular kinds of task, one SKILL.md each. A session is told their names and "
       + "descriptions; the model reads one when the task matches."]:
       "为特定类型任务保存的指令，每个技能一份 SKILL.md。会话会被告知它们的名称和描述，任务匹配时模型才读取。",
@@ -407,8 +407,8 @@
     ["Restart the local service to use progress updates. Reloading the window only refreshes "
       + "the interface."]: "重启本地服务后即可使用进度汇报，仅重新加载窗口不会更新后端服务。",
     ["Restart the local service to use progress updates. Reloading the window only refreshes "
-      + "the interface. Stop and restart freehand web, then reopen its address."]:
-      "重启本地服务后即可使用进度汇报。请停止并重新启动 freehand web，然后打开新的地址；仅刷新页面不会更新后端。",
+      + "the interface. Stop and restart handfree web, then reopen its address."]:
+      "重启本地服务后即可使用进度汇报。请停止并重新启动 handfree web，然后打开新的地址；仅刷新页面不会更新后端。",
     "Restart required": "需要重启服务",
     "Progress updates saved": "进度汇报设置已保存",
     "Apply progress updates to": "进度汇报应用于",
@@ -427,8 +427,8 @@
     ["Restart the local service to use next-question suggestions. Reloading the window only refreshes "
       + "the interface."]: "重启本地服务后即可使用下一问建议，仅重新加载窗口不会更新后端服务。",
     ["Restart the local service to use next-question suggestions. Reloading the window only refreshes "
-      + "the interface. Stop and restart freehand web, then reopen its address."]:
-      "重启本地服务后即可使用下一问建议。请停止并重新启动 freehand web，然后打开新的地址；仅刷新页面不会更新后端。",
+      + "the interface. Stop and restart handfree web, then reopen its address."]:
+      "重启本地服务后即可使用下一问建议。请停止并重新启动 handfree web，然后打开新的地址；仅刷新页面不会更新后端。",
     "Applies after the current turn": "将在当前轮次结束后生效",
     "This conversation and new ones": "当前会话及新会话",
     "How conversations behave, and when Freehand asks for your attention.": "会话如何运作，以及 Freehand 何时提醒你。",
@@ -437,8 +437,8 @@
     "The services that run your models. Keys stay on this computer.": "运行模型的服务。密钥只保存在这台电脑上。",
     "What happens when a long conversation outgrows the model's context window.":
       "长对话超出模型上下文窗口时的处理方式。",
-    "Tools from MCP servers. The model reaches them from bash with freehand mcp.":
-      "来自 MCP 服务器的工具。模型通过 bash 中的 freehand mcp 使用它们。",
+    "Tools from MCP servers. The model reaches them from bash with handfree mcp.":
+      "来自 MCP 服务器的工具。模型通过 bash 中的 handfree mcp 使用它们。",
     "Instructions you keep for particular kinds of task, read by the model when one matches.":
       "为特定任务准备的说明，任务匹配时模型会读取。",
     "What your conversations cost, estimated from the tokens they used.": "根据用量估算的会话花费。",

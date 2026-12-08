@@ -193,20 +193,19 @@ Windows is a first-class target, not a compatibility mode.
 
 ## Compatible with FreeHand
 
-handfree keeps its home at `~/.handfree` (`$HANDFREE_HOME` overrides it), in the same layout FreeHand uses —
-`sessions/<id>/` with `prompt.md`, `config.json`, `transcript.json`, `log/journal.jsonl`, `.state/meta.json`,
-and the call trace beside it — with the same files written the same way. The first run moves an existing
-`~/.handfree` across, so sessions, config and sign-in come with you. Point `FREEHAND_HOME` at the old home to
-keep both programs on one set of sessions; the `freehand` name on the wire and FreeHand's trace reader both
-still work, because the layout *is* the compatibility.
+handfree keeps its sessions where FreeHand does — `$FREEHAND_HOME/sessions/`, defaulting to `~/.freehand` —
+with the same files written the same way: `prompt.md`, `config.json`, `transcript.json`, `log/journal.jsonl`,
+`.state/meta.json`, and the call trace beside them. `freehand` and `handfree` continue each other's sessions,
+and FreeHand's trace reader rebuilds every request handfree recorded. Nothing is moved or migrated: sharing the
+home *is* the compatibility.
 
 - the same `config.json` keys, connection profiles, trusted folders, hooks, skills and MCP server list;
 - the same `auth.json`, so a ChatGPT sign-in is refreshed by whichever of the two finds it due;
 - ACP v1 on both sides, so either can be the agent an editor runs;
 - the same prompt (`src/prompt.md` is FreeHand's system prompt, unchanged).
 
-`FREEHAND_HOME` is still honoured when `HANDFREE_HOME` is unset, and an existing `~/.freehand` is moved to
-`~/.handfree` on first run rather than abandoned.
+`FREEHAND_HOME` wins when it is set; `HANDFREE_HOME` is an alias for a machine that wants the two apart. With
+neither set, both programs use `~/.freehand`.
 
 ---
 
@@ -232,7 +231,7 @@ which is why the differential harness can compare them request for request.
 cargo test                                    # unit, plus fake MCP/auth/model servers and golden output
 cargo zigbuild --target x86_64-unknown-linux-gnu --tests   # type-checks the Unix half from Windows
 python3 tests/differential/diff.py --freehand PATH/TO/FreeHand --python PATH/TO/venv/bin/python \
-                                   --tokencode target/debug/handfree
+                                   --handfree target/debug/handfree
 ```
 
 `diff.py` runs both implementations against the same scripted model API — FreeHand's own fakes — and compares
@@ -248,7 +247,7 @@ unit tests for the pieces they share with it.
 - The Electron desktop app (`desktop/`), and FreeHand's `integrations/harbor.py` benchmark adapter.
 - The Copilot provider: it is a vendor bridge around a private SDK, and the three protocols above cover the
   services people actually point this at.
-- File undo and rewind are the page's; the terminal's `/undo` and `Esc Esc` put the last message back.
+- File undo and rewind are the page's; in the terminal, `Esc Esc` puts the last message back.
 
 `PORTING.tsv` lists every FreeHand module with its status and what is left out.
 

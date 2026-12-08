@@ -229,7 +229,7 @@ pub fn run(args: &[String]) -> i32 {
     if use_chatgpt {
         let acct = acct.expect("signed in");
         let who = ["email", "subject"].iter().find_map(|k| acct.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).unwrap_or("");
-        println!("Freehand {} check: Sign in with ChatGPT as {who}", crate::cli::VERSION);
+        println!("handfree {} check: Sign in with ChatGPT as {who}", crate::cli::VERSION);
         println!("  Using ChatGPT plan · Manage usage: {}", auth::USAGE_URL);
         println!("  This sends a few small requests on your ChatGPT plan.");
         let token = match store.access_token(false) {
@@ -267,7 +267,7 @@ pub fn run(args: &[String]) -> i32 {
         let base = cfg.text_or("api_base", "");
         let env = cfg.text_or("api_key_env", "");
         let key = auth::api_key(&env);
-        println!("Freehand {} check: {prov_name} at {base}", crate::cli::VERSION);
+        println!("handfree {} check: {prov_name} at {base}", crate::cli::VERSION);
         let mut slugs: Vec<String> = vec![];
         let listed = models::refresh_models(key.as_deref().unwrap_or(""), &base, &prov_name);
         match listed {

@@ -43,7 +43,7 @@ pub fn default_config() -> Map<String, Value> {
             "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
             "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
             "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
-            "auth": "auto | chatgpt | api_key | none: auto uses the ChatGPT sign-in (`freehand login`) when there is one, otherwise the API key from api_key_env, otherwise no Authorization header",
+            "auth": "auto | chatgpt | api_key | none: auto uses the ChatGPT sign-in (`handfree login`) when there is one, otherwise the API key from api_key_env, otherwise no Authorization header",
             "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
             "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes every turn of the session to the same prompt cache",
             "reasoning_effort": "low | medium | high: reasoning effort of every model call",
