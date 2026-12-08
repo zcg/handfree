@@ -1946,6 +1946,16 @@ enum Head {
     Closed,
 }
 
+/// The answer to a connection over `CONNECTIONS_MAX`: refused, not queued, and the client is told so.
+const TOO_MANY_CONNECTIONS: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable
+Retry-After: 1
+Content-Type: text/plain
+Content-Length: 0
+Connection: close
+
+";
+
 /// The answer to a head that does not fit in `HEAD_MAX`.
 const HEAD_TOO_LARGE: &[u8] =
     b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -2097,14 +2107,15 @@ impl Running {
     /// Serves until `hub.stopping` is set (Ctrl-C or /api/shutdown).
     pub fn serve(self: Arc<Self>) {
         let live = Arc::new(AtomicUsize::new(0));
-        for stream in self.listener.incoming().flatten() {
+        for mut stream in self.listener.incoming().flatten() {
             if self.hub.stopping.load(Ordering::SeqCst) {
                 break;
             }
             if live.fetch_add(1, Ordering::SeqCst) >= CONNECTIONS_MAX {
                 live.fetch_sub(1, Ordering::SeqCst);
-                // Over the ceiling the connection is closed rather than queued; a page that is refused retries.
-                drop(stream);
+                // Over the ceiling the connection is refused rather than queued. The page's event stream retries a
+                // refusal, and 503 says why instead of a connection that closes as if the server had gone.
+                let _ = stream.write_all(TOO_MANY_CONNECTIONS);
                 continue;
             }
             let running = Arc::clone(&self);
