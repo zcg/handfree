@@ -170,7 +170,10 @@ pub fn inside(root: &Path, raw: &str, exists: bool) -> Result<PathBuf> {
     require(!raw.chars().any(|c| (c as u32) < 32), "Invalid path.")?;
     let root = root.canonicalize().map_err(|_| WorkbenchError::new("That path no longer exists.", 404))?;
     let joined = root.join(raw);
-    let path = joined.canonicalize().unwrap_or(joined);
+    // `exists: false` is how a path that is about to be created is named, so a path whose last part is not there
+    // yet is allowed. What must be resolved is everything above it: the root test below compares text, and a
+    // literal `../` starts with the root while pointing outside it.
+    let path = resolve_through_existing(&joined);
     let ok = path == root || path.starts_with(&root);
     if !ok {
         return Err(WorkbenchError::new("That path is outside this working folder.", 403));
@@ -179,6 +182,29 @@ pub fn inside(root: &Path, raw: &str, exists: bool) -> Result<PathBuf> {
         return Err(WorkbenchError::new("That path no longer exists.", 404));
     }
     Ok(path)
+}
+
+/// `path` with its deepest existing ancestor resolved, and whatever follows it appended unchanged. A path whose
+/// last parts do not exist yet resolves as far as it can, which is what keeps `../` from surviving the root test.
+fn resolve_through_existing(path: &Path) -> PathBuf {
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(resolved) = current.canonicalize() {
+            let mut out = resolved;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (current.file_name().map(|n| n.to_os_string()), current.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                current = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// Total bytes and files under `root`, without following links; the third value says it stopped at 200,000 files.
@@ -1523,5 +1549,84 @@ fn open_folder(cwd: &Path) -> Result<()> {
 impl From<ControlError> for WorkbenchError {
     fn from(e: ControlError) -> WorkbenchError {
         WorkbenchError::coded(e.message, 409, "refused")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder under the temporary directory, removed when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Scratch {
+            let dir = std::env::temp_dir().join(format!(
+                "handfree-workbench-test-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn write(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn root(&self) -> PathBuf {
+            let path = self.0.join("root");
+            std::fs::create_dir_all(&path).unwrap();
+            path.canonicalize().unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_file_inside_the_root_is_accepted() {
+        let scratch = Scratch::new("inside");
+        let root = scratch.root();
+        let file = scratch.write("root/src/main.rs", "fn main() {}");
+        assert_eq!(inside(&root, "src/main.rs", true).unwrap(), file.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn a_file_that_is_about_to_be_created_is_accepted() {
+        let scratch = Scratch::new("new");
+        let root = scratch.root();
+        assert_eq!(inside(&root, "new/file.txt", false).unwrap(), root.join("new").join("file.txt"));
+    }
+
+    #[test]
+    fn a_climb_out_of_the_root_is_refused_when_the_target_exists() {
+        let scratch = Scratch::new("climb-exists");
+        let root = scratch.root();
+        scratch.write("outside/secret.txt", "not yours");
+        assert_eq!(inside(&root, "../outside/secret.txt", true).unwrap_err().status, 403);
+    }
+
+    /// The case the old check missed: nothing outside exists yet, so `canonicalize` fails on the whole path and the
+    /// literal `../` used to pass a text comparison against the root.
+    #[test]
+    fn a_climb_out_of_the_root_is_refused_when_the_target_does_not_exist() {
+        let scratch = Scratch::new("climb-missing");
+        let root = scratch.root();
+        assert_eq!(inside(&root, "../outside/missing.txt", false).unwrap_err().status, 403);
+        assert_eq!(inside(&root, "../nothing/at/all.txt", false).unwrap_err().status, 403);
+    }
+
+    #[test]
+    fn a_path_that_should_exist_and_does_not_is_a_404() {
+        let scratch = Scratch::new("missing");
+        let root = scratch.root();
+        assert_eq!(inside(&root, "gone.txt", true).unwrap_err().status, 404);
     }
 }
