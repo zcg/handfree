@@ -335,8 +335,10 @@ fn would_end_this_process(cmd: &str) -> Option<String> {
         }
         if let Some(name) = name {
             let name = name.trim_matches(['"', '\'']).trim_end_matches(".exe");
+            // A pattern that matches every command line (pkill -f . / .*) takes this process with it.
+            let broad = matches!(name, "." | ".*" | "^.*" | "^.*$" | ".*$");
             let named = names.iter().any(|n| n == name);
-            if (full && cmdline.contains(name)) || (!full && named) {
+            if broad || (full && cmdline.contains(name)) || (!full && named) {
                 ends_us = true;
             }
         }
