@@ -3422,13 +3422,25 @@ mod tests {
     fn framing(response: &[u8]) {
         let text = String::from_utf8(response.to_vec()).expect("a response is text");
         assert!(text.starts_with("HTTP/1.1 "), "{text:?}");
-        assert!(text.ends_with("\r\n\r\n"), "the head ends with a blank CRLF line: {text:?}");
-        assert!(!text.replace("\r\n", "").contains('\n'), "no bare LF in a response: {text:?}");
+        assert!(
+            text.ends_with("\r\n\r\n"),
+            "the head ends with a blank CRLF line: {text:?}"
+        );
+        assert!(
+            !text.replace("\r\n", "").contains('\n'),
+            "no bare LF in a response: {text:?}"
+        );
         let head = &text[..text.len() - 4];
         for line in head.split("\r\n") {
-            assert!(!line.is_empty(), "no blank line before the end of the head: {text:?}");
+            assert!(
+                !line.is_empty(),
+                "no blank line before the end of the head: {text:?}"
+            );
         }
-        assert!(head.contains("Content-Type:"), "a body-less answer still says what it is: {text:?}");
+        assert!(
+            head.contains("Content-Type:"),
+            "a body-less answer still says what it is: {text:?}"
+        );
     }
 
     #[test]

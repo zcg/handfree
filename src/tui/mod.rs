@@ -3049,7 +3049,12 @@ impl<'a> InputArea<'a> {
         // each piece as it arrived — the rows going by in waves instead of the frame changing at once. One
         // `write_all` also makes the synchronized update mean something: the terminal has the whole frame before it
         // has the end of it.
-        let mut out: Vec<u8> = Vec::with_capacity(self.width.saturating_mul(self.height).saturating_mul(8).max(8192));
+        let mut out: Vec<u8> = Vec::with_capacity(
+            self.width
+                .saturating_mul(self.height)
+                .saturating_mul(8)
+                .max(8192),
+        );
         let _ = queue!(
             out,
             terminal::BeginSynchronizedUpdate,
@@ -3506,8 +3511,14 @@ fn question(
         let view = log.view(log_height, p);
         // A picker is a whole screen too, so it is built and written the way `frame` is: one buffer, one
         // synchronized update, one write. Row by row into a `LineWriter` is what painted it in waves.
-        let mut out: Vec<u8> = Vec::with_capacity(width.saturating_mul(height).saturating_mul(8).max(8192));
-        let _ = queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide, cursor::MoveTo(0, 0));
+        let mut out: Vec<u8> =
+            Vec::with_capacity(width.saturating_mul(height).saturating_mul(8).max(8192));
+        let _ = queue!(
+            out,
+            terminal::BeginSynchronizedUpdate,
+            cursor::Hide,
+            cursor::MoveTo(0, 0)
+        );
         let mut row = 0;
         for line in &view {
             put_row(&mut out, row, line, width);
@@ -4196,6 +4207,9 @@ mod frame_tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let mut host = Idle;
         let mut log = ScreenLog::new();
+        // `draw` rewraps the log when the terminal's size differs from the one it was built with; a log that was
+        // never wrapped holds no line to show, which is why this depends on `terminal::size` otherwise.
+        log.rewrap(80);
         log.write("first line of the log");
         let mut area = InputArea::new(
             &mut host,
@@ -4208,10 +4222,20 @@ mod frame_tests {
         area.height = 24;
         let frame = area.frame();
         let text = String::from_utf8(frame.clone()).expect("a frame is text");
-        assert!(text.starts_with("[?2026h"), "the frame opens a synchronized update: {text:?}");
+        assert!(
+            text.starts_with("[?2026h"),
+            "the frame opens a synchronized update: {text:?}"
+        );
         assert!(text.ends_with("[?2026l"), "and closes it last: {text:?}");
-        assert_eq!(text.matches("[?2026h").count(), 1, "one update, not several: {text:?}");
-        assert!(text.contains("first line of the log"), "the log is in the frame");
+        assert_eq!(
+            text.matches("[?2026h").count(),
+            1,
+            "one update, not several: {text:?}"
+        );
+        assert!(
+            text.contains("first line of the log"),
+            "the log is in the frame"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
@@ -4235,9 +4259,16 @@ mod terminal_tests {
         ];
         let mut last = 0;
         for escape in order {
-            assert_eq!(text.matches(escape).count(), 1, "{escape} appears once: {text:?}");
+            assert_eq!(
+                text.matches(escape).count(),
+                1,
+                "{escape} appears once: {text:?}"
+            );
             let at = text.find(escape).expect("present");
-            assert!(at >= last, "{escape} comes after the one before it: {text:?}");
+            assert!(
+                at >= last,
+                "{escape} comes after the one before it: {text:?}"
+            );
             last = at;
         }
     }
@@ -4268,7 +4299,10 @@ mod terminal_tests {
             .iter()
             .map(|m| off.find(m).expect("present"))
             .collect();
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "reverse order: {off:?}");
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "reverse order: {off:?}"
+        );
     }
 
     /// Entering turns paste events off before anything else, so a terminal that inherited the mode from a program
@@ -4281,7 +4315,13 @@ mod terminal_tests {
         // Each escape is written as ESC `[`, so the sequence starts one character in.
         let first = text.trim_start_matches(char::from(27u8));
         assert!(first.starts_with("[?5522l"), "{text:?}");
-        assert!(text.contains("[?2004h"), "bracketed paste is enabled: {text:?}");
-        assert!(text.contains("[?1049h"), "the alternate screen is entered: {text:?}");
+        assert!(
+            text.contains("[?2004h"),
+            "bracketed paste is enabled: {text:?}"
+        );
+        assert!(
+            text.contains("[?1049h"),
+            "the alternate screen is entered: {text:?}"
+        );
     }
 }

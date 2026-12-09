@@ -2650,7 +2650,6 @@ impl Interactive {
         }
     }
 
-
     /// The session: the alternate screen, the welcome, then the input until Ctrl-D.
     pub fn run_with(this: &mut Interactive, mut area: InputArea) -> i32 {
         platform::console_utf8();
