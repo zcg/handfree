@@ -187,7 +187,7 @@ pub fn content(blocks: &Value) -> Rpc<Prompt> {
 }
 
 /// The reply a turn's status ends a prompt with.
-fn stop_reply(cancelled: bool, status: &str) -> Value {
+fn stop_reply(cancelled: bool, status: &str, not_sent: bool) -> Value {
     let reasons = [
         ("replied", "end_turn"),
         ("done", "end_turn"),
@@ -195,7 +195,10 @@ fn stop_reply(cancelled: bool, status: &str) -> Value {
         ("stopped_max_turns", "max_turn_requests"),
         ("context_full", "max_tokens"),
     ];
-    if cancelled || status == "interrupted" {
+    if not_sent {
+        // -32000 as for the busy check in prompt(): nothing was recorded, so the client may resend.
+        json!({"error": {"code": -32000, "message": "Session is running in another Freehand process; the prompt was not sent."}})
+    } else if cancelled || status == "interrupted" {
         json!({"result": {"stopReason": "cancelled"}})
     } else if let Some((_, reason)) = reasons.iter().find(|(s, _)| *s == status) {
         json!({"result": {"stopReason": reason}})
@@ -575,6 +578,8 @@ fn write_loop(inbox: Receiver<Value>, stopped: Arc<AtomicBool>, done: Arc<Atomic
 struct TurnState {
     active: bool,
     cancelled: bool,
+    /// The turn ended before its prompt was recorded (another process owns the session).
+    not_sent: bool,
     status: String,
     tool: Option<String>,
     /// What the running command has printed so far, as the client is shown it.
@@ -655,6 +660,7 @@ impl Conversation {
             state.active = true;
             state.cancelled = false;
             state.status = "error".into();
+            state.not_sent = false;
             state.tool = None;
             state.partial = String::new();
         }
@@ -682,6 +688,7 @@ impl Conversation {
                 let (status, summary) = turn(&dir, &cwd, &id, &state, &write, text, images);
                 let mut s = lock(&state);
                 let cancelled = s.cancelled;
+                let not_sent = s.not_sent;
                 s.status = status.clone();
                 s.active = false;
                 let tool = s.tool.take();
@@ -701,7 +708,7 @@ impl Conversation {
                 while cancelling.load(Ordering::SeqCst) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                replies.finish(&rid, stop_reply(cancelled, &status));
+                replies.finish(&rid, stop_reply(cancelled, &status, not_sent));
             })
             .ok()
     }
@@ -837,6 +844,7 @@ fn turn(
     let session_lock = match FileLock::acquire(&dir.join(".state").join("session.lock"), false) {
         Ok(Some(session_lock)) => session_lock,
         Ok(None) => {
+            lock(state).not_sent = true;
             return (
                 "error".to_string(),
                 "The model is working on this session in another Freehand process.".into(),
@@ -1648,5 +1656,34 @@ mod wire_tests {
         sender.send_within(json!(1), Duration::from_millis(10));
         sender.send_within(json!(2), Duration::from_millis(10));
         assert!(stopped.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_another_process_took_first_is_not_sent() {
+        let reply = stop_reply(false, "error", true);
+        assert_eq!(reply["error"]["code"], -32000);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not sent")
+        );
+    }
+
+    #[test]
+    fn an_ordinary_turn_keeps_its_stop_reason() {
+        assert_eq!(
+            stop_reply(false, "replied", false)["result"]["stopReason"],
+            "end_turn"
+        );
+        assert_eq!(
+            stop_reply(true, "interrupted", false)["result"]["stopReason"],
+            "cancelled"
+        );
     }
 }
