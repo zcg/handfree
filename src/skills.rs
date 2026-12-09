@@ -11,6 +11,8 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
+    /// `disable-model-invocation: true` keeps it out of the model's context, as a slash command only.
+    pub model_invocation: bool,
 }
 
 /// The `key: value` lines between the two `---` lines that open a SKILL.md; a value may be quoted, or run over
@@ -97,10 +99,14 @@ pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
             let description = meta.get("description").map_or(String::new(), |d| {
                 char_prefix(&d.split_whitespace().collect::<Vec<_>>().join(" "), 500)
             });
+            let model_invocation = meta.get("disable-model-invocation").is_none_or(|v| {
+                !matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1")
+            });
             let skill = Skill {
                 name,
                 description,
                 path: file,
+                model_invocation,
             };
             match found.iter_mut().find(|s| s.name == skill.name) {
                 Some(slot) => *slot = skill,
@@ -113,7 +119,10 @@ pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
 
 /// The `<skills>` block of a session's first message, or nothing when there are no skills.
 pub fn block(cwd: &Path, project: bool) -> Option<String> {
-    let listed = skills(cwd, project);
+    let listed: Vec<Skill> = skills(cwd, project)
+        .into_iter()
+        .filter(|s| s.model_invocation)
+        .collect();
     if listed.is_empty() {
         return None;
     }
@@ -208,5 +217,49 @@ mod tests {
             "{text}"
         );
         assert!(block(&cwd, false).unwrap().contains("- deploy: mine ("));
+    }
+}
+
+#[cfg(test)]
+mod invocation_tests {
+    use super::*;
+
+    #[test]
+    fn a_skill_that_disables_model_invocation_is_not_in_the_block() {
+        let scratch = crate::settings::test_home::scratch_home("manual-skill");
+        let cwd = scratch.dir.join("proj");
+        let root = scratch.dir.join("home/skills/manual");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("SKILL.md"),
+            "---\nname: manual\ndescription: only by hand\ndisable-model-invocation: true\n---",
+        )
+        .unwrap();
+        assert_eq!(block(&cwd, true), None);
+        let found = skills(&cwd, true);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].model_invocation);
+    }
+
+    #[test]
+    fn yes_and_one_disable_it_and_other_values_do_not() {
+        for (value, shown) in [
+            ("yes", false),
+            ("TRUE", false),
+            ("1", false),
+            ("false", true),
+            ("no", true),
+        ] {
+            let scratch = crate::settings::test_home::scratch_home("skill-flag");
+            let cwd = scratch.dir.join("proj");
+            let root = scratch.dir.join("home/skills/s");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(
+                root.join("SKILL.md"),
+                format!("---\nname: s\ndescription: d\ndisable-model-invocation: {value}\n---"),
+            )
+            .unwrap();
+            assert_eq!(block(&cwd, true).is_some(), shown, "{value}");
+        }
     }
 }
