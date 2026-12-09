@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
-const USER_SETTINGS: [&str; 21] = [
+const USER_SETTINGS: [&str; 22] = [
     "model",
     "reasoning_effort",
     "api_base",
@@ -30,6 +30,7 @@ const USER_SETTINGS: [&str; 21] = [
     "compaction",
     "progress_updates",
     "next_question",
+    "send_reasoning",
     "context_window",
     "max_output_tokens",
     "model_options",
