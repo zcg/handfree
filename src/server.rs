@@ -2753,27 +2753,29 @@ impl Server {
                         Ok(json!({"ok": true}))
                     }
                     "message" => {
+                        let caps = c.capabilities();
                         let mut images: Vec<(String, Vec<u8>)> = vec![];
                         for img in data
                             .get("images")
                             .and_then(Value::as_array)
                             .into_iter()
                             .flatten()
-                            .take(IMAGES_MAX)
+                            .take(caps.max_images)
                         {
                             let raw = base64::Engine::decode(
                                 &base64::engine::general_purpose::STANDARD,
                                 img.get("data").and_then(Value::as_str).unwrap_or_default(),
                             )
                             .map_err(|_| ApiError::new(400, "An image could not be read."))?;
-                            if raw.len() > IMAGE_MAX {
+                            if raw.len() > caps.max_image_bytes {
                                 return Err(ApiError::new(
                                     413,
                                     &format!(
-                                        "{} is larger than 4 MB.",
+                                        "{} is larger than {} MB.",
                                         crate::export::pystr(
                                             img.get("name").unwrap_or(&json!("An image"))
-                                        )
+                                        ),
+                                        caps.max_image_bytes / 1_000_000
                                     ),
                                 ));
                             }
@@ -2783,7 +2785,7 @@ impl Server {
                             ));
                         }
                         images.extend(hub.pictures(&c, data.get("pictures"))?); // kept with the session: sent once more
-                        images.truncate(IMAGES_MAX);
+                        images.truncate(caps.max_images);
                         let mode = data.get("mode").and_then(Value::as_str).unwrap_or("steer");
                         if !matches!(mode, "steer" | "queue") {
                             return Err(ApiError::new(400, "Message mode must be steer or queue."));
@@ -2792,7 +2794,13 @@ impl Server {
                             &c,
                             &crate::export::pystr(data.get("text").unwrap_or(&Value::Null)),
                         );
-                        Ok(json!({"result": c.send(&text, images, mode)?}))
+                        let note = (!images.is_empty() && !caps.accepts_images()).then(|| {
+                            format!(
+                                "{} does not accept images natively; they are saved in the session and passed to the model as local files for bash.",
+                                caps.model
+                            )
+                        });
+                        Ok(json!({"result": c.send(&text, images, mode)?, "note": note}))
                     }
                     "shell" => {
                         let command =

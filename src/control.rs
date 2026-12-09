@@ -1444,6 +1444,12 @@ impl Controller {
     // ---- turns ------------------------------------------------------------------------------------------------ //
 
     /// Start a turn, or defer a separate turn until the running one finishes ("started" or "queued").
+    /// What the session's current model accepts, for a page that wants to say so before sending.
+    pub fn capabilities(&self) -> crate::capabilities::ModelCapabilities {
+        let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+        crate::capabilities::resolve(&agent.cfg)
+    }
+
     pub fn send(
         self: &Arc<Self>,
         text: &str,
@@ -1836,10 +1842,20 @@ impl Controller {
         let mut record = self.messages();
         record.push(json!({"items": at, "commit": commit, "text": asked.chars().take(4000).collect::<String>(), "time": sent}));
         self.save_messages(&record);
+        let caps = crate::capabilities::resolve(
+            &self.agent.0.lock().unwrap_or_else(|e| e.into_inner()).cfg,
+        );
         let mut parts = vec![];
         for (_, data) in images {
-            store_image(&self.dir, data);
-            parts.extend(image_part(data));
+            let path = store_image(&self.dir, data);
+            if caps.accepts_images() {
+                parts.extend(image_part(data));
+            } else {
+                parts.push(json!({
+                    "type": "input_text",
+                    "text": caps.local_image_note(&path.display().to_string()),
+                }));
+            }
         }
         let mut text = text.to_string();
         let fresh = lock(&self.inner).fresh;
@@ -2663,8 +2679,12 @@ impl Controller {
         let _ = atomic_write_json(&path, &Value::Object(cfg));
         {
             let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = agent.cfg.model();
             agent.cfg.update(&changes);
-            if key == "progress_updates" {
+            if key == "model" {
+                agent.load_prompt();
+                agent.announce_model_change(&previous);
+            } else if key == "progress_updates" {
                 agent.load_prompt();
             }
         }

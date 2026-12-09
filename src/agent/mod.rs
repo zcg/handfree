@@ -599,6 +599,37 @@ impl Agent {
         if self.cfg.get("progress_updates") == &Value::Bool(true) {
             self.prompt.push_str(progress::PROMPT);
         }
+        // Appended rather than a prompt.md placeholder: sessions made by an older build keep their prompt.md, and
+        // must still learn what the model they are on now accepts.
+        self.prompt.push_str(
+            "
+
+",
+        );
+        self.prompt.push_str(&self.capabilities().prompt_block());
+    }
+
+    /// What this session's model accepts, and what it must be told about it.
+    pub fn capabilities(&self) -> crate::capabilities::ModelCapabilities {
+        crate::capabilities::resolve(&self.cfg)
+    }
+
+    /// After a model change made outside `switch_api` (the browser's model setting), tell the next turn.
+    pub fn announce_model_change(&mut self, previous: &str) {
+        let model = self.cfg.model();
+        if previous == model {
+            return;
+        }
+        let caps = self.capabilities();
+        self.notes.push(format!(
+            "[harness] the model is now {model} ({}). {}. The system prompt's <capabilities> block is current; images may be sent natively or kept as local files for bash.",
+            caps.provider.name(),
+            caps.summary()
+        ));
+        self.journal(
+            "model_switch",
+            json!({"from": previous, "to": model, "images": caps.images.label(), "video": caps.video.label()}),
+        );
     }
 
     /// A harness note to the model where the API takes one.
@@ -2118,12 +2149,21 @@ impl Agent {
         self.load_prompt();
         self.request_ends.clear();
         self.edited_pending = false;
-        if src != dst && before > 0 {
-            self.notes.push(format!(
-                "[harness] the person switched the model from {previous} to {model}. {} was converted to the {provider} API format; earlier reasoning could not be carried over.",
-                self.h.join("transcript.json").display()
-            ));
-            self.journal("api_switch", json!({"model": model, "before": src.name(), "after": provider, "items_before": before, "items_after": self.items.len()}));
+        if previous != model || src != dst {
+            let caps = self.capabilities();
+            let mut note = format!(
+                "[harness] the model is now {model} ({}). {}. The system prompt's <capabilities> block is current; images may be sent natively or kept as local files for bash.",
+                dst.name(),
+                caps.summary()
+            );
+            if src != dst && before > 0 {
+                note.push_str(&format!(
+                    " {} was converted to the {provider} API format; earlier reasoning could not be carried over.",
+                    self.h.join("transcript.json").display()
+                ));
+            }
+            self.notes.push(note);
+            self.journal("api_switch", json!({"model": model, "before": src.name(), "after": provider, "items_before": before, "items_after": self.items.len(), "images": caps.images.label(), "video": caps.video.label()}));
         }
         self.save_transcript(true);
         self.save_meta();
@@ -2683,6 +2723,42 @@ mod busy_tests {
         assert!(!root.join(".state").join("last_error.txt").exists());
 
         drop(held);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    fn agent() -> (Agent, PathBuf) {
+        let root = std::env::temp_dir().join(format!("handfree-caps-{}", home::random_hex(6)));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("prompt.md"), "You are a coding agent.\n").unwrap();
+        (Agent::open(&root).unwrap(), root)
+    }
+
+    #[test]
+    fn an_old_prompt_still_gets_the_current_capability_block() {
+        let (mut agent, root) = agent();
+        agent.cfg.set("model", json!("gpt-4o"));
+        agent.load_prompt();
+        assert!(agent.prompt.contains("<capabilities>"), "{}", agent.prompt);
+        assert!(agent.prompt.contains("model: gpt-4o (openai-responses)"));
+        assert!(agent.prompt.contains("images: supported"));
+        assert!(agent.prompt.contains("video: not supported"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_model_switch_leaves_a_note_with_the_new_capabilities() {
+        let (mut agent, root) = agent();
+        agent.cfg.set("model", json!("gpt-4o"));
+        agent.announce_model_change("deepseek-v4.1-flash");
+        let note = agent.notes.last().expect("a note");
+        assert!(note.contains("gpt-4o"), "{note}");
+        assert!(note.contains("images: yes"), "{note}");
+        assert!(note.contains("video: no"), "{note}");
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -4143,8 +4143,9 @@ async function send(mode = "steer") {
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
     const sentSession = view.session, sentState = view.state;
-    const { result } = await api(at("message"), body);
+    const { result, note } = await api(at("message"), body);
     if (view.session !== sentSession) return;
+    if (note) toast(note);
     if (result === "queued") {
       view.sentPics = null;
       // New services publish the authoritative queue over SSE, including to other tabs. Never add a

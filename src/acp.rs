@@ -830,14 +830,23 @@ fn turn(
     } else if let Some(refresh) = refresh {
         text = format!("{refresh}\n\n{text}");
     }
+    let caps = agent.capabilities();
     let mut parts = vec![json!({"type": "input_text", "text": text})];
     for (_, data) in &images {
-        if let Some(part) = image_part(data) {
-            parts.push(part);
+        let stored = store_image(dir, data);
+        if caps.accepts_images() {
+            if let Some(part) = image_part(data) {
+                parts.push(part);
+            }
+        } else {
+            let path = stored
+                .map(|name| dir.join("images").join(name).display().to_string())
+                .unwrap_or_else(|| format!("{}/images", dir.display()));
+            parts.push(json!({
+                "type": "input_text",
+                "text": caps.local_image_note(&path),
+            }));
         }
-    }
-    for (_, data) in &images {
-        store_image(dir, data);
     }
 
     // As `Agent::submit` does, with the prompt's images in the message it starts from.

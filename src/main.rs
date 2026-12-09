@@ -7,6 +7,7 @@ mod agent;
 mod auth;
 mod calltrace;
 mod cancel;
+mod capabilities;
 mod checkcmd;
 mod cli;
 mod cliargs;

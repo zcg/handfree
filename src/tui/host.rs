@@ -758,13 +758,21 @@ impl Interactive {
             // The turn goes through `submit` either way, so it takes the session lock, syncs, flushes the harness
             // notes, journals the message and saves the transcript; with images, the message is the text and then
             // the pictures, as `agent.py` builds it.
+            let caps = agent.capabilities();
             let mut parts: Vec<Value> = Vec::new();
             for (_, data) in &images {
-                if let Some(part) = inputs::image_part(data) {
-                    // kept with the session, as the export and the page read them back: one file per part, so the
-                    // folder and the journal's image count stay in step
-                    crate::export::store_image(&dir, data);
-                    parts.push(part);
+                // kept with the session, as the export and the page read them back: one file per part, so the
+                // folder and the journal's image count stay in step
+                let path = crate::export::store_image(&dir, data);
+                if caps.accepts_images() {
+                    if let Some(part) = inputs::image_part(data) {
+                        parts.push(part);
+                    }
+                } else {
+                    parts.push(json!({
+                        "type": "input_text",
+                        "text": caps.local_image_note(&path.display().to_string()),
+                    }));
                 }
             }
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -840,11 +848,16 @@ impl Interactive {
     }
 
     fn add_image(&mut self, log: &mut ScreenLog, data: Vec<u8>, label: &str) -> String {
-        let limit = self
-            .agent
-            .cfg
-            .number("image_max_bytes")
-            .unwrap_or(4_000_000.0) as usize;
+        let caps = crate::capabilities::resolve(&self.agent.cfg);
+        if self.images.len() >= caps.max_images {
+            Self::flash(
+                log,
+                self.palette(),
+                &format!("{} images at most for {}", caps.max_images, caps.model),
+            );
+            return String::new();
+        }
+        let limit = caps.max_image_bytes;
         if crate::export::image_mime(&data).is_empty() {
             Self::flash(
                 log,
@@ -864,6 +877,16 @@ impl Interactive {
                 ),
             );
             return String::new();
+        }
+        if !caps.accepts_images() {
+            Self::flash(
+                log,
+                self.palette(),
+                &format!(
+                    "{} does not accept images natively; it will be saved for local bash inspection (or switch models with /model).",
+                    caps.model
+                ),
+            );
         }
         self.images.push((label.to_string(), data));
         format!("[Image #{}]", self.images.len())
@@ -909,7 +932,18 @@ impl Interactive {
             .number("image_max_bytes")
             .unwrap_or(4_000_000.0) as usize;
         let (found, problems) = inputs::find_images(&text, &self.cwd, max);
+        let caps = crate::capabilities::resolve(&self.agent.cfg);
+        let mut problems = problems;
         for (path, _) in found {
+            if images.len() >= caps.max_images {
+                problems.push(format!(
+                    "{} was not attached: {} images at most for {}",
+                    path.display(),
+                    caps.max_images,
+                    caps.model
+                ));
+                continue;
+            }
             if let Ok(data) = std::fs::read(&path) {
                 let name = path
                     .file_name()
@@ -1785,13 +1819,13 @@ impl Interactive {
         let token = self.agent.list_token();
         let mut rows: Vec<(String, String)> = vec![(
             current.clone(),
-            Self::model_detail("this session's model", &current),
+            self.model_detail("this session's model", &current),
         )];
         for name in connections::saved_models(&self.agent.cfg.0).unwrap_or_default() {
             if !rows.iter().any(|r| r.0 == name) {
                 rows.push((
                     name.clone(),
-                    Self::model_detail("saved for this connection", &name),
+                    self.model_detail("saved for this connection", &name),
                 ));
             }
         }
@@ -1826,7 +1860,7 @@ impl Interactive {
                     } else {
                         shown
                     };
-                    rows.push((name.clone(), Self::model_detail(&note, &name)));
+                    rows.push((name.clone(), self.model_detail(&note, &name)));
                 }
             }
             Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
@@ -1874,12 +1908,13 @@ impl Interactive {
         );
     }
 
-    /// What a model row says: its note, then the context window when a catalog knows the model.
-    fn model_detail(note: &str, model: &str) -> String {
-        match settings::context_window(model) {
-            Some(window) => format!("{note} · {} context", crate::export::kfmt(window as f64)),
-            None => note.to_string(),
-        }
+    /// What a model row says: its note, its context window, and whether it takes images.
+    fn model_detail(&self, note: &str, model: &str) -> String {
+        let caps = crate::capabilities::for_model(&self.agent.cfg, model);
+        let context = settings::context_window(model)
+            .map(|window| format!(" · {} context", crate::export::kfmt(window as f64)))
+            .unwrap_or_default();
+        format!("{note}{context} · images {}", caps.images.label())
     }
 
     /// Whether an address is this machine: a local server may need no key at all, as fx allows.
@@ -2049,14 +2084,14 @@ impl Interactive {
         if let Some(current) = current.filter(|m| !m.is_empty()) {
             rows.push((
                 current.to_string(),
-                Self::model_detail("this connection's model", current),
+                self.model_detail("this connection's model", current),
             ));
         }
         for name in saved {
             if !rows.iter().any(|r| r.0 == *name) {
                 rows.push((
                     name.clone(),
-                    Self::model_detail("saved for this connection", name),
+                    self.model_detail("saved for this connection", name),
                 ));
             }
         }
@@ -2093,7 +2128,7 @@ impl Interactive {
                     } else {
                         shown
                     };
-                    rows.push((name.clone(), Self::model_detail(&note, &name)));
+                    rows.push((name.clone(), self.model_detail(&note, &name)));
                 }
             }
             Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
