@@ -143,6 +143,26 @@ pub struct Interactive {
     titling: bool,
 }
 
+/// Gives the terminal back however the session ends.
+///
+/// `draw_guarded` reports a panic inside one frame, and the panic hook deliberately leaves the screen alone while
+/// the interface is live so that session can carry on — but a panic that unwinds out of the session itself (a key
+/// handler, a drain) reaches neither of them, and the terminal was left raw on the alternate screen. A `Drop`
+/// guard runs on every way out, so the screen comes back even then. It writes the same teardown the hook does, so
+/// the order that is checked there is the order that runs here; every call ignores its error, because this can
+/// run while a panic unwinds and a panic here would abort.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        super::tui_live(false);
+        let mut out = std::io::stdout();
+        let _ = super::restore_terminal(&mut out);
+        let _ = terminal::disable_raw_mode();
+        crate::platform::restore_console();
+    }
+}
+
 impl Interactive {
     pub fn open(
         dir: &Path,
@@ -2620,6 +2640,7 @@ impl Interactive {
         }
     }
 
+
     /// The session: the alternate screen, the welcome, then the input until Ctrl-D.
     pub fn run_with(this: &mut Interactive, mut area: InputArea) -> i32 {
         platform::console_utf8();
@@ -2628,6 +2649,8 @@ impl Interactive {
         let _ = terminal::enable_raw_mode();
         let _ = super::enter_terminal(&mut out);
         super::tui_live(true);
+        // Declared after the terminal is entered, so it gives it back on every path out of this function.
+        let _terminal = TerminalGuard;
         // Without this the terminal keeps the wheel for its own scrollback and we never see it, so the pane above
         // the input could not be scrolled at all. `/mouse` turns it off again, for the terminal's own selection.
         if this.mouse {
