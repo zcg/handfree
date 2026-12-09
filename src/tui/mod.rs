@@ -3480,7 +3480,6 @@ fn question(
     key: &mut dyn FnMut(KeyEvent) -> bool,
     every: Duration,
 ) {
-    let mut out = std::io::stdout();
     // Wait for a key before drawing: drawing first and waiting afterwards left a key that arrived during the wait
     // untouched for the whole of `every`, which at half a second is felt as the prompt hanging.
     let mut first = true;
@@ -3505,7 +3504,10 @@ fn question(
         };
         let log_height = height.saturating_sub(lines.len());
         let view = log.view(log_height, p);
-        let _ = queue!(out, cursor::Hide, cursor::MoveTo(0, 0));
+        // A picker is a whole screen too, so it is built and written the way `frame` is: one buffer, one
+        // synchronized update, one write. Row by row into a `LineWriter` is what painted it in waves.
+        let mut out: Vec<u8> = Vec::with_capacity(width.saturating_mul(height).saturating_mul(8).max(8192));
+        let _ = queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide, cursor::MoveTo(0, 0));
         let mut row = 0;
         for line in &view {
             put_row(&mut out, row, line, width);
@@ -3519,8 +3521,10 @@ fn question(
             put_row(&mut out, row, line, width);
             row += 1;
         }
-        let _ = queue!(out, cursor::Show);
-        let _ = out.flush();
+        let _ = queue!(out, cursor::Show, terminal::EndSynchronizedUpdate);
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(&out);
+        let _ = stdout.flush();
         // Take whatever is waiting without another wait, so a burst of keys is handled at once.
         let mut taken = false;
         while event::poll(Duration::ZERO).unwrap_or(false) {
