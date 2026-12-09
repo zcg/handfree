@@ -3014,7 +3014,16 @@ impl<'a> InputArea<'a> {
     }
 
     /// The whole screen: the log above, then the block the input lives in, with the cursor where the text is.
+    /// Hands one frame to the terminal in a single write.
     pub fn draw(&mut self) {
+        let out = self.frame();
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(&out);
+        let _ = stdout.flush();
+    }
+
+    /// The whole screen as bytes: one synchronized update, written once by `draw`.
+    fn frame(&mut self) -> Vec<u8> {
         // A resize consumed by a picker never reaches `step`; ask the terminal here as well, so the footer and the
         // input cursor are laid out for the size that is actually there.
         if let Ok((w, h)) = terminal::size() {
@@ -3032,7 +3041,12 @@ impl<'a> InputArea<'a> {
         let bottom = self.bottom_rows();
         let log_height = self.height.saturating_sub(bottom);
         let log = self.log.view(log_height, p);
-        let mut out = std::io::stdout();
+        // The whole frame is built here and written once. `std::io::stdout()` is a `LineWriter`: it flushes when
+        // its 8 KB buffer fills, so a screen of escape sequences left it in several pieces, and a terminal painted
+        // each piece as it arrived — the rows going by in waves instead of the frame changing at once. One
+        // `write_all` also makes the synchronized update mean something: the terminal has the whole frame before it
+        // has the end of it.
+        let mut out: Vec<u8> = Vec::with_capacity(self.width.saturating_mul(self.height).saturating_mul(8).max(8192));
         let _ = queue!(
             out,
             terminal::BeginSynchronizedUpdate,
@@ -3161,7 +3175,7 @@ impl<'a> InputArea<'a> {
             cursor::Show
         );
         let _ = queue!(out, terminal::EndSynchronizedUpdate);
-        let _ = out.flush();
+        out
     }
 
     /// One cell at (row, col): the scrollbar writes without clearing to its right, so the cell it has just
@@ -4113,6 +4127,85 @@ mod draw_tests {
                 assert!(!view.is_empty(), "width {width} height {height}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    /// A host with nothing in it: the frame only asks it for a palette, a footer and an activity line.
+    struct Idle;
+    impl Host for Idle {
+        fn busy(&self) -> bool {
+            false
+        }
+        fn palette(&self) -> &'static style::Palette {
+            &style::DARK
+        }
+        fn drain(&mut self, _log: &mut ScreenLog) {}
+        fn activity(&mut self, _log: &ScreenLog) -> Vec<Line> {
+            Vec::new()
+        }
+        fn activity_rows(&self) -> usize {
+            0
+        }
+        fn footer_parts(&self) -> (String, Option<f64>, String) {
+            ("a-model".into(), None, String::new())
+        }
+        fn interrupt(&mut self) -> Option<String> {
+            None
+        }
+        fn on_paste(&mut self, _log: &mut ScreenLog, data: &str) -> String {
+            data.to_string()
+        }
+        fn paste_image(&mut self, _log: &mut ScreenLog) -> Option<String> {
+            None
+        }
+        fn expand_last(&mut self) {}
+        fn take_back(&mut self) -> Option<String> {
+            None
+        }
+        fn queued(&self) -> usize {
+            0
+        }
+        fn mouse_capture(&self) -> bool {
+            true
+        }
+        fn expand_pastes(&self, text: &str) -> String {
+            text.to_string()
+        }
+        fn for_history(&self, text: &str) -> String {
+            text.to_string()
+        }
+        fn reflow(&mut self, _width: usize) {}
+    }
+
+    /// A frame is one buffer with the synchronized update around it, and the lines inside it — which is what makes
+    /// the terminal change the whole screen at once instead of painting it in the pieces a `LineWriter` flushed.
+    #[test]
+    fn a_frame_is_one_synchronized_write() {
+        let tmp = std::env::temp_dir().join(format!("handfree-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = Idle;
+        let mut log = ScreenLog::new();
+        log.write("first line of the log");
+        let mut area = InputArea::new(
+            &mut host,
+            Vec::new(),
+            FileIndex::new(&tmp),
+            crate::inputs::ProjectHistory::new(&tmp, &tmp),
+            log,
+        );
+        area.width = 80;
+        area.height = 24;
+        let frame = area.frame();
+        let text = String::from_utf8(frame.clone()).expect("a frame is text");
+        assert!(text.starts_with("[?2026h"), "the frame opens a synchronized update: {text:?}");
+        assert!(text.ends_with("[?2026l"), "and closes it last: {text:?}");
+        assert_eq!(text.matches("[?2026h").count(), 1, "one update, not several: {text:?}");
+        assert!(text.contains("first line of the log"), "the log is in the frame");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 
