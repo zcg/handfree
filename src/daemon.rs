@@ -82,8 +82,21 @@ enum Outcome {
 }
 
 fn answer(client: &mut Client, request: &Value) -> Result<Outcome> {
+    // The caller's own timeout, so a daemon call waits as long as a direct one would (clamped to a sane range).
+    if let Some(n) = request["timeout"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n > 0.0)
+    {
+        client.set_timeout(Duration::from_secs_f64(n.min(TIMEOUT_S * 10.0)));
+    }
     Ok(Outcome::Reply(match request["op"].as_str() {
-        Some("ping") => json!({"ok": true}),
+        Some("ping") => {
+            if client.alive() {
+                json!({"ok": true})
+            } else {
+                json!({"error": "the server stopped"})
+            }
+        }
         Some("tools") => json!({"tools": client.tools()?}),
         Some("call") => {
             let arguments = if request["arguments"].is_object() {
@@ -133,22 +146,31 @@ pub fn serve(name: &str, spec: &Value, idle: Duration) -> i32 {
     let Some(mut listener) = platform::Listener::bind(&addr) else {
         return 1;
     };
+    let identity = addr.identity();
     let mut spec = spec.clone();
     spec["persistent"] = json!(false);
     let status = match Client::open(&spec, Duration::from_secs_f64(TIMEOUT_S)) {
         Ok(mut client) => {
-            serve_connections(&mut listener, &mut client, idle);
+            serve_connections(&mut listener, &mut client, &addr, identity, idle);
             0
         }
         Err(_) => 1,
     };
-    addr.remove();
+    addr.remove_if(identity);
     status
 }
 
-fn serve_connections(listener: &mut platform::Listener, client: &mut Client, idle: Duration) {
+fn serve_connections(
+    listener: &mut platform::Listener,
+    client: &mut Client,
+    addr: &platform::SocketAddr,
+    identity: Option<(u64, u64)>,
+    idle: Duration,
+) {
     let mut last_active = Instant::now();
-    while last_active.elapsed() < idle {
+    // A child that crashed ends the daemon: otherwise every later call keeps reaching a daemon that can never
+    // answer, and the server never restarts.
+    while last_active.elapsed() < idle && client.alive() {
         // The listener is non-blocking on both platforms: a poll that finds nobody returns at once.
         let Some(mut conn) = listener.accept(Duration::from_millis(20)) else {
             continue;
@@ -170,8 +192,16 @@ fn serve_connections(listener: &mut platform::Listener, client: &mut Client, idl
             },
             Err(e) => json!({"error": e.to_string()}),
         };
+        let dead = !client.alive();
+        if dead {
+            // Release the address before replying, so the next call starts a fresh daemon right away.
+            addr.remove_if(identity);
+        }
         conn.write_all(format!("{}\n", unicode(&reply)).as_bytes());
         last_active = Instant::now();
+        if dead {
+            break;
+        }
     }
 }
 
@@ -209,8 +239,10 @@ impl PersistentClient {
         if self.running() {
             return Ok(());
         }
-        // A socket left by a daemon that died is taken over: the new daemon binds the same address.
-        self.addr.remove();
+        // A socket left by a daemon that died is taken over: the new daemon binds the same address. Its identity is
+        // taken first, so a socket a fresh daemon just bound is never removed here.
+        let stale = self.addr.identity();
+        self.addr.remove_if(stale);
         let deadline = Instant::now() + self.timeout.min(Duration::from_secs(15));
         let exe = std::env::current_exe()
             .map_err(|e| McpError(format!("cannot find this program ({e})")))?;
@@ -241,14 +273,18 @@ impl PersistentClient {
 
 impl McpSession for PersistentClient {
     fn tools(&mut self) -> Result<Vec<Value>> {
-        let reply = sock_call(&self.addr, &json!({"op": "tools"}), self.timeout)?;
+        let reply = sock_call(
+            &self.addr,
+            &json!({"op": "tools", "timeout": self.timeout.as_secs_f64()}),
+            self.timeout,
+        )?;
         Ok(reply["tools"].as_array().cloned().unwrap_or_default())
     }
 
     fn call(&mut self, tool: &str, arguments: &Value) -> Result<Value> {
         let reply = sock_call(
             &self.addr,
-            &json!({"op": "call", "tool": tool, "arguments": arguments}),
+            &json!({"op": "call", "tool": tool, "arguments": arguments, "timeout": self.timeout.as_secs_f64()}),
             self.timeout,
         )?;
         Ok(if reply["result"].is_object() {

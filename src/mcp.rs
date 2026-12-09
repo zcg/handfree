@@ -134,6 +134,8 @@ struct Stdio {
     inbox: Receiver<Option<Value>>,
     errors: Arc<Mutex<VecDeque<String>>>,
     stderr_done: Arc<AtomicBool>,
+    /// The server's output ended (it exited, or its stdout closed): no later call can be answered.
+    broken: Arc<AtomicBool>,
 }
 
 impl Stdio {
@@ -175,9 +177,11 @@ impl Stdio {
             ))
         })?;
         let errors = Arc::new(Mutex::new(VecDeque::new()));
+        let broken = Arc::new(AtomicBool::new(false));
         let (sender, inbox) = mpsc::channel();
         let stdout = child.stdout.take().expect("stdout is piped");
         let stdout_errors = errors.clone();
+        let stdout_broken = broken.clone();
         std::thread::spawn(move || {
             for raw in BufReader::new(stdout).split(b'\n') {
                 let Ok(raw) = raw else { break };
@@ -192,6 +196,7 @@ impl Stdio {
                     _ => push_error(&stdout_errors, line),
                 }
             }
+            stdout_broken.store(true, Ordering::SeqCst);
             let _ = sender.send(None);
         });
         let stderr = child.stderr.take().expect("stderr is piped");
@@ -214,7 +219,16 @@ impl Stdio {
             inbox,
             errors,
             stderr_done,
+            broken,
         })
+    }
+
+    /// Whether this server can still answer: its process runs and its output has not ended.
+    fn alive(&mut self) -> bool {
+        if self.broken.load(Ordering::SeqCst) {
+            return false;
+        }
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     fn said(&self) -> String {
@@ -236,7 +250,10 @@ impl Stdio {
         let line = format!("{}\n", unicode(message));
         match stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()) {
             Ok(()) => Ok(()),
-            Err(_) => Err(stopped(self)),
+            Err(_) => {
+                self.broken.store(true, Ordering::SeqCst);
+                Err(stopped(self))
+            }
         }
     }
 
@@ -249,6 +266,8 @@ impl Stdio {
                 self.said()
             )),
             Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                // The marker stays set: a second call must fail at once, not wait out its timeout.
+                self.broken.store(true, Ordering::SeqCst);
                 let status = self.wait_for_exit(Duration::from_secs(5));
                 let deadline = Instant::now() + Duration::from_millis(500);
                 while !self.stderr_done.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -462,6 +481,13 @@ impl Transport {
         }
     }
 
+    fn alive(&mut self) -> bool {
+        match self {
+            Transport::Stdio(t) => t.alive(),
+            Transport::Http(_) => true,
+        }
+    }
+
     fn close(&mut self) {
         if let Transport::Stdio(t) = self {
             t.close();
@@ -501,6 +527,16 @@ impl Client {
             return Err(e);
         }
         Ok(client)
+    }
+
+    /// Whether the transport behind this client can still answer (a stdio server may have crashed).
+    pub fn alive(&mut self) -> bool {
+        self.transport.alive()
+    }
+
+    /// How long a request may wait: set by the daemon from the caller's own timeout.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
     }
 
     fn handshake(&mut self) -> Result<()> {
@@ -1122,6 +1158,25 @@ fn tools(name: &str, spec: &Value, tool: Option<&str>, as_json: bool, timeout: D
 
 #[cfg(test)]
 mod tests {
+    /// A server that exits is not alive: a persistent daemon must notice and let the next call start it again.
+    #[test]
+    fn a_server_that_exits_is_not_alive() {
+        let (command, args) = if cfg!(windows) {
+            ("cmd", vec!["/c", "exit", "0"])
+        } else {
+            ("sh", vec!["-c", "exit 0"])
+        };
+        let spec = json!({"command": command, "args": args});
+        let mut server = Stdio::start(&spec).expect("the shell starts");
+        for _ in 0..100 {
+            if !server.alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!server.alive());
+    }
+
     use super::*;
 
     #[test]

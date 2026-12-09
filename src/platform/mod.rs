@@ -944,6 +944,37 @@ impl SocketAddr {
     }
 
     /// Removes the address so a new daemon can bind it.
+    /// What the socket path currently is, so a dying daemon or a racing client never removes a fresh one.
+    /// A named pipe has no file: its identity is nothing, and `remove_if` does nothing for it either.
+    pub fn identity(&self) -> Option<(u64, u64)> {
+        match self {
+            #[cfg(unix)]
+            SocketAddr::Unix(path) => {
+                use std::os::unix::fs::MetadataExt;
+                let meta = fs::metadata(path).ok()?;
+                Some((meta.dev(), meta.ino()))
+            }
+            #[cfg(windows)]
+            SocketAddr::Pipe(_) => None,
+        }
+    }
+
+    /// Removes the address only when it is still the one `identity` saw.
+    pub fn remove_if(&self, identity: Option<(u64, u64)>) {
+        #[cfg(windows)]
+        let _ = identity; // a named pipe has no file to remove
+        match self {
+            #[cfg(unix)]
+            SocketAddr::Unix(_) if identity.is_some() && self.identity() == identity => {
+                self.remove();
+            }
+            #[cfg(unix)]
+            SocketAddr::Unix(_) => {}
+            #[cfg(windows)]
+            SocketAddr::Pipe(_) => {}
+        }
+    }
+
     pub fn remove(&self) {
         match self {
             #[cfg(unix)]
