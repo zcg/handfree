@@ -54,8 +54,22 @@ pub fn tui_live(live: bool) {
 /// program that dies without clearing it leaves the terminal handing the next program protocol packets instead
 /// of text. Handfree never wants paste events, so it turns the mode off whatever it inherited, then enables
 /// the normal bracketed paste it does understand.
+///
+/// Keyboard reporting is the same kind of inherited mode. Unix terminals that speak the Kitty keyboard protocol
+/// get crossterm's push/pop pair, so Ctrl-C and Esc arrive as keys rather than CSI-u text. Crossterm's Windows
+/// console backend does not implement that protocol, so there the inherited state is cleared instead: a previous
+/// program that died after enabling it would otherwise turn every Ctrl-C into the literal characters `[99;5u`.
 fn enter_terminal(out: &mut impl Write) -> std::io::Result<()> {
     out.write_all(b"[?5522l")?;
+    #[cfg(windows)]
+    out.write_all(KEYBOARD_RESET)?;
+    #[cfg(unix)]
+    queue!(
+        out,
+        event::PushKeyboardEnhancementFlags(
+            event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        )
+    )?;
     queue!(
         out,
         event::EnableBracketedPaste,
@@ -67,10 +81,14 @@ fn enter_terminal(out: &mut impl Write) -> std::io::Result<()> {
 
 /// Queues the way out of raw mode and the alternate screen. Split out so the order can be checked without exiting.
 fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
-    // ?5522l first: never leave paste events enabled for the next program. Then DisableMouseCapture,
+    // ?5522l first: never leave paste events enabled for the next program. Then the keyboard protocol, the mouse,
     // cursor::Show, LeaveAlternateScreen. They are written directly so this can be checked without a console; the
     // order is the part that matters.
     out.write_all(b"[?5522l[?2004l")?;
+    #[cfg(unix)]
+    queue!(out, event::PopKeyboardEnhancementFlags)?;
+    #[cfg(windows)]
+    out.write_all(KEYBOARD_RESET)?;
     out.write_all(MOUSE_OFF)?;
     out.write_all(b"[?25h[?1049l")?;
     out.flush()
@@ -85,6 +103,12 @@ const MOUSE_ON: &[u8] = b"[?1000h[?1002h[?1006h";
 /// The inverse, in the reverse order. It names every mode the old `event::EnableMouseCapture` could have left
 /// behind, `?1003` and `?1015` included, so a session that started before this changed still ends clean.
 const MOUSE_OFF: &[u8] = b"[?1006l[?1015l[?1003l[?1002l[?1000l";
+
+/// Windows: clear a keyboard protocol a previous program may have left behind. `CSI < 1 u` pops one Kitty level,
+/// `CSI = 0 u` clears the flags, and `CSI > 4 ; 0 m` turns xterm's modifyOtherKeys off. Crossterm's Windows console
+/// backend reads legacy key records, so a terminal left in either mode would hand it CSI-u text instead.
+#[cfg(windows)]
+const KEYBOARD_RESET: &[u8] = b"[<1u[=0u[>4;0m";
 
 /// The normal way out; a panic hook skips its message when this has been set.
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4270,6 +4294,36 @@ mod terminal_tests {
                 "{escape} comes after the one before it: {text:?}"
             );
             last = at;
+        }
+    }
+
+    /// The keyboard protocol is paired on Unix, and an inherited one is cleared on Windows, where crossterm's
+    /// console backend cannot parse CSI-u. This is the state that made Ctrl-C arrive as `[99;5u` text.
+    #[test]
+    fn the_keyboard_protocol_is_paired_or_cleared() {
+        let mut enter: Vec<u8> = Vec::new();
+        let mut leave: Vec<u8> = Vec::new();
+        enter_terminal(&mut enter).expect("writing to a vector cannot fail");
+        restore_terminal(&mut leave).expect("writing to a vector cannot fail");
+        let enter = String::from_utf8(enter).expect("ASCII");
+        let leave = String::from_utf8(leave).expect("ASCII");
+        #[cfg(unix)]
+        {
+            assert!(enter.contains("[>1u"), "the protocol is pushed: {enter:?}");
+            assert!(leave.contains("[<1u"), "the protocol is popped: {leave:?}");
+        }
+        #[cfg(windows)]
+        {
+            for sequence in ["[<1u", "[=0u", "[>4;0m"] {
+                assert!(
+                    enter.contains(sequence),
+                    "{sequence} clears the way in: {enter:?}"
+                );
+                assert!(
+                    leave.contains(sequence),
+                    "{sequence} clears the way out: {leave:?}"
+                );
+            }
         }
     }
 

@@ -15,7 +15,7 @@ use crate::session;
 use crate::settings;
 use crate::{cancel, home, platform, pyjson, usercommands};
 use base64::Engine;
-use crossterm::{cursor, queue, terminal};
+use crossterm::terminal;
 use serde_json::{Map, Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -2744,15 +2744,7 @@ impl Interactive {
         }
         super::tui_live(false);
         let mut out = std::io::stdout();
-        let _ = out.write_all(b"\x1b[?5522l");
-        let _ = queue!(
-            out,
-            crossterm::event::DisableBracketedPaste,
-            cursor::Show,
-            terminal::LeaveAlternateScreen
-        );
-        let _ = out.write_all(super::MOUSE_OFF);
-        let _ = out.flush();
+        let _ = super::restore_terminal(&mut out);
         let _ = terminal::disable_raw_mode();
         // the conversation stays in the terminal's scrollback, as other coding agents leave it
         for line in area
