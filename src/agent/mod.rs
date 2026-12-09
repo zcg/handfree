@@ -61,6 +61,8 @@ pub const NO_RESULT: &str =
 pub enum Stop {
     /// The person interrupted (Ctrl-C).
     Cancelled,
+    /// Another process owns this session: nothing was loaded or recorded.
+    Busy(String),
     /// A model call failed for good.
     Model(ModelError),
     /// The credentials cannot be used without signing in again.
@@ -172,6 +174,8 @@ pub struct Agent {
     pub cfg: Config,
     pub prompt: String,
     pub items: Vec<Value>,
+    /// `start()` has read the session's transcript and metadata; a failure before that has nothing to save.
+    state_loaded: bool,
     transcript_sha: String,
     saved_len: usize,
     saved_bytes: usize,
@@ -357,6 +361,7 @@ impl Agent {
             cfg: Config::defaults(),
             prompt: String::new(),
             items: Vec::new(),
+            state_loaded: false,
             transcript_sha: String::new(),
             saved_len: 0,
             saved_bytes: 0,
@@ -1528,7 +1533,11 @@ impl Agent {
                 self.compaction_event("compaction_failed", json!({"error": error}));
                 return Ok(false);
             }
-            Err(SummaryFailure::Stop(Stop::NeedLogin(error)) | SummaryFailure::Unusable(error)) => {
+            Err(
+                SummaryFailure::Stop(Stop::Busy(error))
+                | SummaryFailure::Stop(Stop::NeedLogin(error))
+                | SummaryFailure::Unusable(error),
+            ) => {
                 self.compaction_event("compaction_failed", json!({"error": error}));
                 return Ok(false);
             }
@@ -1941,6 +1950,7 @@ impl Agent {
     /// Loads state, config and prompt; returns whether an earlier run of this session was resumed.
     pub fn start(&mut self) -> Result<bool, String> {
         let resumed = self.load_state();
+        self.state_loaded = true;
         self.load_config();
         self.provider = ProviderKind::of(&self.cfg)?;
         self.load_prompt();
@@ -1956,9 +1966,7 @@ impl Agent {
 
     /// Headless: works on task.md until the model replies without a tool call or a stop condition is reached.
     pub fn run(&mut self) -> Result<i32, Stop> {
-        let _lock = self
-            .session_lock()
-            .map_err(|e| Stop::Model(ModelError::new(0, e)))?;
+        let _lock = self.session_lock().map_err(Stop::Busy)?;
         let resumed = self
             .start()
             .map_err(|e| Stop::Model(ModelError::new(0, e)))?;
@@ -2001,9 +2009,7 @@ impl Agent {
     /// `submit` with the person's images, each already in the transcript's own part format (an `input_image`): the
     /// text comes first and the images after it, as the APIs take a message.
     pub fn submit_with_images(&mut self, text: &str, images: &[Value]) -> Result<Outcome, Stop> {
-        let _lock = self
-            .session_lock()
-            .map_err(|e| Stop::Model(ModelError::new(0, e)))?;
+        let _lock = self.session_lock().map_err(Stop::Busy)?;
         if cancel::requested() {
             return Err(Stop::Cancelled);
         }
@@ -2284,6 +2290,7 @@ impl Agent {
                     Some(outcome) => return Ok(outcome),
                     None => continue,
                 },
+                Err(Stop::Busy(message)) => return Err(Stop::Busy(message)),
                 Err(Stop::NeedLogin(message)) => return Ok(Outcome::new("error", message)),
                 Err(Stop::Cancelled) => return Err(Stop::Cancelled),
             };
@@ -2456,6 +2463,12 @@ impl Agent {
 
     /// After a crash: the state as it was, marked so, and the reason kept beside it.
     pub fn crashed(&mut self, reason: &str) {
+        // A failure before `start()` read the session has no state of ours to save: another process owns the
+        // files, and writing here would replace its transcript with an empty one.
+        if !self.state_loaded {
+            self.log(&format!("not started: {reason}"));
+            return;
+        }
         self.log(&format!("crash:\n{reason}"));
         self.meta.insert("status".into(), json!("error"));
         add_int(&mut self.meta, "crashes", 1);
@@ -2550,5 +2563,57 @@ mod self_kill_tests {
         for cmd in free {
             assert!(would_end_this_process(cmd).is_none(), "refused: {cmd}");
         }
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    fn session_dir() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("handfree-busy-{}", home::random_hex(6)));
+        fs::create_dir_all(root.join(".state")).unwrap();
+        root
+    }
+
+    const SENTINEL: &[u8] =
+        br#"{"items":[{"role":"user","content":[{"type":"input_text","text":"keep"}]}]}"#;
+
+    #[test]
+    fn a_failure_before_start_does_not_write_state() {
+        let root = session_dir();
+        let transcript = root.join("transcript.json");
+        fs::write(&transcript, SENTINEL).unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+
+        agent.crashed("session is already running in another process");
+
+        assert_eq!(fs::read(&transcript).unwrap(), SENTINEL);
+        assert!(!root.join(".state").join("last_error.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_locked_session_is_not_a_crash() {
+        let root = session_dir();
+        let transcript = root.join("transcript.json");
+        fs::write(&transcript, SENTINEL).unwrap();
+        let held = home::FileLock::acquire(&root.join(".state").join("session.lock"), false)
+            .unwrap()
+            .expect("the test holds the session");
+
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        let stopped = agent.run().unwrap_err();
+        assert!(
+            matches!(stopped, Stop::Busy(_)),
+            "a busy session must not look like a crash: {stopped:?}"
+        );
+        assert_eq!(fs::read(&transcript).unwrap(), SENTINEL);
+        assert!(!root.join(".state").join("last_error.txt").exists());
+
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -431,6 +431,7 @@ pub fn run(args: &[String]) -> i32 {
         Err(stop) => {
             let reason = match &stop {
                 Stop::Model(e) => e.to_string(),
+                Stop::Busy(m) => m.clone(),
                 Stop::NeedLogin(m) => m.clone(),
                 Stop::Cancelled => String::new(),
             };

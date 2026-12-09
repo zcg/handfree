@@ -3380,6 +3380,9 @@ fn report(
         Err(Stop::Cancelled) => {
             events.push(("turn".into(), json!({"ok": false, "text": "Interrupted"})))
         }
+        Err(Stop::Busy(message)) => {
+            events.push(("turn".into(), json!({"ok": false, "text": message})))
+        }
         Err(Stop::Model(err)) => events.push((
             "turn".into(),
             json!({"ok": false, "text": format!("error: {err}")}),

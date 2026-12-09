@@ -304,6 +304,10 @@ fn runtime() -> i32 {
     // As in FreeHand's container mode, anything that stops the run early, Ctrl-C included, is recorded as a crash.
     match agent.run() {
         Ok(rc) => rc,
+        Err(crate::agent::Stop::Busy(message)) => {
+            eprintln!("not started: {message}");
+            2
+        }
         Err(crate::agent::Stop::Cancelled) => {
             agent.crashed("KeyboardInterrupt");
             1

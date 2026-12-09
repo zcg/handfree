@@ -859,6 +859,11 @@ fn turn(
             agent.interrupted();
             ("interrupted".to_string(), String::new())
         }
+        Err(Stop::Busy(message)) => {
+            agent.journal("turn_end", json!({"status": "error", "summary": message}));
+            agent.save_meta();
+            ("error".to_string(), message)
+        }
         Err(Stop::Model(err)) => {
             let summary = err.to_string();
             agent.journal("turn_end", json!({"status": "error", "summary": summary}));

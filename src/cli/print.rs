@@ -332,6 +332,10 @@ fn run_headless(
             agent.finish("interrupted", "interrupted by the user");
             return (130, String::new());
         }
+        Err(Stop::Busy(message)) => {
+            eprintln!("not started: {message}");
+            return (2, String::new());
+        }
         Err(Stop::Model(err)) => {
             agent.crashed(&err.to_string());
             eprintln!("{err}");

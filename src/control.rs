@@ -1980,6 +1980,11 @@ impl Controller {
                 }
                 false
             }
+            Err(Stop::Busy(message)) => {
+                self.report_changes(commit.as_deref());
+                self.emit(json!({"type": "turn_end", "status": "error", "summary": message}));
+                false
+            }
             Err(Stop::Model(err)) => {
                 self.report_changes(commit.as_deref());
                 self.emit(
