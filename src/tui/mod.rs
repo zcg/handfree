@@ -23,6 +23,33 @@ use std::time::{Duration, Instant};
 pub mod host;
 pub mod markdown;
 
+/// Set while the interface owns the terminal, so a panic is reported without tearing the screen down.
+static TUI_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The last panic's message and location, taken by whatever catches it to say what happened.
+static PANIC_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// What the last caught panic said, for the notice; taken once, so the same panic is not reported twice.
+pub fn last_panic() -> Option<String> {
+    PANIC_TEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Runs one frame, and a frame that panics is reported instead of ending the session.
+///
+/// The hook leaves the screen alone while `TUI_LIVE` is set, so the terminal is still raw and on the alternate
+/// screen when this catches: the notice is drawn by the next frame like any other message.
+pub fn draw_guarded(frame: &mut dyn FnMut()) -> Option<String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(frame)) {
+        Ok(()) => None,
+        Err(_) => last_panic(),
+    }
+}
+
+/// Says that the interface owns the terminal now (a panic keeps the screen), or that it is giving it back.
+pub fn tui_live(live: bool) {
+    TUI_LIVE.store(live, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Enters the alternate screen. `?5522` is a terminal *mode* (Kitty paste events), not just an OSC number: a
 /// program that dies without clearing it leaves the terminal handing the next program protocol packets instead
 /// of text. Handfree never wants paste events, so it turns the mode off whatever it inherited, then enables
@@ -50,12 +77,30 @@ fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
 /// The normal way out; a panic hook skips its message when this has been set.
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A panic must not leave the terminal raw and on the alternate screen. `panic = "abort"` in the release profile
-/// means no destructor runs, so the hook itself writes the restore sequence, turns raw mode off and prints the
-/// message and location. Every operation is ignored on failure: a panicking hook would lose the original panic.
+/// A panic must not leave the terminal raw and on the alternate screen, and must not end a session that can go on.
+/// The hook records the message and location, and then either tears the screen down (nothing is left to keep) or
+/// leaves it alone (the interface is live: the frame that panicked is skipped and the session continues). Every
+/// operation is ignored on failure: a panicking hook would lose the original panic.
 pub(crate) fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         if EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        // Recorded first: a caught panic is a notice on the next frame, and an uncaught one is printed below.
+        let where_ = info
+            .location()
+            .map(|l| format!(" at {}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "(no message)".to_string());
+        *PANIC_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{what}{where_}"));
+        // The interface still owns the terminal: tearing it down here would leave a running session writing
+        // into a terminal that is back in cooked mode. `draw_guarded` reports it instead.
+        if TUI_LIVE.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let mut out = std::io::stdout();
@@ -93,6 +138,7 @@ pub(crate) fn install_panic_hook() {
 /// process, so this does not join it or run destructors.
 fn quit_now() -> ! {
     EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
+    tui_live(false);
     let mut out = std::io::stdout();
     let _ = restore_terminal(&mut out);
     let _ = terminal::disable_raw_mode();
@@ -1798,7 +1844,9 @@ impl<'a> InputArea<'a> {
             self.end_find();
         }
         self.log.offset = 0; // back to the newest output
-        self.draw();
+        if let Some(why) = draw_guarded(&mut || self.draw()) {
+            self.flash(&format!("a frame could not be drawn: {why}"), 6.0);
+        }
         let mut drawn = (self.log.count(), self.log.last_len());
         loop {
             if let Some(done) = self.done.take() {
@@ -1854,14 +1902,14 @@ impl<'a> InputArea<'a> {
             drawn = printed;
             // While the model works the activity line moves on its own, so the screen is redrawn every pass; when
             // nothing is moving it is drawn only when something changed, which keeps an idle prompt cheap.
-            if moved
+            let changed = moved
                 || log_moved
                 || self.slam.is_some()
                 || self.host.busy()
                 || self.finding.is_some()
-                || self.flashing()
-            {
-                self.draw();
+                || self.flashing();
+            if changed && let Some(why) = draw_guarded(&mut || self.draw()) {
+                self.flash(&format!("a frame could not be drawn: {why}"), 6.0);
             }
         }
     }
@@ -3133,7 +3181,7 @@ impl<'a> InputArea<'a> {
             } else {
                 text.clone()
             };
-            left -= style::width(&shown); // `cells` never returns more than it was given
+            left = left.saturating_sub(style::width(&shown)); // saturating: a wrap here asks for a huge row
             let _ = queue!(
                 out,
                 ct::Print(st.ansi()),
@@ -3414,7 +3462,18 @@ fn question(
         first = false;
         let (width, height) = terminal::size().unwrap_or((80, 24));
         let (width, height) = (width as usize, height as usize);
-        let lines = body();
+        let lines = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+            Ok(lines) => lines,
+            Err(_) => {
+                let why = last_panic().unwrap_or_else(|| "(no message)".into());
+                let mut line = Line::new();
+                line.add(
+                    &format!(" the list could not be drawn: {why}"),
+                    Style::default(),
+                );
+                vec![Line::new(), line]
+            }
+        };
         let log_height = height.saturating_sub(lines.len());
         let view = log.view(log_height, p);
         let _ = queue!(out, cursor::Hide, cursor::MoveTo(0, 0));
@@ -3929,5 +3988,118 @@ mod wrap_tests {
             joined.trim_start_matches('│').trim_start(),
             text.trim_start_matches(" │ ")
         );
+    }
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+
+    /// Every width the terminal can report, over content that is longer than it: a layout that underflows on a
+    /// narrow pane asks for a huge allocation and dies with `capacity overflow` instead of drawing.
+    #[test]
+    fn no_layout_asks_for_an_impossible_allocation() {
+        let long = "这是一条很长的中文消息，用来测试窄窗口下的折行与对齐，句号不应该出现在行首。";
+        let rows: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("{i:02} {long}"), long.to_string()))
+            .collect();
+        let shown: Vec<usize> = (0..rows.len()).collect();
+        for width in 1..=200usize {
+            for height in 1..=10usize {
+                let q = Question {
+                    title: long,
+                    subtitle: long,
+                    rows: &rows,
+                    typed: None,
+                    keys: "x",
+                };
+                let out = picker_body(&q, &shown, width % shown.len(), width, "hint", height);
+                assert!(!out.is_empty(), "width {width} height {height}");
+                let mut line = Line::new();
+                line.add(" │ ", Style::default());
+                line.add(long, Style::default());
+                let _ = line.wrap_cells(width);
+            }
+            for text in [
+                format!("| a | b |\n|---|---|\n| {long} | {long} |\n"),
+                format!("| 列一 | 列二 | 列三 |\n|:--|:-:|--:|\n| {long} | x | y |\n"),
+            ] {
+                let _ =
+                    crate::tui::markdown::block(&text, width, " │ ", "   ", style::palette("dark"));
+            }
+            let _ = wrap(long, width);
+            let _ = wrap(
+                "averylongwordwithoutspacesandmoreandmoreandmoreandmore",
+                width,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod draw_tests {
+    use super::*;
+
+    /// Every row the screen draws, at every width, with content wider than the pane: the row writer cuts to
+    /// `width` cells and pads the rest, and a miscount there asks for an impossible allocation.
+    #[test]
+    fn no_row_is_drawn_wider_than_the_pane() {
+        let p = style::palette("dark");
+        let samples = [
+            "这是一条很长的中文消息，用来测试窄窗口下的一行，句号不应该出现在行首。",
+            "────────────────────────────────────────────────────────────",
+            "a",
+            "",
+        ];
+        for width in 0..=120usize {
+            for sample in samples {
+                let mut line = Line::new();
+                line.add(" ● ", Style::fg(p.accent));
+                line.add(sample, Style::default());
+                line.add("尾", Style::fg(p.dim));
+                let mut out: Vec<u8> = Vec::new();
+                put_row(&mut out, 0, &line, width);
+                assert!(!out.is_empty());
+            }
+        }
+    }
+
+    /// A frame that panics is reported, not fatal: the message is taken once and the session goes on.
+    #[test]
+    fn a_panicking_frame_is_reported_and_not_fatal() {
+        *PANIC_TEXT.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some("boom at src/tui/mod.rs:1:1".to_string());
+        let why = draw_guarded(&mut || panic!("boom"));
+        assert_eq!(why.as_deref(), Some("boom at src/tui/mod.rs:1:1"));
+        assert!(
+            PANIC_TEXT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "the message is taken once"
+        );
+        assert!(
+            draw_guarded(&mut || {}).is_none(),
+            "a frame that works says nothing"
+        );
+    }
+
+    /// A long log, reshaped at every width: the sources, the marks and the view all have to survive it.
+    #[test]
+    fn a_log_survives_every_width() {
+        let p = style::palette("dark");
+        let long = "这是一条很长的中文消息，用来测试折行与标记。";
+        let mut log = ScreenLog::new();
+        for i in 0..200 {
+            log.write(&format!(" ● 第 {i} 条：{long}\n │ 续行：{long}\n"));
+        }
+        log.marks = (0..40).collect();
+        for width in 1..=60usize {
+            log.rewrap(width);
+            for height in 1..=12usize {
+                let view = log.view(height, p);
+                assert!(!view.is_empty(), "width {width} height {height}");
+            }
+        }
     }
 }

@@ -747,10 +747,25 @@ impl Interactive {
                     parts.push(part);
                 }
             }
-            let outcome = if parts.is_empty() {
-                agent.submit(&text)
-            } else {
-                agent.submit_with_images(&text, &parts)
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if parts.is_empty() {
+                    agent.submit(&text)
+                } else {
+                    agent.submit_with_images(&text, &parts)
+                }
+            }));
+            let outcome = match ran {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    // The turn's own state is gone with the panic; the session on disk is what the next turn
+                    // reads, so the interface only has to stop saying it is busy.
+                    let why = super::last_panic().unwrap_or_else(|| "(no message)".into());
+                    agent.log(&format!("the turn panicked: {why}"));
+                    Err(Stop::Model(crate::agent::failures::ModelError::new(
+                        0,
+                        format!("the turn stopped after a panic: {why}"),
+                    )))
+                }
             };
             if current.load(Ordering::SeqCst) == generation {
                 report(outcome, &events, t0);
@@ -2595,6 +2610,7 @@ impl Interactive {
         let mut out = std::io::stdout();
         let _ = terminal::enable_raw_mode();
         let _ = super::enter_terminal(&mut out);
+        super::tui_live(true);
         // Without this the terminal keeps the wheel for its own scrollback and we never see it, so the pane above
         // the input could not be scrolled at all. `/mouse` turns it off again, for the terminal's own selection.
         if this.mouse {
@@ -2650,6 +2666,7 @@ impl Interactive {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
+        super::tui_live(false);
         let mut out = std::io::stdout();
         let _ = out.write_all(b"\x1b[?5522l");
         let _ = queue!(

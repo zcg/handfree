@@ -1,6 +1,6 @@
 [package]
 name = "handfree"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 license = "MIT"
 description = "Rust port of the FreeHand agent core: one loop, one bash tool"
@@ -64,4 +64,12 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Unwind, not abort: a panic in one frame of the interface, or in one turn, is caught, reported and let go
+# (see `tui::draw_guarded`), because a long session must not die from a character it could not draw. The hard
+# exit (Ctrl-C twice) calls `process::exit` and never unwinds, so the quick way out is unchanged.
+panic = "unwind"
+# A subtraction that goes below zero wraps in release, and the wrapped value then asks for an impossible
+# allocation somewhere else entirely: `panic: capacity overflow` with no line of ours in it. With the checks on,
+# the same mistake panics where it is made (`attempt to subtract with overflow`, with file and line). A terminal
+# that draws a few thousand cells a frame pays nothing for it.
+overflow-checks = true

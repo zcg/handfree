@@ -29,6 +29,10 @@ pub const SWEEP: f64 = 3.0; // seconds: the shortest light sweep
 pub const PULSE: f64 = 1.2; // seconds: one breath of the diamond while the edit is under way
 pub const REFRESH: f64 = 60.0; // redraws a second while a slam plays
 pub const STAGE_ROWS: usize = 4; // sparks, the label, the bar, sparks
+
+/// The widest bar or shimmer taken seriously. Both are as wide as the terminal, so anything larger is a
+/// miscount — and a miscount used as a length asks the allocator for an impossible buffer.
+const MAX_CELLS: usize = 4096;
 pub const WHITE: &str = "#ffffff";
 
 /// One cell of the bar or the stage, with the colours it is drawn in.
@@ -63,6 +67,7 @@ impl Cell {
 /// Colours for n letters with a band of light sweeping slowly along them: grey letters lit toward white on a dark
 /// terminal, toward the text colour on a light one. No hue at all, so nothing in between can look muddy.
 pub fn shimmer(n: usize, secs: f64, p: &Palette) -> Vec<String> {
+    let n = n.min(MAX_CELLS);
     let dark = style::is_dark(p);
     let peak = if dark { WHITE } else { p.text };
     let period = SWEEP.max((n as f64 + 8.0) / 9.0); // about nine letters a second, at least SWEEP seconds a pass
@@ -275,6 +280,7 @@ pub fn bar(
     kind: Kind,
 ) -> Vec<Cell> {
     let accent = gradient(p);
+    let n = n.min(MAX_CELLS);
     let mut cells: Vec<Cell> = Vec::with_capacity(n);
     if kind == Kind::Block {
         let ke = (pct / 100.0 * n as f64).max(if pct > 0.25 { 0.125 } else { 0.0 }); // any use at all shows a sliver
@@ -413,6 +419,7 @@ pub fn stage(
 ) -> Vec<Vec<Cell>> {
     let g = slam.clock();
     let f = g - TRAVEL - WAIT; // the slam's own frame; negative while it waits
+    let width = width.min(MAX_CELLS);
     let mut rows: Vec<Vec<Cell>> = vec![vec![Cell::new(' '); width]; STAGE_ROWS];
     let (tx, tn) = (10usize, origin.1); // slides to the left edge; its length never changes
     let (mut pct, mut heat, mut head, mut trail, mut glint, mut afterglow, mut hit) =
@@ -473,7 +480,7 @@ pub fn stage(
         x = (tx as f64 + (origin.0 as f64 - tx as f64) * u).round() as usize;
         n = ((tn as f64 + (origin.1 as f64 - tn as f64) * u).round() as usize).max(4);
     }
-    x = x.min(width.saturating_sub(n + 6));
+    x = x.min(width.saturating_sub(n.saturating_add(6)));
 
     let label: Vec<Cell> = if f >= HIT {
         // the result line, the diamond flashing white as it lands
