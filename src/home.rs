@@ -6,15 +6,37 @@ use crate::platform;
 use crate::pyjson;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use crate::platform::{FileLock, LocalTime};
 
 pub fn home() -> PathBuf {
-    resolved_home(|name| std::env::var(name).ok()).unwrap_or_else(|| user_home().join(".freehand"))
+    let path = resolved_home(|name| std::env::var(name).ok())
+        .unwrap_or_else(|| user_home().join(".freehand"));
+    ensure_private_home(&path);
+    path
+}
+
+/// Everything under the home (sessions, transcripts, traces, logs) is written with the default umask, so the
+/// directory itself is what keeps other local accounts out. A home created or left wider by an older version is
+/// tightened the first time this process uses it, as FreeHand's private-home branch does.
+fn ensure_private_home(path: &Path) {
+    static ENSURED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let mut seen = ENSURED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.contains(path) {
+        return;
+    }
+    if create_private_dir(path).is_ok() {
+        seen.insert(path.to_path_buf());
+    }
 }
 
 /// `FREEHAND_HOME` is FreeHand's own variable and wins; `HANDFREE_HOME` is the same home under this program's
@@ -262,5 +284,24 @@ mod tests {
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+}
+
+#[cfg(test)]
+mod private_home_tests {
+    use super::*;
+
+    #[test]
+    fn a_home_left_open_is_tightened() {
+        let root = std::env::temp_dir().join(format!("handfree-home-{}", random_hex(6)));
+        fs::create_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        ensure_private_home(&root);
+        assert_eq!(platform::file_mode(&root), 0o700);
+        let _ = fs::remove_dir_all(&root);
     }
 }
