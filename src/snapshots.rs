@@ -59,6 +59,13 @@ const IDENTITY: [&str; 6] = [
 #[derive(Debug, Clone)]
 pub struct SnapshotError(pub String);
 
+impl SnapshotError {
+    /// A git command that ran past its deadline: another checkpoint may still succeed, so this one is not final.
+    pub fn is_timeout(&self) -> bool {
+        self.0.starts_with("snapshot took longer than")
+    }
+}
+
 impl std::fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -145,6 +152,40 @@ pub fn store_for(workdir: &Path) -> PathBuf {
     root.join("snapshots").join(format!("{name}-{key}"))
 }
 
+/// Whether names in *folder* ignore case, as on a Windows drive seen from WSL: an entry whose name has a letter is
+/// looked up again with its case swapped, and the two must be the same file. The folder's own name speaks for its
+/// parent, as a fallback.
+#[cfg(unix)]
+fn ignores_case(folder: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().take(200).map(|e| e.path()).collect();
+    paths.push(folder.to_path_buf());
+    for path in paths {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let Some(name) = name else { continue };
+        let swapped = name.swapcase();
+        if swapped == name {
+            continue;
+        }
+        let Ok(own) = fs::metadata(&path) else {
+            continue;
+        };
+        let Ok(other) = fs::metadata(path.with_file_name(&swapped)) else {
+            return false;
+        };
+        return (own.dev(), own.ino()) == (other.dev(), other.ino());
+    }
+    false
+}
+
+#[cfg(windows)]
+fn ignores_case(_folder: &Path) -> bool {
+    true
+}
+
 /// One git at a time in a repository, across threads: every process that works in the folder takes the same lock.
 fn process_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -160,6 +201,12 @@ pub struct Snapshots {
     pub disabled: Option<String>,
     /// The commit of the files before, and the paths, after a forced restore replaced someone's changes.
     overwritten: std::cell::RefCell<Option<(String, Vec<String>)>>,
+    /// Undo cannot be turned back on in this session (a folder that must not be snapshotted, or no git).
+    permanent_disabled: std::cell::Cell<bool>,
+    /// Timeouts in a row: two, and this session stops trying.
+    consecutive_timeouts: std::cell::Cell<u32>,
+    /// Whether the work tree's file system ignores case (a Windows drive in WSL), found once.
+    ignore_case: std::cell::Cell<Option<bool>>,
     /// How many files were left out of the snapshots for being too large.
     /// One git at a time in this process as well, re-entered by a nested call.
     held: std::cell::Cell<bool>,
@@ -197,11 +244,15 @@ impl Snapshots {
         } else {
             None
         };
+        let permanent_disabled = disabled.is_some();
         Snapshots {
             git_dir,
             index: session_dir.join("snapshots.json"),
             workdir: workdir.to_path_buf(),
             disabled,
+            permanent_disabled: std::cell::Cell::new(permanent_disabled),
+            consecutive_timeouts: std::cell::Cell::new(0),
+            ignore_case: std::cell::Cell::new(None),
             overwritten: std::cell::RefCell::new(None),
             held: std::cell::Cell::new(false),
         }
@@ -222,6 +273,11 @@ impl Snapshots {
         let lock = FileLock::acquire(&self.git_dir.join("freehand.lock"), true)
             .ok()
             .flatten();
+        if lock.is_some() {
+            // Every git call in this repository holds this lock, so an index.lock still here belongs to a git that
+            // died. Left alone it makes every later checkpoint fail, and undo stays off for the session.
+            let _ = fs::remove_file(self.git_dir.join("index.lock"));
+        }
         self.held.set(true);
         let out = f();
         self.held.set(false);
@@ -233,12 +289,29 @@ impl Snapshots {
         self.locked(|| self.git_unlocked(args))
     }
 
+    /// Whether names in the work tree ignore case, found once: an entry with a letter tells (the same file under the
+    /// name with its case swapped); the folder's own name speaks for its parent, as a fallback.
+    fn ignores_case(&self) -> bool {
+        if let Some(found) = self.ignore_case.get() {
+            return found;
+        }
+        let found = ignores_case(&self.workdir);
+        self.ignore_case.set(Some(found));
+        found
+    }
+
     /// A git command in the private repository; `locked` is false only where the caller holds nothing (the nested
     /// repositories are looked at without the lock, as FreeHand does).
     fn git_unlocked(&self, args: &[&str]) -> Result<String, SnapshotError> {
         let mut command = Command::new(GIT[0]);
+        command.args(&GIT[1..]);
+        // The repository sits on FreeHand's home file system. Where the work tree ignores case and that one does not
+        // (a Windows drive in WSL), git must compare names as the work tree does: otherwise a case-only rename looks
+        // like a new file beside the old one, and undo deletes the only copy.
+        if self.ignores_case() {
+            command.args(["-c", "core.ignorecase=true"]);
+        }
         command
-            .args(&GIT[1..])
             .arg(format!("--git-dir={}", self.git_dir.display()))
             .arg(format!("--work-tree={}", self.workdir.display()))
             .args(IDENTITY)
@@ -258,10 +331,15 @@ impl Snapshots {
                     Err(SnapshotError(proc::truncate_chars(shown.trim(), 500)))
                 }
             }
-            Err(RunError::Timeout) => Err(SnapshotError(format!(
-                "snapshot took longer than {TIMEOUT_S}s (too many files?)"
-            ))),
+            Err(RunError::Timeout) => {
+                // The killed git may have left its index.lock behind.
+                let _ = fs::remove_file(self.git_dir.join("index.lock"));
+                Err(SnapshotError(format!(
+                    "snapshot took longer than {TIMEOUT_S}s (too many files?)"
+                )))
+            }
             Err(RunError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.permanent_disabled.set(true);
                 Err(SnapshotError("git is not installed".to_string()))
             }
             Err(RunError::Io(e)) => Err(SnapshotError(e.to_string())),
@@ -457,17 +535,38 @@ impl Snapshots {
 
     /// Record the files as they are before a turn. Returns the commit, or None when undo is unavailable.
     pub fn checkpoint(&mut self, label: &str) -> Option<String> {
-        if self.disabled.is_some() {
+        if self.permanent_disabled.get() {
             return None;
         }
         let label = proc::truncate_chars(label, 200);
         let commit = match self.commit(&format!("before: {label}")) {
             Ok(commit) => commit,
+            Err(e) if e.is_timeout() => {
+                let n = self.consecutive_timeouts.get() + 1;
+                self.consecutive_timeouts.set(n);
+                if n >= 2 {
+                    self.permanent_disabled.set(true);
+                    self.disabled = Some(format!("undo is off for this session: {e}"));
+                } else {
+                    self.disabled = Some(format!(
+                        "undo is off until the next checkpoint succeeds: {e}"
+                    ));
+                }
+                return None;
+            }
             Err(e) => {
-                self.disabled = Some(format!("undo is off for this session: {e}"));
+                self.consecutive_timeouts.set(0);
+                let reason = if self.permanent_disabled.get() {
+                    "for this session"
+                } else {
+                    "until the next checkpoint succeeds"
+                };
+                self.disabled = Some(format!("undo is off {reason}: {e}"));
                 return None;
             }
         };
+        self.consecutive_timeouts.set(0);
+        self.disabled = None;
         let mut entries = self.entry_values(&self.entries());
         let owner = self
             .index
@@ -677,9 +776,13 @@ impl Snapshots {
                 proc::text(&out.stderr).trim(),
                 500,
             ))),
-            Err(RunError::Timeout) => Err(SnapshotError(format!(
-                "snapshot took longer than {TIMEOUT_S}s (too many files?)"
-            ))),
+            Err(RunError::Timeout) => {
+                // The killed git may have left its index.lock behind.
+                let _ = fs::remove_file(self.git_dir.join("index.lock"));
+                Err(SnapshotError(format!(
+                    "snapshot took longer than {TIMEOUT_S}s (too many files?)"
+                )))
+            }
             Err(RunError::Io(e)) => Err(SnapshotError(e.to_string())),
         }
     }
@@ -1449,4 +1552,53 @@ fn append_text(path: &Path, text: &str) -> Result<(), SnapshotError> {
         .map_err(|e| SnapshotError(e.to_string()))?;
     file.write_all(text.as_bytes())
         .map_err(|e| SnapshotError(e.to_string()))
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("handfree-snap-{name}-{}", home::random_hex(6)));
+        let session = root.join("sessions").join("s1");
+        let workdir = root.join("work");
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        fs::write(workdir.join("a.txt"), "one\n").unwrap();
+        (session, workdir)
+    }
+
+    #[test]
+    fn a_stale_index_lock_does_not_stop_the_next_checkpoint() {
+        let (session, workdir) = scratch("stale");
+        let mut snaps = Snapshots::new(&session, &workdir);
+        fs::create_dir_all(&snaps.git_dir).unwrap();
+        let stale = snaps.git_dir.join("index.lock");
+        fs::write(&stale, b"").unwrap();
+
+        let commit = snaps.checkpoint("before a turn");
+
+        assert!(
+            commit.is_some(),
+            "the checkpoint went through: {:?}",
+            snaps.disabled
+        );
+        assert!(!stale.exists(), "the stale lock was cleared");
+        let _ = fs::remove_dir_all(workdir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_timeout_is_transient_and_a_success_turns_undo_back_on() {
+        let (session, workdir) = scratch("transient");
+        let mut snaps = Snapshots::new(&session, &workdir);
+        // One timeout, as a killed git would leave: off until the next checkpoint succeeds, not forever.
+        snaps.disabled = Some(
+            "undo is off until the next checkpoint succeeds: snapshot took longer than 30s".into(),
+        );
+        let commit = snaps.checkpoint("again");
+        assert!(commit.is_some(), "{:?}", snaps.disabled);
+        assert!(snaps.disabled.is_none());
+        let _ = fs::remove_dir_all(workdir.parent().unwrap());
+    }
 }
