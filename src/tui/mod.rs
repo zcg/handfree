@@ -70,9 +70,21 @@ fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
     // ?5522l first: never leave paste events enabled for the next program. Then DisableMouseCapture,
     // cursor::Show, LeaveAlternateScreen. They are written directly so this can be checked without a console; the
     // order is the part that matters.
-    out.write_all(b"[?5522l[?2004l[?1000l[?1006l[?25h[?1049l")?;
+    out.write_all(b"[?5522l[?2004l")?;
+    out.write_all(MOUSE_OFF)?;
+    out.write_all(b"[?25h[?1049l")?;
     out.flush()
 }
+
+/// The mouse modes the interface asks for: button press and release (`?1000`), button motion — a drag — (`?1002`),
+/// and SGR coordinates (`?1006`). Deliberately **not** all-motion (`?1003`): nothing here reacts to a pointer that
+/// moves with no button held, `MouseEventKind::Moved` is ignored, and a terminal that reports every movement floods
+/// the loop with events that each cost a whole frame. `pi` — the harness this one is measured against — writes
+/// these same three and says why: a multiplexer forwards all-motion reports slowly enough to be felt.
+const MOUSE_ON: &[u8] = b"[?1000h[?1002h[?1006h";
+/// The inverse, in the reverse order. It names every mode the old `event::EnableMouseCapture` could have left
+/// behind, `?1003` and `?1015` included, so a session that started before this changed still ends clean.
+const MOUSE_OFF: &[u8] = b"[?1006l[?1015l[?1003l[?1002l[?1000l";
 
 /// The normal way out; a panic hook skips its message when this has been set.
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4117,7 +4129,10 @@ mod terminal_tests {
         let mut out: Vec<u8> = Vec::new();
         restore_terminal(&mut out).expect("writing to a vector cannot fail");
         let text = String::from_utf8(out).expect("the teardown is ASCII");
-        let order = ["[?5522l", "[?2004l", "[?1000l", "[?1006l", "[?25h", "[?1049l"];
+        let order = [
+            "[?5522l", "[?2004l", "[?1006l", "[?1015l", "[?1003l", "[?1002l", "[?1000l", "[?25h",
+            "[?1049l",
+        ];
         let mut last = 0;
         for escape in order {
             assert_eq!(text.matches(escape).count(), 1, "{escape} appears once: {text:?}");
@@ -4125,6 +4140,35 @@ mod terminal_tests {
             assert!(at >= last, "{escape} comes after the one before it: {text:?}");
             last = at;
         }
+    }
+
+    /// The mouse is asked for button motion, and never for all motion: a terminal that reports a pointer moving
+    /// with no button held sends nothing this interface uses, and every report costs a frame.
+    #[test]
+    fn the_mouse_is_asked_for_button_motion_only() {
+        let on = String::from_utf8(MOUSE_ON.to_vec()).expect("ASCII");
+        for mode in ["[?1000h", "[?1002h", "[?1006h"] {
+            assert!(on.contains(mode), "{mode} is asked for: {on:?}");
+        }
+        for mode in ["[?1003h", "[?1015h"] {
+            assert!(!on.contains(mode), "{mode} is not asked for: {on:?}");
+        }
+    }
+
+    /// Every mode the capture could have set is cleared, so a terminal is never left reporting a mouse it no longer
+    /// has a program for.
+    #[test]
+    fn leaving_clears_every_mouse_mode() {
+        let off = String::from_utf8(MOUSE_OFF.to_vec()).expect("ASCII");
+        for mode in ["[?1000l", "[?1002l", "[?1003l", "[?1006l", "[?1015l"] {
+            assert!(off.contains(mode), "{mode} is cleared: {off:?}");
+        }
+        // The mouse modes go in the reverse of the order they were set, as the terminal's own inverse commands do.
+        let order: Vec<usize> = ["[?1006l", "[?1015l", "[?1003l", "[?1002l", "[?1000l"]
+            .iter()
+            .map(|m| off.find(m).expect("present"))
+            .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "reverse order: {off:?}");
     }
 
     /// Entering turns paste events off before anything else, so a terminal that inherited the mode from a program

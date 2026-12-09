@@ -2654,7 +2654,7 @@ impl Interactive {
         // Without this the terminal keeps the wheel for its own scrollback and we never see it, so the pane above
         // the input could not be scrolled at all. `/mouse` turns it off again, for the terminal's own selection.
         if this.mouse {
-            let _ = queue!(out, crossterm::event::EnableMouseCapture);
+            let _ = out.write_all(super::MOUSE_ON);
         }
         let _ = out.flush();
         let (width, height) = terminal::size().unwrap_or((80, 24));
@@ -2739,10 +2739,10 @@ impl Interactive {
         let _ = queue!(
             out,
             crossterm::event::DisableBracketedPaste,
-            crossterm::event::DisableMouseCapture,
             cursor::Show,
             terminal::LeaveAlternateScreen
         );
+        let _ = out.write_all(super::MOUSE_OFF);
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
         // the conversation stays in the terminal's scrollback, as other coding agents leave it
