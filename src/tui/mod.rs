@@ -543,19 +543,37 @@ fn strip_osc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch != '\x1b' || chars.peek() != Some(&']') {
+        // C0 control characters have no printable cell: written raw, BEL rings, BS moves the cursor and CR
+        // rewrites the line. A tab is the one the layout knows how to expand.
+        if ch.is_control() && ch != '\t' && ch != '\x1b' {
+            continue;
+        }
+        if ch != '\x1b' {
             out.push(ch);
             continue;
         }
-        chars.next();
-        while let Some(c) = chars.next() {
-            if c == '\x07' {
-                break;
-            }
-            if c == '\x1b' && chars.peek() == Some(&'\\') {
+        match chars.peek().copied() {
+            // OSC, DCS, SOS, PM and APC run to BEL or ST (ESC backslash): their payload is not text.
+            Some(']' | 'P' | 'X' | '^' | '_') => {
                 chars.next();
-                break;
+                while let Some(c) = chars.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
             }
+            // A two- or three-character escape (ESC 7, ESC ( B, ESC ) 0): none of it is text.
+            Some(c) if c != '[' => {
+                chars.next();
+                if matches!(c, '(' | ')' | '*' | '+' | '-' | '.' | '/') {
+                    chars.next();
+                }
+            }
+            _ => out.push(ch),
         }
     }
     out
@@ -4377,5 +4395,29 @@ mod terminal_tests {
             text.contains("[?1049h"),
             "the alternate screen is entered: {text:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod escape_tests {
+    use super::*;
+
+    #[test]
+    fn control_and_private_sequences_never_reach_the_screen() {
+        // BEL, BS and CR have no cell; OSC (clipboard/title), DCS and APC payloads are not text.
+        let e = '\u{1b}';
+        let st = "\\";
+        let line =
+            format!("a\u{7}b\u{8}c\rD{e}]52;c;ZXZpbA==\u{7}E{e}Ppayload{e}{st}F{e}_apc{e}{st}G");
+        let plain = parse_ansi(&line).text();
+        assert_eq!(plain, "abcDEFG");
+        assert!(!plain.contains('\u{7}') && !plain.contains('\u{8}') && !plain.contains('\r'));
+    }
+
+    #[test]
+    fn a_two_character_escape_is_dropped_but_colour_stays() {
+        let e = '\u{1b}';
+        let parsed = parse_ansi(&format!("{e}(Bnormal {e}[31mred"));
+        assert_eq!(parsed.text(), "normal red");
     }
 }
