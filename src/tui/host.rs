@@ -925,6 +925,12 @@ impl Interactive {
         let (found, problems) = inputs::find_images(&text, &self.cwd, max);
         let caps = crate::capabilities::resolve(&self.agent.cfg);
         let mut problems = problems;
+        if !caps.accepts_images() && !found.is_empty() {
+            problems.push(format!(
+                "{} does not accept images natively; they are saved and passed as local files for bash (or switch models with /model).",
+                caps.model
+            ));
+        }
         for (path, _) in found {
             if images.len() >= caps.max_images {
                 problems.push(format!(
