@@ -3612,3 +3612,97 @@ mod ticket_tests {
         assert!(!valid_ticket_scope("/api/sessions//"));
     }
 }
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    fn server() -> (Server, PathBuf) {
+        let cwd = std::env::temp_dir().join(format!("handfree-auth-{}", home::random_hex(6)));
+        fs::create_dir_all(&cwd).unwrap();
+        let hub = Hub::new(&cwd);
+        let workbench = Arc::new(Workbench::new(Arc::clone(&hub.shared) as Arc<dyn HubApi>));
+        let server = Server {
+            hub,
+            workbench,
+            assets: Arc::new(Assets::load()),
+            port: 43123,
+        };
+        (server, cwd)
+    }
+
+    fn request(port: u16, path: &str) -> Request {
+        let mut headers = HashMap::new();
+        headers.insert("host".into(), format!("127.0.0.1:{port}"));
+        Request {
+            method: "GET".into(),
+            path: path.into(),
+            query: HashMap::new(),
+            headers,
+            body: vec![],
+            close: false,
+        }
+    }
+
+    #[test]
+    fn the_api_needs_a_bearer_not_a_cookie() {
+        let (server, cwd) = server();
+        let token = server.hub.token.clone();
+        let mut r = request(server.port, "/api/state");
+        assert!(!server.allowed(&r, false), "no credential was accepted");
+
+        r.headers.insert(
+            "cookie".into(),
+            format!("freehand_token_{}={token}", server.port),
+        );
+        assert!(!server.allowed(&r, false), "a cookie is not authentication");
+
+        r.headers.remove("cookie");
+        r.headers
+            .insert("authorization".into(), format!("Bearer {token}"));
+        assert!(server.allowed(&r, false));
+
+        r.headers.insert("host".into(), "evil.example".into());
+        assert!(!server.allowed(&r, false), "a foreign Host was accepted");
+
+        drop(server);
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn a_ticket_reads_assets_but_not_the_api() {
+        let (server, cwd) = server();
+        let ticket = server.hub.issue_ticket("/api/sessions/abc/", "");
+        let mut r = request(server.port, "/api/sessions/abc/file");
+        r.query.insert("ticket".into(), ticket.clone());
+        assert!(server.allowed(&r, false));
+
+        r.path = "/api/state".into();
+        assert!(!server.allowed(&r, false), "a ticket read the API");
+
+        r.path = "/api/sessions/abc/export".into();
+        assert!(!server.allowed(&r, false), "a ticket exported the session");
+
+        drop(server);
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn a_changing_request_must_be_json() {
+        let (server, cwd) = server();
+        let token = server.hub.token.clone();
+        let mut r = request(server.port, "/api/state");
+        r.method = "POST".into();
+        r.headers
+            .insert("authorization".into(), format!("Bearer {token}"));
+        assert!(!server.allowed(&r, true));
+        r.headers.insert(
+            "content-type".into(),
+            "application/json; charset=utf-8".into(),
+        );
+        assert!(server.allowed(&r, true));
+
+        drop(server);
+        let _ = fs::remove_dir_all(&cwd);
+    }
+}
