@@ -4103,3 +4103,41 @@ mod draw_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    /// The teardown writes its escapes in the order that matters, and each exactly once. The comment on
+    /// `restore_terminal` says the order is the part that can be checked without a console — this is that check:
+    /// paste events off first (a program that dies with them on breaks the next one), then the mouse, the cursor,
+    /// and the alternate screen last, so the shell's own screen is what is left visible.
+    #[test]
+    fn the_way_out_restores_the_terminal_in_order() {
+        let mut out: Vec<u8> = Vec::new();
+        restore_terminal(&mut out).expect("writing to a vector cannot fail");
+        let text = String::from_utf8(out).expect("the teardown is ASCII");
+        let order = ["[?5522l", "[?2004l", "[?1000l", "[?1006l", "[?25h", "[?1049l"];
+        let mut last = 0;
+        for escape in order {
+            assert_eq!(text.matches(escape).count(), 1, "{escape} appears once: {text:?}");
+            let at = text.find(escape).expect("present");
+            assert!(at >= last, "{escape} comes after the one before it: {text:?}");
+            last = at;
+        }
+    }
+
+    /// Entering turns paste events off before anything else, so a terminal that inherited the mode from a program
+    /// that died mid-paste is not left handing protocol packets to this one.
+    #[test]
+    fn the_way_in_turns_paste_events_off_first() {
+        let mut out: Vec<u8> = Vec::new();
+        enter_terminal(&mut out).expect("writing to a vector cannot fail");
+        let text = String::from_utf8(out).expect("the way in is ASCII");
+        // Each escape is written as ESC `[`, so the sequence starts one character in.
+        let first = text.trim_start_matches(char::from(27u8));
+        assert!(first.starts_with("[?5522l"), "{text:?}");
+        assert!(text.contains("[?2004h"), "bracketed paste is enabled: {text:?}");
+        assert!(text.contains("[?1049h"), "the alternate screen is entered: {text:?}");
+    }
+}
