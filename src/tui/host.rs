@@ -1423,7 +1423,7 @@ impl Interactive {
                     continue;
                 }
                 if item["role"] == "user" {
-                    Self::user(log, p, &text, &[]);
+                    Self::user(log, p, strip_context(&text), &[]);
                 } else {
                     for row in super::markdown::block(&text, log.width.max(8), BRANCH, REST, p) {
                         Self::print(log, &row);
@@ -2641,6 +2641,33 @@ impl Interactive {
         area.height = height as usize;
         area.bar_kind = this.bar_kind;
         this.banner(&mut area.log);
+        // A session opened by id — `handfree resume`, `--resume`, `-c` — arrives with its transcript loaded,
+        // and the screen used to show only the banner: the conversation was there for the model and nowhere
+        // for the person. It is drawn here, under a line that says which session this is.
+        if !this.agent.items.is_empty() {
+            let p = this.palette();
+            let name = this
+                .dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let calls = this
+                .agent
+                .meta
+                .get("model_calls")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            Self::say(
+                &mut area.log,
+                p,
+                &format!(
+                    "Resumed {name} · {calls} model calls · {}",
+                    this.cwd.display()
+                ),
+                "dim",
+            );
+            this.replay(&mut area.log);
+        }
         let mut quit = false;
         loop {
             // Between messages: anything the turn's thread queued while `read` was not looking. `read` drains on
@@ -3255,6 +3282,17 @@ fn strip_terminal_sequences(text: &str) -> String {
     out
 }
 
+/// A user message without the `<context>` block the harness puts in front of the first one: the environment
+/// and the skills are the harness's, not the person's, and replaying them puts a wall of XML where the
+/// conversation should be.
+fn strip_context(text: &str) -> &str {
+    if let Some(rest) = text.strip_prefix("<context>")
+        && let Some(end) = rest.find("</context>")
+    {
+        return rest[end + "</context>".len()..].trim_start_matches(char::is_whitespace);
+    }
+    text
+}
 fn message_text(item: &Value) -> String {
     match &item["content"] {
         Value::String(text) => text.clone(),
@@ -3317,5 +3355,20 @@ fn report(
         Err(Stop::NeedLogin(message)) => {
             events.push(("turn".into(), json!({"ok": false, "text": message})))
         }
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    /// The block the harness writes in front of the first message is plumbing; a resumed session shows the
+    /// person's own words.
+    #[test]
+    fn the_context_block_is_not_replayed() {
+        let text = "<context>\n<environment>cwd: X</environment>\n</context>\n\n你好";
+        assert_eq!(strip_context(text), "你好");
+        assert_eq!(strip_context("你好"), "你好");
+        assert_eq!(strip_context(""), "");
     }
 }
