@@ -1,6 +1,6 @@
 [package]
 name = "handfree"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 license = "MIT"
 description = "Rust port of the FreeHand agent core: one loop, one bash tool"
@@ -10,7 +10,10 @@ name = "handfree"
 path = "src/main.rs"
 
 [dependencies]
-jiff = { version = "1", default-features = false, features = ["std", "tz-system"] }
+# `tz-system` finds the machine's zone; `tzdb-bundle-platform` is what turns its name into rules. Without
+# the second, Windows reports "China Standard Time", the lookup finds no IANA copy of it, and every time the
+# program prints is UTC —  time now(), every journal stamp, every "last used" in the session list.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 libc = "0.2"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 serde_json = { version = "1", features = ["preserve_order"] }

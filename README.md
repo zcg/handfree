@@ -11,7 +11,7 @@ embedded, about 3 MB statically linked on Linux — that starts in milliseconds 
 file to.
 
 ```
-  ⢰⠋⢳       handfree v0.2.5
+  ⢰⠋⢳       handfree v0.2.6
   ⢸ ⡼       Give the model a freehand!
   ⣼⠞⠁       auto/deepseek-v4.1-flash · high
   ⣠⠴⠚⣇⣠⠤⠖⠒⠂    D:\Projects\my-project
@@ -162,6 +162,7 @@ Git, terminals, settings, connections, skills, limits), and per-turn snapshots w
 ```bash
 handfree -p "task" --json     # one JSON event per line, ending with a result line
 handfree -c -p "next"         # continue the latest session in this directory
+handfree resume              # this folder's sessions: when, turns, what it was about; --all for every folder
 handfree --resume ID -p "…"   # by ID prefix; --fork continues in a copy
 handfree -p - < task.md       # the task from stdin
 ```

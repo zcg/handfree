@@ -1436,7 +1436,8 @@ impl Interactive {
         }
     }
 
-    /// /resume [id]: an earlier session of this folder, or (when it has none) every folder's, switched to here.
+    /// /resume [id|all]: an earlier session of this folder, or every folder's with `all` (and when this folder has
+    /// none at all), switched to here.
     fn resume(&mut self, area: &mut InputArea, rest: &str) {
         let p = self.palette();
         if !rest.trim().is_empty() {
@@ -1470,23 +1471,37 @@ impl Interactive {
             }
             return;
         }
-        let mut found: Vec<crate::session::SessionInfo> = crate::session::for_cwd(&self.cwd, true)
-            .into_iter()
-            .filter(|s| s.path != self.dir)
-            .collect();
-        let local = found.len();
-        let everywhere = local == 0;
-        // Every folder's sessions are always offered, not only when this one is short: the browser lists them all,
-        // and a session begun there is exactly the one a person looks for here.
-        for s in crate::session::all_sessions() {
-            if found.len() >= 50 {
-                break;
-            }
-            if s.path != self.dir && !found.iter().any(|f| f.path == s.path) {
-                found.push(s);
-            }
+        // `all` (or `*`) asks for every folder; otherwise this folder's own, which is the list a person means when
+        // two sessions are called the same thing.
+        let wanted_all = matches!(rest.trim(), "all" | "*" | "--all");
+        let mut found: Vec<crate::session::SessionInfo> = if wanted_all {
+            crate::session::all_sessions()
+                .into_iter()
+                .filter(|s| s.path != self.dir)
+                .take(50)
+                .collect()
+        } else {
+            crate::session::for_cwd(&self.cwd, true)
+                .into_iter()
+                .filter(|s| s.path != self.dir)
+                .collect()
+        };
+        // Nothing in this folder: every folder's, rather than "no earlier sessions" for someone who just walked in.
+        let fell_back = found.is_empty() && !wanted_all;
+        if fell_back {
+            found = crate::session::all_sessions()
+                .into_iter()
+                .filter(|s| s.path != self.dir)
+                .take(50)
+                .collect();
         }
-        let mixed = !everywhere && found.len() > local;
+        let elsewhere = crate::session::all_sessions()
+            .into_iter()
+            .filter(|s| {
+                !s.cwd()
+                    .is_some_and(|c| crate::session::same_path(std::path::Path::new(c), &self.cwd))
+            })
+            .count();
         if found.is_empty() {
             Self::say(&mut area.log, p, "No earlier sessions.", "dim");
             return;
@@ -1513,23 +1528,25 @@ impl Interactive {
                 };
                 (
                     title,
-                    format!("{} · {}{} · {} turn(s)", s.id, when, place, s.turns),
+                    format!("{when} · {} turn(s) · {}{place}", s.turns, s.id),
                 )
             })
             .collect();
-        let subtitle = if everywhere {
-            "No session in this folder: every folder's, newest first"
-        } else if mixed {
-            "This folder first, then other folders · Esc cancels"
+        let subtitle = if fell_back {
+            "Nothing in this folder: every folder's, newest first · Esc cancels".to_string()
+        } else if wanted_all {
+            format!("Every folder · {elsewhere} elsewhere · Esc cancels")
+        } else if elsewhere > 0 {
+            format!("This folder · {elsewhere} more elsewhere: /resume all · Esc cancels")
         } else {
-            "This folder · Esc cancels"
+            "This folder · Esc cancels".to_string()
         };
         if let Pick::Row(i) = super::select(
             &mut area.log,
             p,
             &super::Question {
                 title: "Resume a session",
-                subtitle,
+                subtitle: &subtitle,
                 rows: &rows,
                 typed: None,
                 keys: "",

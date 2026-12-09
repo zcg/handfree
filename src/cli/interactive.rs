@@ -174,9 +174,10 @@ fn ask_trust(cwd: &Path) -> Option<bool> {
     }
 }
 
-/// `handfree resume [SESSION] [--fork]`: the same session `--resume` opens, with a list to choose from when no ID
-/// is given. The list is every folder's, this folder's first, as `/resume` and the browser show it; `--all` is still
-/// accepted because it used to be the only way to see them.
+/// `handfree resume [SESSION] [--all] [--fork]`: the same session `--resume` opens, with a list to choose from when
+/// no ID is given. The list is this folder's — a session begun here is the one a person means — and `--all` shows
+/// every folder's, this one's first. With nothing in this folder the list falls back to every folder rather than
+/// telling someone who just arrived that there is nothing to resume.
 pub fn resume(args: &[String]) -> i32 {
     let parsed = match cliargs::parse("resume", args, &[], &["--all", "--fork"]) {
         Ok(parsed) => parsed,
@@ -192,6 +193,7 @@ pub fn resume(args: &[String]) -> i32 {
         );
     }
     let fork = parsed.flag("--fork");
+    let all = parsed.flag("--all");
     let id = match parsed.positional.first() {
         Some(id) => match resolve(id) {
             Ok(id) => id,
@@ -199,17 +201,27 @@ pub fn resume(args: &[String]) -> i32 {
         },
         None => {
             let cwd = std::env::current_dir().unwrap_or_default();
-            let rows = listed(&cwd);
+            let rows = listed(&cwd, all);
             if rows.is_empty() {
                 eprintln!("No sessions yet; `handfree` starts one.");
                 return 1;
             }
+            let elsewhere = session::all_sessions()
+                .into_iter()
+                .filter(|s| {
+                    !s.cwd()
+                        .is_some_and(|c| session::same_path(Path::new(c), &cwd))
+                })
+                .count();
             // As `handfree` itself does: no terminal, no interface. The ids are the way in from a script.
             if !std::io::stdin().is_terminal()
                 || !std::io::stdout().is_terminal()
                 || crossterm::terminal::enable_raw_mode().is_err()
             {
                 print_rows(&rows, &cwd);
+                if !all && elsewhere > 0 {
+                    eprintln!("({elsewhere} more in other folders: `handfree resume --all`)");
+                }
                 eprintln!("handfree resume <ID>");
                 return 2;
             }
@@ -224,13 +236,20 @@ pub fn resume(args: &[String]) -> i32 {
                     .iter()
                     .map(|s| (s.id.clone(), detail_here(s, &cwd)))
                     .collect();
-                let subtitle = "Every session, this folder's first, most recently used first.";
+                let subtitle = if all || elsewhere == 0 {
+                    format!("{} session(s), most recently used first.", rows.len())
+                } else {
+                    format!(
+                        "This folder · {} more in other folders: `handfree resume --all`",
+                        elsewhere
+                    )
+                };
                 tui::select(
                     &mut tui::ScreenLog::new(),
                     palette,
                     &tui::Question {
                         title: "Resume a session",
-                        subtitle,
+                        subtitle: &subtitle,
                         rows: &choices,
                         typed: None,
                         keys: "",
@@ -285,18 +304,25 @@ fn resolve(prefix: &str) -> Result<String, i32> {
 
 /// What the picker and the non-terminal listing show for a session: the same id, relative time and title that
 /// `handfree sessions list` prints, in the order it prints them.
-fn listed(cwd: &Path) -> Vec<session::SessionInfo> {
+fn listed(cwd: &Path, all: bool) -> Vec<session::SessionInfo> {
     let sessions = session::all_sessions();
-    // Everything, this folder's sessions first: they are the ones the person was in.
     let (here, elsewhere): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|s| {
         s.cwd()
             .is_some_and(|c| session::same_path(Path::new(c), cwd))
     });
-    here.into_iter().chain(elsewhere).collect()
+    if all {
+        // Every folder's, this one's first: they are the ones the person was in.
+        return here.into_iter().chain(elsewhere).collect();
+    }
+    if here.is_empty() {
+        // Nothing here: every folder's, rather than "nothing to resume" for someone who just walked in.
+        return elsewhere;
+    }
+    here
 }
 
-/// `detail`, with the folder named when it is not the one the command was run in: every folder's sessions are
-/// listed, and two of them can share a title.
+/// `detail`, with the folder named when it is not the one the command was run in: `--all` lists every folder's, and
+/// two of them can share a title.
 fn detail_here(s: &session::SessionInfo, cwd: &Path) -> String {
     let base = detail(s);
     match s.cwd() {
@@ -312,6 +338,8 @@ fn detail_here(s: &session::SessionInfo, cwd: &Path) -> String {
     }
 }
 
+/// What one row says: when it was last used, how many turns it ran, and what it was about — the three things that
+/// tell two sessions in the same folder apart.
 fn detail(s: &session::SessionInfo) -> String {
     let when = crate::home::local_time(s.updated).minutes();
     let title: String = if s.title.is_empty() {
@@ -319,7 +347,12 @@ fn detail(s: &session::SessionInfo) -> String {
     } else {
         s.title.chars().take(60).collect()
     };
-    format!("{when}  {title}")
+    let turns = match s.turns {
+        0 => "no turns yet".to_string(),
+        1 => "1 turn".to_string(),
+        n => format!("{n} turns"),
+    };
+    format!("{when} · {turns} · {title}")
 }
 
 fn print_rows(rows: &[session::SessionInfo], cwd: &Path) {

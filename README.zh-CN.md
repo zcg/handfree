@@ -9,7 +9,7 @@ handfree 是微软 FreeHand 代理内核的完整 Rust 重写：一个循环，�
 启动只要毫秒，拷到哪里都能跑。
 
 ```
-  ⢰⠋⢳       handfree v0.2.5
+  ⢰⠋⢳       handfree v0.2.6
   ⢸ ⡼       Give the model a freehand!
   ⣼⠞⠁       auto/deepseek-v4.1-flash · high
   ⣠⠴⠚⣇⣠⠤⠖⠒⠂    D:\Projects\my-project
@@ -152,6 +152,7 @@ handfree web --port 9000
 ```bash
 handfree -p "任务" --json     # 每行一个 JSON 事件，最后一行是结果
 handfree -c -p "接着来"       # 续接本目录最近一次会话
+handfree resume              # 本目录的会话：时间、轮数、在做什么；--all 看全部目录
 handfree --resume ID -p "…"   # 按 ID 前缀；加 --fork 在副本里继续
 handfree -p - < task.md       # 任务从 stdin 读
 ```
