@@ -2686,6 +2686,7 @@ impl Interactive {
     pub fn run_with(this: &mut Interactive, mut area: InputArea) -> i32 {
         platform::console_utf8();
         super::install_panic_hook();
+        crate::models::refresh_catalog_in_background();
         let mut out = std::io::stdout();
         let _ = terminal::enable_raw_mode();
         let _ = super::enter_terminal(&mut out);

@@ -199,6 +199,9 @@ pub fn main(argv: Vec<String>) -> i32 {
         eprintln!("{problem}");
         return 2;
     }
+    // A model released after this build is understood through its provider's list and the catalog: refresh the
+    // catalog in the background once a day, never blocking this command on the network.
+    crate::models::refresh_catalog_in_background();
     if let Some((run, usage)) = argv.first().and_then(|name| subcommand(name)) {
         let rest = &argv[1..];
         if !usage.is_empty() && rest.iter().any(|a| a == "-h" || a == "--help") {

@@ -29,6 +29,32 @@ fn http_text(e: HttpFail) -> String {
     e.to_string()
 }
 
+/// The modalities a provider's model list publishes, in the shape the cache keeps: `["text", "image", ...]`.
+///
+/// A service may say `modalities.input`, `input_modalities`, or just `attachment: true` (the catalog's word for an
+/// image-capable model); each is read where it appears, and a missing answer stays missing rather than guessed.
+fn provider_modalities(m: &Value) -> Value {
+    if let Some(list) = m["modalities"]["input"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        return Value::Array(list.clone());
+    }
+    if let Some(list) = m["input_modalities"].as_array().filter(|a| !a.is_empty()) {
+        return Value::Array(list.clone());
+    }
+    if let Some(list) = m["architecture"]["input_modalities"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        return Value::Array(list.clone());
+    }
+    if m["attachment"].as_bool() == Some(true) {
+        return json!(["text", "image"]);
+    }
+    Value::Null
+}
+
 fn write_cache(data: &Value) -> Result<(), String> {
     let path = home::home().join("models.json");
     home::atomic_write_json(&path, data)
@@ -66,7 +92,8 @@ fn anthropic_models(key: &str, base: &str) -> Result<Vec<Value>, String> {
             }
         };
         for m in page["data"].as_array().into_iter().flatten() {
-            models.push(json!({"slug": m["id"], "display_name": m["display_name"], "context_window": m["max_input_tokens"], "visibility": "list"}));
+            models.push(json!({"slug": m["id"], "display_name": m["display_name"], "context_window": m["max_input_tokens"], "visibility": "list",
+                               "input_modalities": provider_modalities(m)}));
         }
         match (page["has_more"].as_bool(), page["last_id"].as_str()) {
             (Some(true), Some(last)) => after = Some(last.to_string()),
@@ -103,6 +130,7 @@ pub fn refresh_models(
                         "slug": m["id"],
                         "display_name": first(&[&m["name"], &m["display_name"]]),
                         "context_window": first(&[&m["context_window"], &m["context_length"], &m["max_model_len"], &m["input_token_limit"], &m["top_provider"]["context_length"]]),
+                        "input_modalities": provider_modalities(m),
                     })
                 })
                 .collect(),
@@ -135,7 +163,13 @@ pub fn refresh_models(
         .and_then(Value::as_object)
         .is_some_and(|old| *old == known);
     if !same {
-        write_cache(&json!({"fetched": home::now(), "models": known}))?;
+        // Keep `catalog_synced`: it is what the background refresh measures its 24 hours from, and losing it here
+        // would make every later start fetch the catalog again.
+        let mut cache = json!({"fetched": home::now(), "models": known});
+        if let Some(synced) = settings::models_cache().get("catalog_synced").cloned() {
+            cache["catalog_synced"] = synced;
+        }
+        write_cache(&cache)?;
     }
     Ok(models)
 }
@@ -147,6 +181,40 @@ fn number(v: &Value) -> Option<f64> {
 /// Syncs model context windows and per-token pricing from an external JSON catalog (default models.dev) into
 /// models.json. Returns how many model entries were updated; 0 when catalog sync is disabled.
 pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
+    sync_catalog_into(url, "catalog_synced")
+}
+
+/// How long a catalog sync is trusted before a background one is worth starting.
+pub const CATALOG_FRESH_S: f64 = 24.0 * 3600.0;
+
+/// Syncs the catalog when the last one is older than `CATALOG_FRESH_S`, at most once per process, and never
+/// blocks the caller on the network: the result lands in models.json for the next capability lookup.
+///
+/// This is what makes a model released after this build understood: its provider lists it, and the catalog says
+/// what it takes. A missing or failed sync changes nothing, and a model nobody lists stays `unknown`.
+pub fn refresh_catalog_in_background() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let settings = settings::load_settings();
+        if matches!(settings.get("model_catalog_url"), Some(v) if !truthy(v)) {
+            return; // the person turned it off
+        }
+        let last = settings::models_cache()
+            .get("catalog_synced")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if home::now() - last < CATALOG_FRESH_S {
+            return;
+        }
+        std::thread::spawn(|| {
+            let _ = sync_catalog(None);
+        });
+    });
+}
+
+/// `sync_catalog`, recording when it ran under `stamp` so a background refresh can tell how old it is.
+fn sync_catalog_into(url: Option<&str>, stamp: &str) -> Result<usize, String> {
     let settings = settings::load_settings();
     let target = match url {
         Some(u) => u.to_string(),
@@ -183,6 +251,19 @@ pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
                             .map_or_else(|| pyjson::default(name), str::to_string)
                     ),
                 );
+            }
+            let modalities = info
+                .get("modalities")
+                .and_then(|m| m.get("input"))
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .cloned()
+                .or_else(|| {
+                    (info.get("attachment").and_then(Value::as_bool) == Some(true))
+                        .then(|| vec![json!("text"), json!("image")])
+                });
+            if let Some(modalities) = modalities {
+                entry.insert("input_modalities".into(), Value::Array(modalities));
             }
             if let Some(ctx) = info
                 .get("limit")
@@ -228,6 +309,8 @@ pub fn sync_catalog(url: Option<&str>) -> Result<usize, String> {
         known.insert(slug.clone(), merged);
     }
     let now = home::now();
-    write_cache(&json!({"fetched": now, "catalog_synced": home::now(), "models": known}))?;
+    let mut data = json!({"fetched": now, "models": known});
+    data[stamp] = json!(now);
+    write_cache(&data)?;
     Ok(updates.len())
 }

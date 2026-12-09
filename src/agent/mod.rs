@@ -2276,7 +2276,8 @@ impl Agent {
             // A rejected image poisons every later request, crash resumes included: drop the attachments and go on.
             if err.status == 400 {
                 let note = format!(
-                    "[harness] the API rejected an attached image (HTTP 400), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: {}",
+                    "[harness] the API rejected an attached image (HTTP 400), so every image attached so far was removed from your transcript. The files are still under {}; inspect them with bash (Pillow, tesseract, ffmpeg) before viewing them, or ask the person to switch models. Error: {}",
+                    self.h.join("images").display(),
                     clipped(1000)
                 );
                 self.append_note(&note);

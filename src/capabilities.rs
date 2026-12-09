@@ -1,9 +1,11 @@
 //! What the current model accepts as input, for the prompt and for the attachment gates.
 //!
-//! The source of truth is, in order: an explicit `model_options[model]` / `model_capabilities` override, the
-//! `input_modalities` a catalog cached in models.json, the bundled model-metadata.json, and finally a small built-in
-//! table of well-known vision families. Unknown is not the same as "no": an unadvertised model is allowed to try,
-//! and the existing image-strip path handles an API that turns out to reject the part.
+//! What the provider and the catalog say is the source of truth: an explicit `model_options[model]` /
+//! `model_capabilities` override, then the `input_modalities` the provider's model list and the catalog wrote into
+//! models.json, then the bundled model-metadata.json, and only then a small built-in table of well-known families as
+//! a last resort. Nothing here makes a network call: the picker and the catalog sync fill models.json, and a model
+//! released after this build is understood once its provider lists it. Unknown is not the same as "no": an
+//! unadvertised model is allowed to try, and the existing image-strip path handles an API that rejects the part.
 
 use crate::config::Config;
 use crate::modelmetadata;
@@ -127,20 +129,15 @@ impl ModelCapabilities {
         };
         let behavior = match self.images {
             Support::Yes => {
-                "Images the person attaches are already in this conversation and you can see them. \
-                 To view another image, add it as the image part named in the instruction above to the transcript. \
-                 To show an image to the person, write it in the workspace and mention its path (the web page previews it)."
+                "Images the person attaches are already in this conversation and you can see them.                  Look at an attached image yourself first: your reading is usually the fastest and the richest, and                  it is what the person expects. When the question is fine-grained (exact text, pixel coordinates,                  a measurement, a table), also inspect the saved file with bash (Pillow, tesseract, ffmpeg) and                  compare the two readings before answering; say so when they disagree.                  To view another image, add it as the image part named in the instruction above to the transcript.                  To show an image to the person, write it in the workspace and mention its path (the web page previews it)."
                     .to_string()
             }
             Support::No => {
-                "Images the person attaches are saved as local files, and a note beside the message gives the path. \
-                 Inspect them with bash (Pillow, tesseract, ffmpeg), or ask the person to switch to a vision model. \
-                 Do not add an image part: this model will reject it."
+                "Images the person attaches are saved as local files, and a note beside the message gives the path.                  Inspect them with bash (Pillow, tesseract, ffmpeg), or ask the person to switch to a vision model.                  Do not add an image part: this model will reject it."
                     .to_string()
             }
             Support::Unknown => {
-                "Images are sent natively when attached; if the API rejects one, the harness removes it and keeps the \
-                 saved file for local inspection. To view another image, add it as the image part named above."
+                "Images are sent natively when attached; if the API rejects one, the harness removes it and keeps the                  saved file for local inspection. Look at the image yourself first; use bash for exact text or pixels.                  To view another image, add it as the image part named above."
                     .to_string()
             }
         };
@@ -243,15 +240,32 @@ fn apply_config(cfg: &Config, model: &str, caps: &mut ModelCapabilities) -> bool
 fn cached_modalities(model: &str) -> Option<(Support, Support, Support, &'static str)> {
     let base = crate::pricing::base_model(model);
     let cache = settings::models_cache();
-    for name in [model, base.as_str()] {
-        if let Some(value) = cache
-            .get("models")
-            .and_then(|m| m.get(name))
-            .and_then(|e| e.get("input_modalities"))
-            .and_then(modalities)
-        {
-            return Some((value.0, value.1, value.2, "models.json"));
+    let entries = cache.get("models").and_then(Value::as_object);
+    if let Some(entries) = entries {
+        for name in [model, base.as_str()] {
+            if let Some(value) = entries
+                .get(name)
+                .and_then(|e| e.get("input_modalities"))
+                .and_then(modalities)
+            {
+                return Some((value.0, value.1, value.2, "models.json"));
+            }
         }
+        // A provider or gateway may key the same model as `vendor/model`, `model:free`, or with a date suffix.
+        // Match the final path segment, case-insensitively, then a date suffix, before giving up.
+        for (key, entry) in entries {
+            let short = key.rsplit('/').next().unwrap_or(key);
+            let short = short.split(':').next().unwrap_or(short);
+            for candidate in [model, base.as_str()] {
+                if date_matches(short, candidate)
+                    && let Some(value) = entry.get("input_modalities").and_then(modalities)
+                {
+                    return Some((value.0, value.1, value.2, "models.json"));
+                }
+            }
+        }
+    }
+    for name in [model, base.as_str()] {
         if let Some(value) = modelmetadata::lookup(name)
             .get("input_modalities")
             .and_then(modalities)
@@ -260,6 +274,17 @@ fn cached_modalities(model: &str) -> Option<(Support, Support, Support, &'static
         }
     }
     None
+}
+
+/// `name` is `candidate`, `Candidate`, or `candidate-20250101` (a dated snapshot), not a longer different id.
+fn date_matches(name: &str, candidate: &str) -> bool {
+    if name.eq_ignore_ascii_case(candidate) {
+        return true;
+    }
+    let Some(rest) = name.get(candidate.len()..) else {
+        return false;
+    };
+    rest.starts_with('-') && !rest[1..].is_empty() && rest[1..].chars().all(|c| c.is_ascii_digit())
 }
 
 fn modalities(value: &Value) -> Option<(Support, Support, Support)> {
@@ -290,25 +315,11 @@ fn modalities(value: &Value) -> Option<(Support, Support, Support)> {
     ))
 }
 
-/// A deliberately small fallback for the families whose vision support is not a guess. Unknown stays unknown;
-/// a false "no" would stop a working model from receiving an image.
+/// A deliberately small fallback for families whose vision support is well known. It only ever says **Yes**;
+/// a family it does not recognise stays `Unknown`, because a hardcoded "no" would stop a model released later from
+/// receiving an image. An authoritative "no" comes only from the provider, the catalog or an explicit override.
 fn heuristic(model: &str) -> (Support, Support, Support) {
     let m = model.to_ascii_lowercase();
-    let known_text_only = [
-        "gpt-3.5",
-        "text-davinci",
-        "claude-2",
-        "claude-instant",
-        "deepseek-chat",
-        "deepseek-reasoner",
-        "deepseek-v3",
-        "deepseek-v4",
-        "deepseek-r1",
-        "gpt-oss",
-    ];
-    if known_text_only.iter().any(|name| m.contains(name)) {
-        return (Support::No, Support::No, Support::No);
-    }
     let vision = [
         "gpt-4o",
         "gpt-4.1",
@@ -354,7 +365,7 @@ fn heuristic(model: &str) -> (Support, Support, Support) {
     if vision.iter().any(|name| m.contains(name)) {
         return (Support::Yes, Support::No, Support::Unknown);
     }
-    (Support::Unknown, Support::No, Support::Unknown)
+    (Support::Unknown, Support::Unknown, Support::Unknown)
 }
 
 #[cfg(test)]
@@ -382,6 +393,7 @@ mod tests {
                 "{model}"
             );
         }
+        // A hardcoded "no" is not authoritative: without provider/catalog data these stay unknown.
         for model in [
             "gpt-3.5-turbo",
             "claude-2.1",
@@ -390,7 +402,7 @@ mod tests {
         ] {
             assert_eq!(
                 resolve(&config(json!({"model": model}))).images,
-                Support::No,
+                Support::Unknown,
                 "{model}"
             );
         }
@@ -398,6 +410,63 @@ mod tests {
             resolve(&config(json!({"model": "nonesuch-model"}))).images,
             Support::Unknown
         );
+    }
+
+    #[test]
+    fn the_catalog_shape_the_provider_writes_is_understood() {
+        // `modalities.input` from models.dev is what sync_catalog stores as input_modalities.
+        let (images, video, audio) = modalities(&json!(["text", "image", "pdf"])).expect("a list");
+        assert_eq!(
+            (images, video, audio),
+            (Support::Yes, Support::No, Support::No)
+        );
+        let (images, video, audio) = modalities(&json!(["text"])).expect("a list");
+        assert_eq!(
+            (images, video, audio),
+            (Support::No, Support::No, Support::No)
+        );
+    }
+
+    #[test]
+    fn models_json_is_authoritative_for_a_model_this_build_never_heard_of() {
+        let scratch = crate::settings::test_home::scratch_home("caps-cache");
+        let path = scratch.dir.join("home/models.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"models":{"brand-new-model":{"input_modalities":["text","image","video"]}}}"#,
+        )
+        .unwrap();
+        let caps = resolve(&config(json!({"model": "brand-new-model"})));
+        assert_eq!(caps.images, Support::Yes);
+        assert_eq!(caps.video, Support::Yes);
+        assert_eq!(caps.audio, Support::No);
+        assert_eq!(caps.source, "models.json");
+        let _ = std::fs::remove_dir_all(&scratch.dir);
+    }
+
+    #[test]
+    fn a_prefixed_or_dated_cache_key_still_matches() {
+        let scratch = crate::settings::test_home::scratch_home("caps-match");
+        let path = scratch.dir.join("home/models.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"models":{
+                "openrouter/anthropic/claude-sonnet-4-5":{"input_modalities":["text","image"]},
+                "gpt-5.5-20260101":{"input_modalities":["text","image"]},
+                "qwen/qwen3-vl:free":{"input_modalities":["text","image"]}
+            }}"#,
+        )
+        .unwrap();
+        for model in ["claude-sonnet-4-5", "gpt-5.5", "qwen3-vl"] {
+            assert_eq!(
+                resolve(&config(json!({"model": model}))).images,
+                Support::Yes,
+                "{model}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&scratch.dir);
     }
 
     #[test]
@@ -431,7 +500,11 @@ mod tests {
         let path = std::path::Path::new("images/0001.png");
         let native = resolve(&config(json!({"model": "gpt-4o"}))).image_part(png, path);
         assert_eq!(native["type"], "input_image");
-        let local = resolve(&config(json!({"model": "deepseek-chat"}))).image_part(png, path);
+        let local = resolve(&config(json!({
+            "model": "deepseek-chat",
+            "model_capabilities": {"images": false}
+        })))
+        .image_part(png, path);
         assert_eq!(local["type"], "input_text");
         assert!(local["text"].as_str().unwrap().contains("images/0001.png"));
     }
@@ -444,11 +517,15 @@ mod tests {
         assert!(block.contains("images: supported"));
         assert!(block.contains("video: not supported"));
         assert!(block.contains("png, jpeg, gif, webp"));
+        assert!(block.contains("Look at an attached image yourself first"));
     }
 
     #[test]
     fn a_text_only_model_is_told_not_to_ask_for_images() {
-        let caps = resolve(&config(json!({"model": "deepseek-chat"})));
+        let caps = resolve(&config(json!({
+            "model": "deepseek-chat",
+            "model_capabilities": {"images": false}
+        })));
         assert!(!caps.accepts_images());
         assert!(
             caps.prompt_block()
