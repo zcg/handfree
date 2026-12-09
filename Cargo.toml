@@ -2,6 +2,7 @@
 name = "handfree"
 version = "0.2.9"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "Rust port of the FreeHand agent core: one loop, one bash tool"
 
