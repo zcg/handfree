@@ -6,8 +6,9 @@
 //!
 //! Whoever can call this API can run commands as you, so three things keep it to the person who started it:
 //! - it listens on 127.0.0.1 only;
-//! - every request needs the token made at startup. The address `handfree web` opens carries it once; the page
-//!   then holds it in a cookie that other sites cannot send (SameSite=Strict) or read (HttpOnly);
+//! - every API request needs the token made at startup. The address `handfree web` opens carries it once; the page
+//!   keeps it in this origin's storage and sends it in an Authorization header. URLs the browser loads itself
+//!   (images, PDFs, EventSource, the UI bootstrap) use short-lived, path-scoped tickets instead;
 //! - the Host header must be this server's own, so a foreign name that was pointed at 127.0.0.1 (DNS rebinding) is
 //!   refused, and a request that changes something must come from this server's own page (Origin).
 
@@ -54,8 +55,9 @@ macro_rules! page {
     };
 }
 
-const PAGE_FILES: [(&str, &str, &[u8]); 23] = [
+const PAGE_FILES: [(&str, &str, &[u8]); 24] = [
     page!("index.html", "html"),
+    page!("auth.js", "js"),
     page!("app.js", "js"),
     page!("app.css", "css"),
     page!("favicon.svg", "svg"),
@@ -127,12 +129,6 @@ fn themed(page: &[u8]) -> Vec<u8> {
         }
         None => page.to_vec(),
     }
-}
-
-// Browsers keep cookies per host, not per port: each server names its own, or a second `handfree web` would sign
-// the first one's pages out.
-fn cookie_name(port: u16) -> String {
-    format!("freehand_token_{port}")
 }
 
 const PING: Duration = Duration::from_secs(15);
@@ -666,9 +662,83 @@ fn linked_file_action(path: &Path, action: &str, browser_url: &str, editor: &str
 
 // ---- the hub: what one server process holds ---------------------------------------------------------------------- //
 
+/// A short-lived value for one GET scope, so an image/PDF/EventSource URL need not carry the session token.
+const TICKET_TTL: Duration = Duration::from_secs(1800);
+const TICKET_ROUTES: [&str; 5] = ["images", "queued-images", "file", "pdf", "events"];
+
+#[derive(Default)]
+struct Tickets {
+    inner: Mutex<HashMap<String, (String, std::time::Instant)>>,
+}
+
+impl Tickets {
+    fn issue(&self, scope: &str, held: &str) -> String {
+        self.issue_for(scope, held, TICKET_TTL)
+    }
+
+    fn issue_for(&self, scope: &str, held: &str, ttl: Duration) -> String {
+        let now = std::time::Instant::now();
+        let mut tickets = lock(&self.inner);
+        tickets.retain(|_, (_, expires)| *expires > now);
+        let ticket = if !held.is_empty() && tickets.get(held).is_some_and(|(s, _)| s == scope) {
+            held.to_string()
+        } else {
+            token_urlsafe(24)
+        };
+        tickets.insert(ticket.clone(), (scope.to_string(), now + ttl));
+        ticket
+    }
+
+    fn allows(&self, ticket: &str, path: &str) -> bool {
+        let now = std::time::Instant::now();
+        let scope = {
+            let mut tickets = lock(&self.inner);
+            match tickets.get(ticket) {
+                Some((scope, expires)) if *expires > now => scope.clone(),
+                Some(_) => {
+                    tickets.remove(ticket);
+                    return false;
+                }
+                None => return false,
+            }
+        };
+        if scope == "/api/workbench/bootstrap.js" {
+            return path == scope;
+        }
+        let Some(sid) = scope
+            .strip_prefix("/api/sessions/")
+            .and_then(|s| s.strip_suffix('/'))
+        else {
+            return false;
+        };
+        if sid.is_empty() {
+            return false;
+        }
+        let Some(rest) = path.strip_prefix(&scope) else {
+            return false;
+        };
+        let route = rest.split('/').next().unwrap_or_default();
+        TICKET_ROUTES.contains(&route)
+    }
+}
+
+fn valid_ticket_scope(scope: &str) -> bool {
+    scope == "/api/workbench/bootstrap.js"
+        || scope
+            .strip_prefix("/api/sessions/")
+            .and_then(|s| s.strip_suffix('/'))
+            .is_some_and(|sid| {
+                !sid.is_empty()
+                    && sid
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            })
+}
+
 pub struct Hub {
     cwd: PathBuf,
     token: String,
+    tickets: Tickets,
     shared: Arc<HubShared>,
     signin: Mutex<Map<String, Value>>,
     build: Arc<Mutex<String>>,
@@ -743,6 +813,7 @@ impl Hub {
         Arc::new(Hub {
             cwd,
             token: token_urlsafe(24),
+            tickets: Tickets::default(),
             shared: Arc::clone(&shared),
             signin: Mutex::new(Map::new()),
             build: Arc::clone(&shared.build),
@@ -755,6 +826,14 @@ impl Hub {
 
     fn controllers(&self) -> &Mutex<HashMap<String, Arc<Controller>>> {
         &self.shared.controllers
+    }
+
+    fn issue_ticket(&self, scope: &str, held: &str) -> String {
+        self.tickets.issue(scope, held)
+    }
+
+    fn ticket_allows(&self, ticket: &str, path: &str) -> bool {
+        self.tickets.allows(ticket, path)
     }
 
     pub fn busy(&self) -> bool {
@@ -1907,18 +1986,21 @@ impl Server {
         ]
     }
 
-    /// The three checks that keep the API to the person who started it.
-    fn allowed(&self, request: &Request, changing: bool) -> bool {
+    /// The Host header must be this server's own, before any static file is served too (DNS rebinding).
+    fn own_host(&self, request: &Request) -> bool {
         let host = request
             .headers
             .get("host")
             .map(String::as_str)
             .unwrap_or_default();
-        if !self
-            .own_origin()
+        self.own_origin()
             .iter()
             .any(|o| o == &format!("http://{host}"))
-        {
+    }
+
+    /// The checks that keep the API to the person who started it.
+    fn allowed(&self, request: &Request, changing: bool) -> bool {
+        if !self.own_host(request) {
             return false;
         }
         if let Some(origin) = request.headers.get("origin")
@@ -1936,20 +2018,13 @@ impl Server {
         {
             return false; // a plain form posted from another page cannot be JSON
         }
-        let cookie = cookie_name(self.port);
-        let mut given = String::new();
-        for part in request
-            .headers
-            .get("cookie")
-            .map(String::as_str)
-            .unwrap_or_default()
-            .split(';')
+        if !changing
+            && let Some(ticket) = request.query.get("ticket")
+            && self.hub.ticket_allows(ticket, &request.path)
         {
-            let (name, value) = part.trim().split_once('=').unwrap_or((part.trim(), ""));
-            if name == cookie {
-                given = value.to_string();
-            }
+            return true; // EventSource, images, PDF frames and downloads cannot set headers
         }
+        let mut given = String::new();
         if let Some(bearer) = request
             .headers
             .get("authorization")
@@ -1993,43 +2068,24 @@ impl Server {
     }
 
     fn get(&self, stream: &mut TcpStream, request: Request) {
-        if request.path == "/" && request.query.contains_key("token") {
-            // The address `handfree web` opened: keep the token, drop it.
-            let ok = same_secret(
-                request
-                    .query
-                    .get("token")
-                    .map(String::as_str)
-                    .unwrap_or_default(),
-                &self.hub.token,
+        // The Host check comes before every static file too: a foreign name pointed at loopback must not read them.
+        if !self.own_host(&request) {
+            self.reply(
+                stream,
+                Response::text(403, "Not this server's host.\n"),
+                request.close,
             );
-            let host = request
-                .headers
-                .get("host")
-                .map(String::as_str)
-                .unwrap_or_default();
-            let ok = ok
-                && self
-                    .own_origin()
-                    .iter()
-                    .any(|o| o == &format!("http://{host}"));
-            let cookie = format!(
-                "{}={}; HttpOnly; SameSite=Strict; Path=/",
-                cookie_name(self.port),
-                self.hub.token
-            );
-            let response = if ok {
-                Response::text(303, "")
-                    .header("Location", "/")
-                    .header("Set-Cookie", &cookie)
-            } else {
-                Response::text(403, "This link is not valid for the running server.\n")
-            };
-            self.reply(stream, response, request.close);
             return;
         }
-        if !self.allowed(&request, false) {
-            self.reply(stream, Response::text(403, "Open handfree with the address `handfree web` printed; this one carries no sign-in.\n"), request.close);
+        if request.path == "/"
+            && let Some(token) = request.query.get("token")
+            && !same_secret(token, &self.hub.token)
+        {
+            self.reply(
+                stream,
+                Response::text(403, "This link is not valid for the running server.\n"),
+                request.close,
+            );
             return;
         }
         if let Some((kind, data)) = self.assets.get(&request.path) {
@@ -2043,6 +2099,10 @@ impl Server {
                 "default-src 'self'; img-src 'self' data: blob: https://www.google.com https://*.gstatic.com; frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'",
             );
             self.reply(stream, response, request.close);
+            return;
+        }
+        if !self.allowed(&request, false) {
+            self.reply(stream, Response::text(403, "Open handfree with the address `handfree web` printed; this one carries no sign-in.\n"), request.close);
             return;
         }
         // `route` yields an empty list for a path it does not split, so the parts are checked before they are
@@ -2084,6 +2144,14 @@ impl Server {
             return Err(ApiError::new(404, "Not found."));
         };
         let body = match parts.as_slice() {
+            ["api", "ticket"] => {
+                let scope = q.get("scope").cloned().unwrap_or_default();
+                if !valid_ticket_scope(&scope) {
+                    return Err(ApiError::new(400, "That scope cannot receive a ticket."));
+                }
+                let held = q.get("held").cloned().unwrap_or_default();
+                json!({"ticket": hub.issue_ticket(&scope, &held), "expires_in": TICKET_TTL.as_secs()})
+            }
             ["api", "workbench", "bootstrap.js"] => {
                 let values = pyjson::default(&Value::Object(workbench::state_read()))
                     .replace('<', "\\u003c");
@@ -2222,7 +2290,12 @@ impl Server {
             }
             ["api", "sessions", sid] => {
                 let c = hub.controller(sid)?;
-                json!({"state": c.state(), "history": control::history(&c.dir)})
+                json!({
+                    "state": c.state(),
+                    "history": control::history(&c.dir),
+                    "asset_ticket": hub.issue_ticket(&format!("/api/sessions/{sid}/"), ""),
+                    "asset_ticket_expires_in": TICKET_TTL.as_secs(),
+                })
             }
             [
                 "api",
@@ -3460,5 +3533,82 @@ mod tests {
         );
         assert!(route("/a/b/c/d", 3).is_none());
         assert!(route("/api/model-icons", 2).is_some());
+    }
+}
+
+#[cfg(test)]
+mod ticket_tests {
+    use super::*;
+
+    #[test]
+    fn a_ticket_allows_only_its_scope_and_asset_routes() {
+        let tickets = Tickets::default();
+        let ticket = tickets.issue("/api/sessions/abc/", "");
+        for path in [
+            "/api/sessions/abc/images/1.png",
+            "/api/sessions/abc/queued-images/1.png",
+            "/api/sessions/abc/file",
+            "/api/sessions/abc/pdf",
+            "/api/sessions/abc/events",
+        ] {
+            assert!(tickets.allows(&ticket, path), "refused: {path}");
+        }
+        for path in [
+            "/api/sessions/abc/context",
+            "/api/sessions/abc/export",
+            "/api/sessions/abc/download",
+            "/api/sessions/other/images/1.png",
+            "/api/ticket",
+        ] {
+            assert!(!tickets.allows(&ticket, path), "allowed: {path}");
+        }
+    }
+
+    #[test]
+    fn a_bootstrap_ticket_is_exact() {
+        let tickets = Tickets::default();
+        let ticket = tickets.issue("/api/workbench/bootstrap.js", "");
+        assert!(tickets.allows(&ticket, "/api/workbench/bootstrap.js"));
+        assert!(!tickets.allows(&ticket, "/api/workbench/bootstrap.js?x=1"));
+        assert!(!tickets.allows(&ticket, "/api/state"));
+    }
+
+    #[test]
+    fn a_held_ticket_is_renewed_only_for_its_scope() {
+        let tickets = Tickets::default();
+        let first = tickets.issue("/api/sessions/abc/", "");
+        assert_eq!(tickets.issue("/api/sessions/abc/", &first), first);
+        assert_ne!(tickets.issue("/api/sessions/other/", &first), first);
+    }
+
+    #[test]
+    fn an_expired_ticket_is_refused() {
+        let tickets = Tickets::default();
+        let ticket = tickets.issue_for(
+            "/api/sessions/abc/",
+            "",
+            std::time::Duration::from_millis(1),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!tickets.allows(&ticket, "/api/sessions/abc/events"));
+    }
+
+    #[test]
+    fn the_page_loads_auth_js_and_not_the_bootstrap_directly() {
+        let assets = Assets::load();
+        assert!(assets.get("/auth.js").is_some());
+        let (_, page) = assets.get("/").expect("the page is embedded");
+        let page = String::from_utf8_lossy(page);
+        assert!(page.contains("<script src=\"/auth.js\"></script>"));
+        assert!(!page.contains("<script src=\"/api/workbench/bootstrap.js\"></script>"));
+    }
+
+    #[test]
+    fn only_a_session_or_bootstrap_scope_is_valid() {
+        assert!(valid_ticket_scope("/api/sessions/a.b-c_1/"));
+        assert!(valid_ticket_scope("/api/workbench/bootstrap.js"));
+        assert!(!valid_ticket_scope("/api/sessions/a/b/"));
+        assert!(!valid_ticket_scope("/api/ticket"));
+        assert!(!valid_ticket_scope("/api/sessions//"));
     }
 }
