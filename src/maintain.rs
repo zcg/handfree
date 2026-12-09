@@ -174,6 +174,19 @@ fn platform_name() -> String {
     system.to_lowercase()
 }
 
+/// How this platform reads clipboard images, for the doctor row.
+fn clipboard_label() -> String {
+    if cfg!(target_os = "macos") {
+        "osascript".to_string()
+    } else if cfg!(windows) {
+        "native".to_string()
+    } else {
+        platform::which("wl-paste")
+            .or_else(|| platform::which("xclip"))
+            .map_or_else(|| "none".to_string(), |p| p.display().to_string())
+    }
+}
+
 /// Remove user information from a proxy URL before it is shown in a support diagnostic.
 fn proxy_display(value: &str) -> String {
     let scheme = value.find("://").filter(|at| {
@@ -305,13 +318,7 @@ pub fn run_doctor(args: &[String]) -> i32 {
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()))
         .unwrap_or_else(|| "unset".into());
-    let clip = if cfg!(target_os = "macos") {
-        "osascript".to_string()
-    } else {
-        platform::which("wl-paste")
-            .or_else(|| platform::which("xclip"))
-            .map_or_else(|| "none".to_string(), |p| p.display().to_string())
-    };
+    let clip = clipboard_label();
     let node = if platform::which("node").is_some() {
         "yes"
     } else {
@@ -611,6 +618,12 @@ pub fn run_update(args: &[String]) -> i32 {
 #[cfg(test)]
 mod proxy_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_clipboard_is_native() {
+        assert_eq!(clipboard_label(), "native");
+    }
 
     #[test]
     fn proxy_userinfo_is_redacted() {
