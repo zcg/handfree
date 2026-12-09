@@ -3,6 +3,30 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.4] - 2026-12-09
+
+Follows FreeHand 0.1.5 (`50ffa88`).
+
+### Fixed
+
+- Compaction is a last resort even when it is off: a turn that overflows is compacted at the window's edge instead
+  of being lost, and the note says it was a fallback (FreeHand #215).
+- A persistent MCP server whose child crashed ends its daemon, releases the socket before replying, and the next
+  call starts a fresh one; a socket is only removed when it is still the one the caller saw (#437).
+- A persistent MCP call passes its own timeout to the daemon, and an unreachable or unreadable answer is an
+  `McpError` rather than a bare socket error (#189).
+- A stale `index.lock` no longer disables undo: it is cleared under the repository's own lock, a timeout disables
+  undo only until the next successful checkpoint (twice in a row, or a missing git, is final), and a case-only
+  rename on a case-insensitive drive is restored rather than deleted (#442, #431).
+- The TUI never writes control characters or private escape payloads (OSC/DCS/APC/PM/SOS, BEL, BS, CR) from the
+  model or a command to the screen (#422).
+- `send_reasoning` from `config.json` now reaches new sessions (#393).
+
+### Known difference
+
+- A mouse selection copies the log's lines as drawn; a line wrapped to the width stays a line break instead of
+  joining the next one (FreeHand #229). The thread's gutter is left out, as there.
+
 ## [0.3.3] - 2026-12-09
 
 ### Added
