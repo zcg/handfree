@@ -257,6 +257,12 @@ fn would_end_this_process(cmd: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join(" ");
     let words = shell_words(cmd);
+    let is_ours = |word: &str| {
+        let name = word
+            .trim_matches(['"', '\'', ')', '('])
+            .trim_end_matches(".exe");
+        names.iter().any(|ours| ours == name)
+    };
     let mut i = 0;
     while i < words.len() {
         let verb = words[i].as_str();
@@ -268,12 +274,40 @@ fn would_end_this_process(cmd: &str) -> Option<String> {
             continue;
         }
         let (mut name, mut ends_us, mut full) = (None::<String>, false, false);
+        // `kill $(pidof handfree)` and `kill $(pgrep -f handfree)` name us inside a substitution.
+        if matches!(verb, "kill" | "pkill" | "killall")
+            && words
+                .iter()
+                .any(|w| w.contains("pidof") || w.contains("pgrep"))
+            && words.iter().any(|w| is_ours(w))
+        {
+            ends_us = true;
+        }
         let mut j = i + 1;
         while j < words.len() && !is_break(&words[j]) {
             let flag = words[j].trim_start_matches(['/', '-']);
             let next = words.get(j + 1).cloned().unwrap_or_default();
             match (verb, flag) {
                 ("taskkill", "im") | ("stop-process", "name") => name = Some(next),
+                ("taskkill", "fi") => {
+                    // taskkill /F /FI "IMAGENAME eq handfree.exe" (or "PID eq <pid>")
+                    let rest: Vec<&str> = words[j + 1..]
+                        .iter()
+                        .take_while(|w| !is_break(w))
+                        .map(String::as_str)
+                        .collect();
+                    let has = |what: &str| rest.contains(&what);
+                    if has("imagename")
+                        && has("eq")
+                        && let Some(candidate) = rest.last()
+                    {
+                        name = Some((*candidate).to_string());
+                    }
+                    if has("pid") && has("eq") && rest.contains(&pid.as_str()) {
+                        ends_us = true;
+                    }
+                }
+                ("kill", _) if words[j] == "0" => ends_us = true,
                 ("taskkill", "pid") | ("stop-process", "id") => {
                     if next == pid {
                         ends_us = true;
@@ -2549,6 +2583,11 @@ mod self_kill_tests {
             "pkill handfree".to_string(),
             "killall handfree".to_string(),
             format!("taskkill /F /PID {pid}"),
+            format!("taskkill /F /FI \"PID eq {pid}\""),
+            "taskkill /F /FI \"IMAGENAME eq handfree.exe\"".to_string(),
+            "kill -9 0".to_string(),
+            "kill $(pidof handfree)".to_string(),
+            "pkill -f .".to_string(),
             format!("kill -9 {pid}"),
         ];
         for cmd in kills {
@@ -2564,6 +2603,7 @@ mod self_kill_tests {
             "cargo build --target-dir target/verify",
             "ls -la target/debug/handfree.exe",
             "taskkill /F /IM mspaint.exe",
+            "kill -9 12345",
             "pkill -f 'handfree web'",
             "git status --short",
         ];
