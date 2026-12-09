@@ -32,7 +32,11 @@ rustls = { version = "=0.23.47", default-features = false, features = ["std", "t
 rustls-native-certs = "0.7"
 # The interactive terminal: raw mode, key and mouse events, and ANSI output. Its default features are the
 # windows, events and bracketed-paste ones, which is all the terminal layer needs.
-crossterm = { git = "https://github.com/crossterm-rs/crossterm", branch = "master", default-features = false, features = ["bracketed-paste", "events", "osc52"] }
+#
+# From git because `osc52` — `crossterm::clipboard`, what `/copy` uses — is not in a release yet. Pinned to the
+# commit rather than `branch = "master"`: a branch is a moving reference, so `cargo update` would silently change
+# the terminal layer under a tree nobody reviewed, and a force-push upstream could change it retroactively.
+crossterm = { git = "https://github.com/crossterm-rs/crossterm", rev = "de206a81d68662c2c77db27b39235a21a453c324", default-features = false, features = ["bracketed-paste", "events", "osc52"] }
 # The workbench's terminal: a real PTY on both platforms (ConPTY on Windows, forkpty on Unix), so editors,
 # pagers and top work in the page and resizes reach the shell. Default features are empty; serde support is unused.
 portable-pty = { version = "0.9", default-features = false }

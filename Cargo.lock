@@ -106,7 +106,7 @@ dependencies = [
 [[package]]
 name = "crossterm"
 version = "0.29.0"
-source = "git+https://github.com/crossterm-rs/crossterm?branch=master#de206a81d68662c2c77db27b39235a21a453c324"
+source = "git+https://github.com/crossterm-rs/crossterm?rev=de206a81d68662c2c77db27b39235a21a453c324#de206a81d68662c2c77db27b39235a21a453c324"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
