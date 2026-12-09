@@ -232,6 +232,107 @@ fn interrupted_problem() -> String {
     "the connection was cut before the reply was finished".into()
 }
 
+/// Why `cmd` must not run: it would end the very process the turn is running in.
+///
+/// A model that cannot replace a locked binary reaches for `taskkill`, `Stop-Process` or `pkill`, and the program
+/// holding that binary is this one. The session then disappears with no message at all — no panic, no exit code a
+/// person can see — which reads as the tool crashing for no reason. The refusal names the trade and the way out.
+fn would_end_this_process(cmd: &str) -> Option<String> {
+    let pid = std::process::id().to_string();
+    let mut names = vec![env!("CARGO_PKG_NAME").to_string()];
+    if let Some(stem) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
+    {
+        names.push(stem);
+    }
+    let stem = names.first().cloned().unwrap_or_default();
+    // What `pkill -f` is matched against: this process's own command line.
+    let cmdline = std::env::args()
+        .map(|a| a.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = shell_words(cmd);
+    let mut i = 0;
+    while i < words.len() {
+        let verb = words[i].as_str();
+        if !matches!(
+            verb,
+            "taskkill" | "stop-process" | "pkill" | "killall" | "kill"
+        ) {
+            i += 1;
+            continue;
+        }
+        let (mut name, mut ends_us, mut full) = (None::<String>, false, false);
+        let mut j = i + 1;
+        while j < words.len() && !is_break(&words[j]) {
+            let flag = words[j].trim_start_matches(['/', '-']);
+            let next = words.get(j + 1).cloned().unwrap_or_default();
+            match (verb, flag) {
+                ("taskkill", "im") | ("stop-process", "name") => name = Some(next),
+                ("taskkill", "pid") | ("stop-process", "id") => {
+                    if next == pid {
+                        ends_us = true;
+                    }
+                    j += 1;
+                }
+                ("pkill" | "killall", "f") => full = true,
+                ("kill", _) if words[j] == pid => ends_us = true,
+                ("pkill" | "killall" | "kill", _) if !words[j].starts_with('-') => {
+                    // `pkill -f 'handfree web'` is one pattern, however the shell split it on the way in.
+                    let rest: Vec<&str> = words[j..]
+                        .iter()
+                        .take_while(|w| !is_break(w))
+                        .map(String::as_str)
+                        .collect();
+                    name.get_or_insert_with(|| rest.join(" "));
+                    if verb == "kill" && words[j] == pid {
+                        ends_us = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if let Some(name) = name {
+            let name = name.trim_matches(['"', '\'']).trim_end_matches(".exe");
+            let named = names.iter().any(|n| n == name);
+            if (full && cmdline.contains(name)) || (!full && named) {
+                ends_us = true;
+            }
+        }
+        if ends_us {
+            let other = if cfg!(windows) {
+                "taskkill /F /PID <pid>"
+            } else {
+                "kill <pid>"
+            };
+            return Some(format!(
+                "it would stop this very process (pid {pid}, image \"{stem}\"), which is running this turn — the session would end silently, mid-turn. To rebuild a binary that is in use, build into another target directory (`cargo test --target-dir target/verify`); to stop a different process, name its own pid (`{other}`). This one must be left alone."
+            ));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A command split into words: lowercased, with the punctuation a shell leaves around them taken off.
+fn shell_words(cmd: &str) -> Vec<String> {
+    cmd.split_whitespace()
+        .map(|w| {
+            w.trim_matches(['(', ')', '"', '\'', ';', '&', '|', ','])
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// A word that ends one command and starts the next.
+fn is_break(word: &str) -> bool {
+    matches!(word, "&&" | "||" | ";" | "|" | "then" | "do")
+}
+
 impl Agent {
     pub fn open(root: &Path) -> std::io::Result<Agent> {
         let log_dir = root.join("log");
@@ -1682,6 +1783,12 @@ impl Agent {
         if let Some(blocked) = self.hooks.as_ref().and_then(|h| h.pre_bash(&cmd)) {
             return Ok(format!("bash: blocked by hook: {blocked}"));
         }
+        // A command that ends this process ends the session with it, and says nothing on the way out: the window
+        // simply closes mid-turn. Refused by name, with what to do instead.
+        if let Some(why) = would_end_this_process(&cmd) {
+            self.journal("tool_refused", json!({"tool": "bash", "reason": why}));
+            return Ok(format!("bash: not run — {why}"));
+        }
         let started = Instant::now();
         let t1 = now();
         let prefix = format!("$ {cmd}\n");
@@ -2403,4 +2510,45 @@ fn read_output(path: &Path) -> std::io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(size - half))?;
     file.read_to_end(&mut raw)?;
     Ok(raw)
+}
+
+#[cfg(test)]
+mod self_kill_tests {
+    use super::*;
+
+    /// The command that ended a real session, and the shapes around it.
+    #[test]
+    fn a_command_that_would_kill_this_process_is_recognised() {
+        let pid = std::process::id();
+        let kills = [
+            "cd /d/Projects/FreeHand/TokenCode && ls -la target/debug/handfree.exe && (taskkill //F //IM handfree.exe 2>&1 || true) && cargo test".to_string(),
+            "taskkill /F /IM handfree.exe".to_string(),
+            "taskkill -IM handfree".to_string(),
+            "Stop-Process -Name handfree -Force".to_string(),
+            "pkill -f handfree".to_string(),
+            "pkill handfree".to_string(),
+            "killall handfree".to_string(),
+            format!("taskkill /F /PID {pid}"),
+            format!("kill -9 {pid}"),
+        ];
+        for cmd in kills {
+            assert!(would_end_this_process(&cmd).is_some(), "not seen: {cmd}");
+        }
+    }
+
+    /// What must keep working: building, reading the binary, and stopping a *different* process.
+    #[test]
+    fn ordinary_commands_are_left_alone() {
+        let free = [
+            "cargo test --quiet providers::anthropic::tests",
+            "cargo build --target-dir target/verify",
+            "ls -la target/debug/handfree.exe",
+            "taskkill /F /IM mspaint.exe",
+            "pkill -f 'handfree web'",
+            "git status --short",
+        ];
+        for cmd in free {
+            assert!(would_end_this_process(cmd).is_none(), "refused: {cmd}");
+        }
+    }
 }
