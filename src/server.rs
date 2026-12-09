@@ -2887,13 +2887,8 @@ enum Head {
 }
 
 /// The answer to a connection over `CONNECTIONS_MAX`: refused, not queued, and the client is told so.
-const TOO_MANY_CONNECTIONS: &[u8] = b"HTTP/1.1 503 Service Unavailable
-Retry-After: 1
-Content-Type: text/plain
-Content-Length: 0
-Connection: close
-
-";
+const TOO_MANY_CONNECTIONS: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// The answer to a head that does not fit in `HEAD_MAX`.
 const HEAD_TOO_LARGE: &[u8] =
@@ -3420,6 +3415,29 @@ mod tests {
         // No newline within the limit: refused, not buffered until one arrives.
         let mut endless = std::io::Cursor::new(vec![b'a'; 100]);
         assert!(read_head_line(&mut endless, 64).is_err());
+    }
+
+    /// A response is a status line, the headers, a blank line — every line ended with CRLF, which is what
+    /// HTTP/1.1 asks for. The 503 and the 431 are written by hand, so nothing else checks their framing.
+    fn framing(response: &[u8]) {
+        let text = String::from_utf8(response.to_vec()).expect("a response is text");
+        assert!(text.starts_with("HTTP/1.1 "), "{text:?}");
+        assert!(text.ends_with("\r\n\r\n"), "the head ends with a blank CRLF line: {text:?}");
+        assert!(!text.replace("\r\n", "").contains('\n'), "no bare LF in a response: {text:?}");
+        let head = &text[..text.len() - 4];
+        for line in head.split("\r\n") {
+            assert!(!line.is_empty(), "no blank line before the end of the head: {text:?}");
+        }
+        assert!(head.contains("Content-Type:"), "a body-less answer still says what it is: {text:?}");
+    }
+
+    #[test]
+    fn the_two_hand_written_answers_are_framed_as_responses() {
+        framing(TOO_MANY_CONNECTIONS);
+        framing(HEAD_TOO_LARGE);
+        assert!(String::from_utf8_lossy(TOO_MANY_CONNECTIONS).contains("Retry-After: 1"));
+        assert!(String::from_utf8_lossy(HEAD_TOO_LARGE).starts_with("HTTP/1.1 431 "));
+        assert!(String::from_utf8_lossy(TOO_MANY_CONNECTIONS).starts_with("HTTP/1.1 503 "));
     }
 
     #[test]
