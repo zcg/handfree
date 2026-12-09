@@ -4,18 +4,22 @@
 
 [English](README.md) · 简体中文
 
+> **用人不疑，疑人不用。用 "Agent" 不疑，疑 "Agent" 不用。**
+>
+> *Trust the "agent" you use; do not use the "agent" you doubt.*
+
 handfree 是微软 FreeHand 代理内核的完整 Rust 重写：一个循环，把对话发给模型，执行模型要求的 shell 命令，
 再把结果追加回去。没有 Python 运行时，没有 virtualenv，没有需要常驻的服务。一个约 3–6 MB 的可执行文件，
 启动只要毫秒，拷到哪里都能跑。
 
 ```
-  ⢰⠋⢳       handfree v0.3.1
+  ⢰⠋⢳       handfree v0.3.2
   ⢸ ⡼       Give the model a freehand!
   ⣼⠞⠁       auto/deepseek-v4.1-flash · high
   ⣠⠴⠚⣇⣠⠤⠖⠒⠂    D:\Projects\my-project
 ```
 
-本项目对齐 FreeHand 0.1.4（`114545c`）。核心循环、提供商、会话、浏览器页面与 ACP 已移植；Electron 桌面应用、Copilot 提供商和模型品牌图标仍不在范围内。
+本项目对齐 FreeHand 0.1.4（`114545c`）。核心循环、提供商、会话、浏览器页面与 ACP 已移植；Electron 桌面应用、Copilot 提供商和模型品牌图标仍不在范围内。模型会被告知自己能接收哪些输入；支持时图片原生发送，不支持时保留为本地文件供模型检查。
 
 
 ![handfree 终端界面演示](docs/assets/readme-demo.jpg)

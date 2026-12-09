@@ -4,6 +4,10 @@
 
 English · [简体中文](README.zh-CN.md)
 
+> **Trust the "agent" you use; do not use the "agent" you doubt.**
+>
+> *用人不疑，疑人不用。用 "Agent" 不疑，疑 "Agent" 不用。*
+
 handfree is a from-scratch Rust port of Microsoft's FreeHand agent harness: one loop that sends the
 conversation to a model, runs the shell commands the model asks for, and appends the results. No Python
 runtime, no virtualenv, no service to keep alive. A single release binary — about 6 MB on Windows with the page
@@ -11,13 +15,13 @@ embedded, about 3 MB statically linked on Linux — that starts in milliseconds 
 file to.
 
 ```
-  ⢰⠋⢳       handfree v0.3.1
+  ⢰⠋⢳       handfree v0.3.2
   ⢸ ⡼       Give the model a freehand!
   ⣼⠞⠁       auto/deepseek-v4.1-flash · high
   ⣠⠴⠚⣇⣠⠤⠖⠒⠂    D:\Projects\my-project
 ```
 
-It tracks FreeHand 0.1.4 (`114545c`). The core harness, providers, sessions, browser page and ACP are ported; the Electron desktop app, the Copilot provider and model brand icons remain out of scope.
+It tracks FreeHand 0.1.4 (`114545c`). The core harness, providers, sessions, browser page and ACP are ported; the Electron desktop app, the Copilot provider and model brand icons remain out of scope. The model is told which inputs it accepts; images go natively when supported, and otherwise stay local files the model can inspect.
 
 
 ![handfree in a terminal](docs/assets/readme-demo.jpg)

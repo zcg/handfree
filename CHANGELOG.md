@@ -3,6 +3,23 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.2] - 2026-12-09
+
+### Added
+
+- The model is told which inputs it accepts. A `<capabilities>` block in the system prompt names the current model,
+  its provider, image formats and limits, and whether video is available. It is refreshed when the model changes,
+  and a harness note repeats the new capabilities on the next turn.
+- Images are sent as native image parts when the model accepts them. When it does not, the image is still stored
+  and the message carries its local path, so the model can inspect it with bash (Pillow, tesseract, ffmpeg);
+  the person may instead switch to a vision model. Local processing is always an option.
+- `image_max_count` sets the per-message image limit (default 8); `model_options[model]` and `model_capabilities`
+  can override a model's modalities and limits.
+
+### Changed
+
+- The terminal model picker shows whether each model takes images.
+
 ## [0.3.1] - 2026-12-09
 
 ### Fixed
