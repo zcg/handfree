@@ -174,6 +174,23 @@ fn platform_name() -> String {
     system.to_lowercase()
 }
 
+/// Remove user information from a proxy URL before it is shown in a support diagnostic.
+fn proxy_display(value: &str) -> String {
+    let scheme = value.find("://").filter(|at| {
+        let name = &value[..*at];
+        name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    let start = scheme.map_or(0, |at| at + 3);
+    // Up to the last "@", as urllib reads a proxy: a password may hold "#", "?", "/" or "@" unencoded.
+    match value.rfind('@').filter(|at| *at >= start) {
+        Some(at) => format!("{}***{}", &value[..start], &value[at..]),
+        None => value.to_string(),
+    }
+}
+
 /// Offline environment and security self-check: zero API calls, zero cost.
 pub fn run_doctor(args: &[String]) -> i32 {
     if let Err(code) = cliargs::parse("doctor", args, &[], &[]) {
@@ -274,7 +291,7 @@ pub fn run_doctor(args: &[String]) -> i32 {
             std::env::var(k)
                 .ok()
                 .filter(|v| !v.is_empty())
-                .map(|v| format!("{k}={v}"))
+                .map(|v| format!("{k}={}", proxy_display(&v)))
         })
         .collect();
     let proxy = if proxies.is_empty() {
@@ -588,5 +605,47 @@ pub fn run_update(args: &[String]) -> i32 {
             eprintln!("{e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    #[test]
+    fn proxy_userinfo_is_redacted() {
+        assert_eq!(
+            proxy_display("http://user:password@proxy.example:8080"),
+            "http://***@proxy.example:8080"
+        );
+        assert_eq!(
+            proxy_display("user:password@plain-proxy.example:8080"),
+            "***@plain-proxy.example:8080"
+        );
+        assert_eq!(
+            proxy_display("socks5://proxy.example:1080"),
+            "socks5://proxy.example:1080"
+        );
+    }
+
+    #[test]
+    fn a_password_with_shell_punctuation_is_redacted() {
+        for secret in ["pa#ss", "pa?ss", "pa/ss", "p@ss", "pa://ss"] {
+            let shown = proxy_display(&format!("http://user:{secret}@proxy.example:8080"));
+            assert_eq!(shown, "http://***@proxy.example:8080", "{secret}");
+            assert!(!shown.contains(secret) && !shown.contains("user:"));
+        }
+    }
+
+    #[test]
+    fn a_malformed_proxy_is_shown_rather_than_stopping_the_check() {
+        assert_eq!(
+            proxy_display("http://user:password@[::1:8080"),
+            "http://***@[::1:8080"
+        );
+        assert_eq!(
+            proxy_display("localhost,127.0.0.1,.corp.example"),
+            "localhost,127.0.0.1,.corp.example"
+        );
     }
 }
