@@ -1311,19 +1311,27 @@ function fileClick(event) {
 
 // Every image entry point shares the same fitted, zoomable viewer; documents keep their side-panel tabs.
 const isImagePath = (path) => /\.(png|jpe?g|gif|webp)$/i.test(path);
+// Pictures shown together are stepped through together: one message's attachments, the composer's, one reply's.
+const PICTURES = ".pics > img, .image-preview > img, img.md-img[src]";
 function viewPicture(event) {
   const source = event.target.closest(".image-preview")?.querySelector("img")
     || (event.target.tagName === "IMG" ? event.target : null);
-  if (source) showPicture(source.currentSrc || source.src, source.alt);
+  if (!source) return;
+  let shown = [...(source.closest(".pics, #thumbs, .say")?.querySelectorAll(PICTURES) || [])];
+  if (!shown.includes(source)) shown = [source];
+  showPictures(shown.map((img) => ({ url: img.currentSrc || img.src, title: img.alt })), shown.indexOf(source));
 }
 
-function showPicture(url, title) {
+const showPicture = (url, title) => showPictures([{ url, title }], 0);
+function showPictures(pictures, at) {
   let cleanup = () => {};
   return openDialog((box, done) => {
     box.setAttribute("aria-label", "Image preview");
     const header = el("div", "picture-header");
-    const name = el("span", "picture-name file-name", title);
-    name.title = title;
+    const heading = el("div", "picture-title");
+    const name = el("span", "picture-name file-name");
+    const count = el("span", "picture-count");
+    heading.append(name);
     const controls = el("div", "picture-controls");
     const button = (cls, text, label, action) => {
       const b = el("button", `picture-control ${cls}`, text);
@@ -1342,17 +1350,24 @@ function showPicture(url, title) {
     controls.append(less, percent, more, actual, fit);
     const close = button("icon picture-close", "", "Close", () => done(null));
     close.append(icon("close"));
-    header.append(name, controls, close);
+    header.append(heading, controls, close);
     const stage = el("div", "picture-stage");
     stage.title = "Scroll to zoom · Drag to pan · Double-click to fit";
-    const img = el("img");
-    img.alt = title;
-    img.draggable = false;
-    stage.append(img);
     box.append(header, stage);
+    const step = (cls, glyph, label, by) => {
+      const b = button(`icon picture-step ${cls}`, "", label, () => show(at + by));
+      b.append(icon(glyph));
+      return b;
+    };
+    const earlier = step("picture-previous", "back", "Previous image", -1);
+    const later = step("picture-next", "chev", "Next image", 1);
+    if (pictures.length > 1) { heading.append(count); box.append(earlier, later); }
 
-    let scale = 1, x = 0, y = 0, fitted = true, loaded = false, alive = true, pinched = false;
+    let img = null;
+    let scale = 1, x = 0, y = 0, fitted = true, loaded = false, alive = true, pinched = false, swipe = null;
     const pointers = new Map();
+    // The picture follows the finger toward a neighbour; past either end there is none, so it only gives a little.
+    const pull = () => !swipe ? 0 : pictures[at - Math.sign(swipe.dx)] ? swipe.dx : swipe.dx / 3;
     const fitScale = () => Math.min(1, stage.clientWidth / img.naturalWidth, stage.clientHeight / img.naturalHeight);
     const minScale = () => Math.min(.05, fitScale());
     const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
@@ -1367,7 +1382,7 @@ function showPicture(url, title) {
       img.style.maxWidth = img.style.maxHeight = "none";
       img.style.width = `${width}px`;
       img.style.height = `${height}px`;
-      img.style.transform = `translate(${x}px, ${y}px)`;
+      img.style.transform = `translate(${x + pull()}px, ${y}px)`;
       stage.classList.toggle("pannable", maxX > 0 || maxY > 0);
       percent.textContent = `${Math.max(1, Math.round(scale * 100))}%`;
       less.disabled = scale <= minScale();
@@ -1402,10 +1417,14 @@ function showPicture(url, title) {
       return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, distance: Math.hypot(a.x - b.x, a.y - b.y) };
     };
     stage.addEventListener("pointerdown", (event) => {
-      if (!loaded || event.button !== 0 || (event.pointerType !== "touch" && !stage.classList.contains("pannable"))) {
-        return;
-      }
+      const touch = event.pointerType === "touch", pannable = stage.classList.contains("pannable");
+      // A finger can still swipe past a picture that is loading or failed to; a mouse has the keys and buttons.
+      if (event.button !== 0 || (touch ? !loaded && pictures.length < 2 : !pannable)) return;
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      // One finger on a picture that fits has nothing to pan, so it steps instead. A second finger makes it a pinch.
+      const swiping = touch && pointers.size === 1 && pictures.length > 1 && !pannable;
+      if (swipe && !swiping) { swipe = null; paint(); }
+      if (swiping) swipe = { x: event.clientX, y: event.clientY, dx: 0, dy: 0 };
       stage.setPointerCapture(event.pointerId);
       stage.classList.add("dragging");
       if (pointers.size > 1) { pinched = true; event.stopPropagation(); }
@@ -1417,17 +1436,63 @@ function showPicture(url, title) {
       const after = gesture(), dx = after.x - before.x, dy = after.y - before.y;
       if (pointers.size > 1 && before.distance > 0) {
         zoom(scale * after.distance / before.distance, before.x, before.y, dx, dy);
+      } else if (swipe) {
+        swipe.dx = event.clientX - swipe.x; swipe.dy = event.clientY - swipe.y;
+        paint();
       } else { x += dx; y += dy; paint(); }
     });
     const release = (event) => {
       if (!pointers.delete(event.pointerId)) return;
       if (pinched) event.stopPropagation();
       if (!pointers.size) { stage.classList.remove("dragging"); pinched = false; }
+      const swiped = swipe;
+      swipe = null;
+      if (!swiped) return;
+      // A swipe is a deliberate sideways stroke that ends on the screen; a cancelled or short one springs back.
+      const by = event.type === "pointerup" && Math.abs(swiped.dx) >= 48 && Math.abs(swiped.dx) > Math.abs(swiped.dy)
+        ? -Math.sign(swiped.dx) : 0;
+      if (by && pictures[at + by]) show(at + by);
+      else paint();
     };
     for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) stage.addEventListener(type, release);
+    const show = (next) => {
+      if (next < 0 || next >= pictures.length) return;
+      at = next;
+      const { url, title } = pictures[at], held = document.activeElement;
+      name.textContent = name.title = title;
+      count.textContent = `${at + 1} / ${pictures.length}`;
+      earlier.disabled = at === 0;
+      later.disabled = at === pictures.length - 1;
+      // A disabled button swallows the keys pressed on it, so focus moves to the one that still steps.
+      if (held === earlier && earlier.disabled) later.focus();
+      if (held === later && later.disabled) earlier.focus();
+      loaded = false; fitted = true; scale = 1; x = y = 0; swipe = null;
+      pointers.clear();
+      stage.classList.remove("pannable", "dragging");
+      percent.textContent = "—";
+      const picture = img = el("img");
+      picture.alt = title;
+      picture.draggable = false;
+      // A picture stepped past must not answer for the one now shown.
+      picture.addEventListener("load", () => {
+        if (!alive || img !== picture) return;
+        loaded = true; paint();
+      }, { once: true });
+      picture.addEventListener("error", () => {
+        if (alive && img === picture) stage.replaceChildren(el("p", "picture-error", "Could not load this image."));
+      }, { once: true });
+      stage.replaceChildren(picture);
+      paint();
+      picture.src = url;
+    };
     box.onkeydown = (event) => {
-      if (composing(event) || event.ctrlKey || event.metaKey || event.altKey || !loaded) return;
-      if (["+", "="].includes(event.key)) zoom(scale * 1.25);
+      if (composing(event) || event.ctrlKey || event.metaKey || event.altKey) return;
+      const sideways = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+      // Left and right pan a picture larger than the window; one that fits has nowhere to go but its neighbours,
+      // and those stay reachable past a picture that is still loading or failed to.
+      if (sideways && pictures.length > 1 && !stage.classList.contains("pannable")) show(at + sideways);
+      else if (!loaded) return;
+      else if (["+", "="].includes(event.key)) zoom(scale * 1.25);
       else if (event.key === "-") zoom(scale / 1.25);
       else if (event.key === "0") { fitted = true; x = y = 0; paint(); }
       else if (event.key === "1") zoom(1);
@@ -1438,18 +1503,10 @@ function showPicture(url, title) {
       } else return;
       event.preventDefault(); event.stopPropagation();
     };
-    img.addEventListener("load", () => {
-      if (!alive) return;
-      loaded = true; paint();
-    }, { once: true });
-    img.addEventListener("error", () => {
-      if (alive) stage.replaceChildren(el("p", "picture-error", "Could not load this image."));
-    }, { once: true });
     const resize = new ResizeObserver(paint);
     resize.observe(stage);
     cleanup = () => { alive = false; resize.disconnect(); pointers.clear(); };
-    paint();
-    img.src = url;
+    show(at);
   }, "picture").finally(() => cleanup());
 }
 
