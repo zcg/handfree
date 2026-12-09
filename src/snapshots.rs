@@ -152,38 +152,43 @@ pub fn store_for(workdir: &Path) -> PathBuf {
     root.join("snapshots").join(format!("{name}-{key}"))
 }
 
-/// Whether names in *folder* ignore case, as on a Windows drive seen from WSL: an entry whose name has a letter is
-/// looked up again with its case swapped, and the two must be the same file. The folder's own name speaks for its
-/// parent, as a fallback.
-#[cfg(unix)]
+/// Whether names in *folder* ignore case, as on a Windows drive seen from WSL: a name with a letter is looked up
+/// again with its case swapped, and both spellings must reach the same file. The folder's own name speaks for its
+/// parent, as a fallback. Written without a platform split, so the rule is compiled and tested everywhere.
 fn ignores_case(folder: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let Ok(entries) = fs::read_dir(folder) else {
         return false;
     };
     let mut paths: Vec<PathBuf> = entries.flatten().take(200).map(|e| e.path()).collect();
     paths.push(folder.to_path_buf());
     for path in paths {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        let Some(name) = name else { continue };
-        let swapped = name.swapcase();
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let swapped: String = name
+            .chars()
+            .map(|c| {
+                if c.is_uppercase() {
+                    c.to_lowercase().next().unwrap_or(c)
+                } else if c.is_lowercase() {
+                    c.to_uppercase().next().unwrap_or(c)
+                } else {
+                    c
+                }
+            })
+            .collect();
         if swapped == name {
             continue;
         }
-        let Ok(own) = fs::metadata(&path) else {
-            continue;
-        };
-        let Ok(other) = fs::metadata(path.with_file_name(&swapped)) else {
+        let (Ok(own), Ok(other)) = (
+            fs::canonicalize(&path),
+            fs::canonicalize(path.with_file_name(&swapped)),
+        ) else {
             return false;
         };
-        return (own.dev(), own.ino()) == (other.dev(), other.ino());
+        return own == other;
     }
     false
-}
-
-#[cfg(windows)]
-fn ignores_case(_folder: &Path) -> bool {
-    true
 }
 
 /// One git at a time in a repository, across threads: every process that works in the folder takes the same lock.
@@ -1567,6 +1572,18 @@ mod lock_tests {
         fs::create_dir_all(&workdir).unwrap();
         fs::write(workdir.join("a.txt"), "one\n").unwrap();
         (session, workdir)
+    }
+
+    #[test]
+    fn a_case_insensitive_folder_is_recognised_as_such() {
+        let (_, workdir) = scratch("case");
+        let found = ignores_case(&workdir);
+        // Windows and macOS are case-insensitive by default; a Linux runner is not.
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(found, "a case-insensitive work tree");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert!(!found, "a case-sensitive work tree");
+        let _ = fs::remove_dir_all(workdir.parent().unwrap());
     }
 
     #[test]
