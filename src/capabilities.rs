@@ -2,10 +2,11 @@
 //!
 //! What the provider and the catalog say is the source of truth: an explicit `model_options[model]` /
 //! `model_capabilities` override, then the `input_modalities` the provider's model list and the catalog wrote into
-//! models.json, then the bundled model-metadata.json, and only then a small built-in table of well-known families as
-//! a last resort. Nothing here makes a network call: the picker and the catalog sync fill models.json, and a model
-//! released after this build is understood once its provider lists it. Unknown is not the same as "no": an
-//! unadvertised model is allowed to try, and the existing image-strip path handles an API that rejects the part.
+//! models.json, then the bundled model-metadata.json. A name that matches none of them stays `unknown`; there is no
+//! built-in family table guessing what a model released after this build can take. Nothing here makes a network
+//! call: the picker and the catalog sync fill models.json, and the resolution runs at start and on a model switch.
+//! Unknown is not the same as "no": an unadvertised model is allowed to try a native image, and the image-strip path
+//! handles an API that rejects it.
 
 use crate::config::Config;
 use crate::modelmetadata;
@@ -166,7 +167,7 @@ pub fn resolve(cfg: &Config) -> ModelCapabilities {
         model: model.clone(),
         provider,
         images: Support::Unknown,
-        video: Support::No,
+        video: Support::Unknown,
         audio: Support::Unknown,
         image_formats: &IMAGE_FORMATS,
         max_image_bytes,
@@ -184,19 +185,8 @@ pub fn resolve(cfg: &Config) -> ModelCapabilities {
         caps.source = source;
         return caps;
     }
-    let (images, video, audio) = heuristic(&model);
-    caps.images = images;
-    caps.video = video;
-    caps.audio = audio;
-    caps.source = "built-in";
+    // No match anywhere: unknown. The model may still take an image; the API is the next authority.
     caps
-}
-
-/// The capabilities for another model on the same connection, for a picker or a note.
-pub fn for_model(cfg: &Config, model: &str) -> ModelCapabilities {
-    let mut copy = cfg.clone();
-    copy.set("model", json!(model));
-    resolve(&copy)
 }
 
 fn apply_config(cfg: &Config, model: &str, caps: &mut ModelCapabilities) -> bool {
@@ -257,7 +247,7 @@ fn cached_modalities(model: &str) -> Option<(Support, Support, Support, &'static
             let short = key.rsplit('/').next().unwrap_or(key);
             let short = short.split(':').next().unwrap_or(short);
             for candidate in [model, base.as_str()] {
-                if date_matches(short, candidate)
+                if name_matches(short, candidate)
                     && let Some(value) = entry.get("input_modalities").and_then(modalities)
                 {
                     return Some((value.0, value.1, value.2, "models.json"));
@@ -273,18 +263,95 @@ fn cached_modalities(model: &str) -> Option<(Support, Support, Support, &'static
             return Some((value.0, value.1, value.2, "model-metadata.json"));
         }
     }
+    for (key, entry) in modelmetadata::bundled() {
+        if [model, base.as_str()]
+            .iter()
+            .any(|candidate| name_matches(key, candidate))
+            && let Some(value) = entry.get("input_modalities").and_then(modalities)
+        {
+            return Some((value.0, value.1, value.2, "model-metadata.json"));
+        }
+    }
     None
 }
 
-/// `name` is `candidate`, `Candidate`, or `candidate-20250101` (a dated snapshot), not a longer different id.
-fn date_matches(name: &str, candidate: &str) -> bool {
+fn normalize_name(name: &str) -> String {
+    let mut name = name.to_ascii_lowercase();
+    if let Some(at) = name.find('@') {
+        name.truncate(at);
+    }
+    if let Some(colon) = name.find(':') {
+        name.truncate(colon);
+    }
+    name.replace(['.', '_'], "-")
+        .trim_end_matches("-latest")
+        .trim_matches('-')
+        .to_string()
+}
+
+fn is_version_token(token: &str) -> bool {
+    if token.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(rest) = token.strip_prefix('v') {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    if let Some(size) = token.strip_suffix(['b', 'm'])
+        && !size.is_empty()
+        && size.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    // `a22b`: the active-parameter count of a mixture-of-experts version.
+    if let Some(rest) = token.strip_prefix('a')
+        && let Some(size) = rest.strip_suffix('b')
+    {
+        return !size.is_empty() && size.chars().all(|c| c.is_ascii_digit());
+    }
+    matches!(
+        token,
+        "latest"
+            | "preview"
+            | "exp"
+            | "experimental"
+            | "instruct"
+            | "thinking"
+            | "reasoning"
+            | "chat"
+    )
+}
+
+/// Whether a catalog key names the same model: exact, case-insensitive, or a version of it.
+///
+/// A version may add numeric/date tokens (`-20250929`, `-v2`, `-235b`), `latest`, `preview`, `exp`, `instruct`,
+/// `thinking` or `chat`. A word that changes what the model accepts, such as `mini`, `vision` or `audio`, does not
+/// match: the specific entry is then used, or the model stays unknown.
+fn name_matches(name: &str, candidate: &str) -> bool {
     if name.eq_ignore_ascii_case(candidate) {
         return true;
     }
-    let Some(rest) = name.get(candidate.len()..) else {
-        return false;
+    let name = normalize_name(name);
+    let candidate = normalize_name(candidate);
+    if name == candidate {
+        return true;
+    }
+    let a: Vec<&str> = name.split('-').filter(|t| !t.is_empty()).collect();
+    let b: Vec<&str> = candidate.split('-').filter(|t| !t.is_empty()).collect();
+    let (short, long) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
     };
-    rest.starts_with('-') && !rest[1..].is_empty() && rest[1..].chars().all(|c| c.is_ascii_digit())
+    let mut at = 0;
+    for token in short {
+        let Some(found) = long[at..].iter().position(|t| t == token) else {
+            return false;
+        };
+        at += found + 1;
+    }
+    long.iter()
+        .filter(|token| !short.contains(token))
+        .all(|token| is_version_token(token))
 }
 
 fn modalities(value: &Value) -> Option<(Support, Support, Support)> {
@@ -315,59 +382,6 @@ fn modalities(value: &Value) -> Option<(Support, Support, Support)> {
     ))
 }
 
-/// A deliberately small fallback for families whose vision support is well known. It only ever says **Yes**;
-/// a family it does not recognise stays `Unknown`, because a hardcoded "no" would stop a model released later from
-/// receiving an image. An authoritative "no" comes only from the provider, the catalog or an explicit override.
-fn heuristic(model: &str) -> (Support, Support, Support) {
-    let m = model.to_ascii_lowercase();
-    let vision = [
-        "gpt-4o",
-        "gpt-4.1",
-        "gpt-4-turbo",
-        "gpt-5",
-        "gpt-6",
-        "chatgpt-4o",
-        "o3",
-        "o4",
-        "claude-3",
-        "claude-4",
-        "claude-5",
-        "claude-opus",
-        "claude-sonnet",
-        "claude-haiku",
-        "gemini",
-        "gemma-3",
-        "pixtral",
-        "llava",
-        "bakllava",
-        "qwen-vl",
-        "qwen2.5-vl",
-        "qwen3-vl",
-        "glm-4v",
-        "glm-4.5v",
-        "internvl",
-        "minicpm-v",
-        "phi-3-vision",
-        "phi-4-multimodal",
-        "llama-3.2-vision",
-        "llama-4",
-        "deepseek-vl",
-        "grok-vision",
-        "grok-4",
-        "molmo",
-        "paligemma",
-        "idefics",
-        "florence",
-        "vision",
-        "-vl",
-        "multimodal",
-    ];
-    if vision.iter().any(|name| m.contains(name)) {
-        return (Support::Yes, Support::No, Support::Unknown);
-    }
-    (Support::Unknown, Support::Unknown, Support::Unknown)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,28 +391,17 @@ mod tests {
     }
 
     #[test]
-    fn known_vision_families_are_yes_and_known_text_only_families_are_no() {
+    fn without_local_data_every_model_is_unknown() {
+        // No built-in family table: the provider/catalog is the authority, and the API is the final one.
+        let scratch = crate::settings::test_home::scratch_home("caps-none");
         for model in [
             "gpt-4o",
             "gpt-5.2",
             "claude-sonnet-4-5",
             "gemini-2.5-pro",
-            "pixtral-large",
-            "qwen3-vl-235b",
-            "gpt-6-astra",
-        ] {
-            assert_eq!(
-                resolve(&config(json!({"model": model}))).images,
-                Support::Yes,
-                "{model}"
-            );
-        }
-        // A hardcoded "no" is not authoritative: without provider/catalog data these stay unknown.
-        for model in [
-            "gpt-3.5-turbo",
-            "claude-2.1",
             "deepseek-chat",
-            "gpt-oss-120b",
+            "gpt-3.5-turbo",
+            "nonesuch-model",
         ] {
             assert_eq!(
                 resolve(&config(json!({"model": model}))).images,
@@ -406,10 +409,7 @@ mod tests {
                 "{model}"
             );
         }
-        assert_eq!(
-            resolve(&config(json!({"model": "nonesuch-model"}))).images,
-            Support::Unknown
-        );
+        let _ = std::fs::remove_dir_all(&scratch.dir);
     }
 
     #[test]
@@ -470,6 +470,24 @@ mod tests {
     }
 
     #[test]
+    fn names_match_through_versions_but_not_through_capability_words() {
+        assert!(name_matches("gpt-5-20260101", "gpt-5"));
+        assert!(name_matches("gpt-5.2", "gpt-5"));
+        assert!(name_matches(
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4.5"
+        ));
+        assert!(name_matches("deepseek-v4-1-flash", "deepseek-v4-flash"));
+        assert!(name_matches("qwen3-vl-235b-a22b", "qwen3-vl"));
+        assert!(name_matches("qwen3-vl:free", "qwen3-vl"));
+        assert!(!name_matches("gpt-4o-mini", "gpt-4o"));
+        assert!(!name_matches(
+            "deepseek-v4-flash-vision-exp",
+            "deepseek-v4-flash"
+        ));
+    }
+
+    #[test]
     fn a_model_option_overrides_the_guess() {
         let caps = resolve(&config(json!({
             "model": "nonesuch-model",
@@ -498,7 +516,11 @@ mod tests {
     fn an_image_part_is_native_or_a_local_note() {
         let png = b"\x89PNG\r\n\x1a\n";
         let path = std::path::Path::new("images/0001.png");
-        let native = resolve(&config(json!({"model": "gpt-4o"}))).image_part(png, path);
+        let native = resolve(&config(json!({
+            "model": "gpt-4o",
+            "model_capabilities": {"images": true}
+        })))
+        .image_part(png, path);
         assert_eq!(native["type"], "input_image");
         let local = resolve(&config(json!({
             "model": "deepseek-chat",
@@ -511,7 +533,10 @@ mod tests {
 
     #[test]
     fn the_prompt_names_the_model_and_the_real_capabilities() {
-        let caps = resolve(&config(json!({"model": "gpt-4o"})));
+        let caps = resolve(&config(json!({
+            "model": "gpt-4o",
+            "model_capabilities": {"images": true}
+        })));
         let block = caps.prompt_block();
         assert!(block.contains("model: gpt-4o (openai-responses)"));
         assert!(block.contains("images: supported"));

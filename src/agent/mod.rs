@@ -176,6 +176,8 @@ pub struct Agent {
     pub items: Vec<Value>,
     /// `start()` has read the session's transcript and metadata; a failure before that has nothing to save.
     state_loaded: bool,
+    /// Resolved once at start and on every model switch; image decisions read this, not models.json.
+    capabilities: Option<crate::capabilities::ModelCapabilities>,
     transcript_sha: String,
     saved_len: usize,
     saved_bytes: usize,
@@ -398,6 +400,7 @@ impl Agent {
             prompt: String::new(),
             items: Vec::new(),
             state_loaded: false,
+            capabilities: None,
             transcript_sha: String::new(),
             saved_len: 0,
             saved_bytes: 0,
@@ -609,13 +612,21 @@ impl Agent {
         self.prompt.push_str(&self.capabilities().prompt_block());
     }
 
+    /// Resolve the model's capabilities now: at start and after a model switch, not on every attachment.
+    pub fn refresh_capabilities(&mut self) {
+        self.capabilities = Some(crate::capabilities::resolve(&self.cfg));
+    }
+
     /// What this session's model accepts, and what it must be told about it.
     pub fn capabilities(&self) -> crate::capabilities::ModelCapabilities {
-        crate::capabilities::resolve(&self.cfg)
+        self.capabilities
+            .clone()
+            .unwrap_or_else(|| crate::capabilities::resolve(&self.cfg))
     }
 
     /// After a model change made outside `switch_api` (the browser's model setting), tell the next turn.
     pub fn announce_model_change(&mut self, previous: &str) {
+        self.refresh_capabilities();
         let model = self.cfg.model();
         if previous == model {
             return;
@@ -2027,6 +2038,7 @@ impl Agent {
         self.state_loaded = true;
         self.load_config();
         self.provider = ProviderKind::of(&self.cfg)?;
+        self.refresh_capabilities();
         self.load_prompt();
         self.meta.insert(
             "src_hash".into(),
@@ -2146,6 +2158,7 @@ impl Agent {
             self.cfg.set(key, value.clone());
         }
         self.provider = dst;
+        self.refresh_capabilities();
         self.load_prompt();
         self.request_ends.clear();
         self.edited_pending = false;
@@ -2743,6 +2756,8 @@ mod capability_tests {
     fn an_old_prompt_still_gets_the_current_capability_block() {
         let (mut agent, root) = agent();
         agent.cfg.set("model", json!("gpt-4o"));
+        agent.cfg.set("model_capabilities", json!({"images": true}));
+        agent.refresh_capabilities();
         agent.load_prompt();
         assert!(agent.prompt.contains("<capabilities>"), "{}", agent.prompt);
         assert!(agent.prompt.contains("model: gpt-4o (openai-responses)"));
@@ -2755,6 +2770,10 @@ mod capability_tests {
     fn a_model_switch_leaves_a_note_with_the_new_capabilities() {
         let (mut agent, root) = agent();
         agent.cfg.set("model", json!("gpt-4o"));
+        agent.cfg.set(
+            "model_capabilities",
+            json!({"images": true, "video": false}),
+        );
         agent.announce_model_change("deepseek-v4.1-flash");
         let note = agent.notes.last().expect("a note");
         assert!(note.contains("gpt-4o"), "{note}");

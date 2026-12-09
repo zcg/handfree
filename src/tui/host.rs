@@ -839,7 +839,7 @@ impl Interactive {
     }
 
     fn add_image(&mut self, log: &mut ScreenLog, data: Vec<u8>, label: &str) -> String {
-        let caps = crate::capabilities::resolve(&self.agent.cfg);
+        let caps = self.agent.capabilities();
         if self.images.len() >= caps.max_images {
             Self::flash(
                 log,
@@ -923,7 +923,7 @@ impl Interactive {
             .number("image_max_bytes")
             .unwrap_or(4_000_000.0) as usize;
         let (found, problems) = inputs::find_images(&text, &self.cwd, max);
-        let caps = crate::capabilities::resolve(&self.agent.cfg);
+        let caps = self.agent.capabilities();
         let mut problems = problems;
         if !caps.accepts_images() && !found.is_empty() {
             problems.push(format!(
@@ -1816,13 +1816,13 @@ impl Interactive {
         let token = self.agent.list_token();
         let mut rows: Vec<(String, String)> = vec![(
             current.clone(),
-            self.model_detail("this session's model", &current),
+            Self::model_detail("this session's model", &current),
         )];
         for name in connections::saved_models(&self.agent.cfg.0).unwrap_or_default() {
             if !rows.iter().any(|r| r.0 == name) {
                 rows.push((
                     name.clone(),
-                    self.model_detail("saved for this connection", &name),
+                    Self::model_detail("saved for this connection", &name),
                 ));
             }
         }
@@ -1857,7 +1857,7 @@ impl Interactive {
                     } else {
                         shown
                     };
-                    rows.push((name.clone(), self.model_detail(&note, &name)));
+                    rows.push((name.clone(), Self::model_detail(&note, &name)));
                 }
             }
             Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
@@ -1905,13 +1905,12 @@ impl Interactive {
         );
     }
 
-    /// What a model row says: its note, its context window, and whether it takes images.
-    fn model_detail(&self, note: &str, model: &str) -> String {
-        let caps = crate::capabilities::for_model(&self.agent.cfg, model);
-        let context = settings::context_window(model)
-            .map(|window| format!(" · {} context", crate::export::kfmt(window as f64)))
-            .unwrap_or_default();
-        format!("{note}{context} · images {}", caps.images.label())
+    /// What a model row says: its note, then the context window when a catalog knows the model.
+    fn model_detail(note: &str, model: &str) -> String {
+        match settings::context_window(model) {
+            Some(window) => format!("{note} · {} context", crate::export::kfmt(window as f64)),
+            None => note.to_string(),
+        }
     }
 
     /// Whether an address is this machine: a local server may need no key at all, as fx allows.
@@ -2081,14 +2080,14 @@ impl Interactive {
         if let Some(current) = current.filter(|m| !m.is_empty()) {
             rows.push((
                 current.to_string(),
-                self.model_detail("this connection's model", current),
+                Self::model_detail("this connection's model", current),
             ));
         }
         for name in saved {
             if !rows.iter().any(|r| r.0 == *name) {
                 rows.push((
                     name.clone(),
-                    self.model_detail("saved for this connection", name),
+                    Self::model_detail("saved for this connection", name),
                 ));
             }
         }
@@ -2125,7 +2124,7 @@ impl Interactive {
                     } else {
                         shown
                     };
-                    rows.push((name.clone(), self.model_detail(&note, &name)));
+                    rows.push((name.clone(), Self::model_detail(&note, &name)));
                 }
             }
             Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
