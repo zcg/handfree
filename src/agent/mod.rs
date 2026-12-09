@@ -1574,11 +1574,16 @@ impl Agent {
     /// Replaces older context with a summary when it passes the threshold (or, forced, after an overflow).
     fn compact_context(&mut self, force: bool) -> Result<bool, Stop> {
         let opts = compaction::settings(&self.cfg);
-        if !opts.enabled {
-            return Ok(false);
-        }
         let before = self.context_tokens();
-        let limit = compaction::threshold(&self.cfg, &opts);
+        // Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
+        // model that keeps its own context short never gets there. The person's start point is for opting in.
+        let limit = if opts.enabled {
+            compaction::threshold(&self.cfg, &opts)
+        } else {
+            let mut fallback = opts.clone();
+            fallback.threshold_tokens = None;
+            compaction::threshold(&self.cfg, &fallback)
+        };
         if !force && limit.is_none_or(|l| before <= l) {
             return Ok(false);
         }
@@ -1597,7 +1602,13 @@ impl Agent {
             .unwrap_or(json!(0));
         let context_est = self.context_est;
         let original_sha = self.transcript_sha.clone();
-        let reason = if force { "overflow" } else { "threshold" };
+        let reason = if force {
+            "overflow"
+        } else if opts.enabled {
+            "threshold"
+        } else {
+            "fallback"
+        };
         self.observe(
             "compaction_start",
             json!({"tokens_before": before, "reason": reason}),
@@ -1672,7 +1683,8 @@ impl Agent {
         self.compaction_event(
             "compaction",
             json!({"tokens_before": before, "estimated_tokens_after": self.context_est, "old_items": original.len(),
-                   "new_items": new_items, "archive": archive.display().to_string(), "reason": reason}),
+                   "new_items": new_items, "archive": archive.display().to_string(), "reason": reason,
+                   "fallback": !opts.enabled}),
         );
         Ok(true)
     }
@@ -2255,8 +2267,9 @@ impl Agent {
         if err.status == 400 && failures::effort_rejected(&body) {
             return Ok(Some(Outcome::new("error", self.failure_text(&err))));
         }
-        let compacting = compaction::settings(&self.cfg).enabled;
-        if compacting && compaction::overflow(err.status, err.code.as_deref(), &body) {
+        // A report of an overflow is compacted even when compaction is off: the fallback at the window's edge is the
+        // last thing that can save the turn, and a model that keeps its context short never gets here.
+        if compaction::overflow(err.status, err.code.as_deref(), &body) {
             if !*overflow_compacted && self.compact_context(true)? {
                 *overflow_compacted = true;
                 return Ok(None);

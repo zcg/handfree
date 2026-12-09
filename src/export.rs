@@ -514,8 +514,13 @@ pub fn compaction_note(d: &Value) -> String {
     if truthy(&d["error"]) {
         return format!("Context compaction skipped: {}", pystr(&d["error"]));
     }
+    let head = if crate::config::truthy(&d["fallback"]) {
+        "Context nearly full, compacted as a fallback"
+    } else {
+        "Context compacted"
+    };
     format!(
-        "Context compacted: {} → ~{} tokens; original transcript archived",
+        "{head}: {} → ~{} tokens; original transcript archived",
         crate::tracecmd::thousands(int_of(&d["tokens_before"])),
         crate::tracecmd::thousands(int_of(&d["estimated_tokens_after"]))
     )
