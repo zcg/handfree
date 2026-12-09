@@ -1317,6 +1317,16 @@ impl Interactive {
             "/mouse" => {
                 self.mouse = !self.mouse;
                 let _ = settings::save_setting("mouse", json!(self.mouse));
+                // The terminal has to be told, not only the event filter above: while capture is on a terminal
+                // never runs its own selection, so "off" with the mouse still held is the one state the message
+                // below must not describe — the wheel and the drag both did nothing.
+                let mut out = std::io::stdout();
+                let _ = out.write_all(if self.mouse {
+                    super::MOUSE_ON
+                } else {
+                    super::MOUSE_OFF
+                });
+                let _ = out.flush();
                 Self::say(
                     &mut area.log,
                     self.palette(),
