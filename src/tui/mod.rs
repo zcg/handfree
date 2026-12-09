@@ -1890,9 +1890,12 @@ impl<'a> InputArea<'a> {
             };
             // Wait for a key, then drain what else is already waiting rather than one event per pass: a paste or a
             // fast typist fills the queue faster than a pass at a time could empty it.
-            let mut moved = event::poll(every).unwrap_or(false) || returned;
-            if moved {
-                self.step();
+            // "Moved" means an event changed something, which is what `step` answers. `poll` alone only says one
+            // was waiting: a mouse report this interface ignores — `Moved` — is not a reason to redraw the screen,
+            // and treating it as one drew a frame for every pixel of pointer movement a terminal reported.
+            let mut moved = returned;
+            if event::poll(every).unwrap_or(false) {
+                moved |= self.step();
             }
             while self.done.is_none() && event::poll(Duration::ZERO).unwrap_or(false) {
                 if self.step() {
