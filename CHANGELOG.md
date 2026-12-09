@@ -3,6 +3,24 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.3] - 2026-12-09
+
+### Added
+
+- Capabilities are learned from what the provider and the catalog actually publish. The provider's model list now
+  keeps `modalities.input`; the models.dev catalog sync stores it as `input_modalities` (it used to drop it); and a
+  background refresh runs at most once a day, never blocking a command. `models.json` is therefore the local cache
+  for a model released after this build.
+- Model names match through the usual variants: exact, short name, case-insensitive, `:free`, date suffixes, `.` vs
+  `-`, and size/version tokens (`235b`, `a22b`, `v2`). A word that changes capability (`mini`, `vision`) does not
+  fuzzy-match.
+- Resolution is cached in the agent and runs only at start and on a model switch; image decisions reuse it.
+
+### Changed
+
+- The built-in family table is gone. With no explicit override, provider entry, catalog entry or bundled metadata,
+  a model stays `unknown`; it is allowed to try a native image, and a rejection falls back to the saved local file.
+
 ## [0.3.2] - 2026-12-09
 
 ### Added
@@ -10,6 +28,11 @@ All notable changes to handfree are recorded here. The format follows
 - The model is told which inputs it accepts. A `<capabilities>` block in the system prompt names the current model,
   its provider, image formats and limits, and whether video is available. It is refreshed when the model changes,
   and a harness note repeats the new capabilities on the next turn.
+- Capabilities come from what is actually known locally: an explicit override, the provider's own model list, the
+  models.dev catalog synced into `models.json`, or bundled metadata. The catalog refreshes in the background at most
+  once a day; a model name is matched exactly, by its short name, case-insensitively, and with `:free` or a date
+  suffix. The built-in family table only ever guesses "yes"; without any data the model stays `unknown` and is
+  allowed to try a native image, then fall back to the saved local file if the API rejects it.
 - Images are sent as native image parts when the model accepts them. When it does not, the image is still stored
   and the message carries its local path, so the model can inspect it with bash (Pillow, tesseract, ffmpeg);
   the person may instead switch to a vision model. Local processing is always an option.
