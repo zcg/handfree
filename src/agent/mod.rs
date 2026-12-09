@@ -639,7 +639,14 @@ impl Agent {
         self.meta
             .insert("transcript_edit_pending".into(), json!(self.edited_pending));
         let path = self.h.join("transcript.json");
-        let raw = write_json(&path, &json!({"items": self.items})).unwrap_or_default();
+        let raw = match write_json(&path, &json!({"items": self.items})) {
+            Ok(raw) => raw,
+            Err(e) => {
+                // Do not record a hash for a file that was not written: the next sync would compare against a lie.
+                self.log(&format!("transcript not saved: {e}"));
+                return;
+            }
+        };
         self.saved_bytes = raw.len();
         self.transcript_sha = sha256_hex(&raw);
         self.saved_len = self.items.len();
@@ -2591,6 +2598,26 @@ mod busy_tests {
 
         assert_eq!(fs::read(&transcript).unwrap(), SENTINEL);
         assert!(!root.join(".state").join("last_error.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_transcript_that_cannot_be_written_is_not_recorded_as_saved() {
+        let root = session_dir();
+        fs::create_dir_all(root.join("transcript.json")).unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        let before = agent.meta.get("transcript_sha").cloned();
+
+        agent.save_transcript(true);
+
+        assert_eq!(agent.meta.get("transcript_sha").cloned(), before);
+        assert!(
+            !root
+                .join(".state")
+                .join("transcript.last_good.json")
+                .exists()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
