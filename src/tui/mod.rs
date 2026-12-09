@@ -241,28 +241,82 @@ impl Line {
     }
 
     /// This row split into rows of at most `width` cells, with each run's style kept.
+    ///
+    /// A log line carries a left margin — the bar, the dot, the corner — and the rows that follow keep it as
+    /// blank space: without that the wrapped text starts at column 0, on top of the bar, and a line that breaks
+    /// before a full stop puts the full stop where the bar should be.
     pub fn wrap_cells(&self, width: usize) -> Vec<Line> {
         if width == 0 {
             return vec![self.clone()];
         }
-        let mut rows = Vec::new();
-        let mut row = Line::new();
+        let (margin, body) = self.split_margin();
+        let margin_cells: usize = margin.iter().map(|(_, text)| style::width(text)).sum();
+        let room = width.saturating_sub(margin_cells).max(1);
+        let mut rows: Vec<Vec<(Style, char)>> = Vec::new();
+        let mut row: Vec<(Style, char)> = Vec::new();
         let mut used = 0;
-        for (st, text) in &self.parts {
-            for ch in text.chars() {
-                let w = style::char_width(ch);
-                if used > 0 && used + w > width {
+        for (st, ch) in body {
+            let w = style::char_width(ch);
+            if used > 0 && used + w > room {
+                // A closing mark may not begin a row in Chinese or Japanese: it goes down with the character
+                // it closes, even though the row above then ends a cell or two short.
+                if closes(ch) && row.len() > 1 {
+                    let (pst, pch) = row.pop().expect("len > 1");
+                    rows.push(std::mem::take(&mut row));
+                    row.push((pst, pch));
+                    used = style::char_width(pch);
+                } else {
                     rows.push(std::mem::take(&mut row));
                     used = 0;
                 }
-                row.push(ch, st.clone());
-                used += w;
             }
+            row.push((st, ch));
+            used += w;
         }
-        if !row.parts.is_empty() {
+        if !row.is_empty() {
             rows.push(row);
         }
-        rows
+        let mut out: Vec<Line> = Vec::with_capacity(rows.len());
+        for (n, chars) in rows.into_iter().enumerate() {
+            let mut line = Line::new();
+            if n == 0 {
+                for (st, text) in &margin {
+                    line.add(text, st.clone());
+                }
+            } else if margin_cells > 0 {
+                line.add(&" ".repeat(margin_cells), Style::default());
+            }
+            for (st, ch) in chars {
+                line.push(ch, st);
+            }
+            out.push(line);
+        }
+        out
+    }
+
+    /// The left margin of a log line — its bar or dot — and the text after it.
+    fn split_margin(&self) -> (Margin, Body) {
+        let mut margin: Vec<(Style, String)> = Vec::new();
+        let mut body: Vec<(Style, char)> = Vec::new();
+        let mut in_margin = true;
+        for (st, text) in &self.parts {
+            let mut run = String::new();
+            for ch in text.chars() {
+                if in_margin && margin_char(ch) {
+                    run.push(ch);
+                } else {
+                    in_margin = false;
+                    if !run.is_empty() {
+                        margin.push((st.clone(), std::mem::take(&mut run)));
+                    }
+                    body.push((st.clone(), ch));
+                }
+            }
+            if !run.is_empty() {
+                margin.push((st.clone(), run));
+            }
+        }
+        (margin, body)
     }
 
     /// The row with cells start..end shown reversed (a selection), or in `mark` (a match).
@@ -505,6 +559,66 @@ pub fn thumb(total: usize, shown: usize, offset: usize) -> (usize, usize) {
     let most = total - shown;
     let at = (most.saturating_sub(offset.min(most)) * (shown - len) / most.max(1)).min(shown - len);
     (at, len)
+}
+
+/// The characters a log line's left margin is made of: the bar, the dot, the corner and their spaces.
+fn margin_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '│' | '├' | '╰' | '─' | '●' | '›' | '✓' | '✗' | '▌' | '·' | '┆'
+    )
+}
+
+/// A mark that may not begin a line in Chinese or Japanese: closing punctuation, closing brackets, and the
+/// small kana and connectors that hang off the character before them.
+fn closes(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '，'
+            | '、'
+            | '；'
+            | '：'
+            | '？'
+            | '！'
+            | '）'
+            | '〕'
+            | '〉'
+            | '》'
+            | '」'
+            | '』'
+            | '】'
+            | '｝'
+            | '”'
+            | '’'
+            | '…'
+            | '·'
+            | '—'
+            | '～'
+            | '％'
+            | '‰'
+            | '℃'
+            | 'ー'
+            | 'ぁ'
+            | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'っ'
+            | 'ゃ'
+            | 'ゅ'
+            | 'ょ'
+            | 'ゎ'
+            | 'ァ'
+            | 'ィ'
+            | 'ゥ'
+            | 'ェ'
+            | 'ォ'
+            | 'ッ'
+            | 'ャ'
+            | 'ュ'
+            | 'ョ'
+            | 'ヮ'
+    )
 }
 
 /// One logical source line rendered as rows at `width`. The raw source is kept when it fits, so widening can
@@ -3766,5 +3880,54 @@ pub fn wait<T: Send + 'static>(
             (true, None)
         }
         None => (false, None),
+    }
+}
+
+/// A log line's left margin, as runs: the bar, the dot, the corner and their spaces, with their styles.
+type Margin = Vec<(Style, String)>;
+
+/// A log line's text after the margin, character by character with its style: what a wrap has to split.
+type Body = Vec<(Style, char)>;
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    /// A wrapped message keeps its left margin, and a full stop never lands in the margin's place.
+    #[test]
+    fn a_wrapped_line_keeps_its_margin_and_breaks_before_no_full_stop() {
+        let text = " │ 这是一段很长的中文，用来检查折行的时候句号会不会跑到左边的竖条上面去。还有第二句话，也一样。";
+        let mut line = Line::new();
+        line.add(" │ ", Style::default());
+        line.add(text.trim_start_matches(" │ "), Style::default());
+        let rows = line.wrap_cells(24);
+        assert!(rows.len() > 2, "the text has to be long enough to wrap");
+        for (n, row) in rows.iter().enumerate() {
+            let plain = row.text();
+            assert!(
+                row.width() <= 24,
+                "row {n} is {} cells: {plain:?}",
+                row.width()
+            );
+            if n > 0 {
+                assert!(
+                    plain.starts_with("   "),
+                    "row {n} lost the margin: {plain:?}"
+                );
+                let first = plain.trim_start().chars().next().expect("not empty");
+                assert!(!closes(first), "row {n} begins with {first:?}: {plain:?}");
+            }
+        }
+        // The bar is on the first row only, and the text after it is unchanged.
+        assert!(rows[0].text().starts_with(" │ "));
+        let joined: String = rows
+            .iter()
+            .map(|r| r.text().trim_start().to_string())
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(
+            joined.trim_start_matches('│').trim_start(),
+            text.trim_start_matches(" │ ")
+        );
     }
 }
