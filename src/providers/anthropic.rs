@@ -299,6 +299,31 @@ pub fn strip_reasoning(items: &mut [Value]) -> usize {
 
 /// What of the transcript can go out; the transcript itself keeps everything. The API rejects a thinking block
 /// without its signature, redacted thinking without data, an empty text block, and a message left with no content.
+/// Consecutive user messages made only of tool results go out as one; the transcript keeps one per result.
+///
+/// Anthropic's own API joins them itself. An Anthropic-compatible endpoint that does not finds the later results of
+/// parallel calls missing from the message after the calls and refuses every request of the session (FreeHand #298).
+fn joined_results(messages: Vec<Value>) -> Vec<Value> {
+    let results = |m: &Value| {
+        m["role"] == "user"
+            && m["content"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty() && c.iter().all(|b| b["type"] == "tool_result"))
+    };
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for message in messages {
+        if out.last().is_some_and(results) && results(&message) {
+            let last = out.last_mut().expect("checked by is_some_and");
+            let mut content = last["content"].as_array().cloned().unwrap_or_default();
+            content.extend(message["content"].as_array().cloned().unwrap_or_default());
+            last["content"] = Value::Array(content);
+        } else {
+            out.push(message);
+        }
+    }
+    out
+}
+
 fn sendable(items: &[Value]) -> Vec<Value> {
     let ok = |b: &Value| match b["type"].as_str() {
         _ if !b.is_object() => true,
@@ -353,7 +378,7 @@ pub fn params(req: &Request) -> Value {
     let max_tokens = cfg
         .number("max_output_tokens")
         .map_or(if old { 64000 } else { MAX_TOKENS }, |n| n as i64);
-    let messages = sendable(req.items);
+    let messages = joined_results(sendable(req.items));
     let system = takes_system(&model);
     // A system message must precede an assistant message or end the list; any other goes as user text on the wire.
     let messages: Vec<Value> = messages
@@ -770,5 +795,57 @@ event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason
         assert_eq!(msg["content"][0]["input"], json!({"command": "ls"}));
         assert_eq!(msg["stop_reason"], "tool_use");
         assert_eq!(msg["usage"]["output_tokens"], 7);
+    }
+
+    fn tool_use(id: &str) -> Value {
+        json!({"type": "tool_use", "id": id, "name": "bash", "input": {}})
+    }
+
+    fn tool_result(id: &str) -> Value {
+        json!({"type": "tool_result", "tool_use_id": id, "content": "ok"})
+    }
+
+    #[test]
+    fn parallel_results_go_out_in_one_message() {
+        let items = vec![
+            json!({"role": "assistant", "content": [tool_use("a"), tool_use("b")]}),
+            json!({"role": "user", "content": [tool_result("a")]}),
+            json!({"role": "user", "content": [tool_result("b")]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "go on"}]}),
+        ];
+        let before = json!(items);
+        let sent = joined_results(sendable(&items));
+        assert_eq!(json!(items), before, "the transcript is not rewritten");
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(sent[1]["content"][0]["tool_use_id"], "a");
+        assert_eq!(sent[1]["content"][1]["tool_use_id"], "b");
+    }
+
+    #[test]
+    fn only_messages_made_of_results_are_joined() {
+        let items = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "task"}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "more"}]}),
+            json!({"role": "assistant", "content": [tool_use("a"), tool_use("b")]}),
+            json!({"role": "user", "content": [tool_result("a")]}),
+            json!({"role": "user", "content": [tool_result("b"), {"type": "text", "text": "note"}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "status"}]}),
+        ];
+        let sent = joined_results(sendable(&items));
+        assert_eq!(sent.len(), items.len());
+        assert_eq!(sent[3]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_crashed_result_joins_the_ones_already_there() {
+        let items = vec![
+            json!({"role": "assistant", "content": [tool_use("a"), tool_use("b")]}),
+            json!({"role": "user", "content": [tool_result("a")]}),
+            json!({"role": "user", "content": [tool_result("b")]}),
+        ];
+        let sent = joined_results(sendable(&items));
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["content"].as_array().unwrap().len(), 2);
     }
 }
