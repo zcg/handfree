@@ -49,3 +49,5 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Formatting
         run: cargo fmt --all --check
+      - name: Web math
+        run: node tests/web_math.js
