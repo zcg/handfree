@@ -602,6 +602,71 @@ fn take_frame(buf: &mut Vec<u8>) -> Result<Option<(bool, u8, Vec<u8>)>, WsError>
     Ok(Some((fin, opcode, payload)))
 }
 
+/// Reassembles RFC 6455 data frames into whole messages.
+///
+/// A message arrives as one frame (`0x1` text or `0x2` binary with `fin`), or as a start frame and continuations
+/// (`0x0`, the last one with `fin`). Only the start frame carries the type, so a finished message is judged by the
+/// type recorded when it began: checking the frame that ends it instead drops every fragmented message, because
+/// that frame is always a continuation.
+struct Assembler {
+    message: Vec<u8>,
+    /// The type the message being assembled began with: `0x1` text, `0x2` binary, `0` when none is open.
+    opcode: u8,
+    /// The largest message accepted, `MAX_FRAME` unless a test says otherwise.
+    max: usize,
+}
+
+impl Default for Assembler {
+    fn default() -> Assembler {
+        Assembler {
+            message: Vec::new(),
+            opcode: 0,
+            max: MAX_FRAME,
+        }
+    }
+}
+
+impl Assembler {
+    /// Feeds one received frame; `Some(text)` when this frame finished a text message.
+    fn feed(&mut self, fin: bool, op: u8, payload: &[u8]) -> Result<Option<String>, WsError> {
+        match op {
+            0x1 | 0x2 => {
+                if self.opcode != 0 {
+                    return Err(WsError::Closed(
+                        "a data frame began while a message was unfinished".into(),
+                    ));
+                }
+                self.opcode = op;
+                self.message.clear();
+                self.message.extend_from_slice(payload);
+            }
+            0x0 => {
+                if self.opcode == 0 {
+                    return Err(WsError::Closed(
+                        "a continuation frame arrived with no message to continue".into(),
+                    ));
+                }
+                self.message.extend_from_slice(payload);
+            }
+            // Ping, pong and close are the caller's: they never carry a message.
+            _ => return Ok(None),
+        }
+        if self.message.len() > self.max {
+            return Err(WsError::Closed("a WebSocket message was too large".into()));
+        }
+        if !fin {
+            return Ok(None);
+        }
+        let opcode = std::mem::take(&mut self.opcode);
+        let payload = std::mem::take(&mut self.message);
+        if opcode == 0x1 {
+            Ok(Some(String::from_utf8_lossy(&payload).into_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 fn run_io(
     mut stream: Stream,
     outgoing: Receiver<String>,
@@ -609,8 +674,7 @@ fn run_io(
     done: Arc<AtomicBool>,
 ) {
     let mut buf = Vec::new();
-    let mut message = Vec::new();
-    let mut opcode = 0u8;
+    let mut assembler = Assembler::default();
     let mut last_write = Instant::now();
     loop {
         if done.load(Ordering::Relaxed) {
@@ -678,19 +742,19 @@ fn run_io(
                     )));
                     return;
                 }
-                0x1 | 0x2 => {
-                    opcode = op;
-                    message = payload;
-                }
-                0x0 => message.extend_from_slice(&payload),
-                _ => {}
-            }
-            if fin && matches!(op, 0x1 | 0x2) {
-                let text = String::from_utf8_lossy(&message).into_owned();
-                if opcode == 0x1 && incoming.send(Ok(text)).is_err() {
-                    return;
-                }
-                message.clear();
+                _ => match assembler.feed(fin, op, &payload) {
+                    // A finished text message: hand it over. A binary one is read and dropped.
+                    Ok(Some(text)) => {
+                        if incoming.send(Ok(text)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = incoming.send(Err(err));
+                        return;
+                    }
+                },
             }
         }
     }
@@ -788,5 +852,134 @@ mod tests {
         assert!(!u.secure);
         assert_eq!(u.port, 9000);
         assert_eq!(u.path, "/x?y=1");
+    }
+
+    /// A message split across frames is delivered once its last frame arrives. The frame that ends it is a
+    /// continuation (`0x0`), which is why the type recorded at the start is the one that decides.
+    #[test]
+    fn a_fragmented_message_is_delivered_when_its_last_frame_arrives() {
+        let mut asm = Assembler::default();
+        assert_eq!(asm.feed(false, 0x1, b"hel").unwrap(), None);
+        assert_eq!(asm.feed(false, 0x0, b"lo").unwrap(), None);
+        assert_eq!(
+            asm.feed(true, 0x0, b" world").unwrap().as_deref(),
+            Some("hello world")
+        );
+    }
+
+    /// One frame with `fin` is a whole message, and the assembler is ready for the next one on the same socket.
+    #[test]
+    fn a_single_frame_message_is_delivered_and_the_next_still_works() {
+        let mut asm = Assembler::default();
+        assert_eq!(asm.feed(true, 0x1, b"hi").unwrap().as_deref(), Some("hi"));
+        assert_eq!(
+            asm.feed(true, 0x1, b"again").unwrap().as_deref(),
+            Some("again")
+        );
+    }
+
+    /// A binary message is read and dropped, and does not leave the assembler stuck.
+    #[test]
+    fn a_binary_message_is_read_and_dropped() {
+        let mut asm = Assembler::default();
+        assert_eq!(asm.feed(false, 0x2, b"\x00\x01").unwrap(), None);
+        assert_eq!(asm.feed(true, 0x0, b"\x02").unwrap(), None);
+        assert_eq!(asm.feed(true, 0x1, b"ok").unwrap().as_deref(), Some("ok"));
+    }
+
+    /// A continuation with nothing to continue, and a new message begun over an unfinished one, are protocol
+    /// violations rather than silently concatenated text.
+    #[test]
+    fn frames_out_of_order_are_refused() {
+        let mut asm = Assembler::default();
+        assert!(asm.feed(true, 0x0, b"x").is_err());
+        let mut asm = Assembler::default();
+        assert!(asm.feed(false, 0x1, b"a").unwrap().is_none());
+        assert!(asm.feed(true, 0x1, b"b").is_err());
+    }
+
+    /// The cap covers the reassembled message, not only each frame: many frames that each fit must not add up to
+    /// an unbounded buffer.
+    #[test]
+    fn a_reassembled_message_over_the_cap_is_refused() {
+        let mut asm = Assembler {
+            max: 8,
+            ..Default::default()
+        };
+        assert!(asm.feed(false, 0x1, b"12345").unwrap().is_none());
+        assert!(asm.feed(true, 0x0, b"6789").is_err());
+    }
+
+    /// A frame as a server writes it: RFC 6455 says servers never mask.
+    fn server_frame(fin: bool, op: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![if fin { 0x80 | op } else { op }];
+        match payload.len() {
+            n if n < 126 => out.push(n as u8),
+            n if n < 65536 => {
+                out.push(126);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                out.push(127);
+                out.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// The whole socket path, not only the assembler: a server that splits one message across three frames (the
+    /// shape a proxy or a large answer produces) must still be read as one message. This is the case that was
+    /// silently dropped before the assembler existed.
+    #[test]
+    fn a_server_that_splits_a_message_across_frames_is_read_whole() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration as Wait;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            // The handshake: read to the blank line, then answer with the accept the key asks for.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if sock.read(&mut byte).unwrap_or(0) == 0 {
+                    return;
+                }
+                head.push(byte[0]);
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            let key = text
+                .lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let accept = base64::engine::general_purpose::STANDARD
+                .encode(sha1(format!("{key}{GUID}").as_bytes()));
+            let answer = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(answer.as_bytes()).unwrap();
+            sock.write_all(&server_frame(false, 0x1, b"{\"a\":"))
+                .unwrap();
+            sock.write_all(&server_frame(false, 0x0, b"1,")).unwrap();
+            sock.write_all(&server_frame(true, 0x0, b"2}")).unwrap();
+            sock.flush().unwrap();
+            // Long enough for the client's reader thread to take all three before the socket closes.
+            std::thread::sleep(Wait::from_millis(400));
+        });
+
+        let ws = Ws::connect(&format!("ws://127.0.0.1:{port}/v1/responses"), &[], 5.0).unwrap();
+        let got = ws
+            .recv_json(Wait::from_secs(5))
+            .expect("a message arrived")
+            .unwrap();
+        assert_eq!(got, "{\"a\":1,2}");
+        drop(ws);
+        server.join().unwrap();
     }
 }
