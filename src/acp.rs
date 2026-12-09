@@ -446,11 +446,10 @@ fn store_image(dir: &Path, data: &[u8]) -> Option<String> {
 /// Where messages to the client go: a bounded queue, so a client that stops reading cannot exhaust memory, and a
 /// writer thread, so a blocked write cannot hold up cancellation.
 ///
-/// There is no per-message write deadline, where FreeHand gives a write five seconds on a non-blocking stdout. A
-/// blocking write cannot be given a deadline without either an async runtime or platform support for a non-blocking
-/// handle, and neither is worth a dependency here: the bound that matters is the queue. A client that reads nothing
-/// fills 128 messages, `send` then sets `stopped`, the connection stops reading and closes, and `finish` waits half
-/// a second for the writer instead of the six it gives a connection that is draining.
+/// A burst (the replay of a long session on session/load) outruns the writer even while the client reads, so
+/// `send` waits for room instead of dropping the message. A client that has stopped reading is detected after
+/// `STALL_S` without room: `stopped` is set, the connection stops reading and closes, and `finish` waits half a
+/// second for the writer instead of the six it gives a connection that is draining.
 pub struct Wire {
     queue: SyncSender<Value>,
     stopped: Arc<AtomicBool>,
@@ -465,13 +464,35 @@ pub struct Sender {
     stopped: Arc<AtomicBool>,
 }
 
+const STALL_S: Duration = Duration::from_secs(5);
+
 impl Sender {
     pub fn send(&self, message: Value) {
+        self.send_within(message, STALL_S);
+    }
+
+    /// Wait for room, but not forever: a client that reads nothing must not hold a turn (or a cancellation) up.
+    fn send_within(&self, mut message: Value, stall: Duration) {
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        if let Err(TrySendError::Full(_)) = self.queue.try_send(message) {
-            self.stopped.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + stall;
+        loop {
+            match self.queue.try_send(message) {
+                Ok(()) => return,
+                Err(TrySendError::Full(returned)) => {
+                    message = returned;
+                    if self.stopped.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        self.stopped.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.stopped.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
         }
     }
 }
@@ -1589,4 +1610,43 @@ fn parse_overrides(args: &[String]) -> Result<Map<String, Value>, String> {
         i += 2;
     }
     Ok(overrides)
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn a_burst_waits_for_a_reader_instead_of_dropping_messages() {
+        let (queue, inbox) = mpsc::sync_channel(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let sender = Sender {
+            queue,
+            stopped: Arc::clone(&stopped),
+        };
+        let reader = std::thread::spawn(move || {
+            for _ in 0..4 {
+                inbox.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        for n in 0..4 {
+            sender.send_within(json!(n), Duration::from_secs(2));
+        }
+        reader.join().unwrap();
+        assert!(!stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_is_given_up_on() {
+        let (queue, _inbox) = mpsc::sync_channel(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let sender = Sender {
+            queue,
+            stopped: Arc::clone(&stopped),
+        };
+        sender.send_within(json!(1), Duration::from_millis(10));
+        sender.send_within(json!(2), Duration::from_millis(10));
+        assert!(stopped.load(Ordering::SeqCst));
+    }
 }
