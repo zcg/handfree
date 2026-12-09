@@ -17,6 +17,9 @@ handfree 是微软 FreeHand 代理内核的完整 Rust 重写：一个循环，�
 
 本项目对齐 FreeHand 0.1.4（`114545c`）。核心循环、提供商、会话、浏览器页面与 ACP 已移植；Electron 桌面应用、Copilot 提供商和模型品牌图标仍不在范围内。
 
+
+![handfree 终端界面演示](docs/assets/readme-demo.jpg)
+
 ---
 
 ## 为什么要有它

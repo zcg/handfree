@@ -19,6 +19,9 @@ file to.
 
 It tracks FreeHand 0.1.4 (`114545c`). The core harness, providers, sessions, browser page and ACP are ported; the Electron desktop app, the Copilot provider and model brand icons remain out of scope.
 
+
+![handfree in a terminal](docs/assets/readme-demo.jpg)
+
 ---
 
 ## Why this exists

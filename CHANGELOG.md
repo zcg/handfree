@@ -3,6 +3,19 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.1] - 2026-12-09
+
+### Fixed
+
+- Ctrl-C stays a key when a terminal has the Kitty keyboard protocol left enabled by an earlier program.
+  Unix now pushes and pops crossterm's `DISAMBIGUATE_ESCAPE_CODES`; Windows clears the inherited CSI-u and
+  modifyOtherKeys state, which its console backend cannot parse. Before, Ctrl-C arrived as the literal text
+  `[99;5u` and a running turn could not be interrupted.
+
+### Added
+
+- A terminal demo in both READMEs.
+
 ## [0.3.0] - 2026-12-09
 
 This release follows FreeHand 0.1.4 (`114545c`).
