@@ -1848,14 +1848,7 @@ impl Controller {
         let mut parts = vec![];
         for (_, data) in images {
             let path = store_image(&self.dir, data);
-            if caps.accepts_images() {
-                parts.extend(image_part(data));
-            } else {
-                parts.push(json!({
-                    "type": "input_text",
-                    "text": caps.local_image_note(&path.display().to_string()),
-                }));
-            }
+            parts.push(caps.image_part(data, &path));
         }
         let mut text = text.to_string();
         let fresh = lock(&self.inner).fresh;

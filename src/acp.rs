@@ -435,15 +435,6 @@ fn image_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
     (!mime.is_empty()).then_some((data, mime))
 }
 
-/// An image stored beside a session, as `export.store_image` numbers them: its file name, or `None` when the
-/// folder cannot be written.
-fn store_image(dir: &Path, data: &[u8]) -> Option<String> {
-    let path = export::store_image(dir, data);
-    path.is_file()
-        .then(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .flatten()
-}
-
 // ---- the wire ----------------------------------------------------------------------------------------------- //
 
 /// Where messages to the client go: a bounded queue, so a client that stops reading cannot exhaust memory, and a
@@ -833,20 +824,8 @@ fn turn(
     let caps = agent.capabilities();
     let mut parts = vec![json!({"type": "input_text", "text": text})];
     for (_, data) in &images {
-        let stored = store_image(dir, data);
-        if caps.accepts_images() {
-            if let Some(part) = image_part(data) {
-                parts.push(part);
-            }
-        } else {
-            let path = stored
-                .map(|name| dir.join("images").join(name).display().to_string())
-                .unwrap_or_else(|| format!("{}/images", dir.display()));
-            parts.push(json!({
-                "type": "input_text",
-                "text": caps.local_image_note(&path),
-            }));
-        }
+        let path = export::store_image(dir, data);
+        parts.push(caps.image_part(data, &path));
     }
 
     // As `Agent::submit` does, with the prompt's images in the message it starts from.

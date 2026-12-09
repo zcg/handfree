@@ -764,16 +764,7 @@ impl Interactive {
                 // kept with the session, as the export and the page read them back: one file per part, so the
                 // folder and the journal's image count stay in step
                 let path = crate::export::store_image(&dir, data);
-                if caps.accepts_images() {
-                    if let Some(part) = inputs::image_part(data) {
-                        parts.push(part);
-                    }
-                } else {
-                    parts.push(json!({
-                        "type": "input_text",
-                        "text": caps.local_image_note(&path.display().to_string()),
-                    }));
-                }
+                parts.push(caps.image_part(data, &path));
             }
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if parts.is_empty() {

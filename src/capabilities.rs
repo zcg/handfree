@@ -80,6 +80,17 @@ impl ModelCapabilities {
         )
     }
 
+    /// The part to put in the user message: a native image when the model takes one, otherwise a text note
+    /// naming the saved file. The file is stored either way.
+    pub fn image_part(&self, data: &[u8], path: &std::path::Path) -> Value {
+        if self.accepts_images()
+            && let Some(part) = crate::inputs::image_part(data)
+        {
+            return part;
+        }
+        json!({"type": "input_text", "text": self.local_image_note(&path.display().to_string())})
+    }
+
     /// What the model reads instead of a native image part when it cannot take one.
     pub fn local_image_note(&self, path: &str) -> String {
         format!(
@@ -412,6 +423,17 @@ mod tests {
             modalities(&json!(["text"])),
             Some((Support::No, Support::No, Support::No))
         );
+    }
+
+    #[test]
+    fn an_image_part_is_native_or_a_local_note() {
+        let png = b"\x89PNG\r\n\x1a\n";
+        let path = std::path::Path::new("images/0001.png");
+        let native = resolve(&config(json!({"model": "gpt-4o"}))).image_part(png, path);
+        assert_eq!(native["type"], "input_image");
+        let local = resolve(&config(json!({"model": "deepseek-chat"}))).image_part(png, path);
+        assert_eq!(local["type"], "input_text");
+        assert!(local["text"].as_str().unwrap().contains("images/0001.png"));
     }
 
     #[test]
