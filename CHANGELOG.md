@@ -17,6 +17,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- Dragging the log's scrollbar keeps the thumb under the pointer: the inverse of the thumb's integer mapping now
+  rounds up, so the drawn position lands on the row the pointer asked for instead of a row behind it.
 - `/` completion no longer clones every command and de-duplicates with a linear scan on each keystroke; it
   borrows the command list and returns prefix matches, then substring matches, each name once.
 - `@` completion no longer copies the whole file index on every keystroke: the index is borrowed, its lowercase

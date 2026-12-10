@@ -664,6 +664,23 @@ pub fn thumb(total: usize, shown: usize, offset: usize) -> (usize, usize) {
     (at, len)
 }
 
+/// The offset whose drawn thumb sits exactly at `at`. `thumb` floors, so the old inverse (also flooring) put the
+/// thumb a row behind the pointer part of the way back, which read as the bar floating while it was dragged.
+fn offset_for_thumb(total: usize, shown: usize, at: usize) -> usize {
+    if shown == 0 || total <= shown {
+        return 0;
+    }
+    let len = (shown * shown / total).max(1);
+    let track = shown.saturating_sub(len);
+    let most = total - shown;
+    if track == 0 || most == 0 {
+        return 0;
+    }
+    let at = at.min(track);
+    // thumb(offset).0 = ((most - offset) * track) / most; rounding up here lands on `at`, not below it.
+    most.saturating_sub((at * most).div_ceil(track))
+}
+
 /// The characters a log line's left margin is made of: the bar, the dot, the corner and their spaces.
 fn margin_char(ch: char) -> bool {
     matches!(
@@ -2141,12 +2158,7 @@ impl<'a> InputArea<'a> {
     /// The offset that puts the thumb's first row at `at`.
     fn bar_offset(&self, at: usize) -> usize {
         let (_, len, shown) = self.bar_thumb();
-        let most = self.log.total.saturating_sub(shown);
-        let track = shown.saturating_sub(len);
-        if track == 0 || most == 0 {
-            return 0;
-        }
-        most.saturating_sub(at.min(track) * most / track)
+        offset_for_thumb(self.log.total, shown, at.min(shown.saturating_sub(len)))
     }
 
     /// Move the thumb so that `row` is the row `grab` inside it; past either end it stops at that end.
@@ -4688,5 +4700,30 @@ mod slash_tests {
         assert_eq!(names, ["/model", "/mcp", "/compact"]);
         let rows = slash_menu(&commands, "/");
         assert_eq!(rows.len(), 4, "each name once, in command order");
+    }
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+
+    #[test]
+    fn dragging_maps_back_to_the_same_row() {
+        for total in [50usize, 100, 1_000, 10_000] {
+            for shown in [5usize, 10, 30] {
+                if total <= shown {
+                    continue;
+                }
+                let len = (shown * shown / total).max(1);
+                for at in 0..=shown - len {
+                    let offset = offset_for_thumb(total, shown, at);
+                    assert_eq!(
+                        thumb(total, shown, offset).0,
+                        at,
+                        "total={total} shown={shown} at={at}"
+                    );
+                }
+            }
+        }
     }
 }
