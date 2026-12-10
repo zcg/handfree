@@ -1807,13 +1807,25 @@ impl Interactive {
 
     /// /model and Alt-P: the models this session's provider offers, plus what was typed. The list is asked with the
     /// same credential the next request would use, and an error is shown rather than leaving just the current model.
+    /// The connection's models as last cached, and whether a background refresh was started for this open.
+    /// The picker never waits for the network: it shows the cache and says it is refreshing when it is.
+    fn models_for(&self, token: Option<&str>, base: &str, provider: &str) -> (Vec<Value>, bool) {
+        let cached = crate::models::cached_models(base, provider);
+        let refreshing = crate::models::refresh_models_in_background(
+            token.unwrap_or("").to_string(),
+            base.to_string(),
+            provider.to_string(),
+            !cached.is_empty(),
+        );
+        (cached, refreshing)
+    }
+
     fn model_picker(&mut self, area: &mut InputArea, _typed: &str) {
         let p = self.palette();
         let current = self.agent.cfg.model();
         let provider = self.agent.cfg.text_or("provider", "openai-responses");
         let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
         let base = self.agent.cfg.text_or("api_base", kind.api_base());
-        let token = self.agent.list_token();
         let mut rows: Vec<(String, String)> = vec![(
             current.clone(),
             Self::model_detail("this session's model", &current),
@@ -1834,33 +1846,38 @@ impl Interactive {
                 base.as_str()
             }
         );
-        match crate::models::refresh_models(token.as_deref().unwrap_or(""), &base, &provider) {
-            Ok(models) => {
-                for model in models {
-                    let name = model["slug"]
-                        .as_str()
-                        .or_else(|| model["id"].as_str())
-                        .or_else(|| model["name"].as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if name.is_empty() || name == current || rows.iter().any(|r| r.0 == name) {
-                        continue;
-                    }
-                    let shown = model["display_name"]
-                        .as_str()
-                        .or_else(|| model["name"].as_str())
-                        .filter(|s| !s.is_empty() && *s != name)
-                        .unwrap_or_default()
-                        .to_string();
-                    let note = if shown.is_empty() {
-                        "listed by the provider".to_string()
-                    } else {
-                        shown
-                    };
-                    rows.push((name.clone(), Self::model_detail(&note, &name)));
-                }
+        let token = self.agent.list_token();
+        let (listed, refreshing) = self.models_for(token.as_deref(), &base, &provider);
+        let empty = listed.is_empty();
+        for model in listed {
+            let name = model["slug"]
+                .as_str()
+                .or_else(|| model["id"].as_str())
+                .or_else(|| model["name"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            if name.is_empty() || name == current || rows.iter().any(|r| r.0 == name) {
+                continue;
             }
-            Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
+            let shown = model["display_name"]
+                .as_str()
+                .or_else(|| model["name"].as_str())
+                .filter(|s| !s.is_empty() && *s != name)
+                .unwrap_or_default()
+                .to_string();
+            let note = if shown.is_empty() {
+                "listed by the provider".to_string()
+            } else {
+                shown
+            };
+            rows.push((name.clone(), Self::model_detail(&note, &name)));
+        }
+        if refreshing {
+            subtitle.push_str(if empty {
+                " · fetching the list in the background; reopen in a moment"
+            } else {
+                " · refreshing the list in the background"
+            });
         }
         let pick = super::select(
             &mut area.log,
@@ -2101,33 +2118,37 @@ impl Interactive {
             "{provider} · {} · Enter picks · typing filters",
             if base.is_empty() { "its address" } else { base }
         );
-        match crate::models::refresh_models(token.unwrap_or(""), base, provider) {
-            Ok(models) => {
-                for model in models {
-                    let name = model["slug"]
-                        .as_str()
-                        .or_else(|| model["id"].as_str())
-                        .or_else(|| model["name"].as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if name.is_empty() || rows.iter().any(|r| r.0 == name) {
-                        continue;
-                    }
-                    let shown = model["display_name"]
-                        .as_str()
-                        .or_else(|| model["name"].as_str())
-                        .filter(|s| !s.is_empty() && *s != name)
-                        .unwrap_or_default()
-                        .to_string();
-                    let note = if shown.is_empty() {
-                        "listed by the provider".to_string()
-                    } else {
-                        shown
-                    };
-                    rows.push((name.clone(), Self::model_detail(&note, &name)));
-                }
+        let (listed, refreshing) = self.models_for(token, base, provider);
+        let empty = listed.is_empty();
+        for model in listed {
+            let name = model["slug"]
+                .as_str()
+                .or_else(|| model["id"].as_str())
+                .or_else(|| model["name"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            if name.is_empty() || rows.iter().any(|r| r.0 == name) {
+                continue;
             }
-            Err(e) => subtitle = format!("could not list models: {e} · typing a name still works"),
+            let shown = model["display_name"]
+                .as_str()
+                .or_else(|| model["name"].as_str())
+                .filter(|s| !s.is_empty() && *s != name)
+                .unwrap_or_default()
+                .to_string();
+            let note = if shown.is_empty() {
+                "listed by the provider".to_string()
+            } else {
+                shown
+            };
+            rows.push((name.clone(), Self::model_detail(&note, &name)));
+        }
+        if refreshing {
+            subtitle.push_str(if empty {
+                " · fetching the list in the background; reopen in a moment"
+            } else {
+                " · refreshing the list in the background"
+            });
         }
         let pick = super::select(
             &mut area.log,

@@ -17,6 +17,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- The `/model` picker opens on the connection's cached model list and refreshes it every fifth open in a background
+  thread, instead of waiting on `GET /models` before showing anything. A catalog sync keeps the cached lists.
 - The input cursor no longer drifts from the text at a soft wrap: a row that filled exactly sent it back to the
   prompt's column. Layout and cursor now come from one function, and tabs are expanded to four spaces so their
   width matches what the terminal draws.
