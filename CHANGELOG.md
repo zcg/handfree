@@ -17,6 +17,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- The model list in the provider/login flow uses the same cache, first-open wait and one-read context lookup as
+  `/model`, instead of building a row per model with a file read behind it.
 - A provider list that failed to load is not retried for a minute (it used to be asked again on every open and
   every session start), and the picker shows the last error instead of staying empty with no explanation.
 - Up/Down move by the row drawn on the screen, soft wraps included, instead of only between hard line breaks;

@@ -1944,13 +1944,6 @@ impl Interactive {
     }
 
     /// What a model row says: its note, then the context window when a catalog knows the model.
-    fn model_detail(note: &str, model: &str) -> String {
-        match settings::context_window(model) {
-            Some(window) => format!("{note} · {} context", crate::export::kfmt(window as f64)),
-            None => note.to_string(),
-        }
-    }
-
     /// `model_detail` against a cache read once, for a list of thousands of rows.
     fn model_detail_in(cache: &Map<String, Value>, note: &str, model: &str) -> String {
         match settings::context_window_in(cache, model) {
@@ -2122,21 +2115,23 @@ impl Interactive {
         current: Option<&str>,
     ) -> Option<String> {
         let p = self.palette();
+        let contexts = crate::settings::models_cache();
         let mut rows: Vec<(String, String)> = Vec::new();
         if let Some(current) = current.filter(|m| !m.is_empty()) {
             rows.push((
                 current.to_string(),
-                Self::model_detail("this connection's model", current),
+                Self::model_detail_in(&contexts, "this connection's model", current),
             ));
         }
         for name in saved {
             if !rows.iter().any(|r| r.0 == *name) {
                 rows.push((
                     name.clone(),
-                    Self::model_detail("saved for this connection", name),
+                    Self::model_detail_in(&contexts, "saved for this connection", name),
                 ));
             }
         }
+        let mut seen: HashSet<String> = rows.iter().map(|r| r.0.clone()).collect();
         let kind = ProviderKind::parse(Some(provider)).unwrap_or(ProviderKind::Responses);
         let base = if base.trim().is_empty() {
             kind.api_base()
@@ -2147,7 +2142,14 @@ impl Interactive {
             "{provider} · {} · Enter picks · typing filters",
             if base.is_empty() { "its address" } else { base }
         );
-        let (listed, refreshing) = self.models_for(token, base, provider);
+        let exact = crate::models::has_cached_list(base, provider);
+        let (mut listed, refreshing) = self.models_for(token, base, provider);
+        if !exact
+            && refreshing
+            && crate::models::wait_for_list(base, provider, Duration::from_millis(250))
+        {
+            listed = crate::models::cached_models(base, provider);
+        }
         let empty = listed.is_empty();
         for model in listed {
             let name = model["slug"]
@@ -2156,7 +2158,7 @@ impl Interactive {
                 .or_else(|| model["name"].as_str())
                 .unwrap_or_default()
                 .to_string();
-            if name.is_empty() || rows.iter().any(|r| r.0 == name) {
+            if name.is_empty() || !seen.insert(name.clone()) {
                 continue;
             }
             let shown = model["display_name"]
@@ -2170,7 +2172,7 @@ impl Interactive {
             } else {
                 shown
             };
-            rows.push((name.clone(), Self::model_detail(&note, &name)));
+            rows.push((name.clone(), Self::model_detail_in(&contexts, &note, &name)));
         }
         if refreshing {
             subtitle.push_str(if empty {
