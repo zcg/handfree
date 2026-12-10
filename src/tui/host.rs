@@ -1504,6 +1504,9 @@ impl Interactive {
         area.log = log;
         area.buffer.reset("");
         area.buffer.set_history(area.history.strings());
+        // A press from the old session must not count as the first half of a double press in the new one.
+        area.last_ctrl_c = None;
+        area.last_esc = None;
         area.reset_packet();
         area.menu.clear();
         area.menu_closed = true;
