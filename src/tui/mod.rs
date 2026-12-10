@@ -1574,36 +1574,29 @@ impl InputBuffer {
         self.goal = None;
     }
 
-    /// ↑: the line above, at the same display column when that line is long enough. It no longer steps
-    /// through the history: the wheel over the input does that, and ↑/↓ are for the text being edited.
-    pub fn up(&mut self) {
-        let head = &self.text[..self.cursor];
-        let Some(prev) = head.rfind('\n') else { return };
-        let line_start = prev + 1;
-        let column = self
-            .goal
-            .unwrap_or_else(|| style::width(&head[line_start..]));
-        let above_start = head[..prev].rfind('\n').map_or(0, |i| i + 1);
-        let line = &self.text[above_start..prev];
-        self.cursor = above_start + style::offset_at(line, column);
-        self.goal = Some(column);
+    /// ↑: the row above on the screen, soft wraps included, at the same display column. No history: the wheel
+    /// over the input and Ctrl-P do that.
+    pub fn up(&mut self, width: usize) {
+        self.vertical(-1, width);
     }
 
-    /// ↓: the line below, at the same display column when that line is long enough.
-    pub fn down(&mut self) {
-        let tail = &self.text[self.cursor..];
-        let Some(next) = tail.find('\n') else { return };
-        let line_end = self.cursor + next;
-        let next_start = line_end + 1;
-        let next_end = self.text[next_start..]
-            .find('\n')
-            .map_or(self.text.len(), |i| next_start + i);
-        let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
-        let column = self
-            .goal
-            .unwrap_or_else(|| style::width(&self.text[line_start..self.cursor]));
-        self.cursor = next_start + style::offset_at(&self.text[next_start..next_end], column);
-        self.goal = Some(column);
+    /// ↓: the row below on the screen, soft wraps included, at the same display column.
+    pub fn down(&mut self, width: usize) {
+        self.vertical(1, width);
+    }
+
+    fn vertical(&mut self, step: isize, width: usize) {
+        let (rows, row, col) = wrap_input(&self.text, width, self.cursor);
+        let goal = self.goal.unwrap_or(col);
+        let target = row as isize + step;
+        if target < 0 || target as usize >= rows.len() {
+            return;
+        }
+        let (start, end) = rows[target as usize];
+        // The first two cells of every row are the prompt; the goal is measured on the screen.
+        let line = &self.text[start..end];
+        self.cursor = start + style::offset_at(line, goal.saturating_sub(2));
+        self.goal = Some(goal);
     }
 
     pub fn history_up(&mut self) {
@@ -2583,10 +2576,10 @@ impl<'a> InputArea<'a> {
                     }
                     self.text_changed();
                 } else {
-                    self.buffer.up();
+                    self.buffer.up(self.width);
                 }
             }
-            KeyCode::Down if !menu => self.buffer.down(),
+            KeyCode::Down if !menu => self.buffer.down(self.width),
             KeyCode::Left if ctrl => self.buffer.word_left(),
             KeyCode::Right if ctrl => self.buffer.word_right(),
             KeyCode::Left => self.buffer.left(),
@@ -4683,15 +4676,15 @@ mod editor_tests {
         let mut b = InputBuffer::new();
         b.text = "abcdef\nxy\nabcdef".into();
         b.cursor = b.text.len();
-        b.up();
+        b.up(80);
         assert_eq!(b.cursor, 9);
-        b.up();
+        b.up(80);
         assert_eq!(b.cursor, 6);
-        b.down();
+        b.down(80);
         assert_eq!(b.cursor, 9);
-        b.down();
+        b.down(80);
         assert_eq!(b.cursor, b.text.len());
-        b.down();
+        b.down(80);
         assert_eq!(b.cursor, b.text.len());
     }
 
@@ -4701,7 +4694,7 @@ mod editor_tests {
         b.set_history(vec!["older".into()]);
         b.text = "typed".into();
         b.cursor = 5;
-        b.up();
+        b.up(80);
         assert_eq!(b.text, "typed");
         b.history_up();
         assert_eq!(b.text, "older");
@@ -4808,5 +4801,24 @@ mod scrollbar_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod soft_wrap_tests {
+    use super::*;
+
+    #[test]
+    fn up_and_down_follow_soft_wrapped_rows() {
+        let mut b = InputBuffer::new();
+        b.text = "a".repeat(20);
+        b.cursor = 20;
+        b.up(10); // rows are 8 cells wide after the prompt: [0..8], [8..16], [16..20]
+        assert_eq!(b.cursor, 12);
+        b.down(10);
+        assert_eq!(b.cursor, 20);
+        b.up(10);
+        b.up(10);
+        assert_eq!(b.cursor, 4);
     }
 }

@@ -17,6 +17,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- Up/Down move by the row drawn on the screen, soft wraps included, instead of only between hard line breaks;
+  a long wrapped message is editable line by line again, and the column is kept across short rows.
 - Ctrl-C is not swallowed by the screens that keep their own keys: in Ctrl-F search it leaves the search, in a
   picker it cancels, and while a clipboard packet is being read it consumes only the packet. The `C` and ETX
   spellings work there too.
