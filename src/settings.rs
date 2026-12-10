@@ -7,7 +7,7 @@ use crate::providers::ProviderKind;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
@@ -280,17 +280,17 @@ pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Map<String, Value>
 
 /// `models.json` parsed once per change. The picker looks up thousands of models in a row, and parsing the file
 /// for each one (or cloning the whole map) was what made opening it slow.
-type ModelsEntry = (PathBuf, (u64, Option<SystemTime>), Map<String, Value>);
+type ModelsEntry = (PathBuf, (u64, Option<SystemTime>), Arc<Map<String, Value>>);
 
 static MODELS_CACHE: Mutex<Option<ModelsEntry>> = Mutex::new(None);
 
-pub fn models_cache() -> Map<String, Value> {
-    with_models(|cache| cache.clone())
+pub fn models_cache() -> Arc<Map<String, Value>> {
+    with_models(Arc::clone)
 }
 
 /// Reads `models.json` under one lock and a cheap freshness stamp, so a caller that only needs a few fields does
 /// not clone the whole map.
-pub fn with_models<T>(look: impl FnOnce(&Map<String, Value>) -> T) -> T {
+pub fn with_models<T>(look: impl FnOnce(&Arc<Map<String, Value>>) -> T) -> T {
     let path = home::home().join("models.json");
     let stamp = std::fs::metadata(&path)
         .ok()
@@ -305,7 +305,7 @@ pub fn with_models<T>(look: impl FnOnce(&Map<String, Value>) -> T) -> T {
             Some(Value::Object(m)) => m,
             _ => Map::new(),
         };
-        *slot = Some((path, stamp, map));
+        *slot = Some((path, stamp, Arc::new(map)));
     }
     let cache = &slot.as_ref().expect("the cache was just filled").2;
     look(cache)

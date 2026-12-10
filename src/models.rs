@@ -6,6 +6,7 @@ use crate::providers::ProviderKind;
 use crate::{home, pyjson, settings};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -118,15 +119,37 @@ fn is_stale(age: Option<f64>) -> bool {
     age.is_none_or(|age| age >= REFRESH_AFTER_S)
 }
 
-/// How long ago this connection's list was fetched, from `provider_lists_at`; None when it has none.
+/// When each connection's list was last checked, in a tiny file of its own. Keeping it out of `models.json` is
+/// what lets an unchanged list be thrown away without rewriting the whole (several thousand model) cache.
+fn stamp_path() -> PathBuf {
+    home::home().join("models_stamp.json")
+}
+
+fn record_check(key: &str) -> Result<(), String> {
+    let path = stamp_path();
+    let mut stamps = match home::read_json(&path) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    stamps.insert(key.to_string(), json!(home::now()));
+    home::atomic_write_json(&path, &Value::Object(stamps))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// How long ago this connection's list was checked: the small stamp file first, the old in-cache field for
+/// sessions written before the split.
 fn list_age(api_base: &str, provider_name: &str) -> Option<f64> {
-    settings::with_models(|cache| {
-        cache
-            .get("provider_lists_at")
-            .and_then(|times| times.get(list_key(api_base, provider_name)))
-            .and_then(Value::as_f64)
-            .map(|at| home::now() - at)
-    })
+    let key = list_key(api_base, provider_name);
+    let stamped = home::read_json(&stamp_path()).and_then(|v| v.get(&key).and_then(Value::as_f64));
+    let at = stamped.or_else(|| {
+        settings::with_models(|cache| {
+            cache
+                .get("provider_lists_at")
+                .and_then(|times| times.get(&key))
+                .and_then(Value::as_f64)
+        })
+    });
+    at.map(|at| home::now() - at)
 }
 
 /// Waits, for a first open with nothing cached, until the background fetch has written the list. The caller caps
@@ -374,32 +397,26 @@ pub fn refresh_models(
         .filter_map(|m| m["slug"].as_str())
         .map(|slug| json!(slug))
         .collect();
-    let mut times = cached
-        .get("provider_lists_at")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    times.insert(key.clone(), json!(home::now()));
-    lists.insert(key, Value::Array(slugs));
+    lists.insert(key.clone(), Value::Array(slugs));
     let lists = Value::Object(lists);
-    let times = Value::Object(times);
-    // Only when the list taught the cache something: opening the picker twice must not rewrite models.json or move
-    // the time it was fetched.
+    // The list itself is only written when it or the metadata changed. A check that found the same list updates
+    // the tiny stamp file and throws the parsed copy away, instead of rewriting a megabyte of cache every half
+    // hour.
     let same = cached
         .get("models")
         .and_then(Value::as_object)
         .is_some_and(|old| *old == known)
-        && cached.get("provider_lists") == Some(&lists)
-        && cached.get("provider_lists_at") == Some(&times);
+        && cached.get("provider_lists") == Some(&lists);
     if !same {
         // Keep `catalog_synced`: it is what the background refresh measures its 24 hours from, and losing it here
         // would make every later start fetch the catalog again.
-        let mut cache = json!({"fetched": home::now(), "models": known, "provider_lists": lists, "provider_lists_at": times});
+        let mut cache = json!({"fetched": home::now(), "models": known, "provider_lists": lists});
         if let Some(synced) = settings::models_cache().get("catalog_synced").cloned() {
             cache["catalog_synced"] = synced;
         }
         write_cache(&cache)?;
     }
+    record_check(&key)?;
     Ok(models)
 }
 
@@ -567,6 +584,21 @@ mod tests {
         note_success(&key);
         assert!(!failed_recently(&key));
         assert!(last_error(base, provider).is_none());
+    }
+
+    #[test]
+    fn a_check_is_stamped_without_rewriting_models_json() {
+        let scratch = scratch_home("models-stamp");
+        let base = "http://example.invalid/v1";
+        let provider = "openai-responses";
+        let key = list_key(base, provider);
+        record_check(&key).unwrap();
+        let age = list_age(base, provider).expect("a stamp");
+        assert!((0.0..5.0).contains(&age), "{age}");
+        assert!(
+            !scratch.dir.join("home/models.json").is_file(),
+            "a check with no new list does not create the big cache"
+        );
     }
 
     #[test]
