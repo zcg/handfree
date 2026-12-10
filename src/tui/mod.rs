@@ -2352,6 +2352,8 @@ impl<'a> InputArea<'a> {
                     self.finding = Some("moving");
                     self.found = self.log.search(&self.find.clone(), -1);
                 }
+                KeyCode::Char('c' | 'C') if ctrl => self.end_find(),
+                KeyCode::Char(c) if c == char::from(3) => self.end_find(),
                 KeyCode::Down | KeyCode::Char('n') if ctrl || moving => {
                     self.finding = Some("moving");
                     self.found = self.log.search(&self.find.clone(), 1);
@@ -2374,7 +2376,10 @@ impl<'a> InputArea<'a> {
                     self.abort_packet(true);
                     return true;
                 }
-                KeyCode::Char('c') if ctrl => self.abort_packet(false),
+                KeyCode::Char('c') if ctrl => {
+                    self.abort_packet(false);
+                    return true;
+                }
                 KeyCode::Char('j') if ctrl => {
                     self.abort_packet(false);
                     return true;
@@ -3939,7 +3944,11 @@ pub fn select(
                 pick = Pick::None;
                 done = true;
             }
-            KeyCode::Char('c') if ctrl => {
+            KeyCode::Char('c' | 'C') if ctrl => {
+                pick = Pick::None;
+                done = true;
+            }
+            KeyCode::Char(c) if c == char::from(3) => {
                 pick = Pick::None;
                 done = true;
             }
@@ -4463,6 +4472,27 @@ mod frame_tests {
             area.input_lines()[0].text().contains("Ctrl-C"),
             "the flash is drawn in the empty input"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ctrl_c_leaves_a_search_and_keeps_the_typed_text() {
+        let tmp = std::env::temp_dir().join(format!("handfree-ctrl-f-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = Idle;
+        let mut area = InputArea::new(
+            &mut host,
+            Vec::new(),
+            FileIndex::new(&tmp),
+            crate::inputs::ProjectHistory::new(&tmp, &tmp),
+            ScreenLog::new(),
+        );
+        area.buffer.insert("keep me");
+        area.finding = Some("typing");
+        area.find = "needle".into();
+        assert!(area.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(area.finding.is_none(), "Ctrl-C leaves the search");
+        assert_eq!(area.buffer.text, "keep me", "and does not clear the input");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
