@@ -1379,12 +1379,43 @@ impl Interactive {
                 );
             }
             "/new" => {
-                Self::say(
-                    &mut area.log,
-                    self.palette(),
-                    "Starting a new session is done from the command line: quit (Ctrl-D) and run `handfree` again.",
-                    "dim",
-                );
+                // A fresh session in this window: the old turn is stopped, a new session directory is created, and
+                // the switch clears the log and starts the context bar at zero.
+                let _ = self.interrupt();
+                crate::cancel::clear();
+                let trusted = crate::settings::trust(&self.cwd) == Some(true);
+                let mut overrides = Map::new();
+                for key in [
+                    "model",
+                    "provider",
+                    "api_base",
+                    "auth",
+                    "api_key_env",
+                    "reasoning_effort",
+                ] {
+                    let value = self.agent.cfg.get(key);
+                    if crate::config::truthy(value) {
+                        overrides.insert(key.to_string(), value.clone());
+                    }
+                }
+                match crate::session::create(&self.cwd, true, &overrides, trusted) {
+                    Ok(dir) => {
+                        if let Err(e) = self.switch_to(area, &dir) {
+                            Self::say(
+                                &mut area.log,
+                                self.palette(),
+                                &format!("Could not start a new session: {e}"),
+                                "err",
+                            );
+                        }
+                    }
+                    Err(e) => Self::say(
+                        &mut area.log,
+                        self.palette(),
+                        &format!("Could not start a new session: {e}"),
+                        "err",
+                    ),
+                }
             }
             "/rename" => {
                 if rest.is_empty() {

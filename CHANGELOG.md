@@ -17,6 +17,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- `/new` starts a fresh session in the same window: the log is cleared, the context bar returns to zero and
+  the current model/provider are carried over. It no longer tells you to quit and start `handfree` again.
 - The model list in the provider/login flow uses the same cache, first-open wait and one-read context lookup as
   `/model`, instead of building a row per model with a file read behind it.
 - A provider list that failed to load is not retried for a minute (it used to be asked again on every open and
