@@ -1982,6 +1982,28 @@ impl<'a> InputArea<'a> {
     }
 
     /// Esc Esc or Ctrl-C on what is typed: cleared, not lost; ↑ brings it back, as it does a sent message.
+    /// Ctrl-C: stop the turn or clear what is typed, and quit on a second press within two seconds.
+    fn ctrl_c(&mut self) {
+        if self
+            .last_ctrl_c
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            quit_now();
+        }
+        self.last_ctrl_c = Some(Instant::now());
+        if !self.buffer.text.is_empty() {
+            self.clear_input();
+        }
+        if self.host.busy() {
+            if let Some(note) = self.host.interrupt() {
+                self.notice(&note);
+            }
+            self.flash("Stopped; Ctrl-C again quits", 2.0);
+        } else {
+            self.flash("Press Ctrl-C again to quit", 1.5);
+        }
+    }
+
     fn clear_input(&mut self) {
         let text = self.buffer.text.clone();
         if !text.is_empty() {
@@ -2389,26 +2411,9 @@ impl<'a> InputArea<'a> {
             }
         }
         match key.code {
-            KeyCode::Char('c') if ctrl => {
-                if self
-                    .last_ctrl_c
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
-                {
-                    quit_now();
-                }
-                self.last_ctrl_c = Some(Instant::now());
-                if !empty {
-                    self.clear_input();
-                }
-                if self.host.busy() {
-                    if let Some(note) = self.host.interrupt() {
-                        self.notice(&note);
-                    }
-                    self.flash("Stopped; Ctrl-C again quits", 2.0);
-                } else {
-                    self.flash("Press Ctrl-C again to quit", 1.5);
-                }
-            }
+            KeyCode::Char('c' | 'C') if ctrl => self.ctrl_c(),
+            // Terminals that hand Ctrl-C over as the ETX control character, without the modifier, still stop.
+            KeyCode::Char(c) if c == char::from(3) => self.ctrl_c(),
             KeyCode::Char('d') if ctrl => {
                 if !empty {
                     self.buffer.delete(1);
@@ -2820,7 +2825,10 @@ impl<'a> InputArea<'a> {
             rows.push(Line::new());
         }
         if text.is_empty() {
-            let hint = if self.host.busy() {
+            let flash = self.flashing() && !self.flash_text.is_empty();
+            let hint = if flash {
+                self.flash_text.as_str()
+            } else if self.host.busy() {
                 "Write to the model; it reads this before its next step"
             } else {
                 "Ask anything · / commands · @ files"
@@ -4413,6 +4421,46 @@ mod frame_tests {
         assert!(
             text.contains("first line of the log"),
             "the log is in the frame"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Ctrl-C is a key here, not a signal: it must clear the input and say so. Three spellings reach the handler
+    /// depending on the terminal: `c` and `C` with CONTROL, and the bare ETX character.
+    #[test]
+    fn ctrl_c_clears_the_input_and_says_what_it_did() {
+        let tmp = std::env::temp_dir().join(format!("handfree-ctrl-c-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = Idle;
+        let mut area = InputArea::new(
+            &mut host,
+            Vec::new(),
+            FileIndex::new(&tmp),
+            crate::inputs::ProjectHistory::new(&tmp, &tmp),
+            ScreenLog::new(),
+        );
+        area.width = 80;
+        area.height = 24;
+        area.buffer.insert("hello");
+        assert!(area.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(area.buffer.text.is_empty());
+        assert!(area.flash_text.contains("Ctrl-C"), "{}", area.flash_text);
+
+        area.last_ctrl_c = None;
+        area.buffer.insert("hello");
+        assert!(area.key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL)));
+        assert!(area.buffer.text.is_empty());
+
+        area.last_ctrl_c = None;
+        area.buffer.insert("hello");
+        assert!(area.key(KeyEvent::new(
+            KeyCode::Char(char::from(3)),
+            KeyModifiers::empty()
+        )));
+        assert!(area.buffer.text.is_empty());
+        assert!(
+            area.input_lines()[0].text().contains("Ctrl-C"),
+            "the flash is drawn in the empty input"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

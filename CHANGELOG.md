@@ -17,6 +17,9 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- Ctrl-C is accepted in every spelling a terminal hands over (`c` or `C` with Control, and the bare ETX
+  character), and its message now appears in the input box rather than the footer, where a narrow screen could
+  drop it. A turn in flight is stopped without clearing what was typed.
 - The screen borrows the visible log lines instead of cloning each one on every frame, and a scrollbar drag that
   stays inside the row the thumb already covers no longer repaints the screen.
 - Dragging the log's scrollbar keeps the thumb under the pointer: the inverse of the thumb's integer mapping now
