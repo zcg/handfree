@@ -279,6 +279,60 @@ impl Interactive {
         log.write(&text);
     }
 
+    /// Plain text wrapped at spaces to `width` cells. A word wider than a row is cut by cells; a break space at the
+    /// end of a row is dropped. This is for messages printed whole (errors, status), not for Markdown.
+    fn wrap_text(text: &str, width: usize) -> Vec<String> {
+        let width = width.max(1);
+        let mut rows: Vec<String> = Vec::new();
+        let mut row = String::new();
+        let mut used = 0;
+        for word in text.split_inclusive(' ') {
+            let mut rest = word;
+            loop {
+                let w = style::width(rest);
+                if used > 0 && used + w > width {
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                    rest = rest.trim_start_matches(' ');
+                    if rest.is_empty() {
+                        break;
+                    }
+                }
+                if w <= width.saturating_sub(used) {
+                    row.push_str(rest);
+                    used += w;
+                    break;
+                }
+                let fits = width.saturating_sub(used);
+                let cut = style::cells(rest, 0, fits);
+                if cut.is_empty() {
+                    if used > 0 {
+                        rows.push(std::mem::take(&mut row));
+                        used = 0;
+                        continue;
+                    }
+                    let one: String = rest.chars().take(1).collect();
+                    row.push_str(&one);
+                    used = style::width(&one);
+                    rest = &rest[one.len()..];
+                } else {
+                    row.push_str(&cut);
+                    used += style::width(&cut);
+                    rest = &rest[cut.len()..];
+                }
+                if used >= width && !rest.is_empty() {
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                    rest = rest.trim_start_matches(' ');
+                }
+            }
+        }
+        if !row.is_empty() || rows.is_empty() {
+            rows.push(row);
+        }
+        rows.into_iter().map(|r| r.trim_end().to_string()).collect()
+    }
+
     fn say(log: &mut ScreenLog, p: &style::Palette, text: &str, role: &str) {
         let colour = match role {
             "err" => p.err,
@@ -287,10 +341,17 @@ impl Interactive {
             "dim" => p.dim,
             _ => p.text,
         };
-        let mut line = Line::new();
-        line.add(" ", Style::default());
-        line.add(text, Style::fg(colour));
-        Self::print(log, &line);
+        // Errors and the per-turn status can be longer than the pane. Wrap at spaces so a word is not cut in half;
+        // the log's own wrap is by cell and stays for preformatted rows.
+        let width = log.width.max(8).saturating_sub(2);
+        for paragraph in text.split('\n') {
+            for chunk in Self::wrap_text(paragraph, width) {
+                let mut line = Line::new();
+                line.add(" ", Style::default());
+                line.add(&chunk, Style::fg(colour));
+                Self::print(log, &line);
+            }
+        }
     }
 
     /// A dim rule and a blank row before a turn: the log is dense, and the eye needs a line where one message
@@ -3688,5 +3749,23 @@ mod spacing_tests {
             log.lines.iter().any(|l| l.contains("──")),
             "a rule separates it from what came before"
         );
+    }
+}
+
+#[cfg(test)]
+mod wrap_text_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_message_wraps_at_spaces_before_it_cuts() {
+        assert_eq!(
+            Interactive::wrap_text("turn 325 context 571K", 10),
+            vec!["turn 325", "context", "571K"]
+        );
+        assert_eq!(
+            Interactive::wrap_text("abcdefghij", 4),
+            vec!["abcd", "efgh", "ij"]
+        );
+        assert_eq!(Interactive::wrap_text("", 10), vec![""]);
     }
 }

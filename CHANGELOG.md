@@ -3,6 +3,13 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Errors, warnings and the per-turn status wrap at spaces before the log's cell wrap cuts a word, so `context` or
+  `cached` is no longer split across two rows on a narrow pane.
+
 ## [0.3.8] - 2026-12-10
 
 Follows FreeHand 0.1.5 (`50ffa88`).
