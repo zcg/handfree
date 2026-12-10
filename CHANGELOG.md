@@ -5,6 +5,11 @@ All notable changes to handfree are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Ctrl-D quits from a picker and from Ctrl-F search as well as from the input, and a turn still running no longer
+  makes the exit wait for it to unwind. `/quit` takes the same path.
+
 ### Changed
 
 - `models.json` is rewritten only when a provider's list or its metadata changed. A check that finds the same list

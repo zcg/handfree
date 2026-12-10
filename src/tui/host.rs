@@ -2875,8 +2875,9 @@ impl Interactive {
             }
         }
         let _ = quit;
-        // a turn still running goes with the session
-        if this.busy() {
+        // A turn still running goes with the session, unless the person asked to leave: Ctrl-D and /quit do not
+        // wait for it, as Ctrl-C twice does not.
+        if this.busy() && !quit {
             cancel::request();
             for _ in 0..100 {
                 if !this.busy() {

@@ -2349,6 +2349,7 @@ impl<'a> InputArea<'a> {
                 }
                 KeyCode::Char('c' | 'C') if ctrl => self.end_find(),
                 KeyCode::Char(c) if c == char::from(3) => self.end_find(),
+                KeyCode::Char('d' | 'D') if ctrl => quit_now(),
                 KeyCode::Down | KeyCode::Char('n') if ctrl || moving => {
                     self.finding = Some("moving");
                     self.found = self.log.search(&self.find.clone(), 1);
@@ -3938,6 +3939,7 @@ pub fn select(
                 pick = Pick::None;
                 done = true;
             }
+            KeyCode::Char('d' | 'D') if ctrl => quit_now(),
             KeyCode::Char(c) if c == char::from(3) => {
                 pick = Pick::None;
                 done = true;
