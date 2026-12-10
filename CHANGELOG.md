@@ -7,6 +7,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Changed
 
+- Each finished turn leaves one dim status line in the log: turn, context against the window, cumulative in
+  (cached) / out and the session's total cost. The footer no longer repeats that cost; `/usage` has the breakdown.
 - A resumed session shows only its newest real messages: the harness's per-turn status notes and tool-call rows are
   no longer replayed, and a dim line says how many earlier messages were left out. The transcript and what the
   model sees are unchanged.

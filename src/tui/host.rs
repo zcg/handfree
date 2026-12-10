@@ -583,6 +583,11 @@ impl Interactive {
                     let ok = data["ok"].as_bool().unwrap_or(false);
                     let text = data["text"].as_str().unwrap_or_default().to_string();
                     Self::close_turn(log, p, &text, ok);
+                    let status = live_status(
+                        &self.agent.meta,
+                        self.agent.cfg.number("context_window").map(|w| w as i64),
+                    );
+                    Self::say(log, p, &status, "dim");
                     if ok && !self.titling && session::auto_titles() {
                         // one small call of its own, in a thread: the session goes on meanwhile
                         self.titling = true;
@@ -2973,6 +2978,19 @@ impl Host for Interactive {
         }
         line.add(&tail, Style::fg(p.dim));
         let mut out = vec![line];
+        // A live status row under the activity: the turn, the context against the window, and the running totals.
+        // It is drawn only while a turn runs and never appended to the conversation.
+        let status = live_status(
+            &self.agent.meta,
+            self.agent.cfg.number("context_window").map(|w| w as i64),
+        );
+        let mut row = Line::new();
+        row.add("   ", Style::default());
+        row.add(
+            &style::fit(&status, width.saturating_sub(3).max(12)),
+            Style::fg(p.dim),
+        );
+        out.push(row);
         if let Some((name, shown)) = &live.tool
             && name == "bash"
         {
@@ -3010,27 +3028,11 @@ impl Host for Interactive {
             .tool
             .as_ref()
             .is_some_and(|(name, _)| name == "bash");
-        1 + self.queued.len() + usize::from(bash)
+        2 + self.queued.len() + usize::from(bash)
     }
 
     fn footer_parts(&self) -> (String, Option<f64>, String) {
-        let cost = self
-            .agent
-            .meta
-            .get("cost_usd")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let tail = if self
-            .agent
-            .meta
-            .get("cost_known")
-            .is_none_or(crate::config::truthy)
-            && cost >= 0.01
-        {
-            format!("${cost:.2}")
-        } else {
-            String::new()
-        };
+        // The cumulative cost was repeated here and in every turn's status line; `/usage` has the breakdown.
         (
             format!(
                 "{} · {}",
@@ -3038,7 +3040,7 @@ impl Host for Interactive {
                 self.agent.cfg.text_or("reasoning_effort", "none")
             ),
             self.context_level(),
-            tail,
+            String::new(),
         )
     }
 
@@ -3438,6 +3440,49 @@ fn strip_context(text: &str) -> &str {
     }
     text
 }
+/// The live status under the activity line: turn, context against the window, cumulative tokens and cost. It is
+/// the same information the per-turn `[harness]` note carries, shown while it matters and not written anywhere.
+fn live_status(meta: &Map<String, Value>, window: Option<i64>) -> String {
+    let int = |key: &str| meta.get(key).and_then(Value::as_i64).unwrap_or(0);
+    // Shorter than `kfmt`: this row shares the width with the activity line, so 571.0K becomes 571K.
+    let compact = |n: i64| {
+        if n >= 1_000_000 {
+            format!("{:.2}M", n as f64 / 1e6)
+        } else if n >= 1_000 {
+            format!("{}K", n / 1_000)
+        } else {
+            n.to_string()
+        }
+    };
+    let mut parts = vec![format!("turn {}", int("turn"))];
+    let context = int("last_context_tokens");
+    if context > 0 {
+        let window = window
+            .filter(|w| *w > 0)
+            .map(|w| format!(" / {}", compact(w)))
+            .unwrap_or_default();
+        parts.push(format!("context {}{window}", compact(context)));
+    }
+    let (input, cached, output) = (
+        int("input_tokens"),
+        int("cached_tokens"),
+        int("output_tokens"),
+    );
+    if input > 0 || output > 0 {
+        parts.push(format!(
+            "in {} (cached {}) out {}",
+            compact(input),
+            compact(cached),
+            compact(output)
+        ));
+    }
+    let cost = meta.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+    if cost > 0.0 && meta.get("cost_known").is_none_or(crate::config::truthy) {
+        parts.push(format!("total ${cost:.2}"));
+    }
+    parts.join(" · ")
+}
+
 /// How many of a resumed session's messages are drawn: enough to pick the thread up, not the whole history.
 const REPLAY_ROWS: usize = 6;
 
@@ -3572,5 +3617,33 @@ mod replay_tests {
                 (false, "still here".to_string()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn the_live_status_names_the_turn_the_context_and_the_totals() {
+        let meta = serde_json::json!({
+            "turn": 325,
+            "last_context_tokens": 571000,
+            "input_tokens": 106000,
+            "cached_tokens": 105000,
+            "output_tokens": 324000,
+            "cost_usd": 0.56,
+            "cost_known": true
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let text = live_status(&meta, Some(1_048_576));
+        assert!(text.contains("turn 325"), "{text}");
+        assert!(text.contains("context 571K / 1.05M"), "{text}");
+        assert!(text.contains("in 106K (cached 105K) out 324K"), "{text}");
+        assert!(text.contains("total $0.56"), "{text}");
+        let no_window = live_status(&meta, None);
+        assert!(no_window.contains("context 571K ·"), "{no_window}");
     }
 }
