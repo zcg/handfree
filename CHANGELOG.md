@@ -17,6 +17,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- `@` completion no longer copies the whole file index on every keystroke: the index is borrowed, its lowercase
+  form is built once per refresh, and the folder list is collected through a set instead of a linear scan.
 - The `/model` picker opens on the connection's cached model list and refreshes it every fifth open in a background
   thread, instead of waiting on `GET /models` before showing anything. A catalog sync keeps the cached lists.
 - The input cursor no longer drifts from the text at a soft wrap: a row that filled exactly sent it back to the

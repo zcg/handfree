@@ -4,6 +4,7 @@ use crate::export;
 use crate::platform;
 use base64::Engine;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -240,6 +241,9 @@ pub struct FileIndex {
     pub root: PathBuf,
     pub files: Vec<String>,
     pub dirs: Vec<String>,
+    /// The same entries lowercased once per refresh, so a keystroke does not lowercase twenty thousand paths.
+    lower: Vec<String>,
+    dirs_lower: Vec<String>,
     loaded: Option<Instant>,
 }
 
@@ -249,32 +253,37 @@ impl FileIndex {
             root: root.to_path_buf(),
             files: Vec::new(),
             dirs: Vec::new(),
+            lower: Vec::new(),
+            dirs_lower: Vec::new(),
             loaded: None,
         }
     }
 
-    pub fn list(&mut self) -> &[String] {
+    /// Refreshes the index when it is stale; the files are then borrowed, never copied for a keystroke.
+    fn refresh(&mut self) {
         if self
             .loaded
             .is_none_or(|at| at.elapsed() > Duration::from_secs(15))
         {
             self.files = self.scan();
-            self.loaded = Some(Instant::now());
+            self.lower = self.files.iter().map(|f| f.to_lowercase()).collect();
             // the folders the files are in, as "src/" ("look at @src/" is asked as often as about one file)
-            let mut dirs: Vec<String> = Vec::new();
+            let mut set: HashSet<String> = HashSet::new();
             for file in &self.files {
                 let parts: Vec<&str> = file.split('/').collect();
                 for i in 1..parts.len() {
-                    let dir = format!("{}/", parts[..i].join("/"));
-                    if !dirs.contains(&dir) {
-                        dirs.push(dir);
-                    }
+                    set.insert(format!("{}/", parts[..i].join("/")));
                 }
             }
+            let mut dirs: Vec<String> = set.into_iter().collect();
             dirs.sort();
+            self.dirs_lower = dirs
+                .iter()
+                .map(|d| d.trim_end_matches('/').to_lowercase())
+                .collect();
             self.dirs = dirs;
+            self.loaded = Some(Instant::now());
         }
-        &self.files
     }
 
     fn scan(&self) -> Vec<String> {
@@ -342,12 +351,10 @@ impl FileIndex {
     /// The files and folders that match `query`, best first: a prefix of the path, a prefix of the name, a part of
     /// the name, a part of the path, then the letters in order (a loose fuzzy match).
     pub fn matches(&mut self, query: &str, limit: usize) -> Vec<String> {
+        self.refresh();
         let q = query.to_lowercase();
-        let files = self.list().to_vec();
-        let dirs = self.dirs.clone();
-        let rank = |path: &str| -> Option<u8> {
-            let p = path.to_lowercase();
-            let base = p.rsplit('/').next().unwrap_or(&p).to_string();
+        let rank = |p: &str| -> Option<u8> {
+            let base = p.rsplit('/').next().unwrap_or(p);
             if p.starts_with(&q) {
                 return Some(0);
             }
@@ -367,14 +374,30 @@ impl FileIndex {
                 None
             }
         };
-        let mut scored: Vec<(u8, usize, String)> = Vec::new();
-        for path in files.iter().chain(dirs.iter()) {
-            if let Some(r) = rank(path.trim_end_matches('/')) {
-                scored.push((r, path.chars().count(), path.clone()));
+        let files = self.files.len();
+        let mut scored: Vec<(u8, usize, usize)> = Vec::new();
+        for (i, lower) in self.lower.iter().enumerate() {
+            if let Some(r) = rank(lower) {
+                scored.push((r, self.files[i].chars().count(), i));
+            }
+        }
+        for (i, lower) in self.dirs_lower.iter().enumerate() {
+            if let Some(r) = rank(lower) {
+                scored.push((r, self.dirs[i].chars().count(), files + i));
             }
         }
         scored.sort();
-        scored.into_iter().take(limit).map(|(_, _, p)| p).collect()
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, i)| {
+                if i < files {
+                    self.files[i].clone()
+                } else {
+                    self.dirs[i - files].clone()
+                }
+            })
+            .collect()
     }
 }
 
@@ -535,4 +558,26 @@ pub fn run_shell(
         status.code().unwrap_or(-1),
         crate::agent::transcript::truncate_middle(&text, max_chars, None),
     ))
+}
+
+#[cfg(test)]
+mod file_index_tests {
+    use super::*;
+
+    #[test]
+    fn matches_prefers_prefixes_without_copying_the_index() {
+        let dir = std::env::temp_dir().join(format!("handfree-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "").unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        std::fs::write(dir.join("README.md"), "").unwrap();
+        let mut index = FileIndex::new(&dir);
+        assert_eq!(index.matches("src/ma", 10)[0], "src/main.rs");
+        assert_eq!(index.matches("main", 10)[0], "src/main.rs");
+        assert!(index.matches("src/", 10).iter().any(|p| p == "src/main.rs"));
+        assert!(index.matches("readme", 10).iter().any(|p| p == "README.md"));
+        assert!(index.matches("zzz", 10).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
