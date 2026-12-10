@@ -17,6 +17,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- `/` completion no longer clones every command and de-duplicates with a linear scan on each keystroke; it
+  borrows the command list and returns prefix matches, then substring matches, each name once.
 - `@` completion no longer copies the whole file index on every keystroke: the index is borrowed, its lowercase
   form is built once per refresh, and the folder list is collected through a set instead of a linear scan.
 - The `/model` picker opens on the connection's cached model list and refreshes it every fifth open in a background

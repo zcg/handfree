@@ -17,6 +17,7 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::{cursor, queue, style as ct, terminal};
+use std::collections::HashSet;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -1655,6 +1656,27 @@ pub enum Read {
 /// One row of the `/` or `@` menu: (text to insert, label, description).
 pub type MenuRow = (String, String, String);
 
+/// `/` completion: commands whose name starts with what was typed, then the rest that contain it, each name once.
+fn slash_menu(commands: &[(String, String)], before: &str) -> Vec<MenuRow> {
+    let query = &before[1..];
+    let mut rows: Vec<MenuRow> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (command, about) in commands {
+        if command.starts_with(before) && seen.insert(command.as_str()) {
+            rows.push((command.clone(), command.clone(), about.clone()));
+        }
+    }
+    if query.is_empty() {
+        return rows;
+    }
+    for (command, about) in commands {
+        if !seen.contains(command.as_str()) && command[1..].contains(query) {
+            rows.push((command.clone(), command.clone(), about.clone()));
+        }
+    }
+    rows
+}
+
 /// The byte ranges of the rows `text` is drawn on (a two-cell prefix on every row), and where `cursor` sits among
 /// them: (rows, row index, display column). Layout and cursor are computed together, so the cursor cannot drift
 /// from what is drawn — an earlier version counted the two independently and jumped a row at a soft wrap.
@@ -1874,26 +1896,7 @@ impl<'a> InputArea<'a> {
     /// The commands or files that match what is typed before the cursor.
     fn suggest(&mut self, before: &str) -> Vec<MenuRow> {
         if before.starts_with('/') && !before.contains(' ') && !before.contains('\n') {
-            let all = self.commands.clone();
-            let starts: Vec<(String, String)> = all
-                .iter()
-                .filter(|(c, _)| c.starts_with(before))
-                .cloned()
-                .collect();
-            let inside: Vec<(String, String)> = all
-                .iter()
-                .filter(|(c, _)| {
-                    !before[1..].is_empty()
-                        && c[1..].contains(&before[1..])
-                        && !starts.iter().any(|(s, _)| s == c)
-                })
-                .cloned()
-                .collect();
-            return starts
-                .into_iter()
-                .chain(inside)
-                .map(|(c, about)| (c.clone(), c, about))
-                .collect();
+            return slash_menu(&self.commands, before);
         }
         let word = match before.chars().last() {
             Some(last) if !last.is_whitespace() => {
@@ -4667,5 +4670,23 @@ mod editor_line_tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(&text[rows[1].0..rows[1].1], "界");
         assert_eq!(row, 1);
+    }
+}
+
+#[cfg(test)]
+mod slash_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_matches_come_first_and_no_name_repeats() {
+        let commands: Vec<(String, String)> = ["/model", "/mcp", "/compact", "/skills", "/model"]
+            .iter()
+            .map(|c| (c.to_string(), format!("{c} about")))
+            .collect();
+        let rows = slash_menu(&commands, "/m");
+        let names: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(names, ["/model", "/mcp", "/compact"]);
+        let rows = slash_menu(&commands, "/");
+        assert_eq!(rows.len(), 4, "each name once, in command order");
     }
 }
