@@ -5,8 +5,8 @@ use crate::config::truthy;
 use crate::providers::ProviderKind;
 use crate::{home, pyjson, settings};
 use serde_json::{Map, Value, json};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
 
@@ -108,45 +108,89 @@ pub fn list_key(api_base: &str, provider_name: &str) -> String {
     format!("{provider_name}|{}", api_base.trim_end_matches('/'))
 }
 
-/// How many times a picker is opened before a cached list is fetched again.
-const REFRESH_EVERY: usize = 5;
+/// How long a provider's list is trusted. Half an hour keeps `/model` instant while still noticing a model the
+/// gateway added during the day.
+pub const REFRESH_AFTER_S: f64 = 30.0 * 60.0;
 
-/// Whether this open should refresh: the first one when nothing is cached, then every fifth.
-fn due(opens: usize, have_cache: bool) -> bool {
-    !have_cache || opens.is_multiple_of(REFRESH_EVERY)
+/// Whether a list is old enough to fetch again; no list at all is always stale.
+fn is_stale(age: Option<f64>) -> bool {
+    age.is_none_or(|age| age >= REFRESH_AFTER_S)
 }
 
-static OPENS: AtomicUsize = AtomicUsize::new(0);
+/// How long ago this connection's list was fetched, from `provider_lists_at`; None when it has none.
+fn list_age(api_base: &str, provider_name: &str) -> Option<f64> {
+    settings::with_models(|cache| {
+        cache
+            .get("provider_lists_at")
+            .and_then(|times| times.get(list_key(api_base, provider_name)))
+            .and_then(Value::as_f64)
+            .map(|at| home::now() - at)
+    })
+}
+
+/// Waits, for a first open with nothing cached, until the background fetch has written the list. The caller caps
+/// the wait; the interface keeps working either way.
+pub fn wait_for_list(api_base: &str, provider_name: &str, timeout: Duration) -> bool {
+    let until = Instant::now() + timeout;
+    loop {
+        if has_cached_list(api_base, provider_name) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 
-/// The model list this connection last published, from `models.json`, without touching the network.
+/// Whether this connection has a list of its own, as opposed to the all-models fallback below.
+pub fn has_cached_list(api_base: &str, provider_name: &str) -> bool {
+    settings::with_models(|cache| {
+        cache
+            .get("provider_lists")
+            .and_then(|lists| lists.get(list_key(api_base, provider_name)))
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.is_empty())
+    })
+}
+
+/// The model list this connection last published, from `models.json`, without touching the network. The catalog's
+/// five thousand entries are metadata for models no provider listed; they are never this connection's list.
 pub fn cached_models(api_base: &str, provider_name: &str) -> Vec<Value> {
-    let cache = settings::models_cache();
-    let key = list_key(api_base, provider_name);
-    let Some(slugs) = cache
-        .get("provider_lists")
-        .and_then(|lists| lists.get(&key))
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    let known = cache.get("models").and_then(Value::as_object);
-    slugs
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|slug| {
-            let meta = known.and_then(|models| models.get(slug));
-            let field = |name: &str| {
-                meta.map_or(Value::Null, |m| m.get(name).cloned().unwrap_or(Value::Null))
-            };
-            json!({
-                "slug": slug,
-                "display_name": field("display_name"),
-                "context_window": field("context_window"),
-                "input_modalities": field("input_modalities"),
+    settings::with_models(|cache| {
+        let Some(known) = cache.get("models").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let Some(list) = cache
+            .get("provider_lists")
+            .and_then(|lists| lists.get(list_key(api_base, provider_name)))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let slugs: Vec<&str> = list
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|slug| known.contains_key(*slug))
+            .collect();
+        slugs
+            .into_iter()
+            .map(|slug| {
+                let meta = known.get(slug);
+                let field = |name: &str| {
+                    meta.map_or(Value::Null, |m| m.get(name).cloned().unwrap_or(Value::Null))
+                };
+                json!({
+                    "slug": slug,
+                    "display_name": field("display_name"),
+                    "context_window": field("context_window"),
+                    "input_modalities": field("input_modalities"),
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
 /// Fetches a connection's list in a thread of its own, at most once at a time. Returns whether a fetch was
@@ -155,10 +199,24 @@ pub fn refresh_models_in_background(
     token: String,
     api_base: String,
     provider_name: String,
-    have_cache: bool,
 ) -> bool {
-    let opens = OPENS.fetch_add(1, Ordering::SeqCst) + 1;
-    if !due(opens, have_cache) || REFRESHING.swap(true, Ordering::SeqCst) {
+    if !is_stale(list_age(&api_base, &provider_name)) {
+        return false;
+    }
+    start_refresh(token, api_base, provider_name)
+}
+
+/// Starts the fetch when this connection has no list yet. Called when a session opens, so the first `/model` has
+/// the provider's list instead of making the person reopen the picker.
+pub fn prefetch_models(token: String, api_base: String, provider_name: String) -> bool {
+    if !is_stale(list_age(&api_base, &provider_name)) {
+        return false;
+    }
+    start_refresh(token, api_base, provider_name)
+}
+
+fn start_refresh(token: String, api_base: String, provider_name: String) -> bool {
+    if REFRESHING.swap(true, Ordering::SeqCst) {
         return false;
     }
     std::thread::spawn(move || {
@@ -241,19 +299,27 @@ pub fn refresh_models(
         .filter_map(|m| m["slug"].as_str())
         .map(|slug| json!(slug))
         .collect();
+    let mut times = cached
+        .get("provider_lists_at")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    times.insert(key.clone(), json!(home::now()));
     lists.insert(key, Value::Array(slugs));
     let lists = Value::Object(lists);
+    let times = Value::Object(times);
     // Only when the list taught the cache something: opening the picker twice must not rewrite models.json or move
     // the time it was fetched.
     let same = cached
         .get("models")
         .and_then(Value::as_object)
         .is_some_and(|old| *old == known)
-        && cached.get("provider_lists") == Some(&lists);
+        && cached.get("provider_lists") == Some(&lists)
+        && cached.get("provider_lists_at") == Some(&times);
     if !same {
         // Keep `catalog_synced`: it is what the background refresh measures its 24 hours from, and losing it here
         // would make every later start fetch the catalog again.
-        let mut cache = json!({"fetched": home::now(), "models": known, "provider_lists": lists});
+        let mut cache = json!({"fetched": home::now(), "models": known, "provider_lists": lists, "provider_lists_at": times});
         if let Some(synced) = settings::models_cache().get("catalog_synced").cloned() {
             cache["catalog_synced"] = synced;
         }
@@ -400,8 +466,10 @@ fn sync_catalog_into(url: Option<&str>, stamp: &str) -> Result<usize, String> {
     let now = home::now();
     let mut data = json!({"fetched": now, "models": known});
     // A catalog sync refreshes metadata; the provider's own lists (and their order) belong to the connections.
-    if let Some(lists) = previous.get("provider_lists") {
-        data["provider_lists"] = lists.clone();
+    for key in ["provider_lists", "provider_lists_at"] {
+        if let Some(value) = previous.get(key) {
+            data[key] = value.clone();
+        }
     }
     data[stamp] = json!(now);
     write_cache(&data)?;
@@ -414,12 +482,11 @@ mod tests {
     use crate::settings::test_home::scratch_home;
 
     #[test]
-    fn the_first_open_refreshes_and_the_fifth_refreshes_again() {
-        assert!(due(1, false));
-        assert!(!due(1, true));
-        assert!(!due(4, true));
-        assert!(due(5, true));
-        assert!(due(10, true));
+    fn a_list_is_trusted_for_half_an_hour() {
+        assert!(is_stale(None), "no list is always worth fetching");
+        assert!(!is_stale(Some(0.0)));
+        assert!(!is_stale(Some(REFRESH_AFTER_S - 1.0)));
+        assert!(is_stale(Some(REFRESH_AFTER_S)));
     }
 
     #[test]
@@ -441,6 +508,10 @@ mod tests {
         assert_eq!(listed[0]["slug"], "beta");
         assert_eq!(listed[0]["context_window"], 2000);
         assert_eq!(listed[1]["display_name"], "Alpha");
-        assert!(cached_models("https://api.example.com/v1", "anthropic").is_empty());
+        assert!(has_cached_list(
+            "https://api.example.com/v1",
+            "openai-responses"
+        ));
+        assert!(!has_cached_list("https://api.example.com/v1", "anthropic"));
     }
 }

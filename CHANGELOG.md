@@ -17,6 +17,10 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- `/model` opens from the connection's own cached list, never the catalog's thousands of entries. The list is
+  fetched at session start and refreshed in the background at most every 30 minutes, so a cached picker opens at
+  once; a first open waits at most 250 ms for that fetch. `models.json` is parsed once per change and context
+  windows come from that read, so a long gateway list builds instantly.
 - Ctrl-C is accepted in every spelling a terminal hands over (`c` or `C` with Control, and the bare ETX
   character), and its message now appears in the input box rather than the footer, where a narrow screen could
   drop it. A turn in flight is stopped without clearing what was typed.

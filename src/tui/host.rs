@@ -17,10 +17,12 @@ use crate::{cancel, home, platform, pyjson, usercommands};
 use base64::Engine;
 use crossterm::terminal;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// The dot, the pipe, the branch and the close the thread is drawn with.
 const DOT: &str = "●";
@@ -176,6 +178,13 @@ impl Interactive {
         let resumed = agent.start()?;
         agent.cfg.update(overrides);
         agent.login_hint = login_hint_for(&agent.cfg).into(); // a failed sign-in is fixed from here, without leaving
+        // The provider's model list is fetched once, in the background, so the first /model opens on it.
+        {
+            let provider = agent.cfg.text_or("provider", "openai-responses");
+            let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
+            let base = agent.cfg.text_or("api_base", kind.api_base());
+            crate::models::prefetch_models(agent.list_token().unwrap_or_default(), base, provider);
+        }
         let settings = settings::load_settings();
         let theme_setting = settings
             .get("theme")
@@ -1815,7 +1824,6 @@ impl Interactive {
             token.unwrap_or("").to_string(),
             base.to_string(),
             provider.to_string(),
-            !cached.is_empty(),
         );
         (cached, refreshing)
     }
@@ -1826,18 +1834,20 @@ impl Interactive {
         let provider = self.agent.cfg.text_or("provider", "openai-responses");
         let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
         let base = self.agent.cfg.text_or("api_base", kind.api_base());
+        let contexts = crate::settings::models_cache();
         let mut rows: Vec<(String, String)> = vec![(
             current.clone(),
-            Self::model_detail("this session's model", &current),
+            Self::model_detail_in(&contexts, "this session's model", &current),
         )];
         for name in connections::saved_models(&self.agent.cfg.0).unwrap_or_default() {
             if !rows.iter().any(|r| r.0 == name) {
                 rows.push((
                     name.clone(),
-                    Self::model_detail("saved for this connection", &name),
+                    Self::model_detail_in(&contexts, "saved for this connection", &name),
                 ));
             }
         }
+        let mut seen: HashSet<String> = rows.iter().map(|r| r.0.clone()).collect();
         let mut subtitle = format!(
             "{provider} · {} · Enter picks · typing filters",
             if base.is_empty() {
@@ -1847,7 +1857,16 @@ impl Interactive {
             }
         );
         let token = self.agent.list_token();
-        let (listed, refreshing) = self.models_for(token.as_deref(), &base, &provider);
+        let exact = crate::models::has_cached_list(&base, &provider);
+        let (mut listed, refreshing) = self.models_for(token.as_deref(), &base, &provider);
+        // The first open of a connection has nothing to show yet: the local gateway answers in well under the
+        // wait, so it opens on the real list without the person having to reopen it.
+        if !exact
+            && refreshing
+            && crate::models::wait_for_list(&base, &provider, Duration::from_millis(250))
+        {
+            listed = crate::models::cached_models(&base, &provider);
+        }
         let empty = listed.is_empty();
         for model in listed {
             let name = model["slug"]
@@ -1856,7 +1875,7 @@ impl Interactive {
                 .or_else(|| model["name"].as_str())
                 .unwrap_or_default()
                 .to_string();
-            if name.is_empty() || name == current || rows.iter().any(|r| r.0 == name) {
+            if name.is_empty() || !seen.insert(name.clone()) {
                 continue;
             }
             let shown = model["display_name"]
@@ -1870,7 +1889,7 @@ impl Interactive {
             } else {
                 shown
             };
-            rows.push((name.clone(), Self::model_detail(&note, &name)));
+            rows.push((name.clone(), Self::model_detail_in(&contexts, &note, &name)));
         }
         if refreshing {
             subtitle.push_str(if empty {
@@ -1925,6 +1944,14 @@ impl Interactive {
     /// What a model row says: its note, then the context window when a catalog knows the model.
     fn model_detail(note: &str, model: &str) -> String {
         match settings::context_window(model) {
+            Some(window) => format!("{note} · {} context", crate::export::kfmt(window as f64)),
+            None => note.to_string(),
+        }
+    }
+
+    /// `model_detail` against a cache read once, for a list of thousands of rows.
+    fn model_detail_in(cache: &Map<String, Value>, note: &str, model: &str) -> String {
+        match settings::context_window_in(cache, model) {
             Some(window) => format!("{note} · {} context", crate::export::kfmt(window as f64)),
             None => note.to_string(),
         }
