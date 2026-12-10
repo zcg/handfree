@@ -1891,6 +1891,9 @@ impl<'a> InputArea<'a> {
     }
 
     fn text_changed(&mut self) {
+        // Typing is a new action: an earlier Ctrl-C or Esc must not count as the first half of a double press.
+        self.last_ctrl_c = None;
+        self.last_esc = None;
         self.menu_closed = false;
         self.help = false;
         let before = self.buffer.text[..self.buffer.cursor].to_string();
@@ -1961,6 +1964,8 @@ impl<'a> InputArea<'a> {
 
     /// What is sent: the text, kept in the history unless it repeats the last entry.
     fn submit(&mut self) -> Read {
+        self.last_ctrl_c = None;
+        self.last_esc = None;
         let text = self.buffer.text.clone();
         if !text.trim().is_empty() {
             let kept = self.host.for_history(&text);
@@ -1981,7 +1986,6 @@ impl<'a> InputArea<'a> {
         {
             quit_now();
         }
-        self.last_ctrl_c = Some(Instant::now());
         // Ctrl-C is the input's key: it clears what is typed and never stops the turn (Esc does that). A second
         // press within two seconds leaves the program.
         if self.buffer.text.is_empty() {
@@ -1990,6 +1994,8 @@ impl<'a> InputArea<'a> {
             self.clear_input();
             self.flash("Cleared · Ctrl-C again quits", 2.0);
         }
+        // Set after clearing: clear_input goes through text_changed, which disarms an earlier pair.
+        self.last_ctrl_c = Some(Instant::now());
     }
 
     fn clear_input(&mut self) {
@@ -4566,6 +4572,35 @@ mod frame_tests {
         );
         assert!(area.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())));
         assert!(area.buffer.text.is_empty(), "the second Esc clears it");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn typing_disarms_an_earlier_double_press() {
+        let tmp = std::env::temp_dir().join(format!("handfree-disarm-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = Idle {
+            busy: false,
+            interrupted: false,
+        };
+        let mut area = InputArea::new(
+            &mut host,
+            Vec::new(),
+            FileIndex::new(&tmp),
+            crate::inputs::ProjectHistory::new(&tmp, &tmp),
+            ScreenLog::new(),
+        );
+        area.buffer.insert("hello");
+        assert!(area.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(area.last_ctrl_c.is_some());
+        assert!(area.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty())));
+        assert!(area.last_ctrl_c.is_none(), "typing starts a new action");
+
+        area.buffer.insert("hello");
+        assert!(area.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())));
+        assert!(area.last_esc.is_some());
+        assert!(area.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty())));
+        assert!(area.last_esc.is_none(), "typing starts a new action");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
