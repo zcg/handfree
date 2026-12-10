@@ -2975,7 +2975,7 @@ const TOO_MANY_CONNECTIONS: &[u8] =
 const HEAD_TOO_LARGE: &[u8] =
     b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
-fn read_request(stream: &mut TcpStream) -> Head {
+fn read_request(stream: &mut TcpStream, token: &str) -> Head {
     let mut reader = match stream.try_clone() {
         Ok(clone) => BufReader::new(clone),
         Err(_) => return Head::Closed,
@@ -3031,6 +3031,23 @@ fn read_request(stream: &mut TcpStream) -> Head {
     }
     let mut body = vec![];
     let mut close = version == "HTTP/1.0";
+    // The token is checked here, before a body is allocated: a local process without it used to be able to ask
+    // for 64 MB per connection and have it read into memory before the handler said 401.
+    let bearer = headers
+        .get("authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|given| given == token);
+    if size > 0 && !bearer {
+        close = true;
+        return Head::Request(Request {
+            method,
+            path,
+            query: params,
+            headers,
+            body,
+            close,
+        });
+    }
     if size > BODY_MAX {
         close = true;
         return Head::Request(Request {
@@ -3059,7 +3076,7 @@ fn read_request(stream: &mut TcpStream) -> Head {
 }
 
 fn preview_request(hub: &Hub, mut stream: TcpStream, port: u16) {
-    let request = match read_request(&mut stream) {
+    let request = match read_request(&mut stream, &hub.token) {
         Head::Request(request) => request,
         Head::TooLarge => return drop(stream.write_all(HEAD_TOO_LARGE)),
         Head::Closed => return,
@@ -3225,7 +3242,7 @@ impl Running {
                 };
                 let mut stream = stream;
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-                let request = match read_request(&mut stream) {
+                let request = match read_request(&mut stream, &server.hub.token) {
                     Head::Request(request) => request,
                     Head::TooLarge => return drop(stream.write_all(HEAD_TOO_LARGE)),
                     Head::Closed => return,

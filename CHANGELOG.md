@@ -7,6 +7,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- `handfree web` refuses an unauthenticated request body before reading it, instead of allocating up to 64 MB
+  per connection and only then answering 401.
 - Ctrl-D quits from a picker and from Ctrl-F search as well as from the input, and a turn still running no longer
   makes the exit wait for it to unwind. `/quit` takes the same path.
 
