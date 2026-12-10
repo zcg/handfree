@@ -191,8 +191,8 @@ pub const SHORTCUTS: [(&str, &str); 19] = [
     ("@", "mention a file"),
     ("!", "shell command"),
     ("enter", "send"),
-    ("alt+enter", "new line"),
-    ("↑ ↓", "history"),
+    ("shift+enter", "new line"),
+    ("↑ ↓", "move between lines"),
     ("ctrl+r", "search history"),
     ("ctrl+g", "edit in $EDITOR"),
     ("alt+p", "switch model"),
@@ -205,7 +205,7 @@ pub const SHORTCUTS: [(&str, &str); 19] = [
     ("alt+↑ ↓", "your messages"),
     ("ctrl+l", "redraw"),
     ("ctrl+d", "quit"),
-    ("ctrl+c", "clear input; twice quits"),
+    ("ctrl+c", "stop or clear; twice quits"),
 ];
 pub const MENU_ROWS: usize = 8;
 pub const BAR_MIN: usize = 8; // cells: a context bar shorter than this is a percentage instead
@@ -1991,15 +1991,16 @@ impl<'a> InputArea<'a> {
             quit_now();
         }
         self.last_ctrl_c = Some(Instant::now());
-        if !self.buffer.text.is_empty() {
-            self.clear_input();
-        }
         if self.host.busy() {
+            // Stopping a turn must not throw away the message being typed into it.
             if let Some(note) = self.host.interrupt() {
                 self.notice(&note);
             }
             self.flash("Stopped; Ctrl-C again quits", 2.0);
         } else {
+            if !self.buffer.text.is_empty() {
+                self.clear_input();
+            }
             self.flash("Press Ctrl-C again to quit", 1.5);
         }
     }
