@@ -145,7 +145,8 @@ them. While the model works an activity line shows what it is running.
 
 | | |
 |---|---|
-| `Ctrl-C` | stop the turn at once — the interface never waits for the network; twice quits |
+| `Esc` | stop the turn at once — the interface never waits for the network |
+| `Ctrl-C` | clear the input; twice quits |
 | `Ctrl-V` | paste an image from the clipboard, or a file you dragged in |
 | `Shift-Enter` | a new line in the input; `↑` `↓` move between its lines, keeping the column |
 | `Ctrl-R` | history search; `Ctrl-P` `Ctrl-N` and the wheel over the input walk the history |
@@ -153,7 +154,8 @@ them. While the model works an activity line shows what it is running.
 | `/` | commands: `/model`, `/provider`, `/effort`, `/theme`, `/resume`, `/fork`, `/export`, `/copy`, `/context`, `/login`, `/logout`, `/mcp`, `/skills`, `/init`, `/review` |
 | `@` | files from the project, from `git ls-files` |
 | `!` `!!` | run a shell command yourself, without the model |
-| `Esc` `Esc` | put the last message back in the input |
+| `Esc` `Esc` | stop it, then clear the input (or put the last message back when it is empty) |
+| `Ctrl-D` | quit at once |
 
 ### Skills
 
@@ -268,7 +270,8 @@ unit tests for the pieces they share with it.
 - The Electron desktop app (`desktop/`), and FreeHand's `integrations/harbor.py` benchmark adapter.
 - The Copilot provider: it is a vendor bridge around a private SDK, and the three protocols above cover the
   services people actually point this at.
-- File undo and rewind are the page's; in the terminal, `Esc Esc` puts the last message back.
+- File undo and rewind are the page's; in the terminal, `Esc Esc` clears the input, or puts the last message back
+  when it is empty.
 
 `PORTING.tsv` lists every FreeHand module with its status and what is left out.
 

@@ -137,7 +137,8 @@ handfree -p "任务" \
 
 | 按键 | 作用 |
 |---|---|
-| `Ctrl-C` | 立刻停掉这一轮 —— 界面绝不等网络；连按两次直接退出 |
+| `Esc` | 立刻停掉这一轮 —— 界面绝不等网络 |
+| `Ctrl-C` | 清空输入框；连按两次退出 |
 | `Ctrl-V` | 粘贴剪贴板里的图片，或拖进来的文件 |
 | `Shift-Enter` | 输入框里换行；`↑` `↓` 在输入框的各行间移动，保持列位置 |
 | `Ctrl-R` | 历史搜索；`Ctrl-P` `Ctrl-N` 和输入框上的滚轮翻历史 |
@@ -145,7 +146,8 @@ handfree -p "任务" \
 | `/` | 命令：`/model`、`/provider`、`/effort`、`/theme`、`/resume`、`/fork`、`/export`、`/copy`、`/context`、`/login`、`/logout`、`/mcp`、`/skills`、`/init`、`/review` |
 | `@` | 从项目里补全文件，走 `git ls-files` |
 | `!` `!!` | 自己跑一条 shell 命令，不经过模型 |
-| `Esc` `Esc` | 把上一条消息放回输入框 |
+| `Esc` `Esc` | 先停，再清空输入框（输入为空时把上一条消息放回） |
+| `Ctrl-D` | 直接退出 |
 
 ### Skills
 
@@ -250,7 +252,7 @@ python3 tests/differential/diff.py --freehand PATH/TO/FreeHand --python PATH/TO/
 - 页面里的模型品牌图标；`/api/model-icons` 一律不返回。
 - Electron 桌面版（`desktop/`），以及 FreeHand 的 `integrations/harbor.py` 基准适配器。
 - Copilot provider：它是围绕私有 SDK 的厂商桥，上面三种协议已经覆盖了人们真正会指向的服务。
-- 文件撤销与回滚是页面的能力；终端里用 `Esc Esc` 把上一条消息放回输入框。
+- 文件撤销与回滚是页面的能力；终端里 `Esc Esc` 清空输入框，输入为空时把上一条消息放回。
 
 `PORTING.tsv` 列出 FreeHand 每个模块的状态与缺口。
 

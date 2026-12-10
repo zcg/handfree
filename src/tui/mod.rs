@@ -197,7 +197,7 @@ pub const SHORTCUTS: [(&str, &str); 19] = [
     ("ctrl+g", "edit in $EDITOR"),
     ("alt+p", "switch model"),
     ("esc", "stop the model"),
-    ("esc esc", "rewind, or clear"),
+    ("esc esc", "stop, then clear or rewind"),
     ("ctrl+o", "command output"),
     ("ctrl+v", "paste an image"),
     ("pgup pgdn", "scroll"),
@@ -205,7 +205,7 @@ pub const SHORTCUTS: [(&str, &str); 19] = [
     ("alt+↑ ↓", "your messages"),
     ("ctrl+l", "redraw"),
     ("ctrl+d", "quit"),
-    ("ctrl+c", "stop or clear; twice quits"),
+    ("ctrl+c", "clear the input; twice quits"),
 ];
 pub const MENU_ROWS: usize = 8;
 pub const BAR_MIN: usize = 8; // cells: a context bar shorter than this is a percentage instead
@@ -1794,7 +1794,6 @@ pub struct InputArea<'a> {
     pub flash_text: String,
     pub flash_until: Option<Instant>,
     last_ctrl_c: Option<Instant>,
-    last_ctrl_d: Option<Instant>,
     last_esc: Option<Instant>,
     /// The context edit being animated.
     pub slam: Option<meter::Slam>,
@@ -1843,7 +1842,6 @@ impl<'a> InputArea<'a> {
             flash_text: String::new(),
             flash_until: None,
             last_ctrl_c: None,
-            last_ctrl_d: None,
             last_esc: None,
             slam: None,
             bar_origin: (0, 12),
@@ -1984,17 +1982,13 @@ impl<'a> InputArea<'a> {
             quit_now();
         }
         self.last_ctrl_c = Some(Instant::now());
-        if self.host.busy() {
-            // Stopping a turn must not throw away the message being typed into it.
-            if let Some(note) = self.host.interrupt() {
-                self.notice(&note);
-            }
-            self.flash("Stopped; Ctrl-C again quits", 2.0);
+        // Ctrl-C is the input's key: it clears what is typed and never stops the turn (Esc does that). A second
+        // press within two seconds leaves the program.
+        if self.buffer.text.is_empty() {
+            self.flash("Ctrl-C again quits", 1.5);
         } else {
-            if !self.buffer.text.is_empty() {
-                self.clear_input();
-            }
-            self.flash("Press Ctrl-C again to quit", 1.5);
+            self.clear_input();
+            self.flash("Cleared · Ctrl-C again quits", 2.0);
         }
     }
 
@@ -2414,24 +2408,9 @@ impl<'a> InputArea<'a> {
             // Terminals that hand Ctrl-C over as the ETX control character, without the modifier, still stop.
             KeyCode::Char(c) if c == char::from(3) => self.ctrl_c(),
             KeyCode::Char('d') if ctrl => {
-                if !empty {
-                    self.buffer.delete(1);
-                    self.text_changed();
-                } else if self.host.busy()
-                    && self
-                        .last_ctrl_d
-                        .is_none_or(|at| at.elapsed() > Duration::from_secs(3))
-                {
-                    // said here, not in the conversation: it is about this key, not about the work
-                    self.last_ctrl_d = Some(Instant::now());
-                    self.flash(
-                        "The model is working: Esc stops the turn; Ctrl-D again stops it and quits",
-                        3.0,
-                    );
-                } else {
-                    self.done = Some(Read::Quit);
-                    return true;
-                }
+                // Ctrl-D is the way out, even while the model works: the turn is simply let go.
+                self.done = Some(Read::Quit);
+                return true;
             }
             KeyCode::Char('l') if ctrl => {
                 self.bar_drawn = None; // whatever drew over the screen is drawn again, the bar too
@@ -2615,9 +2594,19 @@ impl<'a> InputArea<'a> {
                     if let Some(note) = self.host.interrupt() {
                         self.notice(&note);
                     }
+                    // The first press is half of "Esc Esc": stopping and then clearing the input.
+                    self.last_esc = Some(Instant::now());
+                    self.flash(
+                        if empty {
+                            "Stopped · Esc again rewinds"
+                        } else {
+                            "Stopped · Esc again clears the input"
+                        },
+                        2.0,
+                    );
                 } else if self
                     .last_esc
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
                 {
                     // Esc Esc: clear the input, or rewind
                     self.last_esc = None;
@@ -4342,10 +4331,13 @@ mod frame_tests {
     use super::*;
 
     /// A host with nothing in it: the frame only asks it for a palette, a footer and an activity line.
-    struct Idle;
+    struct Idle {
+        busy: bool,
+        interrupted: bool,
+    }
     impl Host for Idle {
         fn busy(&self) -> bool {
-            false
+            self.busy
         }
         fn palette(&self) -> &'static style::Palette {
             &style::DARK
@@ -4361,7 +4353,9 @@ mod frame_tests {
             ("a-model".into(), None, String::new())
         }
         fn interrupt(&mut self) -> Option<String> {
-            None
+            self.interrupted = true;
+            self.busy = false;
+            Some("stopped".into())
         }
         fn on_paste(&mut self, _log: &mut ScreenLog, data: &str) -> String {
             data.to_string()
@@ -4394,7 +4388,10 @@ mod frame_tests {
     fn a_frame_is_one_synchronized_write() {
         let tmp = std::env::temp_dir().join(format!("handfree-frame-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let mut host = Idle;
+        let mut host = Idle {
+            busy: false,
+            interrupted: false,
+        };
         let mut log = ScreenLog::new();
         // `draw` rewraps the log when the terminal's size differs from the one it was built with; a log that was
         // never wrapped holds no line to show, which is why this depends on `terminal::size` otherwise.
@@ -4434,7 +4431,10 @@ mod frame_tests {
     fn ctrl_c_clears_the_input_and_says_what_it_did() {
         let tmp = std::env::temp_dir().join(format!("handfree-ctrl-c-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let mut host = Idle;
+        let mut host = Idle {
+            busy: false,
+            interrupted: false,
+        };
         let mut area = InputArea::new(
             &mut host,
             Vec::new(),
@@ -4472,7 +4472,10 @@ mod frame_tests {
     fn ctrl_c_leaves_a_search_and_keeps_the_typed_text() {
         let tmp = std::env::temp_dir().join(format!("handfree-ctrl-f-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        let mut host = Idle;
+        let mut host = Idle {
+            busy: false,
+            interrupted: false,
+        };
         let mut area = InputArea::new(
             &mut host,
             Vec::new(),
@@ -4486,6 +4489,83 @@ mod frame_tests {
         assert!(area.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
         assert!(area.finding.is_none(), "Ctrl-C leaves the search");
         assert_eq!(area.buffer.text, "keep me", "and does not clear the input");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ctrl_c_clears_without_stopping_the_turn() {
+        let tmp = std::env::temp_dir().join(format!("handfree-ctrl-c-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = Idle {
+            busy: true,
+            interrupted: false,
+        };
+        {
+            let mut area = InputArea::new(
+                &mut host,
+                Vec::new(),
+                FileIndex::new(&tmp),
+                crate::inputs::ProjectHistory::new(&tmp, &tmp),
+                ScreenLog::new(),
+            );
+            area.buffer.insert("hello");
+            assert!(area.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+            assert!(area.buffer.text.is_empty(), "Ctrl-C clears the input");
+            assert!(
+                area.flash_text.contains("Ctrl-C again"),
+                "{}",
+                area.flash_text
+            );
+        }
+        assert!(!host.interrupted, "Ctrl-C must not stop the running turn");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ctrl_d_quits_at_once_even_with_text() {
+        let tmp = std::env::temp_dir().join(format!("handfree-ctrl-d-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = Idle {
+            busy: true,
+            interrupted: false,
+        };
+        let mut area = InputArea::new(
+            &mut host,
+            Vec::new(),
+            FileIndex::new(&tmp),
+            crate::inputs::ProjectHistory::new(&tmp, &tmp),
+            ScreenLog::new(),
+        );
+        area.buffer.insert("hello");
+        assert!(area.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)));
+        assert!(matches!(area.done, Some(Read::Quit)));
+        assert_eq!(area.buffer.text, "hello", "quitting does not edit the text");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn esc_twice_stops_then_clears_the_input() {
+        let tmp = std::env::temp_dir().join(format!("handfree-esc-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = Idle {
+            busy: true,
+            interrupted: false,
+        };
+        let mut area = InputArea::new(
+            &mut host,
+            Vec::new(),
+            FileIndex::new(&tmp),
+            crate::inputs::ProjectHistory::new(&tmp, &tmp),
+            ScreenLog::new(),
+        );
+        area.buffer.insert("hello");
+        assert!(area.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())));
+        assert_eq!(
+            area.buffer.text, "hello",
+            "the first Esc leaves the input alone"
+        );
+        assert!(area.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())));
+        assert!(area.buffer.text.is_empty(), "the second Esc clears it");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
