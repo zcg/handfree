@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
-const USER_SETTINGS: [&str; 22] = [
+const USER_SETTINGS: [&str; 23] = [
     "model",
     "reasoning_effort",
     "api_base",
@@ -35,6 +35,7 @@ const USER_SETTINGS: [&str; 22] = [
     "max_output_tokens",
     "model_options",
     "service_tier",
+    "extra_skill_roots",
 ];
 pub const PROVIDER_SETTINGS: [&str; 9] = [
     "model",
@@ -560,15 +561,33 @@ pub fn set_trust(cwd: &Path, trusted: bool) -> Result<(), String> {
 
 #[cfg(test)]
 pub mod test_home {
+    use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard};
 
     static LOCK: Mutex<()> = Mutex::new(());
 
-    /// A scratch FREEHAND_HOME for one test; such tests run one at a time because the variable is process-wide.
+    /// A scratch FREEHAND_HOME and user home for one test; such tests run one at a time because the variables are
+    /// process-wide. The user home matters too: skills are also collected from ~/.agents, ~/.claude and ~/.codex,
+    /// and a test must not see the machine's real ones.
     pub struct ScratchHome {
         pub dir: PathBuf,
+        old: Vec<(&'static str, Option<OsString>)>,
         _guard: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for ScratchHome {
+        fn drop(&mut self) {
+            for (key, value) in self.old.drain(..) {
+                // SAFETY: the lock is still held; this is the same thread that wrote them.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
     }
 
     pub fn scratch_home(name: &str) -> ScratchHome {
@@ -576,9 +595,24 @@ pub mod test_home {
         let dir = std::env::temp_dir().join(format!("handfree-unit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home")).unwrap();
-        // SAFETY: a test sets one variable before it starts any thread that reads the environment.
-        unsafe { std::env::set_var("FREEHAND_HOME", dir.join("home")) };
-        ScratchHome { dir, _guard: guard }
+        let user = dir.join("user-home");
+        std::fs::create_dir_all(&user).unwrap();
+        let mut old = Vec::new();
+        for key in ["FREEHAND_HOME", "HOME", "USERPROFILE", "CODEX_HOME"] {
+            old.push((key, std::env::var_os(key)));
+        }
+        // SAFETY: a test sets these before it starts any thread that reads the environment.
+        unsafe {
+            std::env::set_var("FREEHAND_HOME", dir.join("home"));
+            std::env::set_var("HOME", &user);
+            std::env::set_var("USERPROFILE", &user);
+            std::env::remove_var("CODEX_HOME");
+        }
+        ScratchHome {
+            dir,
+            old,
+            _guard: guard,
+        }
     }
 }
 

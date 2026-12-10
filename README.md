@@ -21,7 +21,7 @@ file to.
   ⣠⠴⠚⣇⣠⠤⠖⠒⠂    D:\Projects\my-project
 ```
 
-It tracks FreeHand 0.1.4 (`114545c`). The core harness, providers, sessions, browser page and ACP are ported; the Electron desktop app, the Copilot provider and model brand icons remain out of scope. The model is told which inputs it accepts; images go natively when supported, and otherwise stay local files the model can inspect.
+It tracks FreeHand 0.1.5 (`50ffa88`). The core harness, providers, sessions, browser page and ACP are ported; the Electron desktop app, the Copilot provider and model brand icons remain out of scope. The model is told which inputs it accepts; images go natively when supported, and otherwise stay local files the model can inspect.
 
 
 ![handfree in a terminal](docs/assets/readme-demo.jpg)
@@ -147,11 +147,20 @@ them. While the model works an activity line shows what it is running.
 |---|---|
 | `Ctrl-C` | stop the turn at once — the interface never waits for the network; twice quits |
 | `Ctrl-V` | paste an image from the clipboard, or a file you dragged in |
-| `↑` `Ctrl-R` | history and history search; `Ctrl-L` redraws; the wheel scrolls the log, and the scrollbar drags |
+| `Shift-Enter` | a new line in the input; `↑` `↓` move between its lines, keeping the column |
+| `Ctrl-R` | history search; `Ctrl-P` `Ctrl-N` and the wheel over the input walk the history |
+| `Ctrl-L` | redraw; the wheel over the log scrolls it, and the scrollbar drags |
 | `/` | commands: `/model`, `/provider`, `/effort`, `/theme`, `/resume`, `/fork`, `/export`, `/copy`, `/context`, `/login`, `/logout`, `/mcp`, `/skills`, `/init`, `/review` |
 | `@` | files from the project, from `git ls-files` |
 | `!` `!!` | run a shell command yourself, without the model |
 | `Esc` `Esc` | put the last message back in the input |
+
+### Skills
+
+Skills come from the project (`.freehand/skills`, `.agents/skills`, `.claude/skills` and `.codex/skills`, in the
+folder and at the repository root), the FreeHand home, and the global homes (`~/.agents`, `~/.claude`, `~/.codex`);
+`extra_skill_roots` adds more. A name appears once, and the project's copy wins. `handfree skills` lists them, `--all`
+shows the copies a project shadowed, and `--roots` shows where they were looked for.
 
 A message you type while the model is working is delivered at its next step — and, where the service
 implements `response.steer`, into the response that is already running.

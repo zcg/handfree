@@ -208,6 +208,8 @@ pub const SHORTCUTS: [(&str, &str); 19] = [
 ];
 pub const MENU_ROWS: usize = 8;
 pub const BAR_MIN: usize = 8; // cells: a context bar shorter than this is a percentage instead
+/// Most rows the input grows to; longer text scrolls inside it, following the cursor.
+pub const MAX_INPUT_ROWS: usize = 12;
 pub const SPIN: &str = "◜◠◝◞◡◟"; // a pen going round, for something being waited for
 pub const PICKER_ROWS: usize = 10;
 pub const PICKER_SHORT: usize = 6; // rows: a list this short is shown whole, wrapped if need be
@@ -1370,6 +1372,8 @@ pub struct InputBuffer {
     at: Option<usize>,
     /// The text as typed, before the first walk into the history.
     typed: String,
+    /// The display column Up/Down are moving along, kept while passing through shorter lines.
+    goal: Option<usize>,
 }
 
 impl InputBuffer {
@@ -1380,6 +1384,7 @@ impl InputBuffer {
             history: Vec::new(),
             at: None,
             typed: String::new(),
+            goal: None,
         }
     }
 
@@ -1396,16 +1401,22 @@ impl InputBuffer {
     }
 
     pub fn reset(&mut self, prefill: &str) {
-        self.text = prefill.to_string();
+        self.text = sanitize(prefill);
         self.cursor = self.text.len();
         self.at = None;
         self.typed.clear();
+        self.goal = None;
     }
 
     /// Known complete input (history, an editor or a returned message): not a partial token edit.
     pub fn restore(&mut self, text: &str, cursor: usize) {
-        self.text = text.to_string();
-        self.cursor = cursor.min(self.text.len());
+        self.text = sanitize(text);
+        let mut at = cursor.min(self.text.len());
+        while at > 0 && !self.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        self.cursor = at;
+        self.goal = None;
     }
 
     /// The span an edit from `start` to `end` touches, grown to whole placeholders.
@@ -1424,11 +1435,13 @@ impl InputBuffer {
     }
 
     pub fn insert(&mut self, data: &str) {
+        let data = sanitize(data);
         let (at, _) = self.span(self.cursor, self.cursor);
         self.cursor = at;
-        self.text.insert_str(at, data);
+        self.text.insert_str(at, &data);
         self.cursor = at + data.len();
         self.at = None;
+        self.goal = None;
     }
 
     /// The character before the cursor, as a char with its byte length; `None` at the start.
@@ -1464,6 +1477,7 @@ impl InputBuffer {
         self.text.replace_range(start..end, "");
         self.cursor = start;
         self.at = None;
+        self.goal = None;
         deleted
     }
 
@@ -1484,6 +1498,7 @@ impl InputBuffer {
         self.text.replace_range(start..end, "");
         self.cursor = start;
         self.at = None;
+        self.goal = None;
         deleted
     }
 
@@ -1502,17 +1517,20 @@ impl InputBuffer {
         if let Some((len, _)) = self.before() {
             self.cursor -= len;
         }
+        self.goal = None;
     }
 
     pub fn right(&mut self) {
         if let Some((len, _)) = self.after() {
             self.cursor += len;
         }
+        self.goal = None;
     }
 
     /// To the start of the line (Home).
     pub fn line_start(&mut self) {
         self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        self.goal = None;
     }
 
     /// To the end of the line (End).
@@ -1520,6 +1538,7 @@ impl InputBuffer {
         self.cursor = self.text[self.cursor..]
             .find('\n')
             .map_or(self.text.len(), |i| self.cursor + i);
+        self.goal = None;
     }
 
     pub fn word_left(&mut self) {
@@ -1528,6 +1547,7 @@ impl InputBuffer {
         self.cursor = trimmed
             .rfind(|c: char| c.is_whitespace())
             .map_or(0, |i| i + 1);
+        self.goal = None;
     }
 
     pub fn word_right(&mut self) {
@@ -1536,39 +1556,49 @@ impl InputBuffer {
         let rest = &tail[skip..];
         let word = rest.find(char::is_whitespace).unwrap_or(rest.len());
         self.cursor += skip + word;
+        self.goal = None;
     }
 
-    /// ↑: the next older entry, when the cursor is on the first line; else the line above.
+    /// ↑: the line above, at the same display column when that line is long enough. It no longer steps
+    /// through the history: the wheel over the input does that, and ↑/↓ are for the text being edited.
     pub fn up(&mut self) {
-        if !self.text[..self.cursor].contains('\n') {
-            self.history_step(1);
-            return;
-        }
         let head = &self.text[..self.cursor];
-        let line_start = head.rfind('\n').unwrap_or(0);
-        let above = &head[..line_start];
-        let prev_start = above.rfind('\n').map_or(0, |i| i + 1);
-        let column = style::width(&head[line_start + 1..]);
-        let line = &self.text[prev_start..line_start];
-        self.cursor = prev_start + style::offset_at(line, column);
+        let Some(prev) = head.rfind('\n') else { return };
+        let line_start = prev + 1;
+        let column = self
+            .goal
+            .unwrap_or_else(|| style::width(&head[line_start..]));
+        let above_start = head[..prev].rfind('\n').map_or(0, |i| i + 1);
+        let line = &self.text[above_start..prev];
+        self.cursor = above_start + style::offset_at(line, column);
+        self.goal = Some(column);
     }
 
-    /// ↓: the next newer entry, when the cursor is on the last line; else the line below.
+    /// ↓: the line below, at the same display column when that line is long enough.
     pub fn down(&mut self) {
         let tail = &self.text[self.cursor..];
-        if !tail.contains('\n') {
-            self.history_step(-1);
-            return;
-        }
-        let line_end = self.cursor + tail.find('\n').unwrap_or(0);
+        let Some(next) = tail.find('\n') else { return };
+        let line_end = self.cursor + next;
         let next_start = line_end + 1;
         let next_end = self.text[next_start..]
             .find('\n')
             .map_or(self.text.len(), |i| next_start + i);
-        let column = style::width(
-            &self.text[self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1)..self.cursor],
-        );
+        let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        let column = self
+            .goal
+            .unwrap_or_else(|| style::width(&self.text[line_start..self.cursor]));
         self.cursor = next_start + style::offset_at(&self.text[next_start..next_end], column);
+        self.goal = Some(column);
+    }
+
+    pub fn history_up(&mut self) {
+        self.history_step(1);
+        self.goal = None;
+    }
+
+    pub fn history_down(&mut self) {
+        self.history_step(-1);
+        self.goal = None;
     }
 
     fn history_step(&mut self, older: isize) {
@@ -1589,9 +1619,25 @@ impl InputBuffer {
             Some(i) => self.history[i].clone(),
             None => self.typed.clone(),
         };
-        self.text = text;
+        self.text = sanitize(&text);
         self.cursor = self.text.len();
+        self.goal = None;
     }
+}
+
+/// Typed and pasted text as the editor keeps it: a tab becomes four spaces and other control characters are
+/// dropped, so the drawn width and the cursor column agree with what the terminal does with them.
+fn sanitize(data: &str) -> String {
+    let mut out = String::with_capacity(data.len());
+    for ch in data.chars() {
+        match ch as u32 {
+            10 => out.push(char::from(10)),
+            9 => out.push_str("    "),
+            n if n < 0x20 || n == 0x7f => {}
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 // ---- the input area ------------------------------------------------------------------------------------------- //
@@ -1608,6 +1654,86 @@ pub enum Read {
 
 /// One row of the `/` or `@` menu: (text to insert, label, description).
 pub type MenuRow = (String, String, String);
+
+/// The byte ranges of the rows `text` is drawn on (a two-cell prefix on every row), and where `cursor` sits among
+/// them: (rows, row index, display column). Layout and cursor are computed together, so the cursor cannot drift
+/// from what is drawn — an earlier version counted the two independently and jumped a row at a soft wrap.
+fn wrap_input(text: &str, width: usize, cursor: usize) -> (Vec<(usize, usize)>, usize, usize) {
+    let width = width.max(8);
+    let room = width.saturating_sub(2).max(1);
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let start = offset;
+        let end = start + line.len();
+        offset = end + 1;
+        let mut at = start;
+        loop {
+            if at == end {
+                // An empty logical line still takes a row (and the cursor can sit on it).
+                if at == start {
+                    rows.push((at, at));
+                }
+                break;
+            }
+            let rest = &text[at..end];
+            let len = if style::width(rest) > room {
+                safe_cut(rest, room)
+            } else {
+                rest.len()
+            };
+            rows.push((at, at + len));
+            at += len;
+        }
+    }
+    if rows.is_empty() {
+        rows.push((0, 0));
+    }
+    // The row the cursor is on. At a soft wrap the cursor belongs to the next row; at a hard line end it stays.
+    let mut row = rows.len() - 1;
+    for (i, (_, end)) in rows.iter().enumerate() {
+        if cursor <= *end {
+            if cursor == *end && i + 1 < rows.len() && rows[i + 1].0 == *end {
+                continue;
+            }
+            row = i;
+            break;
+        }
+    }
+    let start = rows[row].0;
+    let mut col = 2 + style::width(&text[start..cursor.min(text.len())]);
+    if col >= width {
+        col = width - 1;
+    }
+    (rows, row, col)
+}
+
+/// The first row of the input window: the cursor's row is the last visible one when the text is long.
+fn window_start(cursor_row: usize, visible: usize) -> usize {
+    cursor_row.saturating_sub(visible.saturating_sub(1))
+}
+
+/// As many bytes of `text` as fit in `room` cells, never cutting a placeholder in half.
+fn safe_cut(text: &str, room: usize) -> usize {
+    let head = style::cells(text, 0, room);
+    let mut len = head.len();
+    // Only the cut can split a placeholder, and a placeholder is short: scan a window around it instead of
+    // the whole rest of the line, which made every chunk rescan the tail (quadratic on a long paste).
+    let mut upto = (len + 128).min(text.len());
+    while upto < text.len() && !text.is_char_boundary(upto) {
+        upto += 1;
+    }
+    for (from, to) in placeholders(&text[..upto]) {
+        if from < len && len < to {
+            len = from;
+        }
+    }
+    if len == 0 {
+        // A wide character wider than the whole row: let it through, `put` cuts it.
+        return text.chars().next().map(char::len_utf8).unwrap_or(0);
+    }
+    len
+}
 
 /// The bottom of the screen: the input between two rules, and under it the menu, the shortcut list or the footer.
 /// One of these is read at a time; `read()` returns the text when Enter sends it.
@@ -2079,9 +2205,9 @@ impl<'a> InputArea<'a> {
             return;
         }
         if older > 0 {
-            self.buffer.up();
+            self.buffer.history_up();
         } else {
-            self.buffer.down();
+            self.buffer.history_down();
         }
         self.text_changed();
     }
@@ -2162,6 +2288,7 @@ impl<'a> InputArea<'a> {
     fn key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let finding = self.finding.is_some();
         let moving = self.finding == Some("moving");
         let menu = self.menu_visible();
@@ -2329,7 +2456,7 @@ impl<'a> InputArea<'a> {
                 ),
             },
             KeyCode::Char('z') if ctrl => {} // to the shell, as every terminal program goes: nothing to suspend to here
-            KeyCode::Enter if alt || ctrl => {
+            KeyCode::Enter if alt || ctrl || shift => {
                 self.buffer.insert("\n");
                 self.text_changed();
             }
@@ -2406,6 +2533,14 @@ impl<'a> InputArea<'a> {
             KeyCode::Down if menu => self.menu_at = (self.menu_at + 1) % self.menu.len(),
             KeyCode::Char('n') if ctrl && menu => {
                 self.menu_at = (self.menu_at + 1) % self.menu.len()
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.buffer.history_up();
+                self.text_changed();
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.buffer.history_down();
+                self.text_changed();
             }
             KeyCode::Up if helping => self.help_page = self.help_page.saturating_sub(1),
             KeyCode::Down if helping => self.help_page += 1,
@@ -2614,60 +2749,52 @@ impl<'a> InputArea<'a> {
         rows
     }
 
-    /// The input as rows of at most `width` cells: the first line carries the prompt, a shell command's `!` is its
-    /// own mark, and what a placeholder stands for is shown as it is typed.
-    fn input_lines(&self) -> Vec<Line> {
+    /// The input as rows, and where the cursor sits among them: (lines, row from the top, column).
+    fn input_layout(&self) -> (Vec<Line>, usize, usize) {
         let p = self.host.palette();
         let width = self.width.max(8);
         let text = &self.buffer.text;
-        let mut rows: Vec<Line> = Vec::new();
         let shell = self.shell_mode();
-        for (n, raw) in text.split('\n').enumerate() {
-            let mut rest = raw.to_string();
-            let mut first = Line::new();
-            if n == 0 {
-                if shell {
-                    let marks = if text.starts_with("!!") { 2 } else { 1 };
-                    first.add(
-                        &format!("{} ", "!".repeat(marks)),
-                        Style {
-                            fg: Some(p.shell.to_string()),
-                            bold: true,
-                            ..Style::default()
-                        },
-                    );
-                    rest = rest.chars().skip(marks).collect();
-                } else {
-                    first.add(
-                        "› ",
-                        Style {
-                            fg: Some(p.accent.to_string()),
-                            bold: true,
-                            ..Style::default()
-                        },
-                    );
-                }
+        let marks = if !shell {
+            0
+        } else if text.starts_with("!!") {
+            2
+        } else if text.starts_with('!') {
+            1
+        } else {
+            0
+        };
+        let (ranges, mut row, mut col) = wrap_input(text, width, self.buffer.cursor);
+        let mut rows: Vec<Line> = Vec::new();
+        for (i, (start, end)) in ranges.iter().enumerate() {
+            let mut line = Line::new();
+            if *start == 0 && marks > 0 {
+                line.add(
+                    &format!("{} ", "!".repeat(marks)),
+                    Style {
+                        fg: Some(p.shell.to_string()),
+                        bold: true,
+                        ..Style::default()
+                    },
+                );
+            } else if *start == 0 {
+                line.add(
+                    "› ",
+                    Style {
+                        fg: Some(p.accent.to_string()),
+                        bold: true,
+                        ..Style::default()
+                    },
+                );
             } else {
-                first.add("  ", Style::default());
+                line.add("  ", Style::default());
             }
-            let room = width.saturating_sub(first.width()).max(1);
-            let mut chunks = Vec::new();
-            while style::width(&rest) > room {
-                let head = style::cells(&rest, 0, room);
-                if head.is_empty() {
-                    break; // a wide character wider than the whole row: left to `put` to cut
-                }
-                let tail = &rest[head.len()..];
-                chunks.push(head);
-                rest = tail.to_string();
-            }
-            chunks.push(rest);
-            for (i, chunk) in chunks.into_iter().enumerate() {
-                if i > 0 {
-                    first.add("  ", Style::default());
-                }
-                first.add(&chunk, Style::default());
-                rows.push(std::mem::take(&mut first));
+            let skip = if *start == 0 { marks } else { 0 };
+            self.add_input_text(&mut line, &text[*start + skip..*end], p);
+            rows.push(line);
+            // The shell's `!` sits in the prefix, so the cursor column loses those cells on that row.
+            if i == 0 && marks > 0 && row == 0 {
+                col = col.saturating_sub(marks).max(2);
             }
         }
         if rows.is_empty() {
@@ -2681,53 +2808,39 @@ impl<'a> InputArea<'a> {
             };
             rows[0].add(&style::fit(hint, width.saturating_sub(2)), Style::fg(p.dim));
         }
-        rows
+        // A row the cursor cannot be on (an empty line after a full one) must not hide it.
+        row = row.min(rows.len().saturating_sub(1));
+        (rows, row, col)
+    }
+
+    fn input_lines(&self) -> Vec<Line> {
+        self.input_layout().0
     }
 
     fn input_rows(&self) -> usize {
-        self.input_lines().len().min(12)
+        self.input_lines().len().clamp(1, MAX_INPUT_ROWS)
     }
 
-    /// Where the cursor is on the screen: (column, row from the top of the input block).
-    pub fn cursor_place(&self) -> (usize, usize) {
-        let before = self.buffer.text[..self.buffer.cursor].split('\n').count() - 1;
-        let line_start = self.buffer.text[..self.buffer.cursor]
-            .rfind('\n')
-            .map_or(0, |i| i + 1);
-        let column = style::width(&self.buffer.text[line_start..self.buffer.cursor]);
-        // which wrapped row of that line the column falls on
-        let width = self.width.max(8);
-        let mut row = 0;
-        let mut used = 2;
-        for (n, line) in self.buffer.text.split('\n').enumerate() {
-            if n == before {
-                let mut at = 0;
-                for ch in line.chars() {
-                    if at >= column {
-                        break;
-                    }
-                    at += style::char_width(ch);
-                    used += style::char_width(ch);
-                    if used >= width {
-                        row += 1;
-                        used = 2;
-                    }
-                }
-                break;
+    /// One chunk of input, with pasted text and images drawn as one accent-coloured token.
+    fn add_input_text(&self, line: &mut Line, chunk: &str, p: &style::Palette) {
+        let mut at = 0;
+        for (from, to) in placeholders(chunk) {
+            if from > at {
+                line.add(&chunk[at..from], Style::default());
             }
-            let mut at = 2;
-            for ch in line.chars() {
-                at += style::char_width(ch);
-                if at >= width {
-                    row += 1;
-                    at = 2;
-                }
-            }
-            row += 1;
-            used = 2;
+            line.add(
+                &chunk[from..to],
+                Style {
+                    fg: Some(p.accent.to_string()),
+                    bold: true,
+                    ..Style::default()
+                },
+            );
+            at = to;
         }
-        let row = row.min(self.input_rows().saturating_sub(1));
-        (used.min(width.saturating_sub(1)), row)
+        if at < chunk.len() {
+            line.add(&chunk[at..], Style::default());
+        }
     }
 
     /// The `/` or `@` rows: the one Enter takes is marked and in the accent.
@@ -3166,6 +3279,7 @@ impl<'a> InputArea<'a> {
         row += 1;
         let finding = self.finding.is_some();
         let mut cursor_row = row;
+        let mut input_col: Option<usize> = None;
         if finding {
             let mut line = Line::new();
             line.add(
@@ -3181,17 +3295,20 @@ impl<'a> InputArea<'a> {
             self.put(&mut out, row, &line);
             row += 1;
         } else {
-            let lines = self.input_lines();
-            let (col, at) = self.cursor_place();
-            for (i, line) in lines.iter().take(self.input_rows()).enumerate() {
+            let (lines, cursor_at, col) = self.input_layout();
+            let visible = lines.len().clamp(1, MAX_INPUT_ROWS);
+            // The input scrolls inside its box: the window ends on the cursor's row when the text is long, so
+            // typing past the twelfth row keeps the cursor in view instead of pinning it to the top.
+            let first = window_start(cursor_at, visible);
+            for (i, line) in lines.iter().skip(first).take(visible).enumerate() {
                 self.put(&mut out, row, line);
-                if i == at {
+                if first + i == cursor_at {
                     cursor_row = row;
                 }
                 row += 1;
             }
+            input_col = Some(col);
             cursor_row = cursor_row.min(self.height.saturating_sub(1));
-            let _ = col;
         }
         self.put(&mut out, row, &rule(shell));
         row += 1;
@@ -3217,7 +3334,7 @@ impl<'a> InputArea<'a> {
         let col = if finding {
             9 + style::width(&self.find)
         } else {
-            self.cursor_place().0
+            input_col.unwrap_or(0)
         };
         let _ = queue!(
             out,
@@ -4419,5 +4536,136 @@ mod escape_tests {
         let e = '\u{1b}';
         let parsed = parse_ansi(&format!("{e}(Bnormal {e}[31mred"));
         assert_eq!(parsed.text(), "normal red");
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn the_cursor_stays_on_the_line_it_wraps_on() {
+        // Eight characters fill the room of a ten-cell row exactly; the cursor stays at its end instead of
+        // jumping back to the two-cell prefix.
+        let text = "abcdefgh";
+        let (rows, row, col) = wrap_input(text, 10, text.len());
+        assert_eq!(rows.len(), 1);
+        assert_eq!((row, col), (0, 9));
+    }
+
+    #[test]
+    fn wide_characters_and_the_cursor_agree() {
+        let text = "你好世界";
+        let (rows, row, col) = wrap_input(text, 10, text.len());
+        assert_eq!(rows, vec![(0, text.len())]);
+        assert_eq!((row, col), (0, 9));
+        let (_, row, col) = wrap_input(text, 10, "你好世".len());
+        assert_eq!((row, col), (0, 8));
+    }
+
+    #[test]
+    fn a_long_input_lays_out_more_rows_than_the_box_shows() {
+        let text = "a".repeat(100);
+        let (rows, row, _) = wrap_input(&text, 10, text.len());
+        assert_eq!(rows.len(), 13);
+        assert_eq!(row, 12);
+        assert!(rows.len() > MAX_INPUT_ROWS);
+    }
+
+    #[test]
+    fn a_paste_placeholder_is_never_cut_in_half() {
+        let text = format!("{}[Pasted text #1 +3 lines] tail", "a".repeat(6));
+        let (rows, _, _) = wrap_input(&text, 30, 0);
+        assert_eq!(&text[rows[0].0..rows[0].1], "aaaaaa");
+        assert!(text[rows[1].0..rows[1].1].starts_with("[Pasted text #1 +3 lines]"));
+    }
+
+    #[test]
+    fn up_and_down_move_between_lines_and_keep_the_column() {
+        let mut b = InputBuffer::new();
+        b.text = "abcdef\nxy\nabcdef".into();
+        b.cursor = b.text.len();
+        b.up();
+        assert_eq!(b.cursor, 9);
+        b.up();
+        assert_eq!(b.cursor, 6);
+        b.down();
+        assert_eq!(b.cursor, 9);
+        b.down();
+        assert_eq!(b.cursor, b.text.len());
+        b.down();
+        assert_eq!(b.cursor, b.text.len());
+    }
+
+    #[test]
+    fn up_at_the_first_line_no_longer_walks_the_history() {
+        let mut b = InputBuffer::new();
+        b.set_history(vec!["older".into()]);
+        b.text = "typed".into();
+        b.cursor = 5;
+        b.up();
+        assert_eq!(b.text, "typed");
+        b.history_up();
+        assert_eq!(b.text, "older");
+        b.history_down();
+        assert_eq!(b.text, "typed");
+    }
+
+    #[test]
+    fn tabs_and_control_characters_are_normalised_on_insert() {
+        let mut b = InputBuffer::new();
+        b.insert("a\tb\u{7}");
+        assert_eq!(b.text, "a    b");
+        assert_eq!(b.cursor, b.text.len());
+    }
+}
+
+#[cfg(test)]
+mod editor_window_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_follows_the_cursor_to_the_bottom() {
+        assert_eq!(window_start(0, 12), 0);
+        assert_eq!(window_start(5, 12), 0);
+        assert_eq!(window_start(12, 12), 1);
+        assert_eq!(window_start(40, 12), 29);
+    }
+
+    #[test]
+    fn twenty_thousand_characters_are_kept_and_laid_out() {
+        let mut b = InputBuffer::new();
+        let text = "x".repeat(20_000);
+        b.insert(&text);
+        assert_eq!(b.text.len(), 20_000);
+        assert_eq!(b.cursor, 20_000);
+        let (rows, row, _) = wrap_input(&b.text, 80, b.cursor);
+        assert!(rows.len() > 200);
+        assert_eq!(row, rows.len() - 1);
+    }
+}
+
+#[cfg(test)]
+mod editor_line_tests {
+    use super::*;
+
+    #[test]
+    fn hard_line_breaks_put_the_cursor_on_the_right_row() {
+        let text = "one\ntwo\nthree";
+        let (rows, row, col) = wrap_input(text, 80, text.len());
+        assert_eq!(rows.len(), 3);
+        assert_eq!((row, col), (2, 7));
+        let (_, row, col) = wrap_input(text, 80, 4);
+        assert_eq!((row, col), (1, 2));
+    }
+
+    #[test]
+    fn a_wide_character_at_the_edge_moves_to_the_next_row() {
+        // room is eight cells; seven "a"s then a two-cell character does not fit, so it starts the next row.
+        let text = format!("{}界", "a".repeat(7));
+        let (rows, row, _) = wrap_input(&text, 10, text.len());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&text[rows[1].0..rows[1].1], "界");
+        assert_eq!(row, 1);
     }
 }

@@ -260,14 +260,18 @@ mod tests {
             expand(&project, "/fix-issue 42", false, &[]).unwrap(),
             "Fix issue 42, with a test."
         );
-        // The skill's path is printed as the platform spells it, and as the canonical form of the folder
-        // (`skill_dirs` canonicalizes the cwd), so the expectation is built the same way.
-        let root = project.canonicalize().unwrap_or_else(|_| project.clone());
-        let skill = root.join(".agents/skills/deploy/SKILL.md");
+        // The skill's path is the folder as it was given, without canonicalize's Windows verbatim prefix, so
+        // the expectation is built the same way.
+        let skill = project
+            .join(".agents")
+            .join("skills")
+            .join("deploy")
+            .join("SKILL.md");
+        let expanded = expand(&project, "/deploy staging", true, &[]).unwrap();
         assert!(
-            expand(&project, "/deploy staging", true, &[])
-                .unwrap()
-                .contains(&format!("{} first", skill.display()))
+            expanded.contains(&format!("{} first", skill.display())),
+            "expected {} in {expanded:?}",
+            skill.display()
         );
         assert!(
             expand(&project, "/deploy", false, &[]).is_none(),

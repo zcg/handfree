@@ -19,7 +19,7 @@ handfree 是微软 FreeHand 代理内核的完整 Rust 重写：一个循环，�
   ⣠⠴⠚⣇⣠⠤⠖⠒⠂    D:\Projects\my-project
 ```
 
-本项目对齐 FreeHand 0.1.4（`114545c`）。核心循环、提供商、会话、浏览器页面与 ACP 已移植；Electron 桌面应用、Copilot 提供商和模型品牌图标仍不在范围内。模型会被告知自己能接收哪些输入；支持时图片原生发送，不支持时保留为本地文件供模型检查。
+本项目对齐 FreeHand 0.1.5（`50ffa88`）。核心循环、提供商、会话、浏览器页面与 ACP 已移植；Electron 桌面应用、Copilot 提供商和模型品牌图标仍不在范围内。模型会被告知自己能接收哪些输入；支持时图片原生发送，不支持时保留为本地文件供模型检查。
 
 
 ![handfree 终端界面演示](docs/assets/readme-demo.jpg)
@@ -139,11 +139,19 @@ handfree -p "任务" \
 |---|---|
 | `Ctrl-C` | 立刻停掉这一轮 —— 界面绝不等网络；连按两次直接退出 |
 | `Ctrl-V` | 粘贴剪贴板里的图片，或拖进来的文件 |
-| `↑` `Ctrl-R` | 历史与历史搜索；`Ctrl-L` 重画；滚轮滚日志，滚动条可以拖 |
+| `Shift-Enter` | 输入框里换行；`↑` `↓` 在输入框的各行间移动，保持列位置 |
+| `Ctrl-R` | 历史搜索；`Ctrl-P` `Ctrl-N` 和输入框上的滚轮翻历史 |
+| `Ctrl-L` | 重画；日志上的滚轮滚日志，滚动条可以拖 |
 | `/` | 命令：`/model`、`/provider`、`/effort`、`/theme`、`/resume`、`/fork`、`/export`、`/copy`、`/context`、`/login`、`/logout`、`/mcp`、`/skills`、`/init`、`/review` |
 | `@` | 从项目里补全文件，走 `git ls-files` |
 | `!` `!!` | 自己跑一条 shell 命令，不经过模型 |
 | `Esc` `Esc` | 把上一条消息放回输入框 |
+
+### Skills
+
+Skills 来自项目（`.freehand/skills`、`.agents/skills`、`.claude/skills`、`.codex/skills`，当前目录和仓库根都看）、
+FreeHand home，以及全局目录（`~/.agents`、`~/.claude`、`~/.codex`）；`extra_skill_roots` 可以再加。同名只出现一次，
+项目的副本优先。`handfree skills` 列出全部，`--all` 显示被项目遮蔽的副本，`--roots` 显示查找顺序。
 
 模型干活时你打的字，会在它的下一步交付；如果服务实现了 `response.steer`，还会直接并入正在生成的那条回复。
 

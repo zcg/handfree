@@ -261,7 +261,10 @@ fn subcommand(name: &str) -> Option<(Command, String)> {
         "trace" => (crate::tracecmd::run, "usage: handfree trace [--request REQUEST] [--verify] [-o OUTPUT] [id]".into()),
         "stats" => (crate::stats::run, "usage: handfree stats [--days DAYS] [--by-model]".into()),
         "mcp" => (crate::mcp::run, String::new()),
-        "skills" => (crate::skills::run, "usage: handfree skills".into()),
+        "skills" => (
+            crate::skills::run,
+            "usage: handfree skills [--all] [--roots]".into(),
+        ),
         "web" => (
             crate::server::run,
             "usage: handfree web [--port PORT] [--no-open] [--json]

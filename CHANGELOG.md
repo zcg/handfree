@@ -3,6 +3,26 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Skills are collected from the global homes of the other agent tools too (`~/.agents`, `~/.claude`, `~/.codex`, and
+  `CODEX_HOME`), and from `extra_skill_roots`. A name is listed once and the project's copy wins; `handfree skills`
+  lists them all, `--all` shows the shadowed copies, and `--roots` shows the search order. The model's `<skills>`
+  block carries the first 60 in priority order and says where the rest are.
+- The input box scrolls inside a twelve-row window and follows the cursor, so text is no longer hidden past the
+  twelfth row. Shift-Enter inserts a new line.
+- Pasted text and images are drawn as accent-coloured placeholders, and a placeholder is never split across rows.
+
+### Fixed
+
+- The input cursor no longer drifts from the text at a soft wrap: a row that filled exactly sent it back to the
+  prompt's column. Layout and cursor now come from one function, and tabs are expanded to four spaces so their
+  width matches what the terminal draws.
+- Up/Down move between the input's own lines and keep the column; the wheel over the input (and Ctrl-P/Ctrl-N)
+  still walks the history, so a long message is editable without losing history.
+
 ## [0.3.4] - 2026-12-09
 
 Follows FreeHand 0.1.5 (`50ffa88`).
