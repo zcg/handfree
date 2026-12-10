@@ -283,7 +283,9 @@ fn wrap(runs: &[Run], width: usize, indent: &str, mark: &Style) -> Vec<Line> {
                     started = false;
                 }
             }
-            if !tail.is_empty() && used < room {
+            // A break space at the end of a row is dropped: adding it made the row wider than `room`, and the
+            // draw then cut the last word in half (context became "cont"/"xt").
+            if !tail.is_empty() && used + style::width(tail) <= room {
                 row.add(tail, run.style.clone());
                 used += style::width(tail);
             }
@@ -601,7 +603,7 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
                 // the first row carries the marker, the others the same room without it
                 let mut wrapped: Vec<Line> = Vec::new();
                 let mut first_row = true;
-                for mut row in wrap(&runs, room + style::width(rest), "", &Style::default()) {
+                for mut row in wrap(&runs, room, "", &Style::default()) {
                     let mut l = Line::new();
                     l.add(rest, mark.clone());
                     if first_row {
@@ -822,5 +824,31 @@ impl Stream {
         }
         self.started = true;
         out.push(rows);
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_list_rows_never_exceed_the_pane() {
+        let text = "- 模型干活时，活动行下面会多一行实时 HUD，随 turn 更新：` turn 325 · context 571K / 1.05M · in 106K (cached 105K) out 324K · total $0.56 `";
+        let p = style::palette("dark");
+        for width in 40..=120usize {
+            let rows = block(text, width, "  ", "  ", p);
+            for row in &rows {
+                assert!(
+                    style::width(&row.text()) <= width,
+                    "width {width}: {:?} is {} cells",
+                    row.text(),
+                    style::width(&row.text())
+                );
+            }
+            assert!(
+                rows.iter().any(|r| r.text().contains("context")),
+                "width {width}: the word context was split or lost"
+            );
+        }
     }
 }

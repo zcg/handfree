@@ -3,6 +3,13 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- A wrapped list item no longer comes out wider than the pane by the width of its marker: long inline code mixed
+  with Chinese made the draw cut the last word in half (`context` became `cont`/`xt`).
+
 ## [0.3.6] - 2026-12-10
 
 Follows FreeHand 0.1.5 (`50ffa88`).
