@@ -17,6 +17,8 @@ All notable changes to handfree are recorded here. The format follows
 
 ### Fixed
 
+- The screen borrows the visible log lines instead of cloning each one on every frame, and a scrollbar drag that
+  stays inside the row the thumb already covers no longer repaints the screen.
 - Dragging the log's scrollbar keeps the thumb under the pointer: the inverse of the thumb's integer mapping now
   rounds up, so the drawn position lands on the row the pointer asked for instead of a row behind it.
 - `/` completion no longer clones every command and de-duplicates with a linear scan on each keystroke; it

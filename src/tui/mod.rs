@@ -971,18 +971,15 @@ impl ScreenLog {
         self.offset = self.offset.min(count.saturating_sub(height));
         let end = count - self.offset;
         self.top = end.saturating_sub(height);
-        let shown: Vec<(usize, String)> = self.lines[self.top..end]
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, l)| (self.top + i, l))
-            .collect();
+        let top = self.top;
         let sel = self.ordered();
         let query = self.query.to_lowercase();
         let found = self.found;
-        let mut out = Vec::with_capacity(shown.len());
-        for (n, line) in shown {
-            let mut frags = parse_ansi(&line);
+        let mut out = Vec::with_capacity(end.saturating_sub(top));
+        for (offset, line) in self.lines[top..end].iter().enumerate() {
+            let n = top + offset;
+            // Borrow the line: a clone here copied every visible row on every frame, scrolls included.
+            let mut frags = parse_ansi(line);
             if !query.is_empty() {
                 let text = frags.text().to_lowercase();
                 let mut at = text.find(&query);
@@ -2282,7 +2279,14 @@ impl<'a> InputArea<'a> {
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
-                        if !self.bar_drag(row) && over_log {
+                        if self.bar_grab.is_some() {
+                            let before = self.log.offset;
+                            self.bar_drag(row);
+                            if self.log.offset == before {
+                                // The pointer is still inside the same row the thumb already covers.
+                                return false;
+                            }
+                        } else if over_log {
                             self.log.drag(row, col);
                         }
                     }
