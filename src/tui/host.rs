@@ -1897,6 +1897,8 @@ impl Interactive {
             } else {
                 " · refreshing the list in the background"
             });
+        } else if empty && let Some(error) = crate::models::last_error(&base, &provider) {
+            subtitle.push_str(&format!(" · {error}"));
         }
         let pick = super::select(
             &mut area.log,
@@ -2176,6 +2178,8 @@ impl Interactive {
             } else {
                 " · refreshing the list in the background"
             });
+        } else if empty && let Some(error) = crate::models::last_error(base, provider) {
+            subtitle.push_str(&format!(" · {error}"));
         }
         let pick = super::select(
             &mut area.log,

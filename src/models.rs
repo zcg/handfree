@@ -5,6 +5,8 @@ use crate::config::truthy;
 use crate::providers::ProviderKind;
 use crate::{home, pyjson, settings};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -145,6 +147,49 @@ pub fn wait_for_list(api_base: &str, provider_name: &str, timeout: Duration) -> 
 
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 
+/// How long a failed list stays quiet: a gateway that is down must not be asked again on every picker and every
+/// session start.
+const FAIL_QUIET: Duration = Duration::from_secs(60);
+static FAILED: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
+
+fn failed_recently(key: &str) -> bool {
+    let mut slot = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(failed) = slot.as_mut() else {
+        return false;
+    };
+    match failed.get(key) {
+        Some((at, _)) if at.elapsed() < FAIL_QUIET => true,
+        Some(_) => {
+            failed.remove(key);
+            false
+        }
+        None => false,
+    }
+}
+
+fn note_failure(key: &str, error: &str) {
+    let error: String = error.chars().take(160).collect();
+    let mut slot = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    slot.get_or_insert_with(HashMap::new)
+        .insert(key.to_string(), (Instant::now(), error));
+}
+
+fn note_success(key: &str) {
+    if let Some(failed) = FAILED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        failed.remove(key);
+    }
+}
+
+/// The last failure of this connection's list, while it is still recent, for the picker to show.
+pub fn last_error(api_base: &str, provider_name: &str) -> Option<String> {
+    let key = list_key(api_base, provider_name);
+    let slot = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    slot.as_ref()?
+        .get(&key)
+        .filter(|(at, _)| at.elapsed() < FAIL_QUIET)
+        .map(|(_, error)| error.clone())
+}
+
 /// Whether this connection has a list of its own, as opposed to the all-models fallback below.
 pub fn has_cached_list(api_base: &str, provider_name: &str) -> bool {
     settings::with_models(|cache| {
@@ -200,16 +245,26 @@ pub fn refresh_models_in_background(
     api_base: String,
     provider_name: String,
 ) -> bool {
+    let key = list_key(&api_base, &provider_name);
+    if failed_recently(&key) {
+        return REFRESHING.load(Ordering::SeqCst);
+    }
     if !is_stale(list_age(&api_base, &provider_name)) {
         return false;
     }
-    start_refresh(token, api_base, provider_name)
+    if start_refresh(token, api_base, provider_name) {
+        return true;
+    }
+    // Another caller (the prefetch at session start) is already fetching: the picker should still wait for it.
+    REFRESHING.load(Ordering::SeqCst)
 }
 
 /// Starts the fetch when this connection has no list yet. Called when a session opens, so the first `/model` has
 /// the provider's list instead of making the person reopen the picker.
 pub fn prefetch_models(token: String, api_base: String, provider_name: String) -> bool {
-    if !is_stale(list_age(&api_base, &provider_name)) {
+    if failed_recently(&list_key(&api_base, &provider_name))
+        || !is_stale(list_age(&api_base, &provider_name))
+    {
         return false;
     }
     start_refresh(token, api_base, provider_name)
@@ -228,7 +283,11 @@ fn start_refresh(token: String, api_base: String, provider_name: String) -> bool
             }
         }
         let _done = Done;
-        let _ = refresh_models(&token, &api_base, &provider_name);
+        let key = list_key(&api_base, &provider_name);
+        match refresh_models(&token, &api_base, &provider_name) {
+            Ok(_) => note_success(&key),
+            Err(e) => note_failure(&key, &e),
+        }
     });
     true
 }
@@ -480,6 +539,35 @@ fn sync_catalog_into(url: Option<&str>, stamp: &str) -> Result<usize, String> {
 mod tests {
     use super::*;
     use crate::settings::test_home::scratch_home;
+
+    #[test]
+    fn a_failure_is_quiet_for_a_minute_and_cleared_by_a_success() {
+        let base = "http://fail.invalid/v1";
+        let provider = "openai-responses";
+        let key = list_key(base, provider);
+        note_failure(&key, "boom");
+        assert!(failed_recently(&key));
+        assert_eq!(last_error(base, provider).as_deref(), Some("boom"));
+        note_success(&key);
+        assert!(!failed_recently(&key));
+        assert!(last_error(base, provider).is_none());
+    }
+
+    #[test]
+    fn a_fetch_already_running_counts_as_refreshing() {
+        let _scratch = scratch_home("models-inflight");
+        REFRESHING.store(true, Ordering::SeqCst);
+        let refreshing = refresh_models_in_background(
+            String::new(),
+            "http://example.invalid/v1".into(),
+            "openai-responses".into(),
+        );
+        REFRESHING.store(false, Ordering::SeqCst);
+        assert!(
+            refreshing,
+            "the picker must wait for the fetch already running"
+        );
+    }
 
     #[test]
     fn a_list_is_trusted_for_half_an_hour() {
