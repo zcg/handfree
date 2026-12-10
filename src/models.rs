@@ -5,9 +5,8 @@ use crate::config::truthy;
 use crate::providers::ProviderKind;
 use crate::{home, pyjson, settings};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
@@ -145,7 +144,7 @@ pub fn wait_for_list(api_base: &str, provider_name: &str, timeout: Duration) -> 
     }
 }
 
-static REFRESHING: AtomicBool = AtomicBool::new(false);
+static REFRESHING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 /// How long a failed list stays quiet: a gateway that is down must not be asked again on every picker and every
 /// session start.
@@ -247,7 +246,7 @@ pub fn refresh_models_in_background(
 ) -> bool {
     let key = list_key(&api_base, &provider_name);
     if failed_recently(&key) {
-        return REFRESHING.load(Ordering::SeqCst);
+        return refreshing(&key);
     }
     if !is_stale(list_age(&api_base, &provider_name)) {
         return false;
@@ -256,7 +255,15 @@ pub fn refresh_models_in_background(
         return true;
     }
     // Another caller (the prefetch at session start) is already fetching: the picker should still wait for it.
-    REFRESHING.load(Ordering::SeqCst)
+    refreshing(&key)
+}
+
+fn refreshing(key: &str) -> bool {
+    REFRESHING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|running| running.contains(key))
 }
 
 /// Starts the fetch when this connection has no list yet. Called when a session opens, so the first `/model` has
@@ -271,19 +278,28 @@ pub fn prefetch_models(token: String, api_base: String, provider_name: String) -
 }
 
 fn start_refresh(token: String, api_base: String, provider_name: String) -> bool {
-    if REFRESHING.swap(true, Ordering::SeqCst) {
-        return false;
+    let key = list_key(&api_base, &provider_name);
+    {
+        let mut slot = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.get_or_insert_with(HashSet::new).insert(key.clone()) {
+            return false;
+        }
     }
     std::thread::spawn(move || {
-        // A panic in the fetch must not leave the flag set, or no later picker would ever refresh.
-        struct Done;
+        // A panic in the fetch must clear this connection's entry, or it would never be refreshed again.
+        struct Done(String);
         impl Drop for Done {
             fn drop(&mut self) {
-                REFRESHING.store(false, Ordering::SeqCst);
+                if let Some(running) = REFRESHING
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    running.remove(&self.0);
+                }
             }
         }
-        let _done = Done;
-        let key = list_key(&api_base, &provider_name);
+        let _done = Done(key.clone());
         match refresh_models(&token, &api_base, &provider_name) {
             Ok(_) => note_success(&key),
             Err(e) => note_failure(&key, &e),
@@ -556,13 +572,18 @@ mod tests {
     #[test]
     fn a_fetch_already_running_counts_as_refreshing() {
         let _scratch = scratch_home("models-inflight");
-        REFRESHING.store(true, Ordering::SeqCst);
-        let refreshing = refresh_models_in_background(
-            String::new(),
-            "http://example.invalid/v1".into(),
-            "openai-responses".into(),
-        );
-        REFRESHING.store(false, Ordering::SeqCst);
+        let base = "http://example.invalid/v1";
+        let provider = "openai-responses";
+        let key = list_key(base, provider);
+        REFRESHING
+            .lock()
+            .unwrap()
+            .get_or_insert_with(HashSet::new)
+            .insert(key.clone());
+        let refreshing = refresh_models_in_background(String::new(), base.into(), provider.into());
+        if let Some(running) = REFRESHING.lock().unwrap().as_mut() {
+            running.remove(&key);
+        }
         assert!(
             refreshing,
             "the picker must wait for the fetch already running"
