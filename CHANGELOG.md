@@ -5,6 +5,11 @@ All notable changes to handfree are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- A dim rule and a blank row now separate each user turn: the log is dense, and the purple dot alone was too
+  easy to miss.
+
 ### Fixed
 
 - A wrapped list item no longer comes out wider than the pane by the width of its marker: long inline code mixed

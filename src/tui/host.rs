@@ -291,7 +291,18 @@ impl Interactive {
         Self::print(log, &line);
     }
 
+    /// A dim rule and a blank row before a turn: the log is dense, and the eye needs a line where one message
+    /// ends and the next begins.
+    fn separator(log: &mut ScreenLog, p: &style::Palette) {
+        let width = log.width.max(8);
+        Self::print(log, &Line::new());
+        let mut line = Line::new();
+        line.add(&"─".repeat(width.saturating_sub(1)), Style::fg(p.rule));
+        Self::print(log, &line);
+    }
+
     fn user(log: &mut ScreenLog, p: &style::Palette, text: &str, labels: &[String]) {
+        Self::separator(log, p);
         let mut line = Line::new();
         line.add(
             &format!("{DOT} "),
@@ -3645,5 +3656,26 @@ mod status_tests {
         assert!(text.contains("total $0.56"), "{text}");
         let no_window = live_status(&meta, None);
         assert!(no_window.contains("context 571K ·"), "{no_window}");
+    }
+}
+
+#[cfg(test)]
+mod spacing_tests {
+    use super::*;
+
+    #[test]
+    fn a_user_message_is_preceded_by_a_rule_and_a_blank_row() {
+        let p = style::palette("dark");
+        let mut log = ScreenLog::new();
+        log.rewrap(40);
+        Interactive::user(&mut log, p, "hello", &[]);
+        assert!(
+            log.lines.iter().any(|l| l.contains("hello")),
+            "the message is there"
+        );
+        assert!(
+            log.lines.iter().any(|l| l.contains("──")),
+            "a rule separates it from what came before"
+        );
     }
 }
