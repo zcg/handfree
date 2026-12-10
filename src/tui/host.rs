@@ -1516,26 +1516,27 @@ impl Interactive {
         Ok(())
     }
 
-    /// The conversation this session already holds, drawn again after a switch.
+    /// The conversation this session already holds, drawn again after a switch. Only the conversation: the
+    /// harness's own turn/status notes and the tool rows are bookkeeping, and a long session has hundreds of them.
     fn replay(&mut self, log: &mut ScreenLog) {
         let p = self.palette();
-        for item in &self.agent.items {
-            let kind = item["type"].as_str();
-            if kind == Some("message") || (kind.is_none() && item["role"].is_string()) {
-                let text = message_text(item);
-                if text.trim().is_empty() {
-                    continue;
+        let rows = replay_rows(&self.agent.items);
+        let hidden = rows.len().saturating_sub(REPLAY_ROWS);
+        if hidden > 0 {
+            Self::say(
+                log,
+                p,
+                &format!("— {hidden} earlier messages not shown —"),
+                "dim",
+            );
+        }
+        for (user, text) in rows.into_iter().skip(hidden) {
+            if user {
+                Self::user(log, p, &text, &[]);
+            } else {
+                for row in super::markdown::block(&text, log.width.max(8), BRANCH, REST, p) {
+                    Self::print(log, &row);
                 }
-                if item["role"] == "user" {
-                    Self::user(log, p, strip_context(&text), &[]);
-                } else {
-                    for row in super::markdown::block(&text, log.width.max(8), BRANCH, REST, p) {
-                        Self::print(log, &row);
-                    }
-                }
-            } else if kind == Some("function_call") {
-                let name = item["name"].as_str().unwrap_or("tool");
-                Self::say(log, p, &format!("(tool) {name}"), "dim");
             }
         }
     }
@@ -3437,6 +3438,29 @@ fn strip_context(text: &str) -> &str {
     }
     text
 }
+/// How many of a resumed session's messages are drawn: enough to pick the thread up, not the whole history.
+const REPLAY_ROWS: usize = 6;
+
+/// The rows a resumed session shows, newest kept: real user/assistant messages only. `[harness]` notes (the turn
+/// status line, interruptions, repairs) and tool calls are not conversation and are left out.
+fn replay_rows(items: &[Value]) -> Vec<(bool, String)> {
+    let mut rows = Vec::new();
+    for item in items {
+        let kind = item["type"].as_str();
+        let message = kind == Some("message") || (kind.is_none() && item["role"].is_string());
+        if !message {
+            continue;
+        }
+        let text = message_text(item);
+        let text = strip_context(&text);
+        if text.trim().is_empty() || text.trim_start().starts_with("[harness]") {
+            continue;
+        }
+        rows.push((item["role"] == "user", text.to_string()));
+    }
+    rows
+}
+
 fn message_text(item: &Value) -> String {
     match &item["content"] {
         Value::String(text) => text.clone(),
@@ -3517,5 +3541,36 @@ mod replay_tests {
         assert_eq!(strip_context(text), "你好");
         assert_eq!(strip_context("你好"), "你好");
         assert_eq!(strip_context(""), "");
+    }
+
+    fn message(role: &str, text: &str) -> Value {
+        let kind = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
+        serde_json::json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]})
+    }
+
+    #[test]
+    fn a_resumed_session_shows_the_conversation_not_its_bookkeeping() {
+        let items = vec![
+            message(
+                "user",
+                "[harness] turn 320 | context 564,775 / 1,048,576 tokens",
+            ),
+            message("assistant", "hi"),
+            serde_json::json!({"type": "function_call", "name": "bash", "arguments": "{}"}),
+            message("user", "hello"),
+            message("assistant", "still here"),
+        ];
+        assert_eq!(
+            replay_rows(&items),
+            vec![
+                (false, "hi".to_string()),
+                (true, "hello".to_string()),
+                (false, "still here".to_string()),
+            ]
+        );
     }
 }

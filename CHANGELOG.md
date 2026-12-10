@@ -3,6 +3,14 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- A resumed session shows only its newest real messages: the harness's per-turn status notes and tool-call rows are
+  no longer replayed, and a dim line says how many earlier messages were left out. The transcript and what the
+  model sees are unchanged.
+
 ## [0.3.5] - 2026-12-10
 
 Follows FreeHand 0.1.5 (`50ffa88`).
