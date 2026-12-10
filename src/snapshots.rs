@@ -1563,20 +1563,21 @@ fn append_text(path: &Path, text: &str) -> Result<(), SnapshotError> {
 mod lock_tests {
     use super::*;
 
-    fn scratch(name: &str) -> (PathBuf, PathBuf) {
-        let root =
-            std::env::temp_dir().join(format!("handfree-snap-{name}-{}", home::random_hex(6)));
-        let session = root.join("sessions").join("s1");
-        let workdir = root.join("work");
+    fn scratch(name: &str) -> (crate::settings::test_home::ScratchHome, PathBuf, PathBuf) {
+        // The snapshots live under FREEHAND_HOME, which is process-wide: take the same lock the other tests use,
+        // or a parallel test's home is the one this one writes into.
+        let scratch = crate::settings::test_home::scratch_home(&format!("snap-{name}"));
+        let session = scratch.dir.join("sessions").join("s1");
+        let workdir = scratch.dir.join("work");
         fs::create_dir_all(&session).unwrap();
         fs::create_dir_all(&workdir).unwrap();
         fs::write(workdir.join("a.txt"), "one\n").unwrap();
-        (session, workdir)
+        (scratch, session, workdir)
     }
 
     #[test]
     fn a_case_insensitive_folder_is_recognised_as_such() {
-        let (_, workdir) = scratch("case");
+        let (_scratch, _, workdir) = scratch("case");
         let found = ignores_case(&workdir);
         // Windows and macOS are case-insensitive by default; a Linux runner is not.
         #[cfg(any(windows, target_os = "macos"))]
@@ -1588,7 +1589,7 @@ mod lock_tests {
 
     #[test]
     fn a_stale_index_lock_does_not_stop_the_next_checkpoint() {
-        let (session, workdir) = scratch("stale");
+        let (_scratch, session, workdir) = scratch("stale");
         let mut snaps = Snapshots::new(&session, &workdir);
         fs::create_dir_all(&snaps.git_dir).unwrap();
         let stale = snaps.git_dir.join("index.lock");
@@ -1607,7 +1608,7 @@ mod lock_tests {
 
     #[test]
     fn a_timeout_is_transient_and_a_success_turns_undo_back_on() {
-        let (session, workdir) = scratch("transient");
+        let (_scratch, session, workdir) = scratch("transient");
         let mut snaps = Snapshots::new(&session, &workdir);
         // One timeout, as a killed git would leave: off until the next checkpoint succeeds, not forever.
         snaps.disabled = Some(
