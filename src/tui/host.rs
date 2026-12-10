@@ -66,6 +66,8 @@ pub trait Host {
         None
     }
     fn queued(&self) -> usize;
+    /// The input is being cleared: a prefill left by a stopped turn must not come back in the next prompt.
+    fn clear_prefill(&mut self) {}
     fn mouse_capture(&self) -> bool;
     /// What the text stands for, as it goes to the model.
     fn expand_pastes(&self, text: &str) -> String;
@@ -297,7 +299,11 @@ impl Interactive {
         let width = log.width.max(8);
         Self::print(log, &Line::new());
         let mut line = Line::new();
-        line.add(&"─".repeat(width.saturating_sub(1)), Style::fg(p.rule));
+        // Short enough not to re-wrap into several rows when the pane is made narrower later.
+        line.add(
+            &"─".repeat(width.saturating_sub(1).min(24)),
+            Style::fg(p.rule),
+        );
         Self::print(log, &line);
     }
 
@@ -3202,6 +3208,10 @@ impl Host for Interactive {
         self.queued.len()
     }
 
+    fn clear_prefill(&mut self) {
+        self.prefill.clear();
+    }
+
     fn mouse_capture(&self) -> bool {
         self.mouse
     }
@@ -3470,9 +3480,9 @@ fn live_status(meta: &Map<String, Value>, window: Option<i64>) -> String {
     if context > 0 {
         let window = window
             .filter(|w| *w > 0)
-            .map(|w| format!(" / {}", compact(w)))
+            .map(|w| format!("/{}", compact(w)))
             .unwrap_or_default();
-        parts.push(format!("context {}{window}", compact(context)));
+        parts.push(format!("ctx {}{window}", compact(context)));
     }
     let (input, cached, output) = (
         int("input_tokens"),
@@ -3651,11 +3661,11 @@ mod status_tests {
         .unwrap();
         let text = live_status(&meta, Some(1_048_576));
         assert!(text.contains("turn 325"), "{text}");
-        assert!(text.contains("context 571K / 1.05M"), "{text}");
+        assert!(text.contains("ctx 571K/1.05M"), "{text}");
         assert!(text.contains("in 106K (cached 105K) out 324K"), "{text}");
         assert!(text.contains("total $0.56"), "{text}");
         let no_window = live_status(&meta, None);
-        assert!(no_window.contains("context 571K ·"), "{no_window}");
+        assert!(no_window.contains("ctx 571K ·"), "{no_window}");
     }
 }
 

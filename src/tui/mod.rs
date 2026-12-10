@@ -2005,6 +2005,8 @@ impl<'a> InputArea<'a> {
             self.buffer.append_history(&text);
         }
         self.buffer.reset("");
+        // What a stopped turn had put back in the input is part of what is being cleared.
+        self.host.clear_prefill();
         self.flash("Cleared · ↑ brings it back", 2.0);
         self.text_changed();
     }
