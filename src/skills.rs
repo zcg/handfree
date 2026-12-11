@@ -532,6 +532,9 @@ mod tests {
     fn the_other_ecosystems_and_configured_roots_are_included() {
         let dir = scratch();
         let cwd = dir.join("proj");
+        // A relative extra root is joined to the working folder, so the folder has to exist: Linux resolves
+        // "proj/../elsewhere" component by component and refuses a missing "proj", while Windows collapses it.
+        fs::create_dir_all(&cwd).unwrap();
         let user = dir.join("user");
         let extra = dir.join("elsewhere/skills");
         write(
