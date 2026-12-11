@@ -71,7 +71,7 @@ pub(crate) fn identity(config: &Map<String, Value>) -> Result<Identity, String> 
         mode = "api_key".to_string();
     }
     Ok(Identity {
-        env: text_or(config, "api_key_env", kind.api_key_env()),
+        env: crate::providers::key_env_map(config, kind).unwrap_or_default(),
         name,
         base,
         mode,
@@ -628,10 +628,10 @@ pub fn credential(config: &Map<String, Value>) -> Value {
         .get("gateway")
         .and_then(|g| g.get("api_key_env"))
         .filter(|v| truthy(v))
-        .or_else(|| config.get("api_key_env").filter(|v| truthy(v)))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| kind.api_key_env().to_string());
+        .or_else(|| crate::providers::key_env_map(config, kind))
+        .unwrap_or_default();
     let saved = crate::auth::Store::new()
         .api_keys()
         .into_iter()
@@ -869,19 +869,21 @@ pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> 
                     .get("remove_key")
                     .is_some_and(|v| v == &Value::Bool(true))
             {
+                let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
                 let env = config
                     .get("gateway")
                     .and_then(|g| g.get("api_key_env"))
                     .filter(|v| truthy(v))
-                    .or_else(|| config.get("api_key_env").filter(|v| truthy(v)))
                     .and_then(Value::as_str)
                     .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        ProviderKind::parse(Some(&provider))
-                            .unwrap_or(ProviderKind::Responses)
-                            .api_key_env()
-                            .to_string()
-                    });
+                    .or_else(|| crate::providers::key_env_map(&config, kind));
+                // Never under the provider's own name for another address: that would replace the provider's key.
+                let Some(env) = env else {
+                    return Err(WorkbenchError::new(
+                        "Name the environment variable that holds the key for this address.",
+                        400,
+                    ));
+                };
                 crate::auth::Store::new()
                     .set_api_key(&env, key.map(str::trim))
                     .map_err(|e| WorkbenchError::new(e, 500))?;

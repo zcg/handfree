@@ -5,7 +5,7 @@
 
 use super::{
     Digest, Exchange, Request, SendError, ToolCall, check_json_reply, deployment, http,
-    response_timeout, sse, text_of, ws,
+    response_timeout, sse, stall_timeout, text_of, ws,
 };
 use crate::config::Config;
 use crate::config::truthy;
@@ -173,11 +173,13 @@ pub fn body(req: &Request, plan: bool) -> Value {
 /// `response.output_item.done`, status and usage from the final `response.completed` / `response.incomplete`.
 pub fn read_stream(
     reader: impl std::io::BufRead,
+    stall_s: f64,
     ex: &mut dyn Exchange,
 ) -> Result<Value, SendError> {
     let mut items: Vec<(i64, Value)> = Vec::new();
     let mut result: Option<Value> = None;
-    sse::for_each(reader, |event, data| {
+    let mut watch = sse::StallWatch::new(stall_s);
+    sse::for_each(reader, Some(&mut watch), |event, data| {
         if data.trim() == "[DONE]" {
             return Ok(true);
         }
@@ -294,7 +296,7 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
     )?;
     let streamed = truthy(&body["stream"]);
     let out = read_reply(resp, streamed, |r| {
-        let out = read_stream(&mut r.body, ex);
+        let out = read_stream(&mut r.body, stall_timeout(cfg), ex);
         // The stream ends at its completion event, and the rest of the response is the end of the connection:
         // reading it frees the socket (and, with the shared agent, lets the next call reuse it) instead of
         // leaving a reader thread to hold it until the read timeout.
@@ -347,6 +349,9 @@ pub fn send_ws(
     let socket = Arc::new(
         ws::Ws::connect(&ws_url, headers, response_timeout(cfg)).map_err(ws::to_send_error)?,
     );
+    // Keep-alives reset the socket timeout but are not a reply: this one is measured in reply data.
+    let stall_s = stall_timeout(cfg);
+    let mut last_data = std::time::Instant::now();
     // The WebSocket request carries no stream flag and names itself instead of being a bare body.
     let mut request = body.clone();
     if let Some(obj) = request.as_object_mut() {
@@ -406,7 +411,14 @@ pub fn send_ws(
             return Err(SendError::Cancelled);
         }
         let text = match socket.recv_json(std::time::Duration::from_millis(100)) {
-            None => continue,
+            None => {
+                if last_data.elapsed().as_secs_f64() >= stall_s {
+                    return Err(SendError::Interrupted(format!(
+                        "the WebSocket stalled: only keep-alives and no reply data for {stall_s} s"
+                    )));
+                }
+                continue;
+            }
             Some(Ok(text)) => text,
             Some(Err(err)) => {
                 return Err(SendError::Interrupted(format!(
@@ -414,6 +426,7 @@ pub fn send_ws(
                 )));
             }
         };
+        last_data = std::time::Instant::now();
         let Ok(d) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
@@ -575,7 +588,7 @@ mod tests {
         let stream = "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"b\"}}\n\n\
 data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"a\"}}\n\n\
 data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
-        let resp = read_stream(stream.as_bytes(), &mut Quiet).unwrap();
+        let resp = read_stream(stream.as_bytes(), 3600.0, &mut Quiet).unwrap();
         assert_eq!(resp["output"][0]["type"], "a");
         assert_eq!(resp["output"][1]["type"], "b");
     }
@@ -584,6 +597,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
     fn a_stream_without_its_final_event_is_interrupted() {
         let err = read_stream(
             "data: {\"type\":\"response.created\"}\n\n".as_bytes(),
+            3600.0,
             &mut Quiet,
         )
         .unwrap_err();
@@ -593,7 +607,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"
     #[test]
     fn failed_stream_reports_its_code() {
         let stream = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n";
-        match read_stream(stream.as_bytes(), &mut Quiet).unwrap_err() {
+        match read_stream(stream.as_bytes(), 3600.0, &mut Quiet).unwrap_err() {
             SendError::StreamFailure { code, .. } => {
                 assert_eq!(code.as_deref(), Some("server_error"))
             }

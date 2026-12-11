@@ -3,6 +3,31 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.10] - 2026-12-11
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- A stream that carries only keep-alives no longer waits forever: a connection with pings or SSE comments gets four
+  times the silent limit (`stream_idle_timeout_ms`), and once that passes without any reply data it is cut and
+  retried, as a silent one is. The same watch covers SSE and the Responses WebSocket.
+- `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are sent only to OpenAI's and Anthropic's own addresses. A config with an
+  `api_base` of its own (a gateway, a proxy, a local server, any `openai-chat` service) sends no key unless
+  `api_key_env` names one, so a key is never handed to a service it was not issued for. The 401 and "Not signed in"
+  texts now say to name the variable with `--api-key-env`, `handfree models` follows the same rule, and saving a key
+  for an address with no named variable is refused instead of writing it under the provider's own name.
+- Chat Completions requests stay valid after a transcript edit: `input_text`, `output_text`, `input_image` and
+  `image` parts are rewritten to `text` and `image_url` on send (with `cache_control` and `detail` kept), instead of
+  the service rejecting the history.
+- A 422 whose message names an edited message's content restores the last accepted transcript, as a 400 already did;
+  a 422 can also drop a rejected image (a word-boundary match on image/vision/multimodal, or the gateway's own
+  image-validation message), and a 200 stream that rejects a tool history is handled the same way.
+- A turn stopped by Ctrl-C is tidied while the session lock is still held, so its save cannot land over a turn
+  another process started meanwhile. The part of the reply already on screen stays in the transcript — in the
+  terminal too, not only the page — and `!command` output shared with a session busy elsewhere is reported instead
+  of written over that turn.
+
 ## [0.3.9] - 2026-12-10
 
 Follows FreeHand 0.1.5 (`50ffa88`).

@@ -3,7 +3,7 @@
 
 use super::{
     Digest, Exchange, Request, SendError, ToolCall, check_json_reply, deployment, http,
-    response_timeout, responses::read_reply, sse, text_of,
+    response_timeout, responses::read_reply, sse, stall_timeout, text_of,
 };
 use crate::config::truthy;
 use crate::home::sha256_hex;
@@ -444,6 +444,133 @@ fn mark_anthropic_cache(messages: &mut [Value]) {
     }
 }
 
+/// Check the source schema, not the payload: existing API-native images must keep their bytes and URLs.
+fn valid_image_source(source: &Value) -> bool {
+    match source["type"].as_str() {
+        Some("url") => source["url"].as_str().is_some_and(|u| !u.is_empty()),
+        Some("base64") => {
+            matches!(
+                source["media_type"].as_str(),
+                Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+            ) && source["data"].as_str().is_some_and(|d| !d.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// Repair known content-part wrappers on send; the editable transcript keeps the original attachments and block
+/// names. A Chat Completions message takes `text` and `image_url` parts, while an edited transcript may carry the
+/// other APIs' `input_text`, `output_text`, `input_image` and `image` blocks.
+fn normalize_parts(items: &[Value]) -> Vec<Value> {
+    fn cache(obj: &Map<String, Value>) -> Map<String, Value> {
+        obj.get("cache_control")
+            .map(|c| Map::from_iter([("cache_control".to_string(), c.clone())]))
+            .unwrap_or_default()
+    }
+    fn part(block: &Value) -> Value {
+        let Some(obj) = block.as_object() else {
+            return block.clone();
+        };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+        let cached = cache(obj);
+        if matches!(kind, "input_text" | "output_text")
+            && let Some(text) = obj.get("text").and_then(Value::as_str)
+        {
+            let mut out = Map::from_iter([
+                ("type".to_string(), json!("text")),
+                ("text".to_string(), json!(text)),
+            ]);
+            out.extend(cached);
+            return Value::Object(out);
+        }
+        if !matches!(kind, "image_url" | "input_image" | "image") {
+            return block.clone();
+        }
+        let mut raw = obj.get("image_url").cloned().unwrap_or(Value::Null);
+        if kind == "image_url"
+            && raw.as_object().is_some_and(|r| {
+                r.get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !u.is_empty())
+            })
+        {
+            return block.clone();
+        }
+        let mut detail = obj.get("detail").cloned();
+        if kind == "image" {
+            let source = obj.get("source").cloned().unwrap_or(Value::Null);
+            raw = Value::Null;
+            if valid_image_source(&source) {
+                raw = if source["type"] == "url" {
+                    source["url"].clone()
+                } else {
+                    json!(format!(
+                        "data:{};base64,{}",
+                        source["media_type"].as_str().unwrap_or("image/png"),
+                        source["data"].as_str().unwrap_or("")
+                    ))
+                };
+            }
+        }
+        // Models sometimes paste an entire image block into its own image_url field.
+        while let Some(inner) = raw.as_object() {
+            if let Some(d) = inner.get("detail") {
+                detail = Some(d.clone());
+            }
+            if inner
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.is_empty())
+            {
+                raw = inner["url"].clone();
+                break;
+            }
+            raw = inner.get("image_url").cloned().unwrap_or(Value::Null);
+        }
+        if let Some(url_text) = raw.as_str().filter(|u| !u.is_empty()) {
+            let mut url = Map::from_iter([("url".to_string(), json!(url_text))]);
+            if matches!(
+                detail.as_ref().and_then(Value::as_str),
+                Some("auto" | "low" | "high")
+            ) {
+                url.insert("detail".into(), detail.unwrap_or(Value::Null));
+            }
+            let mut out = Map::from_iter([
+                ("type".to_string(), json!("image_url")),
+                ("image_url".to_string(), Value::Object(url)),
+            ]);
+            out.extend(cached);
+            return Value::Object(out);
+        }
+        let mut out = Map::from_iter([
+            ("type".to_string(), json!("text")),
+            (
+                "text".to_string(),
+                json!("[harness] image not sent: missing or invalid image URL or source."),
+            ),
+        ]);
+        out.extend(cached);
+        Value::Object(out)
+    }
+    items
+        .iter()
+        .map(|m| {
+            let Some(obj) = m.as_object() else {
+                return m.clone();
+            };
+            let Some(content) = obj.get("content").and_then(Value::as_array) else {
+                return m.clone();
+            };
+            let mut out = obj.clone();
+            out.insert(
+                "content".into(),
+                Value::Array(content.iter().map(part).collect()),
+            );
+            Value::Object(out)
+        })
+        .collect()
+}
+
 pub fn body(req: &Request) -> Value {
     let cfg = req.cfg;
     let (host, raw, slug) = target(&cfg.text_or("api_base", ""), &cfg.text_or("model", ""));
@@ -456,7 +583,8 @@ pub fn body(req: &Request) -> Value {
     let mistral = host.ends_with("mistral.ai") || starts_with_any(&slug, &MISTRAL_MODELS);
     let mut id_map = HashMap::new();
     let mut messages: Vec<Value> = vec![json!({"role": "system", "content": req.prompt})];
-    for it in req.items {
+    let items = normalize_parts(req.items);
+    for it in &items {
         let role = it["role"].as_str().unwrap_or_default();
         if role == "assistant" {
             let mut m: Map<String, Value> = it.as_object().cloned().unwrap_or_default();
@@ -648,7 +776,12 @@ fn merge_stream_list(acc: &mut Vec<Value>, incoming: &Value) {
     }
 }
 
-fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<Value, SendError> {
+fn read_stream(
+    reader: impl std::io::BufRead,
+    stall_s: f64,
+    ex: &mut dyn Exchange,
+) -> Result<Value, SendError> {
+    let mut watch = sse::StallWatch::new(stall_s);
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut model = Value::Null;
@@ -659,7 +792,7 @@ fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<V
     let mut done = false;
     let mut started_reasoning = false;
     let mut refused = false;
-    sse::for_each(reader, |_event, data| {
+    sse::for_each(reader, Some(&mut watch), |_event, data| {
         if data.trim() == "[DONE]" {
             done = true;
             return Ok(true);
@@ -812,7 +945,7 @@ fn post_once(
     let mut assembled = false;
     let out = read_reply(resp, streamed, |r| {
         assembled = true;
-        read_stream(&mut r.body, ex)
+        read_stream(&mut r.body, stall_timeout(req.cfg), ex)
     })?;
     Ok((out, assembled))
 }
@@ -935,5 +1068,34 @@ mod tests {
             items[1],
             json!({"role": "tool", "tool_call_id": "b", "content": "lost"})
         );
+    }
+
+    #[test]
+    fn other_apis_parts_become_chat_parts_on_send() {
+        let items = vec![
+            json!({"role": "user", "content": [
+                {"type": "input_text", "text": "look", "cache_control": {"type": "ephemeral"}},
+                {"type": "input_image", "image_url": "data:image/png;base64,AA", "detail": "high"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BB"}},
+                {"type": "image_url", "image_url": {"url": "https://x/y.png"}},
+            ]}),
+            json!({"role": "user", "content": "plain"}),
+        ];
+        let normalized = normalize_parts(&items);
+        let content = normalized[0]["content"].as_array().unwrap();
+        assert_eq!(
+            content[0],
+            json!({"type": "text", "text": "look", "cache_control": {"type": "ephemeral"}})
+        );
+        assert_eq!(
+            content[1],
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA", "detail": "high"}})
+        );
+        assert_eq!(
+            content[2],
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,BB"}})
+        );
+        assert_eq!(content[3], items[0]["content"][3]);
+        assert_eq!(normalized[1], items[1]);
     }
 }

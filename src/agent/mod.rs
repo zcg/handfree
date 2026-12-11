@@ -499,7 +499,12 @@ impl Agent {
     }
 
     /// Interactive, between turns: something the person shares without asking for a turn (`!command`'s output).
-    pub fn add_user_context(&mut self, text: &str) {
+    /// Returns `Stop::Busy` while another process runs a turn of this session: its transcript is not this one's to
+    /// write now.
+    pub fn add_user_context(&mut self, text: &str) -> Result<(), Stop> {
+        // Unlocked, this save could land inside another process's turn and replace what that turn had written.
+        let _lock = self.session_lock().map_err(Stop::Busy)?;
+        self.sync();
         self.load_transcript_if_edited("between turns");
         self.items.push(
             self.provider
@@ -507,6 +512,7 @@ impl Agent {
         );
         self.journal("user", json!({"text": text, "context_only": true}));
         self.save_transcript(true);
+        Ok(())
     }
 
     /// Messages a running response took in mid-turn: out of the inbox, into the journal where they went in.
@@ -576,6 +582,14 @@ impl Agent {
             Ok(data) => {
                 let mut cfg = Config::defaults();
                 cfg.update(&data);
+                if !data
+                    .get("api_key_env")
+                    .is_some_and(crate::config::truthy)
+                {
+                    // Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by
+                    // the address.
+                    cfg.set("api_key_env", Value::Null);
+                }
                 self.cfg = cfg;
             }
             Err(e) => self.notes.push(format!("[harness] config.json is not valid JSON ({e}); the previous settings stay in effect.")),
@@ -914,11 +928,7 @@ impl Agent {
         let mode = self.cfg.text_or("auth", "auto");
         if mode == "auto" || mode == "api_key" {
             let kind = ProviderKind::of(&self.cfg).unwrap_or(ProviderKind::Responses);
-            let env = self
-                .cfg
-                .text("api_key_env")
-                .unwrap_or(kind.api_key_env())
-                .to_string();
+            let env = crate::providers::key_env(&self.cfg, kind)?;
             return auth::api_key(&env);
         }
         None
@@ -935,13 +945,11 @@ impl Agent {
                 .map(|t| (Some(t), "chatgpt"));
         }
         let mode = self.cfg.text_or("auth", "auto");
+        #[allow(clippy::collapsible_if)] // a `||` is not allowed in a let chain
         if mode == "auto" || mode == "api_key" {
-            let env = self
-                .cfg
-                .text("api_key_env")
-                .unwrap_or(self.provider.api_key_env())
-                .to_string();
-            if let Some(key) = auth::api_key(&env) {
+            if let Some(env) = crate::providers::key_env(&self.cfg, self.provider)
+                && let Some(key) = auth::api_key(&env)
+            {
                 return Ok((Some(key), "api_key"));
             }
         }
@@ -1258,7 +1266,7 @@ impl Agent {
                 )
             }
             Failure::Net(net) => ModelError::new(0, net.problem()),
-            Failure::Interrupted => ModelError::new(0, interrupted_problem()),
+            Failure::Interrupted(problem) => ModelError::new(0, problem),
             Failure::SignIn(message) => ModelError::new(0, message),
         };
         err.retried_s = self.retry_waited;
@@ -1383,9 +1391,20 @@ impl Agent {
                     last = Failure::Model(err);
                 }
                 Err(SendError::Interrupted(message)) => {
-                    last = Failure::Interrupted;
-                    reason = interrupted_problem();
-                    detail = message;
+                    // A stream that only carried keep-alives failed as a timeout, and says so; anything else was
+                    // cut, and the specific detail stays in the retry line.
+                    let stalled = message.starts_with("the service did not answer in time");
+                    reason = if stalled {
+                        message.clone()
+                    } else {
+                        interrupted_problem()
+                    };
+                    detail = message.clone();
+                    last = Failure::Interrupted(if stalled {
+                        message
+                    } else {
+                        interrupted_problem()
+                    });
                 }
                 Err(SendError::Network(net)) => {
                     reason = net.problem();
@@ -1466,11 +1485,7 @@ impl Agent {
     }
 
     pub fn failure_text(&self, err: &ModelError) -> String {
-        let env = self
-            .cfg
-            .text("api_key_env")
-            .unwrap_or(self.provider.api_key_env())
-            .to_string();
+        let env = crate::providers::key_env(&self.cfg, self.provider).unwrap_or_default();
         let chatgpt = self.meta.get("auth").and_then(Value::as_str) == Some("chatgpt");
         failure_text(
             err,
@@ -2100,18 +2115,34 @@ impl Agent {
     }
 
     /// Adds the person's message and runs one turn (the next message of a resumed session).
+    #[allow(dead_code)] // the interfaces pass their own stop handler; kept as FreeHand's `submit`
     pub fn submit(&mut self, text: &str) -> Result<Outcome, Stop> {
         self.submit_with_images(text, &[])
     }
 
     /// `submit` with the person's images, each already in the transcript's own part format (an `input_image`): the
     /// text comes first and the images after it, as the APIs take a message.
+    #[allow(dead_code)]
     pub fn submit_with_images(&mut self, text: &str, images: &[Value]) -> Result<Outcome, Stop> {
+        self.submit_with_images_after_stop(text, images, None)
+    }
+
+    /// `submit_with_images`, but a turn the person stops is tidied by *on_cancel* (by default `interrupted()`)
+    /// before `Cancelled` goes on to the caller: while the session lock is still held. Saved after it was let go,
+    /// the transcript could replace the turn another process started meanwhile.
+    pub fn submit_with_images_after_stop(
+        &mut self,
+        text: &str,
+        images: &[Value],
+        on_cancel: Option<&mut dyn FnMut(&mut Agent)>,
+    ) -> Result<Outcome, Stop> {
         let _lock = self.session_lock().map_err(Stop::Busy)?;
+        // First, so that a stop before the turn began tidies the session as it is.
+        self.sync();
         if cancel::requested() {
+            self.stop_turn(on_cancel);
             return Err(Stop::Cancelled);
         }
-        self.sync();
         self.load_transcript_if_edited("between turns");
         self.flush_notes();
         let mut parts = vec![json!({"type": "input_text", "text": text})];
@@ -2120,7 +2151,14 @@ impl Agent {
         self.journal("user", json!({"text": text, "images": images.len()}));
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true);
-        let outcome = self.run_turn(true)?;
+        let outcome = match self.run_turn(true) {
+            Ok(outcome) => outcome,
+            Err(Stop::Cancelled) => {
+                self.stop_turn(on_cancel);
+                return Err(Stop::Cancelled);
+            }
+            Err(other) => return Err(other),
+        };
         let done = matches!(outcome.status.as_str(), "replied" | "done");
         self.meta.insert(
             "status".into(),
@@ -2211,7 +2249,16 @@ impl Agent {
         true
     }
 
+    /// Tidies a stopped turn: the caller's own work (the part of the reply on screen) or `interrupted()`.
+    fn stop_turn(&mut self, on_cancel: Option<&mut dyn FnMut(&mut Agent)>) {
+        match on_cancel {
+            Some(tidy) => tidy(self),
+            None => self.interrupted(),
+        }
+    }
+
     /// The person stopped the turn: close tool calls left without a result so the transcript stays valid.
+    /// `submit` calls this itself, under the session lock; call it only for a turn that did not go through it.
     pub fn interrupted(&mut self) {
         for call_id in self.provider.open_calls(&self.items) {
             let result = self
@@ -2277,13 +2324,18 @@ impl Agent {
             return Ok(Some(self.context_full()));
         }
         let last_good = self.state_dir.join("transcript.last_good.json");
-        if err.status == 400 && last_good.exists() && self.edited_pending {
+        if self.edited_pending && failures::rejects_transcript_edit(&err) && last_good.exists() {
             let good = read_json(&last_good)
                 .and_then(|g| g["items"].as_array().cloned())
                 .unwrap_or_default();
             self.items = good;
+            let reason = if matches!(err.status, 400 | 422) {
+                format!("HTTP {}", err.status)
+            } else {
+                "stream validation".to_string()
+            };
             let note = format!(
-                "[harness] the API rejected your edited transcript (HTTP 400); the last accepted transcript was restored. Error: {}",
+                "[harness] the API rejected your edited transcript ({reason}); the last accepted transcript was restored. Error: {}",
                 clipped(1500)
             );
             self.append_note(&note);
@@ -2296,14 +2348,16 @@ impl Agent {
         if err.status == 400 && failures::unpaired(&body) && self.repair_tool_pairs() > 0 {
             return Ok(None);
         }
-        let image_rejected = (err.status == 400 && failures::mentions_images(&body))
+        let image_rejected = (matches!(err.status, 400 | 422)
+            && (failures::mentions_images(&body) || image_input_error(&body)))
             || (err.status == 200 && image_input_error(&body));
         if image_rejected && self.provider.strip_images(&mut self.items) > 0 {
             // A rejected image poisons every later request, crash resumes included: drop the attachments and go on.
-            if err.status == 400 {
+            // strip_images already leaves the existing rejection marker in place of each image.
+            if matches!(err.status, 400 | 422) {
                 let note = format!(
-                    "[harness] the API rejected an attached image (HTTP 400), so every image attached so far was removed from your transcript. The files are still under {}; inspect them with bash (Pillow, tesseract, ffmpeg) before viewing them, or ask the person to switch models. Error: {}",
-                    self.h.join("images").display(),
+                    "[harness] the API rejected an attached image (HTTP {}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: {}",
+                    err.status,
                     clipped(1000)
                 );
                 self.append_note(&note);
@@ -2390,7 +2444,10 @@ impl Agent {
                 self.journal("progress_reminder", json!({"count": sent}));
                 self.save_transcript(true);
             }
-            self.observe("model_call", json!({"turn": turn}));
+            self.observe(
+                "model_call",
+                json!({"turn": turn, "items": self.items.len()}),
+            );
             let checkpoint = compaction::settings(&self.cfg)
                 .enabled
                 .then(|| compaction::usage_checkpoint(&self.items, self.request_fingerprint()));
@@ -2595,7 +2652,7 @@ impl Agent {
 enum Failure {
     Model(ModelError),
     Net(NetError),
-    Interrupted,
+    Interrupted(String),
     /// The ChatGPT sign-in could not be refreshed (the service did not answer; a revoked sign-in is NeedLogin).
     SignIn(String),
 }

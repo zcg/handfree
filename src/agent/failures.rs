@@ -109,7 +109,49 @@ pub fn effort_rejected(body: &str) -> bool {
 
 pub fn mentions_images(body: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"(?i)image|vision|multimodal").is_match(body)
+    re(&R, r"(?i)\b(?:image|vision|multimodal)\b").is_match(body)
+}
+
+/// Whether a failure says the edited history was rejected, so restoring the last accepted transcript is the fix.
+/// A 422 only counts when it names an edited message's content and a schema error: a diagnostic about a tool
+/// definition or a model setting is not about the history. A gateway can also reject a tool history inside a 200
+/// stream.
+pub fn rejects_transcript_edit(err: &ModelError) -> bool {
+    if err.status == 400 {
+        return true;
+    }
+    if err.status == 422 {
+        let message = error_detail(&err.body);
+        static CONTENT: OnceLock<Regex> = OnceLock::new();
+        static KIND: OnceLock<Regex> = OnceLock::new();
+        let content = re(
+            &CONTENT,
+            r"(?i)\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.content)?",
+        )
+        .find(&message);
+        let at_boundary = content.is_some_and(|m| {
+            message[m.end()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == ':')
+        });
+        return at_boundary
+            && re(
+                &KIND,
+                r"(?i)\b(?:missing field|invalid type|unknown variant|unknown field)\b",
+            )
+            .is_match(&message);
+    }
+    if err.status != 200
+        || !matches!(
+            err.code.as_deref(),
+            Some("validation_error" | "invalid_request_error")
+        )
+    {
+        return false;
+    }
+    let message = error_detail(&err.body).to_lowercase();
+    message.contains("no tool call found for function call output") || unpaired(&message)
 }
 
 pub fn mentions_reasoning(body: &str) -> bool {
@@ -224,6 +266,12 @@ pub fn failure_text(
     match status {
         0 => format!("No answer from {host}{retried}: {detail}"),
         401 => {
+            if !chatgpt && api_key_env.is_empty() {
+                // Nothing was sent to refuse: the provider's own key stays with the provider's own address.
+                return format!(
+                    "{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that holds the key for this address with --api-key-env (or \"api_key_env\" in config.json)."
+                );
+            }
             let fix = if chatgpt {
                 format!("Run {login_hint} to sign in again.")
             } else {
@@ -310,5 +358,52 @@ mod tests {
         assert!(context_full("prompt is too long: 300000 tokens"));
         assert!(local_address("http://127.0.0.1:9/v1"));
         assert!(!local_address("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn an_empty_key_variable_says_how_to_name_one() {
+        let err = ModelError::new(401, r#"{"error": {"message": "Missing bearer"}}"#);
+        let text = failure_text(
+            &err,
+            "https://proxy.example/v1",
+            "m",
+            false,
+            "",
+            "`handfree login`",
+        );
+        assert_eq!(
+            text,
+            "proxy.example asked for an API key and none was sent (HTTP 401): Missing bearer. Name the variable that holds the key for this address with --api-key-env (or \"api_key_env\" in config.json)."
+        );
+    }
+
+    #[test]
+    fn a_422_counts_as_a_rejected_edit_only_for_content_schema_errors() {
+        let content = ModelError::new(
+            422,
+            r#"{"error": {"message": "messages[3].content: invalid type: null, expected a string"}}"#,
+        );
+        assert!(rejects_transcript_edit(&content));
+        let nested = ModelError::new(
+            422,
+            r#"{"error": {"message": "input[5].content: missing field `type`"}}"#,
+        );
+        assert!(rejects_transcript_edit(&nested));
+        let tool = ModelError::new(
+            422,
+            r#"{"error": {"message": "tools[0].function: unknown field `strict`"}}"#,
+        );
+        assert!(!rejects_transcript_edit(&tool));
+        let setting = ModelError::new(
+            422,
+            r#"{"error": {"message": "reasoning_effort: unknown variant"}}"#,
+        );
+        assert!(!rejects_transcript_edit(&setting));
+        assert!(rejects_transcript_edit(&ModelError::new(400, "bad")));
+        let streamed = ModelError::new(
+            200,
+            r#"{"error": {"code": "invalid_request_error", "message": "No tool call found for function call output with id call_1"}}"#,
+        );
+        assert!(rejects_transcript_edit(&streamed));
     }
 }

@@ -1504,9 +1504,10 @@ impl Workbench {
                             .get("gateway")
                             .and_then(|g| g.get("api_key_env"))
                             .filter(|v| truthy(v))
-                            .or_else(|| config.get("api_key_env").filter(|v| truthy(v)))
                             .and_then(Value::as_str)
-                            .unwrap_or(provider.api_key_env());
+                            .map(str::to_string)
+                            .or_else(|| crate::providers::key_env_map(&config, provider))
+                            .unwrap_or_default();
                         let official =
                             base.trim_end_matches('/') == provider.api_base().trim_end_matches('/');
                         let token = if provider == crate::providers::ProviderKind::Responses
@@ -1518,10 +1519,10 @@ impl Workbench {
                                 .access_token(false)
                                 .unwrap_or_default()
                         } else {
-                            std::env::var(env)
+                            std::env::var(&env)
                                 .ok()
                                 .filter(|v| !v.is_empty())
-                                .or_else(|| crate::auth::api_key(env))
+                                .or_else(|| crate::auth::api_key(&env))
                                 .unwrap_or_default()
                         };
                         if let Ok(listed) =

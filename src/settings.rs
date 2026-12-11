@@ -433,7 +433,7 @@ pub fn new_config(
     config.insert("reasoning_effort".into(), json!("high"));
     config.insert("workdir".into(), json!(cwd.display().to_string()));
     config.insert("auth".into(), json!("auto"));
-    config.insert("api_key_env".into(), json!(kind.api_key_env()));
+    config.insert("api_key_env".into(), Value::Null);
     config.insert("retry_budget_s".into(), Value::Null);
     if !kind.api_base().is_empty() {
         config.insert("api_base".into(), json!(kind.api_base()));
@@ -498,6 +498,9 @@ pub fn new_config(
             .and_then(context_window);
         config.insert("context_window".into(), json!(window));
     }
+    // Last, once the address is settled: the provider's own key only goes to the provider's own address.
+    let env = crate::providers::key_env_map(&config, kind);
+    config.insert("api_key_env".into(), env.map_or(Value::Null, Value::String));
     Ok(config)
 }
 
@@ -506,7 +509,7 @@ pub fn new_config(
 pub fn credentials_problem(cfg: &Config) -> Option<String> {
     let kind = ProviderKind::of(cfg).ok()?;
     let mode = cfg.text_or("auth", "auto");
-    let env = cfg.text_or("api_key_env", kind.api_key_env());
+    let env = crate::providers::key_env(cfg, kind).unwrap_or_default();
     if mode == "none" || kind == ProviderKind::Chat {
         return None;
     }
@@ -700,5 +703,27 @@ mod shell_setting_tests {
             }
         }
         assert_eq!(config.get("shell").and_then(Value::as_str), Some("pwsh"));
+    }
+}
+
+#[cfg(test)]
+mod key_env_tests {
+    use super::*;
+    use crate::settings::test_home::scratch_home;
+
+    #[test]
+    fn a_new_session_names_a_key_only_for_the_providers_own_address() {
+        let _home = scratch_home("new-config-key-env");
+        let own = new_config(Path::new("."), false, &Map::new()).unwrap();
+        assert_eq!(own["api_key_env"], json!("OPENAI_API_KEY"));
+
+        let mut overrides = Map::new();
+        overrides.insert("api_base".into(), json!("https://proxy.example/v1"));
+        let proxy = new_config(Path::new("."), false, &overrides).unwrap();
+        assert_eq!(proxy["api_key_env"], Value::Null);
+
+        overrides.insert("api_key_env".into(), json!("PROXY_KEY"));
+        let named = new_config(Path::new("."), false, &overrides).unwrap();
+        assert_eq!(named["api_key_env"], json!("PROXY_KEY"));
     }
 }

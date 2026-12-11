@@ -90,6 +90,9 @@ struct Live {
     writing: bool,
     /// The log line the turn's last block started on, to draw it again when it grows.
     block: Option<(usize, String)>,
+    /// The reply streamed so far, and the transcript's length when its model call began: what a stopped turn keeps.
+    said: String,
+    said_at: usize,
 }
 
 /// The session.
@@ -423,6 +426,8 @@ impl Interactive {
                 "model_call" => {
                     live.doing = "Thinking".into();
                     live.writing = false;
+                    live.said.clear();
+                    live.said_at = data["items"].as_u64().unwrap_or(0) as usize;
                 }
                 "stream" => {
                     let event = data["event"].as_str().unwrap_or_default();
@@ -434,6 +439,7 @@ impl Interactive {
                             live.doing = "Writing".into();
                             live.block = None;
                         }
+                        live.said.push_str(delta);
                         events.lock().unwrap().push(("text".into(), json!(delta)));
                     } else if event == "response.reasoning_summary_text.delta" {
                         live.doing = "Thinking".into();
@@ -858,12 +864,34 @@ impl Interactive {
                 let path = crate::export::store_image(&dir, data);
                 parts.push(caps.image_part(data, &path));
             }
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if parts.is_empty() {
-                    agent.submit(&text)
+            // Run by `submit` while it still holds the session lock: saved after that, this could replace the turn
+            // another process had started meanwhile. What was on screen when the person stopped the turn stays in
+            // the conversation, for the model too.
+            let live_stop = Arc::clone(&live);
+            let mut stopped = move |agent: &mut Agent| {
+                let (said, said_at) = {
+                    let live = live_stop.lock().unwrap_or_else(|e| e.into_inner());
+                    (live.said.trim().to_string(), live.said_at)
+                };
+                let cut = if agent.items.len() == said_at {
+                    said
                 } else {
-                    agent.submit_with_images(&text, &parts)
+                    String::new()
+                };
+                let kept =
+                    crate::control::said_item(agent.provider, &cut).filter(|_| !cut.is_empty());
+                if kept.is_some() {
+                    agent.journal("assistant", json!({"text": cut}));
                 }
+                agent.interrupted();
+                if let Some(item) = kept {
+                    agent.items.push(item);
+                    agent.save_transcript(true);
+                    agent.save_meta();
+                }
+            };
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                agent.submit_with_images_after_stop(&text, &parts, Some(&mut stopped))
             }));
             let outcome = match ran {
                 Ok(outcome) => outcome,

@@ -14,7 +14,7 @@ pub mod sse;
 pub mod ws;
 
 use crate::config::Config;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub const IMAGE_REMOVED: &str =
     "[harness] an attached image was removed because the API rejected it as invalid image data]";
@@ -356,6 +356,47 @@ pub fn response_timeout(cfg: &Config) -> f64 {
     (ms / 1000.0).max(0.001)
 }
 
+/// A model can be quiet for minutes while the service shows it is alive: Claude thinking with the thinking text
+/// omitted sends nothing but pings until the block is signed, and a long tool argument is held back until it is
+/// whole. So a connection with keep-alives gets several times the silent one's limit, enough for any reply, but
+/// not forever.
+pub const KEEPALIVE_GRACE: f64 = 4.0;
+
+/// Seconds a stream may carry keep-alives without any part of the reply.
+pub fn stall_timeout(cfg: &Config) -> f64 {
+    response_timeout(cfg) * KEEPALIVE_GRACE
+}
+
+/// The variable that holds the API key of a session with this config. One the config names is used as named. The
+/// provider's own (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) stands in only at the provider's own address: that key
+/// is that service's, and an address set for another service must name the key it is to be sent.
+pub fn key_env(cfg: &Config, kind: ProviderKind) -> Option<String> {
+    key_env_map(&cfg.0, kind)
+}
+
+/// `key_env` for a config kept as the JSON object it is (a saved connection, settings, a request).
+pub fn key_env_map(cfg: &Map<String, Value>, kind: ProviderKind) -> Option<String> {
+    if let Some(named) = cfg.get("api_key_env").filter(|v| crate::config::truthy(v)) {
+        return Some(match named {
+            Value::String(s) => s.clone(),
+            other => crate::pyjson::default(other),
+        });
+    }
+    let own = kind.api_base().trim_end_matches('/');
+    let base = match cfg.get("api_base") {
+        Some(v) if crate::config::truthy(v) => match v {
+            Value::String(s) => s.clone(),
+            other => crate::pyjson::default(other),
+        },
+        _ => own.to_string(),
+    };
+    if !own.is_empty() && base.trim_end_matches('/') == own {
+        Some(kind.api_key_env().to_string())
+    } else {
+        None
+    }
+}
+
 /// A non-streamed reply that came with HTTP 200: an error body is a stream failure, anything not `complete` an
 /// interrupted reply, so the call is retried rather than a partial reply kept in the transcript.
 pub fn check_json_reply(
@@ -446,5 +487,37 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_providers_own_key_stays_at_its_own_address() {
+        use crate::config::Config;
+        let own = Config::defaults();
+        assert_eq!(
+            key_env(&own, ProviderKind::Responses).as_deref(),
+            Some("OPENAI_API_KEY")
+        );
+        let mut anthropic = Config::defaults();
+        anthropic.set("provider", json!("anthropic"));
+        anthropic.set("api_base", json!("https://api.anthropic.com"));
+        anthropic.set("api_key_env", Value::Null);
+        assert_eq!(
+            key_env(&anthropic, ProviderKind::Anthropic).as_deref(),
+            Some("ANTHROPIC_API_KEY")
+        );
+        let mut gateway = Config::defaults();
+        gateway.set("api_base", json!("https://proxy.example/v1"));
+        gateway.set("api_key_env", Value::Null);
+        assert_eq!(key_env(&gateway, ProviderKind::Responses), None);
+        gateway.set("api_key_env", json!("PROXY_KEY"));
+        assert_eq!(
+            key_env(&gateway, ProviderKind::Responses).as_deref(),
+            Some("PROXY_KEY")
+        );
+        let mut chat = Config::defaults();
+        chat.set("provider", json!("openai-chat"));
+        chat.set("api_base", json!("http://127.0.0.1:11434/v1"));
+        chat.set("api_key_env", Value::Null);
+        assert_eq!(key_env(&chat, ProviderKind::Chat), None);
     }
 }

@@ -7,7 +7,7 @@
 
 use super::{
     Digest, Exchange, IMAGE_REMOVED, Request, SendError, ToolCall, data_url, deployment, http,
-    response_timeout,
+    response_timeout, stall_timeout,
 };
 use crate::calltrace::mark_cache_points;
 use crate::config::truthy;
@@ -571,10 +571,15 @@ fn relay(
     Ok(())
 }
 
-fn read_stream(reader: impl std::io::BufRead, ex: &mut dyn Exchange) -> Result<Value, SendError> {
+fn read_stream(
+    reader: impl std::io::BufRead,
+    stall_s: f64,
+    ex: &mut dyn Exchange,
+) -> Result<Value, SendError> {
     let mut snapshot: Option<Snapshot> = None;
     let mut kinds = BTreeMap::new();
-    super::sse::for_each(reader, |event, data| {
+    let mut watch = super::sse::StallWatch::new(stall_s);
+    super::sse::for_each(reader, Some(&mut watch), |event, data| {
         match event {
             None | Some("ping") => return Ok(false),
             Some("error") => {
@@ -645,11 +650,15 @@ fn sorted_fields(value: &Value) -> Value {
 pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
     let cfg = req.cfg;
     let Some(token) = req.token else {
-        let env = cfg.text_or("api_key_env", "ANTHROPIC_API_KEY");
+        let need = match super::key_env(cfg, super::ProviderKind::Anthropic) {
+            Some(env) => format!("set {env}"),
+            None => "name the variable that holds the key for this address (\"api_key_env\")"
+                .to_string(),
+        };
         return Err(SendError::Status {
             status: 401,
             body: pyjson::default(
-                &json!({"error": {"type": "authentication_error", "message": format!("set {env}")}}),
+                &json!({"error": {"type": "authentication_error", "message": need}}),
             ),
             retry_after: None,
         });
@@ -696,7 +705,7 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
         }
         other => other?,
     };
-    let data = read_stream(&mut resp.body, ex)?;
+    let data = read_stream(&mut resp.body, stall_timeout(cfg), ex)?;
     if !truthy(&data["stop_reason"]) {
         // A stream cut before message_delta / message_stop (a dropped connection, a proxy that closes cleanly on an
         // upstream failure) leaves a message with no stop reason, often a thinking block without its signature.
@@ -791,7 +800,7 @@ event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason
                 false
             }
         }
-        let msg = read_stream(stream.as_bytes(), &mut Quiet).unwrap();
+        let msg = read_stream(stream.as_bytes(), 3600.0, &mut Quiet).unwrap();
         assert_eq!(msg["content"][0]["input"], json!({"command": "ls"}));
         assert_eq!(msg["stop_reason"], "tool_use");
         assert_eq!(msg["usage"]["output_tokens"], 7);

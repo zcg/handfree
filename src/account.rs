@@ -505,11 +505,22 @@ pub fn run_models(args: &[String]) -> i32 {
         config.get("api_base"),
         prov.api_base(),
     );
-    let env = pick(
-        gateway.and_then(|g| g.get("api_key_env")),
-        config.get("api_key_env"),
-        prov.api_key_env(),
-    );
+    // One the gateway (or this provider's own settings) names; else the provider's own only at its own address.
+    let named = gateway
+        .and_then(|g| g.get("api_key_env"))
+        .filter(|v| truthy(v))
+        .or_else(|| {
+            config
+                .get("api_key_env")
+                .filter(|_| mine)
+                .filter(|v| truthy(v))
+        });
+    let mut for_key = Map::new();
+    for_key.insert("api_base".into(), json!(base));
+    if let Some(named) = named {
+        for_key.insert("api_key_env".into(), named.clone());
+    }
+    let env = crate::providers::key_env_map(&for_key, prov).unwrap_or_default();
     if base.is_empty() {
         eprintln!("This provider has no address of its own: set \"api_base\" in config.json.");
         return 1;

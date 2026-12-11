@@ -282,6 +282,9 @@ fn run_headless(
             progress.render(&mut err, kind, data);
         }));
     }
+    // A stop is tidied by `submit` while it still holds the session lock (the save cannot then replace a turn
+    // another process started meanwhile); `run()` has no such callback, so its stop is tidied below.
+    let mut tidied = false;
     let result: Result<(i32, String, Value), Stop> = match message {
         None => agent.run().map(|rc| {
             let status = agent
@@ -315,7 +318,15 @@ fn run_headless(
                 }
                 return (2, String::new());
             }
-            agent.submit(message).map(|outcome| {
+            let outcome = {
+                let mut stopped = |agent: &mut Agent| {
+                    tidied = true;
+                    agent.interrupted();
+                    agent.finish("interrupted", "interrupted by the user");
+                };
+                agent.submit_with_images_after_stop(message, &[], Some(&mut stopped))
+            };
+            outcome.map(|outcome| {
                 let rc = i32::from(matches!(
                     outcome.status.as_str(),
                     "error" | "stopped_usage_limit"
@@ -327,9 +338,11 @@ fn run_headless(
     let (rc, status, summary) = match result {
         Ok(done) => done,
         Err(Stop::Cancelled) => {
-            eprintln!();
-            agent.interrupted();
-            agent.finish("interrupted", "interrupted by the user");
+            if !tidied {
+                eprintln!();
+                agent.interrupted();
+                agent.finish("interrupted", "interrupted by the user");
+            }
             return (130, String::new());
         }
         Err(Stop::Busy(message)) => {

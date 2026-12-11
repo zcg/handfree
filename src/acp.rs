@@ -852,6 +852,24 @@ fn turn(
     lock(state).partial.clear();
 
     let outcome = agent.run_turn(true);
+    if matches!(outcome, Err(Stop::Cancelled)) {
+        // The part of a reply on screen when it was stopped stays in the conversation, for the model too: what the
+        // person read and answers is what the model goes on from. Saved while the session lock is still held: once
+        // it is free another process may start a turn, and a save from here after that would put this process's
+        // older transcript over that turn's.
+        let (partial, said_at) = {
+            let s = lock(state);
+            (s.partial.trim().to_string(), s.said_at)
+        };
+        if !partial.is_empty()
+            && agent.items.len() == said_at
+            && let Some(kept) = said_item(&agent, &partial)
+        {
+            agent.items.push(kept);
+            agent.journal("assistant", json!({"text": partial}));
+        }
+        agent.interrupted();
+    }
     drop(session_lock);
     // A command still being followed when the turn ended has nothing more to show.
     if let Some(stop) = lock(state).tail.take() {
@@ -859,23 +877,7 @@ fn turn(
     }
     let (status, summary) = match outcome {
         Ok(outcome) => (outcome.status, outcome.summary),
-        Err(Stop::Cancelled) => {
-            // The part of a reply on screen when it was stopped stays in the conversation, for the model too: what
-            // the person read and answers is what the model goes on from.
-            let (partial, said_at) = {
-                let s = lock(state);
-                (s.partial.trim().to_string(), s.said_at)
-            };
-            if !partial.is_empty()
-                && agent.items.len() == said_at
-                && let Some(kept) = said_item(&agent, &partial)
-            {
-                agent.items.push(kept);
-                agent.journal("assistant", json!({"text": partial}));
-            }
-            agent.interrupted();
-            ("interrupted".to_string(), String::new())
-        }
+        Err(Stop::Cancelled) => ("interrupted".to_string(), String::new()),
         Err(Stop::Busy(message)) => {
             agent.journal("turn_end", json!({"status": "error", "summary": message}));
             agent.save_meta();

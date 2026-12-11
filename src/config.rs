@@ -74,7 +74,7 @@ pub fn default_config() -> Map<String, Value> {
             "request_max_retries": "HTTP request retries (0-100, default 4)",
             "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
             "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
-            "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
+            "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000); a connection that sends only keep-alives gets four times as long",
             "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks"
         }
     });

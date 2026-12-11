@@ -484,25 +484,33 @@ fn key_text(env: &str) -> String {
 /// How this session signs its requests, in the page's words.
 pub fn plan_text(cfg: &Config, auth_kind: &str) -> String {
     let provider = cfg.text_or("provider", "openai-responses");
-    let env = cfg.text_or("api_key_env", "");
+    let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
+    let env = crate::providers::key_env(cfg, kind).unwrap_or_default();
     let base = cfg
         .text_or("api_base", "")
         .trim_end_matches('/')
         .to_string();
-    let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
     let own = kind.api_base().trim_end_matches('/');
     let via = if !base.is_empty() && !own.is_empty() && base != own {
         format!(" via {}", host_of(&base))
     } else {
         String::new()
     };
+    // The provider's own key is not sent to another address, so "set OPENAI_API_KEY" would not help there.
+    let unnamed = if !via.is_empty() && env.is_empty() {
+        format!("no API key{via}: --api-key-env names one")
+    } else {
+        String::new()
+    };
     match kind {
         ProviderKind::Anthropic => {
             let key = key_text(&env);
-            if key.is_empty() {
-                format!("Anthropic API{via} · no key: handfree login anthropic")
-            } else {
+            if !key.is_empty() {
                 format!("Anthropic API{via} · {key}")
+            } else if !unnamed.is_empty() {
+                format!("Anthropic API · {unnamed}")
+            } else {
+                "Anthropic API · no key: handfree login anthropic".into()
             }
         }
         ProviderKind::Chat => format!(
@@ -524,7 +532,14 @@ pub fn plan_text(cfg: &Config, auth_kind: &str) -> String {
             if auth_kind == "api_key" {
                 return format!("Using an API key{via}");
             }
-            "Not signed in: /login, or set OPENAI_API_KEY".into()
+            if !unnamed.is_empty() {
+                let mut chars = unnamed.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    format!("{}{}", first.to_uppercase(), chars.as_str())
+                })
+            } else {
+                "Not signed in: /login, or set OPENAI_API_KEY".into()
+            }
         }
     }
 }
@@ -783,6 +798,8 @@ struct Inner {
     titling: bool,
     said: String,
     said_at: usize,
+    /// What `submit` reported back after it tidied a stopped turn: whether part of the reply was kept.
+    said_kept: bool,
     turn_tools: i64,
     /// The `turn_end` of a stopped turn, emitted once the files are put back (after `idle` is known).
     interrupted_event: Option<Value>,
@@ -940,6 +957,7 @@ impl Controller {
                 titling: false,
                 said: String::new(),
                 said_at: 0,
+                said_kept: false,
                 turn_tools: 0,
                 interrupted_event: None,
                 fresh,
@@ -1168,7 +1186,9 @@ impl Controller {
     fn account(&self, cfg: &Config, auth_kind: &str) -> String {
         let text = plan_text(cfg, auth_kind);
         if settings::credentials_problem(cfg).is_none()
-            && (text.starts_with("Not signed in") || text.ends_with("no API key"))
+            && (text.starts_with("Not signed in")
+                || text.ends_with("no API key")
+                || text.ends_with("--api-key-env names one"))
         {
             return format!(
                 "Using {}",
@@ -1640,7 +1660,7 @@ impl Controller {
 
     /// `!command`: run in the person's shell, in the working directory; the model gets the output with the next
     /// message unless `share` is off. The page's stop (Esc) ends it and everything it started.
-    pub fn shell(self: &Arc<Self>, command: &str, share: bool) -> Result<Value> {
+    pub fn shell(self: &Arc<Self>, command: &str, mut share: bool) -> Result<Value> {
         let command = command.trim().to_string();
         if command.is_empty() {
             return Err(ControlError::new("There is no command."));
@@ -1716,9 +1736,21 @@ impl Controller {
                     .push_quiet(shared);
             } else {
                 let mut agent = lock(&self.agent.0);
-                agent.add_user_context(&shared);
-                drop(agent);
-                self.mine();
+                match agent.add_user_context(&shared) {
+                    Ok(()) => {
+                        drop(agent);
+                        self.mine();
+                    }
+                    Err(Stop::Busy(_)) => {
+                        // Another window runs a turn of this session: its transcript is not this one's to write now.
+                        drop(agent);
+                        share = false;
+                        lock(&self.inner).state.elsewhere = true;
+                    }
+                    Err(_) => {
+                        drop(agent);
+                    }
+                }
             }
         }
         let event = json!({"type": "shell", "command": command, "rc": rc, "output": output, "shared": share});
@@ -1890,7 +1922,33 @@ impl Controller {
             // The observer runs inside `submit`, on this thread, with the agent's lock held. The guard is declared
             // after the guard around `agent`, so it is dropped before that one: the pointer never outlives it.
             let _running = RunningAgent::set(&mut agent);
-            let outcome = agent.submit_with_images(&text, &parts);
+            // Run by `submit` while it still holds the session lock: saved after that, this could replace the turn
+            // another window had started meanwhile. The part of a reply on screen when it was stopped stays in the
+            // conversation, for the model too: what the person read and answers is what the model goes on from.
+            let me_stop = Arc::clone(self);
+            let mut stopped = move |agent: &mut Agent| {
+                let (said, said_at) = {
+                    let inner = lock(&me_stop.inner);
+                    (inner.said.trim().to_string(), inner.said_at)
+                };
+                let cut = if agent.items.len() == said_at {
+                    said
+                } else {
+                    String::new()
+                };
+                let kept = said_item(agent.provider, &cut).filter(|_| !cut.is_empty());
+                if kept.is_some() {
+                    agent.journal("assistant", json!({"text": cut}));
+                }
+                agent.interrupted();
+                if let Some(item) = &kept {
+                    agent.items.push(item.clone());
+                    agent.save_transcript(true);
+                    agent.save_meta();
+                }
+                lock(&me_stop.inner).said_kept = kept.is_some();
+            };
+            let outcome = agent.submit_with_images_after_stop(&text, &parts, Some(&mut stopped));
             agent.set_observer(Box::new(|_, _| {}));
             outcome
         };
@@ -1941,28 +1999,8 @@ impl Controller {
                 done
             }
             Err(Stop::Cancelled) => {
-                // The part of a reply on screen when it was stopped stays in the conversation, for the model too.
-                let (said, said_at) = {
-                    let inner = lock(&self.inner);
-                    (inner.said.trim().to_string(), inner.said_at)
-                };
-                let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
-                let cut = if agent.items.len() == said_at {
-                    said
-                } else {
-                    String::new()
-                };
-                let kept = said_item(agent.provider, &cut).filter(|_| !cut.is_empty());
-                if kept.is_some() {
-                    agent.journal("assistant", json!({"text": cut}));
-                }
-                agent.interrupted();
-                if let Some(item) = &kept {
-                    agent.items.push(item.clone());
-                    agent.save_transcript(true);
-                    agent.save_meta();
-                }
-                drop(agent);
+                // The stopped turn was tidied by `submit`, under the session lock; this only reports it.
+                let kept = lock(&self.inner).said_kept;
                 lock(&self.inner).said.clear();
                 {
                     let mut inner = lock(&self.inner);
@@ -1983,7 +2021,7 @@ impl Controller {
                     inner.state.waiting.clear();
                     inner.interrupted_event = Some(
                         json!({"type": "turn_end", "status": "interrupted", "summary": "",
-                        "not_sent": pending, "give_back": give_back, "returned_images": returned_images, "kept": kept.is_some()}),
+                        "not_sent": pending, "give_back": give_back, "returned_images": returned_images, "kept": kept}),
                     );
                 }
                 // Never block stop on an unfinished snapshot: the same whole-tree commit the end of a replied
