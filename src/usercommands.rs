@@ -214,6 +214,24 @@ mod tests {
     use super::*;
     use crate::settings::test_home::scratch_home;
 
+    /// A path as the skill registry spells it: absolute, without Windows' verbatim prefix.
+    #[allow(clippy::needless_return)] // the return is needed on Windows and the fall-through on Unix
+    fn absolute(path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let text = path
+                .canonicalize()
+                .unwrap_or_else(|_| path.to_path_buf())
+                .to_string_lossy()
+                .into_owned();
+            return PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        }
+        #[cfg(not(windows))]
+        {
+            path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+        }
+    }
+
     #[test]
     fn commands_come_from_files_skills_and_the_program_and_expand_with_their_arguments() {
         let scratch = scratch_home("commands");
@@ -260,8 +278,10 @@ mod tests {
             expand(&project, "/fix-issue 42", false, &[]).unwrap(),
             "Fix issue 42, with a test."
         );
-        // The skill's path is the folder as it was given, without canonicalize's Windows verbatim prefix, so
-        // the expectation is built the same way.
+        // The registry spells a skill's path from the folder made absolute, without canonicalize's Windows
+        // verbatim prefix. A temporary folder may be reached by a short name (RUNNER~1 on a CI runner), so both
+        // sides are made absolute the same way.
+        let project = absolute(&project);
         let skill = project
             .join(".agents")
             .join("skills")
