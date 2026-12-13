@@ -3,6 +3,20 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.19] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- A newline typed inside a run was not counted in the run, so a block that arrived slower than the burst gap
+  could not be taken out: its token was put at the start of the input and the whole text stayed under it - the
+  blank rows above and below the token, cleared only by pressing Backspace.
+- A block that arrives slower than a burst (a loaded console) is folded all the same, by its size, when the run
+  ends; a line break that follows a character without a pause belongs to it, so it is not sent line by line.
+- Text put back where it came from no longer gains a space: only a token gets one when it would run into the
+  word before it.
+
 ## [0.3.18] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).

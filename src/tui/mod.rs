@@ -1233,8 +1233,8 @@ const PASTE_FOLD_CHARS: usize = 1200;
 /// The most one paste may carry. Past this the console is typing something no message could send, and holding
 /// it would only cost memory.
 const PASTE_MAX_BYTES: usize = 8 * 1024 * 1024;
-/// Characters in a burst that make an Enter part of it: an IME commit is shorter than this.
-const PASTE_ENTER_EVIDENCE: usize = 40;
+/// How soon after a character an Enter still belongs to the same paste.
+const PASTE_ENTER_GAP: Duration = Duration::from_millis(60);
 /// How long after a paste was folded an Enter is still taken as its trailing newline.
 const PASTE_ENTER_CARRY: Duration = Duration::from_millis(400);
 
@@ -1259,6 +1259,9 @@ struct PasteRun {
     last_at: Instant,
     /// Two characters arrived within `PASTE_BURST_GAP`: nobody types this fast.
     burst: bool,
+    /// No pause longer than a keystroke's reach since the run began: a console handing a paste over, not a
+    /// person (who breathes between words).
+    steady: bool,
     /// The placeholder the run was folded into, once it was long enough.
     fold: Option<usize>,
     /// The run reached the size no message could carry: the rest is dropped, and said once.
@@ -1274,6 +1277,7 @@ impl PasteRun {
             shown: String::new(),
             last_at: Instant::now(),
             burst: false,
+            steady: true,
             fold: None,
             full: false,
         }
@@ -1284,8 +1288,12 @@ impl PasteRun {
     }
 
     fn push_char(&mut self, c: char, now: Instant) {
-        if now.duration_since(self.last_at) <= PASTE_BURST_GAP {
+        let gap = now.duration_since(self.last_at);
+        if gap <= PASTE_BURST_GAP {
             self.burst = true;
+        }
+        if gap > PASTE_ENTER_GAP {
+            self.steady = false;
         }
         self.text.push(c);
         self.last_at = now;
@@ -1316,6 +1324,7 @@ impl PasteRun {
             shown: String::new(),
             last_at: last,
             burst: false,
+            steady: true,
             fold: None,
             full: false,
         };
@@ -2158,8 +2167,11 @@ impl<'a> InputArea<'a> {
         if self.paste.active() {
             self.paste.push_char('\n', now);
             if !self.paste.burst {
-                // A person's Enter, inside a run of their own typing.
+                // A person's Enter, inside a run of their own typing: counted
+                // with the characters, or the run no longer matches the input.
+                let before = self.buffer.text.len();
                 self.buffer.insert("\n");
+                self.note_inserted(before);
             }
         } else {
             // The trailing newline of a paste that had already settled: taken, not sent.
@@ -2237,8 +2249,11 @@ impl<'a> InputArea<'a> {
             self.buffer.text.len()
         };
         let mut piece = out.to_string();
+        // Only a token needs the space: text put back where it came from belongs to the word it was cut from.
+        let token =
+            paste_slot(out).is_some() || out.starts_with("[Image #") || out.starts_with("[File #");
         let runs_on = at > 0 && !self.buffer.text[..at].ends_with(char::is_whitespace);
-        if runs_on && !piece.starts_with(char::is_whitespace) {
+        if token && runs_on && !piece.starts_with(char::is_whitespace) {
             piece.insert(0, ' ');
         }
         let whole = self.buffer.text.clone();
@@ -2281,7 +2296,11 @@ impl<'a> InputArea<'a> {
             return false; // more of it is still on its way
         }
         let mut changed = false;
-        if self.paste.burst {
+        // A console that hands a paste over slowly is past its keep-alive speed, not a person typing a
+        // block: a run that grew into a block is folded however it arrived.
+        let block = paste_lines(&self.paste.text) > PASTE_FOLD_LINES
+            || self.paste.text.chars().count() > PASTE_FOLD_CHARS;
+        if self.paste.burst || block {
             let text = std::mem::take(&mut self.paste.text);
             if let Some(n) = self.paste.fold {
                 self.host.set_paste(n, &text);
@@ -2297,6 +2316,10 @@ impl<'a> InputArea<'a> {
                 .start
                 .unwrap_or(self.buffer.cursor)
                 .min(self.buffer.text.len());
+            // What a slow console already wrote into the input goes back out; a burst wrote nothing.
+            if self.paste.inserted > 0 {
+                self.take_run_text();
+            }
             let out = self.host.on_paste(&mut self.log, &text);
             self.insert_at(start, &out);
             if text.contains('\n') {
@@ -2310,15 +2333,17 @@ impl<'a> InputArea<'a> {
 
     /// Whether this Enter belongs to a paste rather than to the person.
     fn paste_takes_enter(&self, now: Instant) -> bool {
+        // A line break that follows a character within a keystroke's reach belongs to the paste, however fast
+        // the console delivered it; a person's Enter comes later than that.
         if self.paste.active()
-            && self.paste.burst
-            && now.duration_since(self.paste.last_at) <= PASTE_SETTLE
-        {
-            // A two-character IME commit arrives as fast as a paste; only a line break, a folded block or a run
-            // nobody types by hand makes the Enter part of the paste rather than the person sending.
-            return self.paste.fold.is_some()
+            && now.duration_since(self.paste.last_at) <= PASTE_ENTER_GAP
+            && (self.paste.burst
                 || self.paste.text.contains('\n')
-                || self.paste.text.chars().count() >= PASTE_ENTER_EVIDENCE;
+                || (self.paste.steady && self.paste.text.chars().count() >= 8))
+        {
+            // A line break inside a run that arrived like a paste is the paste's own; a person's message holds
+            // a pause by then, and a short one is sent the moment its Enter comes.
+            return true;
         }
         // A console may hand over the newline that ended a paste in a batch of its own, after the text settled.
         self.enter_carry
@@ -5894,5 +5919,34 @@ fourth line",
         let (rows, row, _) = area.input_layout();
         assert_eq!(row, 0, "the cursor is on the token's row, not under it");
         assert_eq!(rows.len(), 1);
+    }
+
+    /// A console can hand a paste over slower than the burst gap (a loaded ConPTY, a proxy). A block is still a
+    /// block: it folds at settle, and nothing of it is left around the token.
+    #[test]
+    fn a_paste_that_arrives_slowly_still_folds_and_leaves_no_blank_rows() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        let lines: Vec<String> = (0..15).map(|i| format!("line {i}: ab")).collect();
+        for (i, line) in lines.iter().enumerate() {
+            for c in line.chars() {
+                std::thread::sleep(Duration::from_millis(25));
+                area.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+            }
+            if i + 1 < lines.len() {
+                std::thread::sleep(Duration::from_millis(30));
+                area.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+            }
+        }
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        area.finish_paste(Instant::now());
+        let text = area.buffer.text.clone();
+        assert!(text.contains("[Pasted text #1"), "{text:?}");
+        assert!(!text.starts_with('\n'), "no blank rows above: {text:?}");
+        assert!(!text.ends_with('\n'), "no blank rows below: {text:?}");
+        let (rows, _, _) = area.input_layout();
+        assert_eq!(rows.len(), 1, "one row: {text:?}");
     }
 }
