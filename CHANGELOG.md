@@ -13,6 +13,22 @@ Follows FreeHand 0.1.5 (`c6cf586`).
   written, and it is only taken out of the input when the input still holds exactly what it wrote; before, moving
   the cursor mid-paste left pieces of the text around the placeholder.
 
+## [0.3.18] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- A paste the console types as keys is folded as soon as it holds a second line or forty characters, so a block
+  that arrives in several batches becomes one `[Pasted text #N ...]` from the first batch on, and the later ones
+  are added to that same token instead of being left beside it as loose text.
+- A paste is taken out of the input by the place it was actually written, which is not always the cursor: a
+  placeholder at the cursor moves an insert past it. Before, the head of a paste could stay in the box while the
+  rest became the token.
+- The paste keeps writing where it was written when the cursor is moved mid-paste, and it is only replaced when
+  the input still holds exactly what it wrote, so a paste can no longer be cut mid-character or leave pieces
+  around the placeholder (a frame panic that showed as a blank input box).
+
 ## [0.3.17] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).

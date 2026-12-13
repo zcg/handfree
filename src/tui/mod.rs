@@ -2081,9 +2081,6 @@ impl<'a> InputArea<'a> {
         if !self.anchor_run() {
             return;
         }
-        if self.paste.inserted == 0 {
-            self.paste.start = Some(self.buffer.cursor);
-        }
         let before = self.buffer.text.len();
         self.buffer.insert_char(c);
         self.note_inserted(before);
@@ -2116,9 +2113,6 @@ impl<'a> InputArea<'a> {
         if !self.anchor_run() {
             return;
         }
-        if self.paste.inserted == 0 {
-            self.paste.start = Some(self.buffer.cursor);
-        }
         let before = self.buffer.text.len();
         self.buffer.insert(text);
         self.note_inserted(before);
@@ -2133,7 +2127,12 @@ impl<'a> InputArea<'a> {
     fn note_inserted(&mut self, before: usize) {
         let after = self.buffer.text.len();
         if after > before {
+            // Where the text actually went: `insert` moves past a placeholder at the cursor, so the position
+            // before the insert is not it.
             let at = self.buffer.cursor - (after - before);
+            if self.paste.inserted == 0 {
+                self.paste.start = Some(at);
+            }
             self.paste
                 .shown
                 .push_str(&self.buffer.text[at..self.buffer.cursor]);
@@ -2198,7 +2197,7 @@ impl<'a> InputArea<'a> {
             self.paste.clear();
             return;
         }
-        let token = self.host.on_paste(&mut self.log, &text);
+        let token = self.host.on_paste(&mut self.log, &text, true);
         if let Some(n) = paste_slot(&token) {
             self.buffer.insert(&token);
             self.paste.fold = Some(n);
@@ -2257,7 +2256,7 @@ impl<'a> InputArea<'a> {
             }
         };
         self.reset_paste();
-        let out = self.host.on_paste(&mut self.log, &text);
+        let out = self.host.on_paste(&mut self.log, &text, true);
         self.buffer.insert(&out);
         self.text_changed();
     }
@@ -2352,7 +2351,7 @@ impl<'a> InputArea<'a> {
                 self.paste.clear();
                 return changed;
             }
-            let out = self.host.on_paste(&mut self.log, &text);
+            let out = self.host.on_paste(&mut self.log, &text, true);
             self.buffer.insert(&out);
             changed = true;
             // Only a paste the input still holds as text (or as its own placeholder) can be continued by a
@@ -2420,9 +2419,6 @@ impl<'a> InputArea<'a> {
             if self.paste.fold.is_none() {
                 if !self.anchor_run() {
                     return;
-                }
-                if self.paste.inserted == 0 {
-                    self.paste.start = Some(self.buffer.cursor);
                 }
                 let before = self.buffer.text.len();
                 self.buffer.insert("\n");
@@ -2847,7 +2843,7 @@ impl<'a> InputArea<'a> {
                     self.paste.clear();
                     self.last_paste = None;
                     let start = self.buffer.cursor;
-                    let text = self.host.on_paste(&mut self.log, &data);
+                    let text = self.host.on_paste(&mut self.log, &data, false);
                     self.buffer.insert(&text);
                     let slot = paste_slot(&text);
                     self.note_paste(start, &text, data.clone(), slot, Instant::now());
@@ -4952,7 +4948,7 @@ mod frame_tests {
             self.busy = false;
             Some("stopped".into())
         }
-        fn on_paste(&mut self, _log: &mut ScreenLog, data: &str) -> String {
+        fn on_paste(&mut self, _log: &mut ScreenLog, data: &str, _keys: bool) -> String {
             data.to_string()
         }
         fn set_paste(&mut self, _n: usize, body: &str) -> usize {
@@ -5563,11 +5559,14 @@ mod paste_tests {
         fn interrupt(&mut self) -> Option<String> {
             None
         }
-        fn on_paste(&mut self, _log: &mut ScreenLog, data: &str) -> String {
+        fn on_paste(&mut self, _log: &mut ScreenLog, data: &str, keys: bool) -> String {
             if data.trim().ends_with(".png") && data.contains('/') {
                 return "[Image #1] ".into();
             }
-            if paste_lines(data) > PASTE_FOLD_LINES || data.chars().count() > PASTE_FOLD_CHARS {
+            if (keys && (paste_lines(data) > 1 || data.chars().count() > 40))
+                || paste_lines(data) > PASTE_FOLD_LINES
+                || data.chars().count() > PASTE_FOLD_CHARS
+            {
                 self.bodies.push(data.to_string());
                 return format!("{} ", token(self.bodies.len(), data));
             }
@@ -5818,7 +5817,11 @@ mod paste_tests {
         typed(&mut area, &first);
         std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
         area.finish_paste(Instant::now());
-        assert_eq!(area.buffer.text, first, "three lines are still text");
+        assert!(
+            area.buffer.text.starts_with("[Pasted text #1"),
+            "a block typed as keys folds at once: {:?}",
+            area.buffer.text
+        );
         assert!(
             area.last_paste.is_some(),
             "the paste is noted for a second batch"
@@ -5941,5 +5944,41 @@ mod paste_tests {
             "the whole paste became one token, nothing left over: {text:?}"
         );
         assert!(!text.contains("first line"), "no remnant: {text:?}");
+    }
+
+    /// The box draws what it holds: a folded paste is visible in the frame, and so is a long paste's text at
+    /// the place the paste began, not a page of blank rows under its trailing newlines.
+    #[test]
+    fn the_frame_shows_the_paste_and_not_a_blank_box() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        typed(&mut area, &"x".repeat(PASTE_FOLD_CHARS + 40));
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        area.finish_paste(Instant::now());
+        let frame = String::from_utf8_lossy(&area.frame()).into_owned();
+        assert!(
+            frame.contains("[Pasted text #1"),
+            "the token is on screen: {frame:?}"
+        );
+    }
+
+    /// A short paste of blank-looking lines still shows the text that was pasted.
+    #[test]
+    fn a_paste_of_blank_lines_shows_the_text_above_them() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        let text = "first\nsecond\n\n\n\n\n";
+        typed(&mut area, text);
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        area.finish_paste(Instant::now());
+        let frame = String::from_utf8_lossy(&area.frame()).into_owned();
+        assert!(
+            frame.contains("Pasted text #1") || frame.contains("first"),
+            "what was pasted is on screen, not a blank box: {frame:?}"
+        );
     }
 }

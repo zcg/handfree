@@ -52,8 +52,9 @@ pub trait Host {
     fn footer_parts(&self) -> (String, Option<f64>, String);
     fn interrupt(&mut self) -> Option<String>;
     /// What pasted text becomes in the input: a placeholder when it is long enough to hide, an image attachment,
-    /// or the text itself. Every paste comes here, however it arrived, so one rule decides what is folded.
-    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String;
+    /// or the text itself. `keys`: the console typed it as key presses, which is a paste by construction, so a
+    /// block of several lines is folded whatever its size.
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str, keys: bool) -> String;
     /// The body of a paste already folded into slot `n`, replaced by `body` as more of it arrives; the line count
     /// it now has. The placeholder in the input is rewritten from that count.
     fn set_paste(&mut self, n: usize, body: &str) -> usize;
@@ -3196,7 +3197,7 @@ impl Host for Interactive {
         Some("Stopped; you can keep typing. The request may still be in flight.".to_string())
     }
 
-    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String {
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str, keys: bool) -> String {
         // Some terminals hand the program their own clipboard protocol instead of the text. Trust the system
         // clipboard over the packet, and never insert the packet itself.
         let mut replacing: Option<String> = None;
@@ -3291,7 +3292,7 @@ impl Host for Interactive {
             );
             return String::new();
         }
-        if folds_as_paste(data) {
+        if folds_as_paste(data) || (keys && (paste_lines(data) > 1 || data.chars().count() > 40)) {
             let n = self.pastes.len() + 1;
             let token = pasted_token(n, data);
             self.pastes.push((n, data.to_string()));
