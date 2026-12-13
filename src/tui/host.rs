@@ -52,9 +52,8 @@ pub trait Host {
     fn footer_parts(&self) -> (String, Option<f64>, String);
     fn interrupt(&mut self) -> Option<String>;
     /// What pasted text becomes in the input: a placeholder when it is long enough to hide, an image attachment,
-    /// or the text itself. `burst`: the console typed it as key presses faster than a person can, which is proof
-    /// it is a paste and is put behind one placeholder whatever its size.
-    fn on_paste(&mut self, log: &mut ScreenLog, data: &str, burst: bool) -> String;
+    /// or the text itself. Every paste comes here, however it arrived, so one rule decides what is folded.
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String;
     /// The body of a paste already folded into slot `n`, replaced by `body` as more of it arrives; the line count
     /// it now has. The placeholder in the input is rewritten from that count.
     fn set_paste(&mut self, n: usize, body: &str) -> usize;
@@ -3194,7 +3193,7 @@ impl Host for Interactive {
         Some("Stopped; you can keep typing. The request may still be in flight.".to_string())
     }
 
-    fn on_paste(&mut self, log: &mut ScreenLog, data: &str, burst: bool) -> String {
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String {
         // Some terminals hand the program their own clipboard protocol instead of the text. Trust the system
         // clipboard over the packet, and never insert the packet itself.
         let mut replacing: Option<String> = None;
@@ -3275,13 +3274,11 @@ impl Host for Interactive {
             );
             return String::new();
         }
-        let lines = paste_lines(data);
-        // A burst is a paste by construction: it is never left as a wall of lines in the box. Text a terminal
-        // handed over as one bracketed paste keeps FreeHand's own measure of what is worth hiding.
-        let fold = burst || data.chars().count() > 1500 || lines > 20;
-        if fold {
-            self.pastes.push((self.pastes.len() + 1, data.to_string()));
-            return format!("[Pasted text #{} +{lines} lines] ", self.pastes.len());
+        if folds_as_paste(data) {
+            let n = self.pastes.len() + 1;
+            let token = pasted_token(n, data);
+            self.pastes.push((n, data.to_string()));
+            return format!("{token} ");
         }
         data.to_string()
     }
@@ -3341,8 +3338,7 @@ impl Host for Interactive {
     fn expand_pastes(&self, text: &str) -> String {
         let mut text = text.to_string();
         for (n, body) in &self.pastes {
-            let lines = paste_lines(body);
-            text = text.replace(&format!("[Pasted text #{n} +{lines} lines]"), body);
+            text = text.replace(&pasted_token(*n, body), body);
         }
         text
     }
@@ -3546,6 +3542,27 @@ fn image_paths(text: &str, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
 }
 
+/// Pasted text longer than this many lines, or than this many characters, stands in the input as one
+/// placeholder instead of a wall of text.
+const PASTE_FOLD_LINES: usize = 4;
+const PASTE_FOLD_CHARS: usize = 600;
+
+/// Whether a paste is long enough to hide behind `[Pasted text #N ...]`.
+fn folds_as_paste(text: &str) -> bool {
+    paste_lines(text) > PASTE_FOLD_LINES || text.chars().count() > PASTE_FOLD_CHARS
+}
+
+/// What a folded paste is called in the input: its lines when it has several, its characters when it is one
+/// long line (`[Pasted text #2 4096 characters]`).
+fn pasted_token(n: usize, text: &str) -> String {
+    let lines = paste_lines(text);
+    if lines > 1 {
+        format!("[Pasted text #{n} +{lines} lines]")
+    } else {
+        let chars = text.trim_end().chars().count();
+        format!("[Pasted text #{n} {chars} characters]")
+    }
+}
 /// Lines in pasted text as an editor counts them: a newline at the end starts no line of its own.
 fn paste_lines(data: &str) -> usize {
     data.trim_end_matches('\n').matches('\n').count() + 1
@@ -3896,4 +3913,22 @@ fn several_image_paths_in_one_paste_are_all_attached() {
     assert!(image_paths("one.png and two.png", &dir).is_empty());
     assert!(image_paths("missing.png", &dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_block_or_a_long_line_is_folded_and_a_short_paste_is_not() {
+    let four = ["line"; 4].join("\n");
+    assert!(
+        !folds_as_paste(&four),
+        "four lines are still text in the box"
+    );
+    let five = ["line"; 5].join("\n");
+    assert!(folds_as_paste(&five), "a fifth line folds");
+    assert!(folds_as_paste(&"x".repeat(PASTE_FOLD_CHARS + 1)));
+    assert!(!folds_as_paste(&"x".repeat(PASTE_FOLD_CHARS)));
+    assert_eq!(pasted_token(2, &five), "[Pasted text #2 +5 lines]");
+    assert_eq!(
+        pasted_token(3, &"x".repeat(5)),
+        "[Pasted text #3 5 characters]"
+    );
 }

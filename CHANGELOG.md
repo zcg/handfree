@@ -3,6 +3,29 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.12] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Changed
+
+- The paste key is the first way text comes in: `Ctrl+V`, `Ctrl+Shift+V`, `Alt+V` and `Shift+Insert` read the
+  clipboard directly, and the terminal's own paste event is taken as it arrives. The clipboard's files and images
+  become attachments; its text becomes one paste. Over SSH the clipboard is left alone, because there it is the
+  remote machine's, not the one the person copied from.
+- One rule decides what is folded: more than four lines or six hundred characters stand in the input as one
+  `[Pasted text #N +M lines]` token (`[Pasted text #N M characters]` for one long line). A paste is folded the
+  moment it crosses that measure, so the box never grows past it, and from then on the text only grows in memory:
+  one append per character, no buffer edit, no redraw and no suggestion per key. Ten kilobytes of a console
+  typing a paste through as key events costs about four milliseconds.
+- A paste is capped at 8 MB; past that the rest is not kept, and the input says so once.
+
+### Fixed
+
+- A console that types a paste through as key events no longer sends one message per line: Enter and Ctrl-J inside
+  the paste are new lines of its text, and a newline that arrives in a batch of its own after the text settled is
+  taken with the paste instead of sending it.
+
 ## [0.3.11] - 2026-12-11
 
 Follows FreeHand 0.1.5 (`c6cf586`).
