@@ -3,6 +3,23 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.11] - 2026-12-11
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- A paste the Windows console hands over as key presses no longer sends the message line by line: the run of
+  characters that arrives faster than a person types is collected as one paste, its line breaks (Enter, and the
+  carriage return that arrives as Ctrl-J) are new lines of that text rather than sends, and a line break that
+  follows the text in a batch of its own is taken with it. The box holds one `[Pasted text #N +M lines]` token
+  instead of a wall of lines, and the model still receives the text whole.
+- Pasted text is cleaned before it is kept: the terminal's escape runs, a carriage return per line and the other
+  control bytes of terminal output are dropped, so pasting a program's output no longer carries its colour codes
+  or progress-bar backspaces into the conversation.
+- Image files pasted or dragged in together are all attached (one `[Image #N]` token each, up to the model's
+  limit), and each attachment says briefly what it stands for and how large it is.
+
 ## [0.3.10] - 2026-12-11
 
 Follows FreeHand 0.1.5 (`c6cf586`).

@@ -1212,6 +1212,84 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '~' | ':' | '@' | '%' | '+' | '=' | '-')
 }
 
+// ---- pastes the console types as keys ------------------------------------------------------------------------- //
+
+/// How fast consecutive characters must arrive to be one machine burst: nobody presses two keys 20 ms apart.
+const PASTE_BURST_GAP: Duration = Duration::from_millis(20);
+/// How long a burst is quiet before it is finished: the console hands one paste over in several batches.
+const PASTE_SETTLE: Duration = Duration::from_millis(60);
+/// Characters in a burst that make it a paste rather than fast typing or an IME commit.
+const PASTE_MIN_CHARS: usize = 128;
+/// How long after a paste was folded an Enter is still taken as its trailing newline.
+const PASTE_ENTER_CARRY: Duration = Duration::from_millis(150);
+
+/// A run of characters that arrived faster than a person types.
+///
+/// The Windows console hands a paste to the program as key events, one character each, with a line break
+/// arriving as Enter and the carriage return before it as Ctrl-J. Read as keys, every line of a paste would
+/// send the message, and a terminal's worth of output would arrive as a hundred messages. So a burst is
+/// collected as one paste: its characters are put behind a placeholder, no Enter inside it sends, and the text
+/// reaches the model whole when the message does.
+struct PasteRun {
+    /// Everything the run has typed, whether or not the input still holds it verbatim.
+    text: String,
+    /// Bytes of `text` the input holds verbatim, before the run is folded.
+    inserted: usize,
+    last_at: Instant,
+    /// Two characters arrived within `PASTE_BURST_GAP`: nobody types this fast.
+    burst: bool,
+    /// The placeholder the run was folded into, once it was long enough.
+    fold: Option<usize>,
+}
+
+impl PasteRun {
+    fn new() -> PasteRun {
+        PasteRun {
+            text: String::new(),
+            inserted: 0,
+            last_at: Instant::now(),
+            burst: false,
+            fold: None,
+        }
+    }
+
+    fn active(&self) -> bool {
+        !self.text.is_empty()
+    }
+
+    fn feed(&mut self, text: &str, now: Instant) {
+        if now.duration_since(self.last_at) <= PASTE_BURST_GAP {
+            self.burst = true;
+        }
+        self.text.push_str(text);
+        self.last_at = now;
+    }
+
+    fn is_paste(&self) -> bool {
+        self.burst && self.text.chars().count() >= PASTE_MIN_CHARS
+    }
+
+    fn clear(&mut self) {
+        let last = self.last_at;
+        *self = PasteRun {
+            text: String::new(),
+            inserted: 0,
+            last_at: last,
+            burst: false,
+            fold: None,
+        };
+    }
+}
+
+/// The slot number of a `[Pasted text #N +L lines]` token.
+fn paste_slot(token: &str) -> Option<usize> {
+    let rest = token.trim_start().strip_prefix("[Pasted text #")?;
+    rest.chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
 // ---- the input buffer ----------------------------------------------------------------------------------------- //
 
 /// What pasted text and images stand for in the input until it is sent: removed whole, never in part.
@@ -1778,6 +1856,12 @@ pub struct InputArea<'a> {
     pub buffer: InputBuffer,
     /// The `]5522;` clipboard packet, if the terminal is typing one into the input.
     packet: PacketWatch,
+    /// A paste the console is typing at us one key at a time, and the placeholder it was folded into.
+    paste: PasteRun,
+    /// The slot of the last folded paste, and when it was finished.
+    last_fold: Option<(usize, Instant)>,
+    /// When a multi-line paste ended: an Enter arriving right after it is its trailing newline, not a send.
+    enter_carry: Option<Instant>,
     /// Ctrl-F's query.
     pub find: String,
     /// Ctrl-F: "typing" the query, or "moving" between its matches.
@@ -1830,6 +1914,9 @@ impl<'a> InputArea<'a> {
             log,
             buffer,
             packet: PacketWatch::new(),
+            paste: PasteRun::new(),
+            last_fold: None,
+            enter_carry: None,
             find: String::new(),
             finding: None,
             found: (0, 0),
@@ -1864,12 +1951,133 @@ impl<'a> InputArea<'a> {
         self.log.write(&format!("\x1b[2m {text}\x1b[0m\n"));
     }
 
-    /// The character path of the key handler: a packet is swallowed rather than typed.
+    /// The character path of the key handler: a packet is swallowed rather than typed, and a burst of
+    /// characters is collected as the paste it is.
     fn type_char(&mut self, c: char) {
         match self.packet.feed(c) {
-            PacketFeed::Insert(text) => self.buffer.insert(&text),
+            PacketFeed::Insert(text) => self.type_text(&text),
             PacketFeed::Ignored => self.notice("Ignored a terminal clipboard packet"),
             PacketFeed::Nothing => {}
+        }
+    }
+
+    /// Text into the input, watching whether it is part of a paste the console is typing as keys.
+    fn type_text(&mut self, text: &str) {
+        let now = Instant::now();
+        if self.paste.fold.is_some() {
+            // Already behind a placeholder: only the body grows, and the box stays short.
+            self.paste.feed(text, now);
+            return;
+        }
+        if self.paste.active() && now.duration_since(self.paste.last_at) > PASTE_SETTLE {
+            self.finish_paste(now);
+        }
+        self.paste.feed(text, now);
+        let before = self.buffer.text.len();
+        self.buffer.insert(text);
+        self.paste.inserted += self.buffer.text.len() - before;
+        if self.paste.is_paste() {
+            self.fold_run(now);
+        }
+    }
+
+    /// A confirmed paste: the characters go back out of the input and one placeholder goes in.
+    fn fold_run(&mut self, now: Instant) {
+        let text = self.paste.text.clone();
+        let end = self.buffer.cursor;
+        let start = end.saturating_sub(self.paste.inserted);
+        let mut left = self.buffer.text.clone();
+        left.replace_range(start..end, "");
+        self.buffer.restore(&left, start);
+        self.paste.inserted = 0;
+        let token = self.host.on_paste(&mut self.log, &text, true);
+        if let Some(n) = paste_slot(&token) {
+            self.buffer.insert(&token);
+            self.paste.fold = Some(n);
+            self.last_fold = Some((n, now));
+        } else if !token.is_empty() {
+            // An image attachment, or text kept as it is.
+            self.buffer.insert(&token);
+        } else {
+            // Refused outright (a wall of base64): the rest of the run goes with it.
+            self.paste.clear();
+        }
+    }
+
+    /// A run that has gone quiet. `true` when the input changed.
+    fn finish_paste(&mut self, now: Instant) -> bool {
+        if !self.paste.active() {
+            return false;
+        }
+        if now.duration_since(self.paste.last_at) < PASTE_SETTLE {
+            return false; // more of it is still on its way
+        }
+        let mut changed = false;
+        if let Some(n) = self.paste.fold {
+            let text = self.paste.text.clone();
+            let lines = self.host.set_paste(n, &text);
+            changed = self.rewrite_placeholder(n, lines);
+            self.last_fold = Some((n, now));
+        }
+        // A paste of several lines can still be followed by the newline that ended it, in a batch of its own.
+        // A single line's Enter is the person sending, and is left to do exactly that.
+        if self.paste.fold.is_some() || self.paste.text.contains('\n') {
+            self.enter_carry = Some(now);
+        }
+        self.paste.clear();
+        changed
+    }
+
+    /// The placeholder for slot `n`, rewritten with the line count its body ended with.
+    fn rewrite_placeholder(&mut self, n: usize, lines: usize) -> bool {
+        let text = self.buffer.text.clone();
+        let prefix = format!("[Pasted text #{n} ");
+        let Some(at) = text.find(&prefix) else {
+            return false;
+        };
+        let Some(len) = pasted_placeholder(&text[at..]) else {
+            return false;
+        };
+        let fresh = format!("[Pasted text #{n} +{lines} lines]");
+        if text[at..at + len] == fresh {
+            return false;
+        }
+        let cursor = self.buffer.cursor;
+        let cursor = if cursor > at + len {
+            cursor + fresh.len() - len
+        } else {
+            cursor
+        };
+        let new = format!("{}{}{}", &text[..at], fresh, &text[at + len..]);
+        self.buffer.restore(&new, cursor);
+        true
+    }
+
+    /// Whether this Enter belongs to a paste rather than to the person.
+    fn paste_takes_enter(&self, now: Instant) -> bool {
+        if self.paste.active()
+            && self.paste.burst
+            && now.duration_since(self.paste.last_at) <= PASTE_SETTLE
+        {
+            return true;
+        }
+        // A console may hand over the newline that ended a paste in a batch of its own, after the text settled.
+        self.enter_carry
+            .is_some_and(|at| now.duration_since(at) <= PASTE_ENTER_CARRY)
+    }
+
+    /// The line break of a paste: into the paste's body, never into a send.
+    fn paste_newline(&mut self, now: Instant) {
+        if self.paste.active() {
+            self.paste.feed("\n", now);
+            if self.paste.fold.is_none() {
+                let before = self.buffer.text.len();
+                self.buffer.insert("\n");
+                self.paste.inserted += self.buffer.text.len() - before;
+            }
+        } else {
+            // The trailing newline of a paste that had already settled: taken, not sent.
+            self.enter_carry = None;
         }
     }
 
@@ -2005,6 +2213,9 @@ impl<'a> InputArea<'a> {
             self.buffer.append_history(&text);
         }
         self.buffer.reset("");
+        self.paste.clear();
+        self.last_fold = None;
+        self.enter_carry = None;
         // What a stopped turn had put back in the input is part of what is being cleared.
         self.host.clear_prefill();
         self.flash("Cleared · ↑ brings it back", 2.0);
@@ -2107,6 +2318,10 @@ impl<'a> InputArea<'a> {
                 if self.done.is_some() {
                     break;
                 }
+            }
+            // A paste the console is typing as keys has no end marker: it ends when it goes quiet.
+            if self.finish_paste(Instant::now()) {
+                moved = true;
             }
             if let Some(text) = self.log.take_copied() {
                 self.copy_to_clipboard(&text);
@@ -2269,7 +2484,9 @@ impl<'a> InputArea<'a> {
                         None => self.flash("No image on the clipboard", 2.0),
                     }
                 } else {
-                    let text = self.host.on_paste(&mut self.log, &data);
+                    // A bracketed paste has an end marker, so its text is complete and never a burst of keys.
+                    self.paste.clear();
+                    let text = self.host.on_paste(&mut self.log, &data, false);
                     self.buffer.insert(&text);
                     self.text_changed();
                 }
@@ -2323,6 +2540,11 @@ impl<'a> InputArea<'a> {
     }
 
     fn key(&mut self, key: KeyEvent) -> bool {
+        // A burst of typing that has gone quiet is a paste that ended: settle it before the key is read, so a
+        // later Enter is the person sending rather than a line break of the paste.
+        if self.paste.active() {
+            self.finish_paste(Instant::now());
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -2472,10 +2694,14 @@ impl<'a> InputArea<'a> {
                 self.text_changed();
             }
             KeyCode::Char('j') if ctrl => {
-                self.buffer.insert("\n");
+                if self.paste_takes_enter(Instant::now()) {
+                    self.paste_newline(Instant::now());
+                } else {
+                    self.buffer.insert("\n");
+                }
                 self.text_changed();
             }
-            KeyCode::Enter if menu => {
+            KeyCode::Enter if menu && !self.paste.active() => {
                 let insert = self.menu[self.menu_at].0.clone();
                 if insert.starts_with('/') {
                     let closed = self.accept_menu();
@@ -2492,7 +2718,11 @@ impl<'a> InputArea<'a> {
                 }
             }
             KeyCode::Enter => {
-                if self.buffer.text[..self.buffer.cursor].ends_with('\\') {
+                if self.paste_takes_enter(Instant::now()) {
+                    // A line break inside a paste: a new line of the text, never a send.
+                    self.paste_newline(Instant::now());
+                    self.text_changed();
+                } else if self.buffer.text[..self.buffer.cursor].ends_with('\\') {
                     // a backslash before the cursor: a new line
                     self.buffer.delete_before(1);
                     self.buffer.insert("\n");
@@ -4367,8 +4597,11 @@ mod frame_tests {
             self.busy = false;
             Some("stopped".into())
         }
-        fn on_paste(&mut self, _log: &mut ScreenLog, data: &str) -> String {
+        fn on_paste(&mut self, _log: &mut ScreenLog, data: &str, _burst: bool) -> String {
             data.to_string()
+        }
+        fn set_paste(&mut self, _n: usize, body: &str) -> usize {
+            body.matches("\n").count() + 1
         }
         fn paste_image(&mut self, _log: &mut ScreenLog) -> Option<String> {
             None
@@ -4939,5 +5172,195 @@ mod soft_wrap_tests {
         b.up(10);
         b.up(10);
         assert_eq!(b.cursor, 4);
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    //! A paste the Windows console types as key presses: one character per key event, the line break as Enter.
+
+    use super::*;
+
+    /// A host that folds pastes as the session does, so the input area's side of the picture is really exercised.
+    struct Folding {
+        bodies: Vec<String>,
+    }
+
+    impl Host for Folding {
+        fn busy(&self) -> bool {
+            false
+        }
+        fn palette(&self) -> &'static style::Palette {
+            &style::DARK
+        }
+        fn drain(&mut self, _log: &mut ScreenLog) {}
+        fn activity(&mut self, _log: &ScreenLog) -> Vec<Line> {
+            Vec::new()
+        }
+        fn activity_rows(&self) -> usize {
+            0
+        }
+        fn footer_parts(&self) -> (String, Option<f64>, String) {
+            ("a-model".into(), None, String::new())
+        }
+        fn interrupt(&mut self) -> Option<String> {
+            None
+        }
+        fn on_paste(&mut self, _log: &mut ScreenLog, data: &str, burst: bool) -> String {
+            if burst {
+                self.bodies.push(data.to_string());
+                let lines = paste_lines(data);
+                return format!("[Pasted text #{} +{lines} lines] ", self.bodies.len());
+            }
+            data.to_string()
+        }
+        fn set_paste(&mut self, n: usize, body: &str) -> usize {
+            if let Some(slot) = self.bodies.get_mut(n - 1) {
+                *slot = body.to_string();
+            }
+            paste_lines(body)
+        }
+        fn paste_image(&mut self, _log: &mut ScreenLog) -> Option<String> {
+            None
+        }
+        fn expand_last(&mut self) {}
+        fn take_back(&mut self) -> Option<String> {
+            None
+        }
+        fn queued(&self) -> usize {
+            0
+        }
+        fn mouse_capture(&self) -> bool {
+            true
+        }
+        fn expand_pastes(&self, text: &str) -> String {
+            let mut text = text.to_string();
+            for (n, body) in self.bodies.iter().enumerate() {
+                let lines = paste_lines(body);
+                text = text.replace(&format!("[Pasted text #{} +{lines} lines]", n + 1), body);
+            }
+            text
+        }
+        fn for_history(&self, text: &str) -> String {
+            text.to_string()
+        }
+        fn reflow(&mut self, _width: usize) {}
+    }
+
+    fn paste_lines(data: &str) -> usize {
+        data.trim_end_matches('\n').matches('\n').count()
+    }
+
+    fn area(host: &mut Folding, log: ScreenLog) -> InputArea<'_> {
+        let tmp = std::env::temp_dir().join(format!("handfree-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        InputArea::new(
+            host,
+            Vec::new(),
+            FileIndex::new(&tmp),
+            crate::inputs::ProjectHistory::new(&tmp, &tmp),
+            log,
+        )
+    }
+
+    fn typed(area: &mut InputArea, text: &str) {
+        for c in text.chars() {
+            area.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+    }
+
+    fn enter(area: &mut InputArea) {
+        area.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    }
+
+    /// A terminal's output arrives as one key event per character at machine speed: it becomes one placeholder,
+    /// and none of its line breaks sends the message.
+    #[test]
+    fn a_paste_typed_as_keys_never_sends_and_stays_one_placeholder() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        let block = (0..40)
+            .map(|i| format!("line {i}: some command output here"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        typed(&mut area, &block[..200]);
+        assert!(
+            area.buffer.text.starts_with("[Pasted text #1"),
+            "the burst is folded: {:?}",
+            area.buffer.text
+        );
+        assert!(area.done.is_none(), "nothing was sent while pasting");
+        assert!(area.buffer.text.len() < 200, "the box holds one token");
+        typed(&mut area, &block[200..]);
+        enter(&mut area);
+        assert!(area.done.is_none(), "a line break of the paste never sends");
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        assert!(area.finish_paste(Instant::now()));
+        let expanded = area.host.expand_pastes(&area.buffer.text);
+        assert_eq!(
+            expanded.trim_end(),
+            block.trim_end(),
+            "the model gets the paste whole"
+        );
+    }
+
+    /// A person typing is not a burst, and Enter after it still sends.
+    #[test]
+    fn typing_slowly_is_not_a_paste() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        for c in "hello".chars() {
+            // What a human's keys look like: each one lands after the burst gap.
+            area.paste.clear();
+            std::thread::sleep(PASTE_BURST_GAP + Duration::from_millis(5));
+            area.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+        }
+        assert_eq!(area.buffer.text, "hello");
+        enter(&mut area);
+        assert!(matches!(area.done, Some(Read::Text(ref t)) if t == "hello"));
+    }
+
+    /// The newline that ends a paste may arrive in a batch of its own, after the text settled: it is taken, not
+    /// sent, and the next Enter sends.
+    #[test]
+    fn the_newline_after_a_settled_paste_is_taken() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        typed(&mut area, &"x".repeat(PASTE_MIN_CHARS + 8));
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        area.finish_paste(Instant::now());
+        assert!(!area.paste.active(), "the burst is over");
+        assert!(
+            area.last_fold.is_some(),
+            "and the paste it made is remembered"
+        );
+        assert!(area.enter_carry.is_some());
+        enter(&mut area);
+        assert!(area.done.is_none(), "the trailing newline of the paste");
+        std::thread::sleep(PASTE_ENTER_CARRY + Duration::from_millis(20));
+        enter(&mut area);
+        assert!(area.done.is_some(), "a later Enter is the person sending");
+    }
+
+    /// Enter inside a burst is a new line of the paste, not a send.
+    #[test]
+    fn enter_inside_a_burst_never_sends() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        typed(&mut area, &"a".repeat(PASTE_MIN_CHARS + 4));
+        enter(&mut area);
+        assert!(area.done.is_none());
+        // Ctrl-J, the carriage return of a pasted line break, grows the body and not the box
+        let before = area.buffer.text.clone();
+        area.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert!(area.done.is_none());
+        assert_eq!(area.buffer.text, before);
+    }
+
+    #[test]
+    fn the_slot_of_a_placeholder_is_read() {
+        assert_eq!(paste_slot("[Pasted text #7 +12 lines] "), Some(7));
+        assert_eq!(paste_slot("[Image #2] "), None);
+        assert_eq!(paste_slot("text"), None);
     }
 }

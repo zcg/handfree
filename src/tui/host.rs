@@ -51,7 +51,13 @@ pub trait Host {
     /// (model and effort, share of the context window, what follows the bar).
     fn footer_parts(&self) -> (String, Option<f64>, String);
     fn interrupt(&mut self) -> Option<String>;
-    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String;
+    /// What pasted text becomes in the input: a placeholder when it is long enough to hide, an image attachment,
+    /// or the text itself. `burst`: the console typed it as key presses faster than a person can, which is proof
+    /// it is a paste and is put behind one placeholder whatever its size.
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str, burst: bool) -> String;
+    /// The body of a paste already folded into slot `n`, replaced by `body` as more of it arrives; the line count
+    /// it now has. The placeholder in the input is rewritten from that count.
+    fn set_paste(&mut self, n: usize, body: &str) -> usize;
     /// Ctrl-V: the token to insert for the image on the clipboard. `None` when the clipboard holds no image (the
     /// input area says so); an empty token when the image was refused, which the session has already said why.
     fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String>;
@@ -999,8 +1005,12 @@ impl Interactive {
                 ),
             );
         }
+        let size = Self::size_text(data.len());
         self.images.push((label.to_string(), data));
-        format!("[Image #{}]", self.images.len())
+        let token = format!("[Image #{}]", self.images.len());
+        // Said in passing: the token in the box is short, and what it stands for would otherwise be invisible.
+        Self::flash(log, self.palette(), &format!("{token} {label} · {size}"));
+        token
     }
 
     fn flash(log: &mut ScreenLog, p: &style::Palette, text: &str) {
@@ -3184,7 +3194,7 @@ impl Host for Interactive {
         Some("Stopped; you can keep typing. The request may still be in flight.".to_string())
     }
 
-    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String {
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str, burst: bool) -> String {
         // Some terminals hand the program their own clipboard protocol instead of the text. Trust the system
         // clipboard over the packet, and never insert the packet itself.
         let mut replacing: Option<String> = None;
@@ -3200,8 +3210,8 @@ impl Host for Interactive {
             }
         }
         let source = replacing.as_deref().unwrap_or(data);
-        let cleaned = strip_terminal_sequences(source);
-        let data = cleaned.as_str();
+        let body = paste_body(source);
+        let data = body.as_str();
         // An image copied as a data URL arrives as text; it is an attachment, not a paragraph.
         if let Some(rest) = data.strip_prefix("data:image/")
             && let Some((_meta, payload)) = rest.split_once(";base64,")
@@ -3222,18 +3232,29 @@ impl Host for Interactive {
                 }
             }
         }
-        if let Some(path) = inputs::image_path(data, &self.cwd)
-            && let Ok(bytes) = std::fs::read(&path)
-        {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let token = self.add_image(log, bytes, &name);
-            if !token.is_empty() {
-                self.image_paths
-                    .push((self.images.len(), path.display().to_string()));
-                return format!("{token} ");
+        // A file dragged into the terminal: one path, or several, each one an attachment rather than a long
+        // string in the box.
+        let paths = image_paths(data, &self.cwd);
+        if !paths.is_empty() {
+            let mut tokens = String::new();
+            for path in paths {
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let token = self.add_image(log, bytes, &name);
+                if !token.is_empty() {
+                    self.image_paths
+                        .push((self.images.len(), path.display().to_string()));
+                    tokens.push_str(&token);
+                    tokens.push(' ');
+                }
+            }
+            if !tokens.is_empty() {
+                return tokens;
             }
         }
         // A bare run of base64 is a wall of letters nobody can read, and guessing an image out of it is worse.
@@ -3254,12 +3275,23 @@ impl Host for Interactive {
             );
             return String::new();
         }
-        let lines = data.split('\n').count();
-        if data.chars().count() > 1500 || lines > 20 {
+        let lines = paste_lines(data);
+        // A burst is a paste by construction: it is never left as a wall of lines in the box. Text a terminal
+        // handed over as one bracketed paste keeps FreeHand's own measure of what is worth hiding.
+        let fold = burst || data.chars().count() > 1500 || lines > 20;
+        if fold {
             self.pastes.push((self.pastes.len() + 1, data.to_string()));
             return format!("[Pasted text #{} +{lines} lines] ", self.pastes.len());
         }
         data.to_string()
+    }
+
+    fn set_paste(&mut self, n: usize, body: &str) -> usize {
+        match self.pastes.iter_mut().find(|(slot, _)| *slot == n) {
+            Some((_, text)) => *text = body.to_string(),
+            None => self.pastes.push((n, body.to_string())),
+        }
+        paste_lines(body)
     }
 
     fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String> {
@@ -3309,7 +3341,7 @@ impl Host for Interactive {
     fn expand_pastes(&self, text: &str) -> String {
         let mut text = text.to_string();
         for (n, body) in &self.pastes {
-            let lines = body.split('\n').count();
+            let lines = paste_lines(body);
             text = text.replace(&format!("[Pasted text #{n} +{lines} lines]"), body);
         }
         text
@@ -3482,6 +3514,41 @@ fn packet_like(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| text.contains(needle))
+}
+
+/// Pasted text as the model should read it: the terminal's escape runs gone, a carriage return per line turned
+/// into a line break, and the other control bytes of terminal output (progress bars, bells) dropped.
+fn paste_body(data: &str) -> String {
+    let text = strip_terminal_sequences(data);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .collect()
+}
+/// The image files a paste names, when every line of it is one path: screenshots dragged in together.
+fn image_paths(text: &str, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() || lines.len() > 8 {
+        return Vec::new();
+    }
+    let paths: Vec<std::path::PathBuf> = lines
+        .iter()
+        .filter_map(|line| crate::inputs::image_path(line, cwd))
+        .collect();
+    if paths.len() == lines.len() {
+        paths
+    } else {
+        Vec::new()
+    }
+}
+
+/// Lines in pasted text as an editor counts them: a newline at the end starts no line of its own.
+fn paste_lines(data: &str) -> usize {
+    data.trim_end_matches('\n').matches('\n').count() + 1
 }
 
 /// Removes terminal escape runs (OSC, CSI, DCS/SOS/PM/APC and their introducers) from a paste. Ordinary text,
@@ -3796,4 +3863,37 @@ mod wrap_text_tests {
         );
         assert_eq!(Interactive::wrap_text("", 10), vec![""]);
     }
+}
+
+#[cfg(test)]
+mod paste_body_tests {
+    use super::*;
+
+    #[test]
+    fn a_terminals_line_endings_and_escapes_are_cleaned() {
+        let raw = "\u{1b}[31mred\u{1b}[0m\r\nsecond\rthird\u{8}\u{7}";
+        assert_eq!(paste_body(raw), "red\nsecond\nthird");
+    }
+
+    #[test]
+    fn a_tab_and_chinese_text_survive_byte_for_byte() {
+        let text = "a\tb\n中文🙂";
+        assert_eq!(paste_body(text), text);
+    }
+}
+
+#[test]
+fn several_image_paths_in_one_paste_are_all_attached() {
+    let dir = std::env::temp_dir().join(format!("handfree-image-paths-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let one = dir.join("one.png");
+    let two = dir.join("two.png");
+    std::fs::write(&one, b"png").unwrap();
+    std::fs::write(&two, b"png").unwrap();
+    let quoted = format!("\"{}\"", two.display());
+    let text = format!("{}\n{}", one.display(), quoted);
+    assert_eq!(image_paths(&text, &dir).len(), 2);
+    assert!(image_paths("one.png and two.png", &dir).is_empty());
+    assert!(image_paths("missing.png", &dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
