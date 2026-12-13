@@ -1233,8 +1233,10 @@ const PASTE_FOLD_CHARS: usize = 1200;
 /// The most one paste may carry. Past this the console is typing something no message could send, and holding
 /// it would only cost memory.
 const PASTE_MAX_BYTES: usize = 8 * 1024 * 1024;
-/// How soon after a character an Enter still belongs to the same paste.
-const PASTE_ENTER_GAP: Duration = Duration::from_millis(60);
+/// Characters per second that make a run a paste: a fast hand reaches ten, a console a hundred or more.
+const PASTE_RATE: f64 = 80.0;
+/// Below this many characters a run is a person's keys, whatever the rate.
+const PASTE_RATE_MIN_CHARS: f64 = 8.0;
 /// How long after a paste was folded an Enter is still taken as its trailing newline.
 const PASTE_ENTER_CARRY: Duration = Duration::from_millis(400);
 
@@ -1259,9 +1261,8 @@ struct PasteRun {
     last_at: Instant,
     /// Two characters arrived within `PASTE_BURST_GAP`: nobody types this fast.
     burst: bool,
-    /// No pause longer than a keystroke's reach since the run began: a console handing a paste over, not a
-    /// person (who breathes between words).
-    steady: bool,
+    /// When the run began, for the rate at which its characters arrive.
+    started: Instant,
     /// The placeholder the run was folded into, once it was long enough.
     fold: Option<usize>,
     /// The run reached the size no message could carry: the rest is dropped, and said once.
@@ -1277,7 +1278,7 @@ impl PasteRun {
             shown: String::new(),
             last_at: Instant::now(),
             burst: false,
-            steady: true,
+            started: Instant::now(),
             fold: None,
             full: false,
         }
@@ -1291,17 +1292,13 @@ impl PasteRun {
         if self.text.is_empty() {
             // A new run: its clock starts with this character, not when the input area was built, and one
             // character alone is never a burst (there is nothing to compare it with).
-            self.steady = true;
+            self.started = now;
             self.last_at = now;
             self.text.push(c);
             return;
         }
-        let gap = now.duration_since(self.last_at);
-        if gap <= PASTE_BURST_GAP {
+        if now.duration_since(self.last_at) <= PASTE_BURST_GAP {
             self.burst = true;
-        }
-        if gap > PASTE_ENTER_GAP {
-            self.steady = false;
         }
         self.text.push(c);
         self.last_at = now;
@@ -1309,7 +1306,7 @@ impl PasteRun {
 
     fn feed(&mut self, text: &str, now: Instant) {
         if self.text.is_empty() {
-            self.steady = true;
+            self.started = now;
             self.last_at = now;
             self.text.push_str(text);
             return;
@@ -1338,7 +1335,7 @@ impl PasteRun {
             shown: String::new(),
             last_at: last,
             burst: false,
-            steady: true,
+            started: Instant::now(),
             fold: None,
             full: false,
         };
@@ -2346,18 +2343,16 @@ impl<'a> InputArea<'a> {
     }
 
     /// Whether this Enter belongs to a paste rather than to the person.
+    /// Whether this Enter belongs to a paste rather than to the person: a run that arrived at a rate no hand
+    /// reaches is a paste, and its line break is a new line of that text.
     fn paste_takes_enter(&self, now: Instant) -> bool {
-        // A line break that follows a character within a keystroke's reach belongs to the paste, however fast
-        // the console delivered it; a person's Enter comes later than that.
-        if self.paste.active()
-            && now.duration_since(self.paste.last_at) <= PASTE_ENTER_GAP
-            && (self.paste.burst
-                || self.paste.text.contains('\n')
-                || (self.paste.steady && self.paste.text.chars().count() >= 8))
-        {
-            // A line break inside a run that arrived like a paste is the paste's own; a person's message holds
-            // a pause by then, and a short one is sent the moment its Enter comes.
-            return true;
+        if self.paste.active() {
+            let chars = self.paste.text.chars().count() as f64;
+            let seconds = self.paste.started.elapsed().as_secs_f64().max(0.001);
+            // A keystroke or two is a person whatever its timing; a block arriving at machine speed is a paste.
+            if chars >= PASTE_RATE_MIN_CHARS && chars / seconds >= PASTE_RATE {
+                return true;
+            }
         }
         // A console may hand over the newline that ended a paste in a batch of its own, after the text settled.
         self.enter_carry
