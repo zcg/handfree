@@ -3,6 +3,20 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.15] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- A short paste the console types as keys now goes through the session's own reading of it: a screenshot path
+  becomes `[Image #1]`, a file becomes `[File #N name]`, and the path leaves the input box. Only long pastes
+  reached the session before, so a pasted path stayed a path.
+- A paste the console delivers in several batches is one paste again: a burst that starts right behind the last
+  one continues its body and takes its text out of the input, instead of leaving the first batch as plain text
+  with a placeholder after it. The quiet that ends a burst is now 250 ms, and an Enter up to 400 ms behind it is
+  still its trailing newline.
+
 ## [0.3.14] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).
