@@ -3937,11 +3937,15 @@ fn several_image_paths_in_one_paste_are_all_attached() {
 
 #[test]
 fn a_block_or_a_long_line_is_folded_and_a_short_paste_is_not() {
-    let twelve = ["line"; PASTE_FOLD_LINES].join("
-");
+    let twelve = ["line"; PASTE_FOLD_LINES].join(
+        "
+",
+    );
     assert!(!folds_as_paste(&twelve), "a boxful still shows its text");
-    let thirteen = ["line"; PASTE_FOLD_LINES + 1].join("
-");
+    let thirteen = ["line"; PASTE_FOLD_LINES + 1].join(
+        "
+",
+    );
     assert!(folds_as_paste(&thirteen), "one line past it folds");
     assert!(folds_as_paste(&"x".repeat(PASTE_FOLD_CHARS + 1)));
     assert!(!folds_as_paste(&"x".repeat(PASTE_FOLD_CHARS)));
