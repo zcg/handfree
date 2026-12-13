@@ -42,6 +42,12 @@ pub fn generated(path: &str) -> bool {
     lower.ends_with(".pyc") || lower.ends_with(".pyo") || lower.ends_with(".ds_store")
 }
 
+/// Whether a path names a picture by its extension.
+pub fn looks_like_image(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| is_image_name(&name.to_string_lossy()))
+}
+
 fn is_image_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp"]
@@ -166,10 +172,10 @@ pub fn image_names(text: &str) -> Vec<(String, bool)> {
     found
 }
 
-/// The image files a paste names, when the paste is nothing but paths: a screenshot or a set of them dragged in,
+/// The files a paste names, when the paste is nothing but paths: screenshots dragged in, Windows' `Copy as path`,
 /// or Windows' `Copy as path` (`"C:.jpg" "C:.jpg"` on one line). Empty when any
 /// part of the text is not one of these files, so prose that mentions a picture is left as prose.
-pub fn pasted_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
+pub fn pasted_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
     let chars: Vec<char> = text.chars().collect();
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut i = 0;
@@ -205,7 +211,7 @@ pub fn pasted_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
                 i += 1;
             }
         }
-        if !is_image_name(&token) {
+        if token.is_empty() {
             return Vec::new();
         }
         match existing(&token, cwd) {
@@ -213,12 +219,19 @@ pub fn pasted_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
             Some(_) => {}
             None => return Vec::new(), // named but not here: the text is what the person wanted
         }
-        if paths.len() > 8 {
-            return Vec::new();
-        }
     }
     paths
 }
+/// A path as text: quoted when it has a space, so it stays one path.
+pub fn quote_path(path: &str) -> String {
+    let needs = path.chars().any(char::is_whitespace) && !path.starts_with('"');
+    if needs {
+        format!("\"{path}\"")
+    } else {
+        path.to_string()
+    }
+}
+
 /// Image files named in a message. Returns the images that were read, as (path, input_image part), and a note for
 /// each named image that could not be attached.
 pub fn find_images(

@@ -1233,6 +1233,8 @@ const PASTE_FOLD_CHARS: usize = 600;
 /// The most one paste may carry. Past this the console is typing something no message could send, and holding
 /// it would only cost memory.
 const PASTE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Characters in a burst that make an Enter part of it: an IME commit is shorter than this.
+const PASTE_ENTER_EVIDENCE: usize = 40;
 /// How long after a paste was folded an Enter is still taken as its trailing newline.
 const PASTE_ENTER_CARRY: Duration = Duration::from_millis(150);
 
@@ -1337,7 +1339,10 @@ fn placeholders(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         let rest = &text[i..];
-        if let Some(len) = pasted_placeholder(rest).or_else(|| image_placeholder(rest)) {
+        if let Some(len) = pasted_placeholder(rest)
+            .or_else(|| image_placeholder(rest))
+            .or_else(|| file_placeholder(rest))
+        {
             found.push((i, i + len));
             i += len;
         } else {
@@ -1366,6 +1371,18 @@ fn pasted_placeholder(text: &str) -> Option<usize> {
     }
     let rest = rest[count..].strip_prefix(unit)?;
     Some(text.len() - rest.len())
+}
+
+/// `[File #N name]`
+fn file_placeholder(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("[File #")?;
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = rest[digits..].strip_prefix(' ')?;
+    let close = rest.find(']')?;
+    Some(text.len() - rest.len() + close + 1)
 }
 
 /// `[Image #N]`
@@ -2092,6 +2109,7 @@ impl<'a> InputArea<'a> {
     /// becomes an attachment; text is one paste, folded by the session's measure. Under SSH the clipboard is the
     /// remote machine's, not the one the person copied from, so the terminal's own paste is left to do it.
     fn paste_clipboard(&mut self) {
+        use crate::platform::Clipboard;
         if ssh_session() {
             self.flash(
                 "Paste with the terminal's own key (usually Ctrl+Shift+V)",
@@ -2099,32 +2117,54 @@ impl<'a> InputArea<'a> {
             );
             return;
         }
-        if let Some(token) = self.host.paste_image(&mut self.log) {
-            if !token.is_empty() {
-                self.buffer.insert(&token);
-                self.text_changed();
+        let text = match crate::platform::read_clipboard() {
+            // Files copied in a file manager: the images among them are attachments, the rest keep their paths.
+            Clipboard::Files(paths) => paths
+                .iter()
+                .map(|path| crate::inputs::quote_path(path))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Clipboard::Text(text) => text,
+            Clipboard::None => {
+                // Nothing as text or files: a picture can still be on the clipboard as a bitmap.
+                if let Some(token) = self.host.paste_image(&mut self.log) {
+                    if !token.is_empty() {
+                        self.buffer.insert(&token);
+                        self.text_changed();
+                    }
+                    return;
+                }
+                self.flash(
+                    &format!(
+                        "Nothing on the clipboard ({} copies the selection)",
+                        if cfg!(target_os = "macos") {
+                            "Cmd+C"
+                        } else {
+                            "Ctrl+Shift+C"
+                        }
+                    ),
+                    2.0,
+                );
+                return;
+            }
+        };
+        self.paste.clear();
+        let out = self.host.on_paste(&mut self.log, &text);
+        self.buffer.insert(&out);
+        self.text_changed();
+    }
+
+    /// The paste key: search takes the clipboard as a query, the input as a message.
+    fn paste_key(&mut self) {
+        if self.finding.is_some() {
+            if let crate::platform::Clipboard::Text(text) = crate::platform::read_clipboard() {
+                let text = text.replace('\n', " ");
+                self.find.push_str(&text);
+                self.find_changed();
             }
             return;
         }
-        match crate::platform::read_clipboard_text() {
-            Some(text) if !text.trim().is_empty() => {
-                self.paste.clear();
-                let out = self.host.on_paste(&mut self.log, &text);
-                self.buffer.insert(&out);
-                self.text_changed();
-            }
-            _ => self.flash(
-                &format!(
-                    "Nothing on the clipboard ({} copies the selection)",
-                    if cfg!(target_os = "macos") {
-                        "Cmd+C"
-                    } else {
-                        "Ctrl+Shift+C"
-                    }
-                ),
-                2.0,
-            ),
-        }
+        self.paste_clipboard();
     }
 
     /// A run that has gone quiet. `true` when the input changed.
@@ -2183,7 +2223,11 @@ impl<'a> InputArea<'a> {
             && self.paste.burst
             && now.duration_since(self.paste.last_at) <= PASTE_SETTLE
         {
-            return true;
+            // A two-character IME commit arrives as fast as a paste; only a line break, a folded block or a run
+            // nobody types by hand makes the Enter part of the paste rather than the person sending.
+            return self.paste.fold.is_some()
+                || self.paste.text.contains('\n')
+                || self.paste.text.chars().count() >= PASTE_ENTER_EVIDENCE;
         }
         // A console may hand over the newline that ended a paste in a batch of its own, after the text settled.
         self.enter_carry
@@ -2212,6 +2256,13 @@ impl<'a> InputArea<'a> {
     /// A session switch must not inherit a half-seen packet from the old one.
     fn reset_packet(&mut self) {
         self.packet = PacketWatch::new();
+    }
+
+    /// A session switch must not inherit a half-collected paste from the old one.
+    fn reset_paste(&mut self) {
+        self.paste.clear();
+        self.last_fold = None;
+        self.enter_carry = None;
     }
 
     fn flashing(&self) -> bool {
@@ -2797,8 +2848,8 @@ impl<'a> InputArea<'a> {
             // The paste key, wherever the terminal passes it on: an image or files go in as attachments, text as
             // one paste (folded when it is long). `Ctrl+Shift+V`, `Alt+V` and `Shift+Insert` are the same key in
             // terminals that keep `Ctrl+V` for themselves; where the terminal pastes by itself, this never runs.
-            KeyCode::Char('v' | 'V') if ctrl || alt => self.paste_clipboard(),
-            KeyCode::Insert if shift => self.paste_clipboard(),
+            KeyCode::Char('v' | 'V') if ctrl || alt => self.paste_key(),
+            KeyCode::Insert if shift => self.paste_key(),
             KeyCode::Char('z') if ctrl => {} // to the shell, as every terminal program goes: nothing to suspend to here
             KeyCode::Enter if alt || ctrl || shift => {
                 self.buffer.insert("\n");
@@ -5529,5 +5580,32 @@ mod paste_tests {
         std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
         area.finish_paste(Instant::now());
         assert!(area.buffer.text.contains(" characters]"));
+    }
+
+    #[test]
+    fn a_path_with_a_space_is_quoted_and_plain_ones_are_not() {
+        assert_eq!(crate::inputs::quote_path("C:/a/b.png"), "C:/a/b.png");
+        assert_eq!(
+            crate::inputs::quote_path("C:/a b/c.png"),
+            "\"C:/a b/c.png\""
+        );
+        assert_eq!(
+            crate::inputs::quote_path("\"C:/a b/c.png\""),
+            "\"C:/a b/c.png\""
+        );
+    }
+
+    #[test]
+    fn a_pasted_file_is_one_short_token_with_its_name() {
+        assert_eq!(
+            host::file_token(2, "C:/x/report.pdf"),
+            "[File #2 report.pdf]"
+        );
+        let long = format!("C:/x/{}.pdf", "n".repeat(60));
+        let token = host::file_token(1, &long);
+        assert!(token.starts_with("[File #1 n"));
+        assert!(token.ends_with("…]"), "cut short with an ellipsis: {token}");
+        let text = "see [File #1 report.pdf] here";
+        assert_eq!(placeholders(text), vec![(4, 24)]);
     }
 }

@@ -130,6 +130,8 @@ pub struct Interactive {
     images: Vec<(String, Vec<u8>)>,
     image_paths: Vec<(usize, String)>,
     pastes: Vec<(usize, String)>,
+    /// Files pasted by name: slot and path, standing in the input as `[File #N name]`.
+    files: Vec<(usize, String)>,
     /// Until the next request reports real usage, the estimate after a context edit.
     context_estimate: Option<(f64, i64)>,
     theme: &'static str,
@@ -227,6 +229,7 @@ impl Interactive {
             images: Vec::new(),
             image_paths: Vec::new(),
             pastes: Vec::new(),
+            files: Vec::new(),
             context_estimate: None,
             theme,
             theme_setting,
@@ -1628,6 +1631,7 @@ impl Interactive {
         area.last_ctrl_c = None;
         area.last_esc = None;
         area.reset_packet();
+        area.reset_paste();
         area.menu.clear();
         area.menu_closed = true;
         area.help = false;
@@ -3198,15 +3202,20 @@ impl Host for Interactive {
         // clipboard over the packet, and never insert the packet itself.
         let mut replacing: Option<String> = None;
         if packet_like(data) {
-            match platform::read_clipboard_text() {
-                Some(text) if !text.trim().is_empty() && !packet_like(&text) => {
-                    replacing = Some(text)
-                }
+            // The same answers the paste key takes: copied files, text, or nothing.
+            let text = match platform::read_clipboard() {
+                platform::Clipboard::Files(paths) => paths
+                    .iter()
+                    .map(|path| inputs::quote_path(path))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                platform::Clipboard::Text(text) if !packet_like(&text) => text,
                 _ => {
                     Self::flash(log, self.palette(), "Ignored a terminal clipboard packet");
                     return String::new();
                 }
-            }
+            };
+            replacing = Some(text);
         }
         let source = replacing.as_deref().unwrap_or(data);
         let body = paste_body(source);
@@ -3231,26 +3240,32 @@ impl Host for Interactive {
                 }
             }
         }
-        // A file dragged into the terminal: one path, or several, each one an attachment rather than a long
-        // string in the box.
-        let paths = inputs::pasted_image_paths(data, &self.cwd);
+        // Files dragged into the terminal or copied in a file manager: each one stands in the input as a short
+        // token, and the model gets its path.
+        let paths = inputs::pasted_paths(data, &self.cwd);
         if !paths.is_empty() {
             let mut tokens = String::new();
             for path in paths {
-                let Ok(bytes) = std::fs::read(&path) else {
-                    continue;
-                };
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let token = self.add_image(log, bytes, &name);
-                if !token.is_empty() {
-                    self.image_paths
-                        .push((self.images.len(), path.display().to_string()));
-                    tokens.push_str(&token);
-                    tokens.push(' ');
+                let shown = path.display().to_string();
+                if inputs::looks_like_image(&path)
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let token = self.add_image(log, bytes, &name);
+                    if !token.is_empty() {
+                        self.image_paths.push((self.images.len(), shown));
+                        tokens.push_str(&token);
+                        tokens.push(' ');
+                        continue;
+                    }
                 }
+                let n = self.files.len() + 1;
+                tokens.push_str(&file_token(n, &shown));
+                tokens.push(' ');
+                self.files.push((n, shown));
             }
             if !tokens.is_empty() {
                 return tokens;
@@ -3263,7 +3278,7 @@ impl Host for Interactive {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
         {
-            self.pastes.push((self.pastes.len() + 1, data.to_string()));
+            // Not stored: nothing in the input stands for it, so it could never be sent or looked at.
             Self::flash(
                 log,
                 self.palette(),
@@ -3339,6 +3354,9 @@ impl Host for Interactive {
         let mut text = text.to_string();
         for (n, body) in &self.pastes {
             text = text.replace(&pasted_token(*n, body), body);
+        }
+        for (n, path) in &self.files {
+            text = text.replace(&file_token(*n, path), &inputs::quote_path(path));
         }
         text
     }
@@ -3521,6 +3539,20 @@ fn paste_body(data: &str) -> String {
         .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
         .collect()
 }
+/// A file pasted by name: `[File #2 report.pdf]`, one editable unit that stands for its path.
+pub(crate) fn file_token(n: usize, path: &str) -> String {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    let shown: String = if name.chars().count() > 28 {
+        name.chars().take(27).collect::<String>() + "…"
+    } else {
+        name
+    };
+    format!("[File #{n} {shown}]")
+}
+
 /// Pasted text longer than this many lines, or than this many characters, stands in the input as one
 /// placeholder instead of a wall of text.
 const PASTE_FOLD_LINES: usize = 4;
@@ -3889,13 +3921,13 @@ fn several_image_paths_in_one_paste_are_all_attached() {
     std::fs::write(&two, b"png").unwrap();
     let quoted = format!("\"{}\"", two.display());
     let text = format!("{}\n{}", one.display(), quoted);
-    assert_eq!(inputs::pasted_image_paths(&text, &dir).len(), 2);
+    assert_eq!(inputs::pasted_paths(&text, &dir).len(), 2);
     // Windows' "Copy as path" writes them quoted, on one line, separated by spaces.
     let q = '"';
     let one_line = format!("{q}{}{q} {q}{}{q}", one.display(), two.display());
-    assert_eq!(inputs::pasted_image_paths(&one_line, &dir).len(), 2);
-    assert!(inputs::pasted_image_paths("one.png and two.png", &dir).is_empty());
-    assert!(inputs::pasted_image_paths("missing.png", &dir).is_empty());
+    assert_eq!(inputs::pasted_paths(&one_line, &dir).len(), 2);
+    assert!(inputs::pasted_paths("one.png and two.png", &dir).is_empty());
+    assert!(inputs::pasted_paths("missing.png", &dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

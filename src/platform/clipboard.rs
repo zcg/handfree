@@ -3,6 +3,166 @@
 //! Each platform reaches its own clipboard tool: PowerShell on Windows, `wl-paste` on Wayland and `xclip` on X11,
 //! the same three FreeHand's `inputs.py` uses. Bytes rather than a path, so the caller has nothing to clean up.
 
+/// What the paste key found on the clipboard.
+pub enum Clipboard {
+    /// Files copied in a file manager, in the order the clipboard lists them.
+    Files(Vec<String>),
+    Text(String),
+    None,
+}
+
+/// The clipboard for the paste key: copied files first (a screenshot copied as a file is an attachment, not a
+/// sentence of file names), then its text, then nothing.
+#[cfg(windows)]
+pub fn read_clipboard() -> Clipboard {
+    use std::process::{Command, Stdio};
+
+    // One run for both answers. `Get-Clipboard -Raw` on copied files hands back bare names, which would be
+    // pasted as a line of file names instead of the files themselves.
+    let script = r#"$ErrorActionPreference='SilentlyContinue'
+$out = [Console]::OpenStandardOutput()
+$files = Get-Clipboard -Format FileDropList
+if ($null -ne $files -and $files.Count -gt 0) {
+  $head = [System.Text.Encoding]::UTF8.GetBytes('F' + [char]10)
+  $out.Write($head, 0, $head.Length)
+  foreach ($f in $files) {
+    $line = [System.Text.Encoding]::UTF8.GetBytes([string]$f.FullName + [char]10)
+    $out.Write($line, 0, $line.Length)
+  }
+} else {
+  $t = Get-Clipboard -Raw
+  if ($null -ne $t) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes('T' + [char]10 + [string]$t)
+    $out.Write($bytes, 0, $bytes.Length)
+  }
+}"#;
+    let mut command = Command::new("powershell");
+    command
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-Command",
+            script,
+        ])
+        .stdin(Stdio::null());
+    match parse_clipboard(run_bounded(command, std::time::Duration::from_secs(5))) {
+        // An older PowerShell may not know the file format at all: the plain text read still answers.
+        Clipboard::None => match read_clipboard_text() {
+            Some(text) if !text.trim().is_empty() => Clipboard::Text(text),
+            _ => Clipboard::None,
+        },
+        answer => answer,
+    }
+}
+
+/// The clipboard for the paste key on Wayland or X11: `text/uri-list` names copied files, plain text is text.
+#[cfg(unix)]
+pub fn read_clipboard() -> Clipboard {
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new("wl-paste");
+    command
+        .args(["--type", "text/uri-list"])
+        .stdin(Stdio::null());
+    if let Some(bytes) = run_bounded(command, std::time::Duration::from_secs(2))
+        && let Some(files) = uri_list_files(&bytes)
+    {
+        return Clipboard::Files(files);
+    }
+    let mut command = Command::new("xclip");
+    command
+        .args(["-selection", "clipboard", "-t", "text/uri-list", "-o"])
+        .stdin(Stdio::null());
+    if let Some(bytes) = run_bounded(command, std::time::Duration::from_secs(2))
+        && let Some(files) = uri_list_files(&bytes)
+    {
+        return Clipboard::Files(files);
+    }
+    match read_clipboard_text() {
+        Some(text) if !text.trim().is_empty() => Clipboard::Text(text),
+        _ => Clipboard::None,
+    }
+}
+
+/// `file://` lines as paths; `None` when the list is empty or names anything else.
+#[cfg(unix)]
+fn uri_list_files(bytes: &[u8]) -> Option<Vec<String>> {
+    let text = String::from_utf8_lossy(bytes);
+    let files: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.strip_prefix("file://"))
+        .map(|path| {
+            let path = path.split_once('\n').map_or(path, |(p, _)| p);
+            percent_decode(path)
+        })
+        .collect();
+    let named = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .count();
+    (named > 0 && files.len() == named).then_some(files)
+}
+
+#[cfg(unix)]
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+        {
+            out.push(value);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The `F`-or-`T` answer the Windows script writes: the files it names, or the text.
+#[cfg(windows)]
+fn parse_clipboard(bytes: Option<Vec<u8>>) -> Clipboard {
+    let Some(bytes) = bytes else {
+        return Clipboard::None;
+    };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let Some((kind, rest)) = text.split_once('\n') else {
+        return Clipboard::None;
+    };
+    match kind.trim_end_matches('\r') {
+        "F" => {
+            let files: Vec<String> = rest
+                .lines()
+                .map(|line| line.trim_end_matches('\r').to_string())
+                .filter(|line| !line.is_empty())
+                .collect();
+            if files.is_empty() {
+                Clipboard::None
+            } else {
+                Clipboard::Files(files)
+            }
+        }
+        "T" => {
+            let text = rest.replace("\r\n", "\n").replace('\r', "\n");
+            if text.trim().is_empty() {
+                Clipboard::None
+            } else {
+                Clipboard::Text(text)
+            }
+        }
+        _ => Clipboard::None,
+    }
+}
+
 /// The image on the clipboard as PNG bytes, or `None` when there is none or it cannot be read.
 #[cfg(windows)]
 pub fn read_clipboard_image() -> Option<Vec<u8>> {
@@ -198,5 +358,49 @@ mod tests {
             }
             None => eprintln!("CLIPTEST no image on the clipboard (or unreadable)"),
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn the_scripts_answer_is_files_or_text() {
+        let files = parse_clipboard(Some(
+            b"F
+C:/a/1.png
+C:/b/2.png
+"
+            .to_vec(),
+        ));
+        match files {
+            Clipboard::Files(paths) => assert_eq!(paths, ["C:/a/1.png", "C:/b/2.png"]),
+            _ => panic!("two files"),
+        }
+        match parse_clipboard(Some(
+            b"T
+first
+second"
+                .to_vec(),
+        )) {
+            Clipboard::Text(text) => assert_eq!(
+                text,
+                "first
+second"
+            ),
+            _ => panic!("text"),
+        }
+        // A blank clipboard is nothing, not an empty paste.
+        assert!(matches!(
+            parse_clipboard(Some(
+                b"T
+  
+"
+                .to_vec()
+            )),
+            Clipboard::None
+        ));
+        assert!(matches!(parse_clipboard(None), Clipboard::None));
     }
 }

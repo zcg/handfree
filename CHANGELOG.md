@@ -3,6 +3,23 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.14] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- `Ctrl+V` with files copied in a file manager no longer pastes their bare names as a sentence: the clipboard's
+  file list is read first. The images among them become `[Image #N]` attachments, and every other file stands in
+  the input as one short `[File #N report.pdf]` token, the way a folded paste does; it expands to the file's path
+  (quoted when it has a space) when the message is sent, so the model reads the file itself. Text and clipboard
+  images are unchanged, and are tried when there are no files.
+- A two-character IME commit no longer has the Enter that follows it taken as part of a paste: an Enter only
+  belongs to a paste when the run holds a line break, a folded block, or forty characters.
+- `Ctrl+V` while searching (Ctrl-F) types into the query instead of the message box.
+- A base64 wall that is refused is no longer kept in memory as a paste nothing can expand, and a session switch
+  drops a half-collected paste with the rest of the old session's state.
+
 ## [0.3.13] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).
