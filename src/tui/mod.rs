@@ -1256,8 +1256,9 @@ struct PasteRun {
     /// Where in the input that verbatim text began. The cursor is not a substitute: the person can move it
     /// while a paste is still arriving, and then the run's text is no longer in front of it.
     start: Option<usize>,
-    /// The input no longer holds the run's text as it was written (edited around it): it is left alone.
-    broken: bool,
+    /// What the run actually put into the input, as the input holds it (tabs widened, control bytes dropped).
+    /// A paste is only taken out when the input still holds exactly this.
+    shown: String,
     last_at: Instant,
     /// Two characters arrived within `PASTE_BURST_GAP`: nobody types this fast.
     burst: bool,
@@ -1287,7 +1288,7 @@ impl PasteRun {
             text: String::new(),
             inserted: 0,
             start: None,
-            broken: false,
+            shown: String::new(),
             last_at: Instant::now(),
             burst: false,
             fold: None,
@@ -1329,7 +1330,7 @@ impl PasteRun {
             text: String::new(),
             inserted: 0,
             start: None,
-            broken: false,
+            shown: String::new(),
             last_at: last,
             burst: false,
             fold: None,
@@ -2077,12 +2078,15 @@ impl<'a> InputArea<'a> {
             self.finish_paste(now);
         }
         self.paste.push_char(c, now);
+        if !self.anchor_run() {
+            return;
+        }
         if self.paste.inserted == 0 {
             self.paste.start = Some(self.buffer.cursor);
         }
         let before = self.buffer.text.len();
         self.buffer.insert_char(c);
-        self.paste.inserted += self.buffer.text.len() - before;
+        self.note_inserted(before);
         if self.paste.is_paste() {
             self.fold_run(now);
         }
@@ -2109,12 +2113,15 @@ impl<'a> InputArea<'a> {
             self.finish_paste(now);
         }
         self.paste.feed(text, now);
+        if !self.anchor_run() {
+            return;
+        }
         if self.paste.inserted == 0 {
             self.paste.start = Some(self.buffer.cursor);
         }
         let before = self.buffer.text.len();
         self.buffer.insert(text);
-        self.paste.inserted += self.buffer.text.len() - before;
+        self.note_inserted(before);
         if self.paste.is_paste() {
             self.fold_run(now);
         }
@@ -2122,18 +2129,53 @@ impl<'a> InputArea<'a> {
 
     /// The run's text out of the input, when the input still holds exactly that at the place it was written.
     /// `None` when the person edited around it: the input is left as it is rather than cut at a guessed spot.
-    fn take_run_text(&mut self) -> Option<String> {
+    /// What the last insert put into the input, recorded as the input holds it.
+    fn note_inserted(&mut self, before: usize) {
+        let after = self.buffer.text.len();
+        if after > before {
+            let at = self.buffer.cursor - (after - before);
+            self.paste
+                .shown
+                .push_str(&self.buffer.text[at..self.buffer.cursor]);
+        }
+        self.paste.inserted += after - before;
+    }
+
+    /// The place the run's text ends in the input, when the input still holds exactly what the run wrote.
+    /// `None` when the person edited around it: the paste stops, and the input is left as it is.
+    fn run_end(&self) -> Option<usize> {
         let start = self.paste.start?;
         let end = start + self.paste.inserted;
-        let text = &self.buffer.text;
-        if self.paste.inserted == 0
-            || end > text.len()
-            || !text.is_char_boundary(start)
-            || !text.is_char_boundary(end)
-        {
-            self.paste.broken = true;
-            return None;
+        (self.paste.inserted > 0
+            && end <= self.buffer.text.len()
+            && self.buffer.text.is_char_boundary(start)
+            && self.buffer.text.is_char_boundary(end)
+            && self.buffer.text.get(start..end) == Some(self.paste.shown.as_str()))
+        .then_some(end)
+    }
+
+    /// A paste keeps writing where it was written: the person moving the cursor mid-paste must not split the
+    /// text into two places. False when the input no longer holds the run, which ends the run.
+    fn anchor_run(&mut self) -> bool {
+        if self.paste.inserted == 0 {
+            return true;
         }
+        match self.run_end() {
+            Some(end) => {
+                self.buffer.cursor = end;
+                true
+            }
+            None => {
+                self.paste.clear();
+                false
+            }
+        }
+    }
+
+    fn take_run_text(&mut self) -> Option<String> {
+        let start = self.paste.start?;
+        let end = self.run_end()?;
+        let text = &self.buffer.text;
         let taken = text[start..end].to_string();
         let mut left = self.buffer.text.clone();
         left.replace_range(start..end, "");
@@ -2376,9 +2418,15 @@ impl<'a> InputArea<'a> {
         if self.paste.active() {
             self.paste.feed("\n", now);
             if self.paste.fold.is_none() {
+                if !self.anchor_run() {
+                    return;
+                }
+                if self.paste.inserted == 0 {
+                    self.paste.start = Some(self.buffer.cursor);
+                }
                 let before = self.buffer.text.len();
                 self.buffer.insert("\n");
-                self.paste.inserted += self.buffer.text.len() - before;
+                self.note_inserted(before);
             }
         } else {
             // The trailing newline of a paste that had already settled: taken, not sent.
@@ -5870,5 +5918,28 @@ mod paste_tests {
         assert!(!rows.is_empty());
         let drawn: String = rows.iter().map(|row| row.text()).collect();
         assert!(drawn.contains("Pasted"), "the token is drawn: {drawn:?}");
+    }
+
+    /// The person moving the cursor while a paste arrives must not leave pieces of it behind: the paste keeps
+    /// writing where it was written, and the placeholder replaces all of it.
+    #[test]
+    fn a_paste_the_cursor_moves_through_is_still_replaced_whole() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        typed(&mut area, "first line\nsecond line\n");
+        // the cursor goes back into the text while the paste is still arriving
+        area.key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()));
+        area.key(KeyEvent::new(KeyCode::Left, KeyModifiers::empty()));
+        typed(&mut area, "third line\nfourth line\nfifth line\nsixth line");
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        area.finish_paste(Instant::now());
+        let text = area.buffer.text.clone();
+        assert!(
+            text.starts_with("[Pasted text #1"),
+            "the whole paste became one token, nothing left over: {text:?}"
+        );
+        assert!(!text.contains("first line"), "no remnant: {text:?}");
     }
 }

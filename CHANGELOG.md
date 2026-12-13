@@ -3,6 +3,16 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.18] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- A paste that arrives while the cursor is moved is replaced whole. The paste now keeps writing where it was
+  written, and it is only taken out of the input when the input still holds exactly what it wrote; before, moving
+  the cursor mid-paste left pieces of the text around the placeholder.
+
 ## [0.3.17] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).
