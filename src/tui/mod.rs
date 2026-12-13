@@ -2138,8 +2138,8 @@ impl<'a> InputArea<'a> {
         let mut changed = false;
         if let Some(n) = self.paste.fold {
             let text = self.paste.text.clone();
-            let lines = self.host.set_paste(n, &text);
-            changed = self.rewrite_placeholder(n, lines);
+            self.host.set_paste(n, &text);
+            changed = self.rewrite_placeholder(n, &text);
             self.last_fold = Some((n, now));
         }
         // A paste of several lines can still be followed by the newline that ended it, in a batch of its own.
@@ -2151,8 +2151,9 @@ impl<'a> InputArea<'a> {
         changed
     }
 
-    /// The placeholder for slot `n`, rewritten with the line count its body ended with.
-    fn rewrite_placeholder(&mut self, n: usize, lines: usize) -> bool {
+    /// The placeholder for slot `n`, rewritten from the body it ended with: its lines, or its characters when it
+    /// is one long line.
+    fn rewrite_placeholder(&mut self, n: usize, body: &str) -> bool {
         let text = self.buffer.text.clone();
         let prefix = format!("[Pasted text #{n} ");
         let Some(at) = text.find(&prefix) else {
@@ -2161,7 +2162,7 @@ impl<'a> InputArea<'a> {
         let Some(len) = pasted_placeholder(&text[at..]) else {
             return false;
         };
-        let fresh = format!("[Pasted text #{n} +{lines} lines]");
+        let fresh = host::pasted_token(n, body);
         if text[at..at + len] == fresh {
             return false;
         }
@@ -5373,10 +5374,6 @@ mod paste_tests {
         }
     }
 
-    fn paste_lines(data: &str) -> usize {
-        data.trim_end_matches('\n').matches('\n').count()
-    }
-
     fn area(host: &mut Folding, log: ScreenLog) -> InputArea<'_> {
         let tmp = std::env::temp_dir().join(format!("handfree-paste-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
@@ -5519,5 +5516,18 @@ mod paste_tests {
             area.host.expand_pastes(&area.buffer.text).trim_end(),
             block.trim_end()
         );
+    }
+
+    /// One long line is called by its characters, not by a line count that would read `+1 lines`.
+    #[test]
+    fn a_single_long_line_is_folded_as_characters() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        typed(&mut area, &"x".repeat(PASTE_FOLD_CHARS + 50));
+        assert!(area.buffer.text.starts_with("[Pasted text #1 "));
+        assert!(area.buffer.text.contains(" characters]"));
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        area.finish_paste(Instant::now());
+        assert!(area.buffer.text.contains(" characters]"));
     }
 }

@@ -3,6 +3,18 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.13] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- A folded paste is named by what it holds from the moment it is folded to the moment it is sent: one long line
+  reads `[Pasted text #N 4096 characters]` instead of turning into `+1 lines` when the paste settled.
+- Image files pasted together are all attached, however the clipboard spells them: several quoted paths on one
+  line, the way Windows' "Copy as path" writes them, as well as one path per line. A paste that is nothing but
+  image paths becomes `[Image #1] [Image #2]` in the input; prose that mentions a picture is left alone.
+
 ## [0.3.12] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).

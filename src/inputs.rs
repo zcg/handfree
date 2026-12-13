@@ -166,6 +166,59 @@ pub fn image_names(text: &str) -> Vec<(String, bool)> {
     found
 }
 
+/// The image files a paste names, when the paste is nothing but paths: a screenshot or a set of them dragged in,
+/// or Windows' `Copy as path` (`"C:.jpg" "C:.jpg"` on one line). Empty when any
+/// part of the text is not one of these files, so prose that mentions a picture is left as prose.
+pub fn pasted_image_paths(text: &str, cwd: &Path) -> Vec<PathBuf> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let quote = matches!(chars[i], '\'' | '"');
+        let mut token = String::new();
+        if quote {
+            let end = chars[i];
+            i += 1;
+            while i < chars.len() && chars[i] != end {
+                token.push(chars[i]);
+                i += 1;
+            }
+            if i >= chars.len() {
+                return Vec::new(); // an unclosed quote: not a bare list of paths
+            }
+            i += 1;
+        } else {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                if chars[i] == '\'' && i + 1 < chars.len() {
+                    token.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if matches!(chars[i], '\'' | '"') {
+                    return Vec::new(); // a quote inside a word is a sentence, not a path
+                }
+                token.push(chars[i]);
+                i += 1;
+            }
+        }
+        if !is_image_name(&token) {
+            return Vec::new();
+        }
+        match existing(&token, cwd) {
+            Some(path) if !paths.contains(&path) => paths.push(path),
+            Some(_) => {}
+            None => return Vec::new(), // named but not here: the text is what the person wanted
+        }
+        if paths.len() > 8 {
+            return Vec::new();
+        }
+    }
+    paths
+}
 /// Image files named in a message. Returns the images that were read, as (path, input_image part), and a note for
 /// each named image that could not be attached.
 pub fn find_images(
@@ -219,20 +272,6 @@ pub fn image_part(data: &[u8]) -> Option<Value> {
         "image_url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(data)),
         "detail": "auto",
     }))
-}
-
-/// The image file that `text` names, when the whole text is one path (a file dragged into the terminal).
-pub fn image_path(text: &str, cwd: &Path) -> Option<PathBuf> {
-    let mut raw = text.trim();
-    let quoted =
-        raw.len() > 1 && raw.starts_with(['\'', '"']) && raw.ends_with(raw.chars().next().unwrap());
-    if quoted {
-        raw = &raw[1..raw.len() - 1];
-    }
-    if raw.contains('\n') || !is_image_name(raw) {
-        return None;
-    }
-    image_file(raw, cwd, !quoted)
 }
 
 /// The project's files for @ completion: `git ls-files` (tracked and untracked, not ignored) in a repository,

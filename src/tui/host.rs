@@ -3233,7 +3233,7 @@ impl Host for Interactive {
         }
         // A file dragged into the terminal: one path, or several, each one an attachment rather than a long
         // string in the box.
-        let paths = image_paths(data, &self.cwd);
+        let paths = inputs::pasted_image_paths(data, &self.cwd);
         if !paths.is_empty() {
             let mut tokens = String::new();
             for path in paths {
@@ -3521,27 +3521,6 @@ fn paste_body(data: &str) -> String {
         .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
         .collect()
 }
-/// The image files a paste names, when every line of it is one path: screenshots dragged in together.
-fn image_paths(text: &str, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if lines.is_empty() || lines.len() > 8 {
-        return Vec::new();
-    }
-    let paths: Vec<std::path::PathBuf> = lines
-        .iter()
-        .filter_map(|line| crate::inputs::image_path(line, cwd))
-        .collect();
-    if paths.len() == lines.len() {
-        paths
-    } else {
-        Vec::new()
-    }
-}
-
 /// Pasted text longer than this many lines, or than this many characters, stands in the input as one
 /// placeholder instead of a wall of text.
 const PASTE_FOLD_LINES: usize = 4;
@@ -3554,7 +3533,7 @@ fn folds_as_paste(text: &str) -> bool {
 
 /// What a folded paste is called in the input: its lines when it has several, its characters when it is one
 /// long line (`[Pasted text #2 4096 characters]`).
-fn pasted_token(n: usize, text: &str) -> String {
+pub(crate) fn pasted_token(n: usize, text: &str) -> String {
     let lines = paste_lines(text);
     if lines > 1 {
         format!("[Pasted text #{n} +{lines} lines]")
@@ -3563,6 +3542,7 @@ fn pasted_token(n: usize, text: &str) -> String {
         format!("[Pasted text #{n} {chars} characters]")
     }
 }
+
 /// Lines in pasted text as an editor counts them: a newline at the end starts no line of its own.
 fn paste_lines(data: &str) -> usize {
     data.trim_end_matches('\n').matches('\n').count() + 1
@@ -3909,9 +3889,13 @@ fn several_image_paths_in_one_paste_are_all_attached() {
     std::fs::write(&two, b"png").unwrap();
     let quoted = format!("\"{}\"", two.display());
     let text = format!("{}\n{}", one.display(), quoted);
-    assert_eq!(image_paths(&text, &dir).len(), 2);
-    assert!(image_paths("one.png and two.png", &dir).is_empty());
-    assert!(image_paths("missing.png", &dir).is_empty());
+    assert_eq!(inputs::pasted_image_paths(&text, &dir).len(), 2);
+    // Windows' "Copy as path" writes them quoted, on one line, separated by spaces.
+    let q = '"';
+    let one_line = format!("{q}{}{q} {q}{}{q}", one.display(), two.display());
+    assert_eq!(inputs::pasted_image_paths(&one_line, &dir).len(), 2);
+    assert!(inputs::pasted_image_paths("one.png and two.png", &dir).is_empty());
+    assert!(inputs::pasted_image_paths("missing.png", &dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
