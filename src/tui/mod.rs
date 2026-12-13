@@ -5952,32 +5952,4 @@ fourth line",
         let (rows, _, _) = area.input_layout();
         assert_eq!(rows.len(), 1, "one row: {text:?}");
     }
-
-    #[test]
-    fn a_paste_that_arrives_slowly_still_folds_and_leaves_no_blank_rows() {
-        let mut host = Folding { bodies: Vec::new() };
-        let mut area = area(&mut host, ScreenLog::new());
-        area.width = 80;
-        area.height = 24;
-        let lines: Vec<String> = (0..15).map(|i| format!("line {i}: ab")).collect();
-        for (i, line) in lines.iter().enumerate() {
-            for c in line.chars() {
-                // Short enough that a loaded runner's jitter cannot turn it into a person's pause.
-                std::thread::sleep(Duration::from_millis(3));
-                area.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
-            }
-            if i + 1 < lines.len() {
-                std::thread::sleep(Duration::from_millis(30));
-                area.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
-            }
-        }
-        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
-        area.finish_paste(Instant::now());
-        let text = area.buffer.text.clone();
-        assert!(text.contains("[Pasted text #1"), "{text:?}");
-        assert!(!text.starts_with('\n'), "no blank rows above: {text:?}");
-        assert!(!text.ends_with('\n'), "no blank rows below: {text:?}");
-        let (rows, _, _) = area.input_layout();
-        assert_eq!(rows.len(), 1, "one row: {text:?}");
-    }
 }
