@@ -1288,6 +1288,14 @@ impl PasteRun {
     }
 
     fn push_char(&mut self, c: char, now: Instant) {
+        if self.text.is_empty() {
+            // A new run: its clock starts with this character, not when the input area was built, and one
+            // character alone is never a burst (there is nothing to compare it with).
+            self.steady = true;
+            self.last_at = now;
+            self.text.push(c);
+            return;
+        }
         let gap = now.duration_since(self.last_at);
         if gap <= PASTE_BURST_GAP {
             self.burst = true;
@@ -1300,6 +1308,12 @@ impl PasteRun {
     }
 
     fn feed(&mut self, text: &str, now: Instant) {
+        if self.text.is_empty() {
+            self.steady = true;
+            self.last_at = now;
+            self.text.push_str(text);
+            return;
+        }
         if now.duration_since(self.last_at) <= PASTE_BURST_GAP {
             self.burst = true;
         }
