@@ -1628,7 +1628,6 @@ impl Interactive {
         area.buffer.reset("");
         area.buffer.set_history(area.history.strings());
         // A press from the old session must not count as the first half of a double press in the new one.
-        area.last_ctrl_c = None;
         area.last_esc = None;
         area.reset_packet();
         area.reset_paste();
@@ -3218,7 +3217,10 @@ impl Host for Interactive {
             replacing = Some(text);
         }
         let source = replacing.as_deref().unwrap_or(data);
+        // A copied block usually ends with the newline that ended its last line: left in, it would put the
+        // cursor on an empty row under the text and leave the box looking blank.
         let body = paste_body(source);
+        let body = body.trim_end_matches('\n').to_string();
         let data = body.as_str();
         // An image copied as a data URL arrives as text; it is an attachment, not a paragraph.
         if let Some(rest) = data.strip_prefix("data:image/")

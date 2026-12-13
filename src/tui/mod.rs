@@ -205,7 +205,7 @@ pub const SHORTCUTS: [(&str, &str); 19] = [
     ("alt+↑ ↓", "your messages"),
     ("ctrl+l", "redraw"),
     ("ctrl+d", "quit"),
-    ("ctrl+c", "clear the input; twice quits"),
+    ("ctrl+c", "stop the model; clear the input"),
 ];
 pub const MENU_ROWS: usize = 8;
 pub const BAR_MIN: usize = 8; // cells: a context bar shorter than this is a percentage instead
@@ -1253,6 +1253,11 @@ struct PasteRun {
     text: String,
     /// Bytes of `text` the input holds verbatim, before the run is folded.
     inserted: usize,
+    /// Where in the input that verbatim text began. The cursor is not a substitute: the person can move it
+    /// while a paste is still arriving, and then the run's text is no longer in front of it.
+    start: Option<usize>,
+    /// The input no longer holds the run's text as it was written (edited around it): it is left alone.
+    broken: bool,
     last_at: Instant,
     /// Two characters arrived within `PASTE_BURST_GAP`: nobody types this fast.
     burst: bool,
@@ -1281,6 +1286,8 @@ impl PasteRun {
         PasteRun {
             text: String::new(),
             inserted: 0,
+            start: None,
+            broken: false,
             last_at: Instant::now(),
             burst: false,
             fold: None,
@@ -1321,6 +1328,8 @@ impl PasteRun {
         *self = PasteRun {
             text: String::new(),
             inserted: 0,
+            start: None,
+            broken: false,
             last_at: last,
             burst: false,
             fold: None,
@@ -1968,7 +1977,6 @@ pub struct InputArea<'a> {
     pub help_page: usize,
     pub flash_text: String,
     pub flash_until: Option<Instant>,
-    last_ctrl_c: Option<Instant>,
     last_esc: Option<Instant>,
     /// The context edit being animated.
     pub slam: Option<meter::Slam>,
@@ -2020,7 +2028,6 @@ impl<'a> InputArea<'a> {
             help_page: 0,
             flash_text: String::new(),
             flash_until: None,
-            last_ctrl_c: None,
             last_esc: None,
             slam: None,
             bar_origin: (0, 12),
@@ -2070,6 +2077,9 @@ impl<'a> InputArea<'a> {
             self.finish_paste(now);
         }
         self.paste.push_char(c, now);
+        if self.paste.inserted == 0 {
+            self.paste.start = Some(self.buffer.cursor);
+        }
         let before = self.buffer.text.len();
         self.buffer.insert_char(c);
         self.paste.inserted += self.buffer.text.len() - before;
@@ -2099,6 +2109,9 @@ impl<'a> InputArea<'a> {
             self.finish_paste(now);
         }
         self.paste.feed(text, now);
+        if self.paste.inserted == 0 {
+            self.paste.start = Some(self.buffer.cursor);
+        }
         let before = self.buffer.text.len();
         self.buffer.insert(text);
         self.paste.inserted += self.buffer.text.len() - before;
@@ -2107,15 +2120,42 @@ impl<'a> InputArea<'a> {
         }
     }
 
+    /// The run's text out of the input, when the input still holds exactly that at the place it was written.
+    /// `None` when the person edited around it: the input is left as it is rather than cut at a guessed spot.
+    fn take_run_text(&mut self) -> Option<String> {
+        let start = self.paste.start?;
+        let end = start + self.paste.inserted;
+        let text = &self.buffer.text;
+        if self.paste.inserted == 0
+            || end > text.len()
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            self.paste.broken = true;
+            return None;
+        }
+        let taken = text[start..end].to_string();
+        let mut left = self.buffer.text.clone();
+        left.replace_range(start..end, "");
+        let cursor = if self.buffer.cursor >= end {
+            self.buffer.cursor - (end - start)
+        } else {
+            start.min(left.len())
+        };
+        self.buffer.restore(&left, cursor);
+        self.paste.inserted = 0;
+        self.paste.start = None;
+        Some(taken)
+    }
+
     /// A confirmed paste: the characters go back out of the input and one placeholder goes in.
     fn fold_run(&mut self, now: Instant) {
         let text = self.paste.text.clone();
-        let end = self.buffer.cursor;
-        let start = end.saturating_sub(self.paste.inserted);
-        let mut left = self.buffer.text.clone();
-        left.replace_range(start..end, "");
-        self.buffer.restore(&left, start);
-        self.paste.inserted = 0;
+        if self.take_run_text().is_none() {
+            // The input no longer holds the run as written: leave what the person has.
+            self.paste.clear();
+            return;
+        }
         let token = self.host.on_paste(&mut self.log, &text);
         if let Some(n) = paste_slot(&token) {
             self.buffer.insert(&token);
@@ -2262,11 +2302,14 @@ impl<'a> InputArea<'a> {
             }
         } else if self.paste.burst && self.paste.inserted > 0 {
             // A short burst is still a paste: the session gets to say what it should be (a path is an image).
-            let end = self.buffer.cursor;
-            let start = end.saturating_sub(self.paste.inserted);
-            let mut left = self.buffer.text.clone();
-            left.replace_range(start..end, "");
-            self.buffer.restore(&left, start);
+            let Some(start) = self.paste.start else {
+                self.paste.clear();
+                return changed;
+            };
+            if self.take_run_text().is_none() {
+                self.paste.clear();
+                return changed;
+            }
             let out = self.host.on_paste(&mut self.log, &text);
             self.buffer.insert(&out);
             changed = true;
@@ -2370,7 +2413,6 @@ impl<'a> InputArea<'a> {
 
     fn text_changed(&mut self) {
         // Typing is a new action: an earlier Ctrl-C or Esc must not count as the first half of a double press.
-        self.last_ctrl_c = None;
         self.last_esc = None;
         self.menu_closed = false;
         self.help = false;
@@ -2442,7 +2484,6 @@ impl<'a> InputArea<'a> {
 
     /// What is sent: the text, kept in the history unless it repeats the last entry.
     fn submit(&mut self) -> Read {
-        self.last_ctrl_c = None;
         self.last_esc = None;
         let text = self.buffer.text.clone();
         if !text.trim().is_empty() {
@@ -2457,23 +2498,22 @@ impl<'a> InputArea<'a> {
 
     /// Esc Esc or Ctrl-C on what is typed: cleared, not lost; ↑ brings it back, as it does a sent message.
     /// Ctrl-C: stop the turn or clear what is typed, and quit on a second press within two seconds.
+    /// Ctrl-C: stops a running turn, as FreeHand's does; with nothing running it clears what is typed. It never
+    /// ends the program - Ctrl-D and `/quit` do that - because a terminal that passes Ctrl-C through is often
+    /// the person reaching for copy, and quitting on a second press cost them the session.
     fn ctrl_c(&mut self) {
-        if self
-            .last_ctrl_c
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
-        {
-            quit_now();
+        if self.host.busy() {
+            if let Some(note) = self.host.interrupt() {
+                self.notice(&note);
+            }
+            return;
         }
-        // Ctrl-C is the input's key: it clears what is typed and never stops the turn (Esc does that). A second
-        // press within two seconds leaves the program.
         if self.buffer.text.is_empty() {
-            self.flash("Ctrl-C again quits", 1.5);
+            self.flash("Nothing to clear · Ctrl-D quits", 1.5);
         } else {
             self.clear_input();
-            self.flash("Cleared · Ctrl-C again quits", 2.0);
+            self.flash("Cleared · ↑ brings it back", 2.0);
         }
-        // Set after clearing: clear_input goes through text_changed, which disarms an earlier pair.
-        self.last_ctrl_c = Some(Instant::now());
     }
 
     fn clear_input(&mut self) {
@@ -4957,14 +4997,19 @@ mod frame_tests {
         area.buffer.insert("hello");
         assert!(area.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
         assert!(area.buffer.text.is_empty());
-        assert!(area.flash_text.contains("Ctrl-C"), "{}", area.flash_text);
+        // A second press is not a way out: Ctrl-D quits, Ctrl-C never does.
+        area.buffer.insert("hello again");
+        assert!(area.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(area.buffer.text.is_empty());
+        assert!(
+            area.done.is_none(),
+            "Ctrl-C twice does not leave the program"
+        );
 
-        area.last_ctrl_c = None;
         area.buffer.insert("hello");
         assert!(area.key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL)));
         assert!(area.buffer.text.is_empty());
 
-        area.last_ctrl_c = None;
         area.buffer.insert("hello");
         assert!(area.key(KeyEvent::new(
             KeyCode::Char(char::from(3)),
@@ -4972,8 +5017,9 @@ mod frame_tests {
         )));
         assert!(area.buffer.text.is_empty());
         assert!(
-            area.input_lines()[0].text().contains("Ctrl-C"),
-            "the flash is drawn in the empty input"
+            area.input_lines()[0].text().contains("Cleared"),
+            "the flash is drawn in the empty input: {:?}",
+            area.input_lines()[0].text()
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -5003,7 +5049,7 @@ mod frame_tests {
     }
 
     #[test]
-    fn ctrl_c_clears_without_stopping_the_turn() {
+    fn ctrl_c_stops_the_running_turn_and_keeps_what_is_typed() {
         let tmp = std::env::temp_dir().join(format!("handfree-ctrl-c-busy-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let mut host = Idle {
@@ -5020,14 +5066,12 @@ mod frame_tests {
             );
             area.buffer.insert("hello");
             assert!(area.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
-            assert!(area.buffer.text.is_empty(), "Ctrl-C clears the input");
-            assert!(
-                area.flash_text.contains("Ctrl-C again"),
-                "{}",
-                area.flash_text
-            );
+            assert_eq!(area.buffer.text, "hello", "what is typed stays");
         }
-        assert!(!host.interrupted, "Ctrl-C must not stop the running turn");
+        assert!(
+            host.interrupted,
+            "Ctrl-C stops the running turn, as FreeHand's does"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5096,9 +5140,7 @@ mod frame_tests {
         );
         area.buffer.insert("hello");
         assert!(area.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
-        assert!(area.last_ctrl_c.is_some());
         assert!(area.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty())));
-        assert!(area.last_ctrl_c.is_none(), "typing starts a new action");
 
         area.buffer.insert("hello");
         assert!(area.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty())));
@@ -5774,5 +5816,59 @@ mod paste_tests {
         std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
         area.finish_paste(Instant::now());
         assert_eq!(area.buffer.text, "[Image #1] and this is more");
+    }
+
+    /// Whatever the console sends, in whatever order: typing, bursts, Enters, edits and a clipboard paste, the
+    /// input must stay a consistent buffer and never panic.
+    #[test]
+    fn a_mix_of_keys_never_panics_and_keeps_the_buffer_consistent() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for step in 0..1500 {
+            let n = next() % 10;
+            let key = match n {
+                0 => KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+                1 => KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()),
+                2 => KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                3 => KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+                4 => KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                5 => KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()),
+                6 => KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()),
+                7 => KeyEvent::new(KeyCode::Left, KeyModifiers::empty()),
+                8 => KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::empty()),
+                _ => KeyEvent::new(KeyCode::Char('中'), KeyModifiers::empty()),
+            };
+            area.key(key);
+            if step % 97 == 0 {
+                area.finish_paste(Instant::now());
+            }
+            assert!(area.buffer.cursor <= area.buffer.text.len());
+            if step % 10 == 0 {
+                let _ = area.input_lines();
+            }
+        }
+    }
+
+    /// A token wider than the pane still draws its text: a blank box is a drawing bug, not a wide token.
+    #[test]
+    fn a_token_wider_than_the_pane_is_still_drawn() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 40;
+        area.height = 24;
+        area.buffer.insert("[Pasted text #1 4096 characters]");
+        let rows = area.input_lines();
+        assert!(!rows.is_empty());
+        let drawn: String = rows.iter().map(|row| row.text()).collect();
+        assert!(drawn.contains("Pasted"), "the token is drawn: {drawn:?}");
     }
 }

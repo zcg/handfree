@@ -3,6 +3,19 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.17] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- Ctrl-C no longer ends the program on a second press, and it now stops a running turn the way FreeHand's does;
+  with nothing running it still clears what is typed. Ctrl-D and `/quit` are the ways out.
+- A paste that arrives while the cursor is moved no longer cuts the input at a guessed place: the run's text is
+  taken out by the place it was written, and an input the person has edited around it is left alone. This was a
+  panic in the frame, which showed as an input box that went blank with the cursor still in it.
+- A paste that ends with the newline of its last line no longer leaves the cursor on an empty row under the text.
+
 ## [0.3.16] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).
