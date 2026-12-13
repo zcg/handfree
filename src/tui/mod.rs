@@ -2174,7 +2174,7 @@ impl<'a> InputArea<'a> {
                 return;
             }
         };
-        self.paste.clear();
+        self.reset_paste();
         let out = self.host.on_paste(&mut self.log, &text);
         self.buffer.insert(&out);
         self.text_changed();
@@ -2270,8 +2270,11 @@ impl<'a> InputArea<'a> {
             let out = self.host.on_paste(&mut self.log, &text);
             self.buffer.insert(&out);
             changed = true;
-            let slot = paste_slot(&out);
-            self.note_paste(start, &out, text.clone(), slot, now);
+            // Only a paste the input still holds as text (or as its own placeholder) can be continued by a
+            // second batch: one that became an attachment is finished, and must not be attached twice.
+            if out == text || paste_slot(&out).is_some() {
+                self.note_paste(start, &out, text.clone(), paste_slot(&out), now);
+            }
         }
         // A paste of several lines can still be followed by the newline that ended it, in a batch of its own.
         // A single line's Enter is the person sending, and is left to do exactly that.
@@ -5756,5 +5759,20 @@ mod paste_tests {
         std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
         area.finish_paste(Instant::now());
         assert_eq!(area.buffer.text, "[Image #1] ");
+    }
+
+    /// A paste that became an attachment is finished: a second batch must not attach it a second time.
+    #[test]
+    fn an_attached_paste_is_not_attached_again_by_a_later_batch() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        typed(&mut area, "C:/x/shot.png");
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        area.finish_paste(Instant::now());
+        assert_eq!(area.buffer.text, "[Image #1] ");
+        typed(&mut area, "and this is more");
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        area.finish_paste(Instant::now());
+        assert_eq!(area.buffer.text, "[Image #1] and this is more");
     }
 }

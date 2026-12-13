@@ -3545,6 +3545,8 @@ pub(crate) fn file_token(n: usize, path: &str) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string());
+    // The token ends at the first `]`: a name with one in it would cut its own token short.
+    let name = name.replace(']', ")");
     let shown: String = if name.chars().count() > 28 {
         name.chars().take(27).collect::<String>() + "…"
     } else {

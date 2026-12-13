@@ -3,6 +3,17 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.16] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Fixed
+
+- A paste that became an attachment is finished: a second batch arriving right behind it no longer attaches the
+  same picture twice.
+- The paste key starts a fresh paste: a burst half collected before it does not leak into what the clipboard held.
+- A file name that contains `]` no longer cuts its own `[File #N name]` token short.
+
 ## [0.3.15] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).
