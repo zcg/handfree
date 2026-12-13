@@ -51,10 +51,9 @@ pub trait Host {
     /// (model and effort, share of the context window, what follows the bar).
     fn footer_parts(&self) -> (String, Option<f64>, String);
     fn interrupt(&mut self) -> Option<String>;
-    /// What pasted text becomes in the input: a placeholder when it is long enough to hide, an image attachment,
-    /// or the text itself. `keys`: the console typed it as key presses, which is a paste by construction, so a
-    /// block of several lines is folded whatever its size.
-    fn on_paste(&mut self, log: &mut ScreenLog, data: &str, keys: bool) -> String;
+    /// What pasted text becomes in the input: a placeholder when it is longer than the box can show, an image
+    /// attachment, or the text itself. One rule for every paste, however it arrived.
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String;
     /// The body of a paste already folded into slot `n`, replaced by `body` as more of it arrives; the line count
     /// it now has. The placeholder in the input is rewritten from that count.
     fn set_paste(&mut self, n: usize, body: &str) -> usize;
@@ -3197,7 +3196,7 @@ impl Host for Interactive {
         Some("Stopped; you can keep typing. The request may still be in flight.".to_string())
     }
 
-    fn on_paste(&mut self, log: &mut ScreenLog, data: &str, keys: bool) -> String {
+    fn on_paste(&mut self, log: &mut ScreenLog, data: &str) -> String {
         // Some terminals hand the program their own clipboard protocol instead of the text. Trust the system
         // clipboard over the packet, and never insert the packet itself.
         let mut replacing: Option<String> = None;
@@ -3292,7 +3291,7 @@ impl Host for Interactive {
             );
             return String::new();
         }
-        if folds_as_paste(data) || (keys && (paste_lines(data) > 1 || data.chars().count() > 40)) {
+        if folds_as_paste(data) {
             let n = self.pastes.len() + 1;
             let token = pasted_token(n, data);
             self.pastes.push((n, data.to_string()));
@@ -3560,8 +3559,8 @@ pub(crate) fn file_token(n: usize, path: &str) -> String {
 
 /// Pasted text longer than this many lines, or than this many characters, stands in the input as one
 /// placeholder instead of a wall of text.
-const PASTE_FOLD_LINES: usize = 4;
-const PASTE_FOLD_CHARS: usize = 600;
+const PASTE_FOLD_LINES: usize = 12;
+const PASTE_FOLD_CHARS: usize = 1200;
 
 /// Whether a paste is long enough to hide behind `[Pasted text #N ...]`.
 fn folds_as_paste(text: &str) -> bool {
@@ -3938,16 +3937,15 @@ fn several_image_paths_in_one_paste_are_all_attached() {
 
 #[test]
 fn a_block_or_a_long_line_is_folded_and_a_short_paste_is_not() {
-    let four = ["line"; 4].join("\n");
-    assert!(
-        !folds_as_paste(&four),
-        "four lines are still text in the box"
-    );
-    let five = ["line"; 5].join("\n");
-    assert!(folds_as_paste(&five), "a fifth line folds");
+    let twelve = ["line"; PASTE_FOLD_LINES].join("
+");
+    assert!(!folds_as_paste(&twelve), "a boxful still shows its text");
+    let thirteen = ["line"; PASTE_FOLD_LINES + 1].join("
+");
+    assert!(folds_as_paste(&thirteen), "one line past it folds");
     assert!(folds_as_paste(&"x".repeat(PASTE_FOLD_CHARS + 1)));
     assert!(!folds_as_paste(&"x".repeat(PASTE_FOLD_CHARS)));
-    assert_eq!(pasted_token(2, &five), "[Pasted text #2 +5 lines]");
+    assert_eq!(pasted_token(2, &thirteen), "[Pasted text #2 +13 lines]");
     assert_eq!(
         pasted_token(3, &"x".repeat(5)),
         "[Pasted text #3 5 characters]"

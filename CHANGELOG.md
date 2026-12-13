@@ -29,6 +29,25 @@ Follows FreeHand 0.1.5 (`c6cf586`).
   the input still holds exactly what it wrote, so a paste can no longer be cut mid-character or leave pieces
   around the placeholder (a frame panic that showed as a blank input box).
 
+## [0.3.18] - 2026-12-13
+
+Follows FreeHand 0.1.5 (`c6cf586`).
+
+### Changed
+
+- One rule decides what is folded, and it is the size of the box: more than twelve lines or twelve hundred
+  characters become one `[Pasted text #N ...]`; anything shorter is shown as text, however it arrived. A few
+  hundred characters typed or dictated stay editable in the box.
+- A paste the console types as keys is held in memory instead of being written into the box and taken back out:
+  it appears once, whole. A long one shows its token as soon as it crosses the rule, and the text grows behind it,
+  so there is no wall of text and no "shrink" from raw text into a placeholder.
+
+### Fixed
+
+- The placeholder never runs into the word before it: a space is added when it would (`CHANGELOG.m [Pasted ...]`).
+- The batch merge that joined a paste's parts is gone; it also swallowed typing that followed a paste within a
+  second.
+
 ## [0.3.17] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).
