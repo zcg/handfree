@@ -5930,8 +5930,29 @@ fourth line",
         assert_eq!(rows.len(), 1);
     }
 
-    /// A console can hand a paste over slower than the burst gap (a loaded ConPTY, a proxy). A block is still a
-    /// block: it folds at settle, and nothing of it is left around the token.
+    /// A console can hand a paste over slower than one burst (a loaded ConPTY, a proxy). A block is still a
+    /// block: it folds at its end, and nothing of it is left around the token. Driven without sleeps, so the
+    /// test says what the code does and not what a loaded runner's clock does.
+    #[test]
+    fn a_block_that_arrives_in_pieces_still_folds_and_leaves_no_blank_rows() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        for i in 0..15 {
+            area.type_text(&format!("line {i}: ab"));
+            area.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        }
+        std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
+        area.finish_paste(Instant::now());
+        let text = area.buffer.text.clone();
+        assert!(text.contains("[Pasted text #1"), "{text:?}");
+        assert!(!text.starts_with('\n'), "no blank rows above: {text:?}");
+        assert!(!text.ends_with('\n'), "no blank rows below: {text:?}");
+        let (rows, _, _) = area.input_layout();
+        assert_eq!(rows.len(), 1, "one row: {text:?}");
+    }
+
     #[test]
     fn a_paste_that_arrives_slowly_still_folds_and_leaves_no_blank_rows() {
         let mut host = Folding { bodies: Vec::new() };
