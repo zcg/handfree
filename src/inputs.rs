@@ -1,5 +1,6 @@
 //! What the person types: slash-command and @file completion, image paths in a message, and `!command`.
 
+use crate::attachments;
 use crate::export;
 use crate::platform;
 use base64::Engine;
@@ -232,13 +233,15 @@ pub fn quote_path(path: &str) -> String {
     }
 }
 
-/// Image files named in a message. Returns the images that were read, as (path, input_image part), and a note for
-/// each named image that could not be attached.
+/// Image files named in a message. Returns the prepared bytes, as (path, bytes to send), and a note for each
+/// named image that could not be attached. The bytes are prepared here so that sending never reopens the
+/// unoptimized file, and a picture pasted and a picture named end up the same size.
 pub fn find_images(
     text: &str,
     cwd: &Path,
-    max_bytes: usize,
-) -> (Vec<(PathBuf, Value)>, Vec<String>) {
+    limit: usize,
+    remaining: usize,
+) -> (Vec<(PathBuf, Vec<u8>)>, Vec<String>) {
     let mut images = Vec::new();
     let mut problems = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
@@ -250,25 +253,19 @@ pub fn find_images(
             continue;
         }
         seen.push(path.clone());
-        let Ok(data) = std::fs::read(&path) else {
-            continue;
-        };
-        let part = if data.len() <= max_bytes {
-            image_part(&data)
-        } else {
-            None
-        };
-        match part {
-            Some(part) => images.push((path, part)),
-            None => problems.push(format!(
-                "{} was not attached ({})",
-                path.display(),
-                if data.len() > max_bytes {
-                    "too large"
-                } else {
-                    "not a valid image"
-                }
-            )),
+        if images.len() >= remaining {
+            problems.push(format!(
+                "Only {} images can be attached per message.",
+                attachments::IMAGES_MAX
+            ));
+            break;
+        }
+        match attachments::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|data| attachments::prepare(data, limit))
+        {
+            Ok(data) => images.push((path, data)),
+            Err(why) => problems.push(format!("{} was not attached ({why})", path.display())),
         }
     }
     (images, problems)

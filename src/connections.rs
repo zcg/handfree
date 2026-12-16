@@ -397,6 +397,14 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchErr
                 let ok = is_int(value) && (1..=100_000_000).contains(&value.as_i64().unwrap_or(0));
                 require(ok, &format!("Invalid {key} token limit."), 400)?;
             }
+            "image_max_bytes" => {
+                // The same window the page offers: below the smallest useful copy, above the envelope.
+                let ok = is_int(value)
+                    && (crate::attachments::OUTPUT_MIN as i64
+                        ..=crate::attachments::OUTPUT_MAX as i64)
+                        .contains(&value.as_i64().unwrap_or(-1));
+                require(ok, "Invalid image byte limit.", 400)?;
+            }
             "model_options" => {
                 let Some(options) = value.as_object().filter(|o| o.len() <= 200) else {
                     return Err(WorkbenchError::new(
@@ -407,6 +415,7 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchErr
                 let allowed = [
                     "context_window",
                     "max_output_tokens",
+                    "image_max_bytes",
                     "reasoning_effort",
                     "request_extra",
                     "service_tier",

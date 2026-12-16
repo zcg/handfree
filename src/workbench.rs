@@ -746,7 +746,7 @@ fn full_match_name(text: &str, first: impl Fn(char) -> bool, rest: impl Fn(char)
     chars.next().is_some_and(&first) && chars.all(rest)
 }
 
-const ADVANCED: [&str; 25] = [
+const ADVANCED: [&str; 26] = [
     "provider",
     "model",
     "api_base",
@@ -765,6 +765,7 @@ const ADVANCED: [&str; 25] = [
     "compaction",
     "context_window",
     "max_output_tokens",
+    "image_max_bytes",
     "model_options",
     "service_tier",
     "web_theme",
@@ -2213,7 +2214,9 @@ impl Workbench {
                             && truthy(data.get("upstream").unwrap_or(&Value::Null))
                         {
                             let remote = crate::export::pystr(&data["upstream"]);
-                            if !git(&root, &["remote"], 20)?.lines().any(|l| l == remote) {
+                            if !git(&root, &["remote"], 20)?.lines().any(|l| l == remote)
+                                || remote.starts_with('-')
+                            {
                                 return Err(WorkbenchError::new(
                                     "Choose a configured remote.",
                                     400,
@@ -2226,7 +2229,9 @@ impl Workbench {
                                 !branch.is_empty(),
                                 "Switch to a branch before setting its upstream.",
                             )?;
-                            extra = vec!["--set-upstream".into(), remote, branch];
+                            require(!branch.starts_with('-'), "Invalid branch name.")?;
+                            // `--` before the names, so neither is read as a flag of `git push`.
+                            extra = vec!["--set-upstream".into(), "--".into(), remote, branch];
                         }
                         let mut args = vec![operation.to_string()];
                         args.extend(extra);

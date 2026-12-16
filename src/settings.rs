@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
-const USER_SETTINGS: [&str; 23] = [
+const USER_SETTINGS: [&str; 24] = [
     "model",
     "reasoning_effort",
     "api_base",
@@ -33,13 +33,14 @@ const USER_SETTINGS: [&str; 23] = [
     "progress_updates",
     "next_question",
     "send_reasoning",
+    "image_max_bytes",
     "context_window",
     "max_output_tokens",
     "model_options",
     "service_tier",
     "extra_skill_roots",
 ];
-pub const PROVIDER_SETTINGS: [&str; 9] = [
+pub const PROVIDER_SETTINGS: [&str; 10] = [
     "model",
     "api_base",
     "auth",
@@ -47,11 +48,12 @@ pub const PROVIDER_SETTINGS: [&str; 9] = [
     "request_extra",
     "context_window",
     "max_output_tokens",
+    "image_max_bytes",
     "model_options",
     "service_tier",
 ];
 /// What a connection profile (`connections` in config.json) records of the flat settings.
-pub const CONNECTION_SETTINGS: [&str; 12] = [
+pub const CONNECTION_SETTINGS: [&str; 13] = [
     "provider",
     "gateway",
     "reasoning_effort",
@@ -62,6 +64,7 @@ pub const CONNECTION_SETTINGS: [&str; 12] = [
     "request_extra",
     "context_window",
     "max_output_tokens",
+    "image_max_bytes",
     "model_options",
     "service_tier",
 ];
@@ -470,6 +473,7 @@ pub fn new_config(
         "reasoning_effort",
         "context_window",
         "max_output_tokens",
+        "image_max_bytes",
         "request_extra",
     ] {
         let v = overrides

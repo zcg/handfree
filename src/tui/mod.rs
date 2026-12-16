@@ -14,7 +14,8 @@ use crate::inputs::FileIndex;
 use crate::meter::{self, Kind};
 use crate::style::{self, Palette};
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use crossterm::{cursor, queue, style as ct, terminal};
 use std::collections::HashSet;
@@ -56,15 +57,19 @@ pub fn tui_live(live: bool) {
 /// of text. Handfree never wants paste events, so it turns the mode off whatever it inherited, then enables
 /// the normal bracketed paste it does understand.
 ///
-/// Keyboard reporting is the same kind of inherited mode. Unix terminals that speak the Kitty keyboard protocol
-/// get crossterm's push/pop pair, so Ctrl-C and Esc arrive as keys rather than CSI-u text. Crossterm's Windows
-/// console backend does not implement that protocol, so there the inherited state is cleared instead: a previous
-/// program that died after enabling it would otherwise turn every Ctrl-C into the literal characters `[99;5u`.
+/// Keyboard reporting is the same kind of inherited mode. Terminals that speak the Kitty keyboard protocol get
+/// crossterm's push/pop pair, so Ctrl-C and Esc arrive as keys rather than CSI-u text, and a modified key keeps
+/// its modifier. Windows needs it too now: with bracketed paste on, the input arrives as a VT stream, where Enter
+/// and Shift+Enter are the same carriage return unless the protocol reports the modifier - without this,
+/// Shift+Enter sent instead of breaking the line. The inherited state is cleared first on Windows
+/// (`KEYBOARD_RESET`), so a previous program that died after enabling the protocol cannot leave every Ctrl-C as
+/// the literal characters `[99;5u`.
 fn enter_terminal(out: &mut impl Write) -> std::io::Result<()> {
     out.write_all(b"[?5522l")?;
     #[cfg(windows)]
     out.write_all(KEYBOARD_RESET)?;
-    #[cfg(unix)]
+    // crossterm's push writes `ESC[>1u`; our fork makes it reach Windows too (the branch's own command
+    // refused there). With it, the terminal reports a modified key, so Shift+Enter is a line break, not a send.
     queue!(
         out,
         event::PushKeyboardEnhancementFlags(
@@ -78,6 +83,32 @@ fn enter_terminal(out: &mut impl Write) -> std::io::Result<()> {
         terminal::Clear(terminal::ClearType::All),
         cursor::Hide
     )
+}
+
+/// A diagnostic, off unless `HANDFREE_KEYLOG` names a file: what the terminal layer actually delivered (each key,
+/// each paste, a submit, a message put back) so an input bug is read off a log instead of guessed at.
+fn klog(line: &str) {
+    let Ok(path) = std::env::var("HANDFREE_KEYLOG") else {
+        return;
+    };
+    use std::io::Write;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[{ms}] {line}");
+    }
+}
+
+/// What a text looks like in the log: escaped, so a line break shows as a backslash-n, and cut short.
+fn preview(text: &str) -> String {
+    let cut: String = text.chars().take(80).collect();
+    format!("{cut:?}")
 }
 
 /// Queues the way out of raw mode and the alternate screen. Split out so the order can be checked without exiting.
@@ -1114,6 +1145,11 @@ impl ScreenLog {
 
     pub fn press(&mut self, row: usize, col: usize) {
         let at = (self.top + row, col);
+        if at.0 >= self.count() {
+            // A row the log does not reach — cleared space above the input on a short log: nothing to select.
+            self.sel = None;
+            return;
+        }
         let last = self.pressed;
         self.pressed = (Instant::now(), at);
         self.sel = Some((at, at));
@@ -1171,7 +1207,9 @@ impl ScreenLog {
         let Some(sel) = self.ordered() else {
             return String::new();
         };
-        let mut out: Vec<String> = Vec::new();
+        // A soft wrap is one source line drawn on two rows: copying it must give the text as it was written,
+        // not one line per row of the pane (upstream's "copy a mouse selection as the text was written").
+        let mut drawn: Vec<(String, usize)> = Vec::new();
         for n in sel.0.0..=sel.1.0.min(self.lines.len().saturating_sub(1)) {
             let text = self.plain(n);
             let gutter = GUTTER
@@ -1180,7 +1218,25 @@ impl ScreenLog {
                 .map_or(0, |g| style::width(g));
             let start = (if n == sel.0.0 { sel.0.1 } else { 0 }).max(gutter);
             let end = if n == sel.1.0 { sel.1.1 } else { usize::MAX };
-            out.push(style::cells(&text, start, end).trim_end().to_string());
+            let source = self.row_source.get(n).copied().unwrap_or(n);
+            drawn.push((style::cells(&text, start, end).to_string(), source));
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (i, (piece, source)) in drawn.iter().enumerate() {
+            // Only the last row of a source line loses its trailing space; inside one it may be the word break.
+            let continues = drawn.get(i + 1).is_some_and(|(_, next)| next == source);
+            let piece = if continues {
+                piece.clone()
+            } else {
+                piece.trim_end().to_string()
+            };
+            let joined = drawn
+                .get(i.wrapping_sub(1))
+                .is_some_and(|(_, before)| i > 0 && before == source);
+            match out.last_mut() {
+                Some(line) if joined => line.push_str(&piece),
+                _ => out.push(piece),
+            }
         }
         if out.len() > 1 {
             // textwrap.dedent: the common leading whitespace goes
@@ -1233,12 +1289,13 @@ const PASTE_FOLD_CHARS: usize = 1200;
 /// The most one paste may carry. Past this the console is typing something no message could send, and holding
 /// it would only cost memory.
 const PASTE_MAX_BYTES: usize = 8 * 1024 * 1024;
-/// Characters per second that make a run a paste: a fast hand reaches ten, a console a hundred or more.
-const PASTE_RATE: f64 = 80.0;
-/// Below this many characters a run is a person's keys, whatever the rate.
-const PASTE_RATE_MIN_CHARS: f64 = 8.0;
-/// How long after a paste was folded an Enter is still taken as its trailing newline.
-const PASTE_ENTER_CARRY: Duration = Duration::from_millis(400);
+/// How long after a paste ended an Enter is still taken as its trailing newline: only the batch that follows
+/// the last character of a paste can carry it, and a person who pastes and then presses Enter wants to send.
+const PASTE_ENTER_CARRY: Duration = Duration::from_millis(80);
+/// How soon after a run's last character its newline can arrive and still be the paste's own. A console hands a
+/// pasted line break over with the line; a person's Enter comes after a pause, however fast they type — this is
+/// what tells a typed block apart from the word an input method just committed.
+const PASTE_LINE_GAP: Duration = Duration::from_millis(40);
 
 /// A run of characters that arrived faster than a person types.
 ///
@@ -1261,6 +1318,9 @@ struct PasteRun {
     last_at: Instant,
     /// Two characters arrived within `PASTE_BURST_GAP`: nobody types this fast.
     burst: bool,
+    /// Whether *this* character came on the heels of the last one. `burst` stays true for the rest of a run, so it
+    /// cannot tell "still arriving" from "the person has started typing again"; this can.
+    tight: bool,
     /// When the run began, for the rate at which its characters arrive.
     started: Instant,
     /// The placeholder the run was folded into, once it was long enough.
@@ -1278,6 +1338,7 @@ impl PasteRun {
             shown: String::new(),
             last_at: Instant::now(),
             burst: false,
+            tight: false,
             started: Instant::now(),
             fold: None,
             full: false,
@@ -1297,7 +1358,8 @@ impl PasteRun {
             self.text.push(c);
             return;
         }
-        if now.duration_since(self.last_at) <= PASTE_BURST_GAP {
+        self.tight = now.duration_since(self.last_at) <= PASTE_BURST_GAP;
+        if self.tight {
             self.burst = true;
         }
         self.text.push(c);
@@ -1311,7 +1373,8 @@ impl PasteRun {
             self.text.push_str(text);
             return;
         }
-        if now.duration_since(self.last_at) <= PASTE_BURST_GAP {
+        self.tight = now.duration_since(self.last_at) <= PASTE_BURST_GAP;
+        if self.tight {
             self.burst = true;
         }
         self.text.push_str(text);
@@ -1321,9 +1384,13 @@ impl PasteRun {
     /// Whether it is already certainly a paste the session will fold: the same measure it folds by (a trailing
     /// newline starts no line of its own), so folding early and folding at the end agree.
     fn is_paste(&self) -> bool {
-        self.burst
-            && (self.text.chars().count() > PASTE_FOLD_CHARS
-                || paste_lines(&self.text) > PASTE_FOLD_LINES)
+        self.burst && self.is_block()
+    }
+
+    /// Whether the run has grown past what the input shows as text: more than twelve lines or twelve hundred
+    /// characters, however the characters arrived. Size alone says a block is a block, whatever its speed.
+    fn is_block(&self) -> bool {
+        self.text.chars().count() > PASTE_FOLD_CHARS || paste_lines(&self.text) > PASTE_FOLD_LINES
     }
 
     fn clear(&mut self) {
@@ -1335,6 +1402,7 @@ impl PasteRun {
             shown: String::new(),
             last_at: last,
             burst: false,
+            tight: false,
             started: Instant::now(),
             fold: None,
             full: false,
@@ -1344,7 +1412,29 @@ impl PasteRun {
 
 /// Lines in pasted text as an editor counts them: a newline at the end starts no line of its own.
 fn paste_lines(text: &str) -> usize {
-    text.trim_end_matches('\n').matches('\n').count() + 1
+    // A console hands a pasted line break over as a carriage return as often as a line feed, and Windows hands a
+    // paste over with CR: counted here as one break, so a block pasted with CR newlines still folds by its lines.
+    // (CR LF is one break, not two.) A break at the very end starts no line of its own.
+    let mut lines = 1;
+    let mut after_cr = false;
+    for c in text.trim_end_matches(['\r', '\n']).chars() {
+        match c {
+            '\r' => {
+                if !after_cr {
+                    lines += 1;
+                }
+                after_cr = true;
+            }
+            '\n' => {
+                if !after_cr {
+                    lines += 1;
+                }
+                after_cr = false;
+            }
+            _ => after_cr = false,
+        }
+    }
+    lines
 }
 
 /// The slot number of a `[Pasted text #N +L lines]` token.
@@ -1780,28 +1870,48 @@ impl InputBuffer {
     }
 
     pub fn history_up(&mut self) {
-        self.history_step(1);
+        self.history_step(1, &keep_all);
         self.goal = None;
     }
 
     pub fn history_down(&mut self) {
-        self.history_step(-1);
+        self.history_step(-1, &keep_all);
         self.goal = None;
     }
 
-    fn history_step(&mut self, older: isize) {
+    /// The wheel's history: what the person wrote, never the `/command` between them.
+    ///
+    /// A wheel notch is a glance back, and a command name is not what a glance is looking for — the wheel used to
+    /// stop on `/model`, `/help` and the rest, which is what made scrolling the input look broken.
+    pub fn history_wheel(&mut self, older: isize) {
+        self.history_step(older, &keep_message);
+        self.goal = None;
+    }
+
+    fn history_step(&mut self, older: isize, keep: &dyn Fn(&str) -> bool) {
         if self.history.is_empty() {
             return;
         }
         if self.at.is_none() {
             self.typed = self.text.clone();
         }
-        let at = match self.at {
-            None if older > 0 => 0,
+        let last = self.history.len() as isize - 1;
+        let step = older.signum();
+        let mut at = match self.at {
+            None if step > 0 => -1,
             None => return,
-            Some(at) => at as isize + older,
+            Some(at) => at as isize,
         };
-        let at = at.clamp(-1, self.history.len() as isize - 1);
+        // One kept entry at a time; -1 is the draft being written, which a walk down always comes back to.
+        loop {
+            at += step;
+            if at < -1 || at > last {
+                return; // at the end of what this walk may show: the input stays as it is
+            }
+            if at == -1 || keep(&self.history[at as usize]) {
+                break;
+            }
+        }
         self.at = if at < 0 { None } else { Some(at as usize) };
         let text = match self.at {
             Some(i) => self.history[i].clone(),
@@ -1811,6 +1921,26 @@ impl InputBuffer {
         self.cursor = self.text.len();
         self.goal = None;
     }
+}
+
+/// The byte where the character holding `at` begins: slicing at a byte inside a character would panic.
+fn char_start(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Every entry of the history: the walk ↑ and ↓ make.
+fn keep_all(_: &str) -> bool {
+    true
+}
+
+/// The entries the wheel walks: what the person wrote, never a `/command` or a blank line.
+fn keep_message(entry: &str) -> bool {
+    let trimmed = entry.trim_start();
+    !trimmed.is_empty() && !trimmed.starts_with('/')
 }
 
 /// Typed and pasted text as the editor keeps it: a tab becomes four spaces and other control characters are
@@ -1992,6 +2122,12 @@ pub struct InputArea<'a> {
     bar_drawn: Option<(usize, usize, usize, usize, usize)>,
     /// Where the scrollbar is being dragged, if it is: the row inside the thumb the pointer took hold of.
     bar_grab: Option<usize>,
+    /// A drag inside the box: the byte the press landed on and the byte the pointer is at now. Selecting here is
+    /// how a person takes a sentence back out of the input without leaving the interface.
+    sel: Option<(usize, usize)>,
+    /// Where the box was drawn, as (first screen row, first row of its text, rows shown). `None` before the first
+    /// frame.
+    input_drawn: Option<(usize, usize, usize)>,
     /// What the key that ended the read returned.
     done: Option<Read>,
 }
@@ -2036,6 +2172,8 @@ impl<'a> InputArea<'a> {
             width: 80,
             height: 24,
             bar_grab: None,
+            sel: None,
+            input_drawn: None,
             bar_drawn: None,
             done: None,
         }
@@ -2088,10 +2226,10 @@ impl<'a> InputArea<'a> {
     /// in memory and the input is left alone, so a paste never flashes as raw text on its way to one token.
     fn hold_or_type(&mut self, c: char) {
         if self.paste.burst {
-            self.hide_shown();
             // Long enough to fold: the token goes in at once and the text grows behind it, so a paste never
             // shows as a wall of text and never waits for its end to be told apart.
             if self.paste.fold.is_none() && self.paste.is_paste() {
+                self.hide_shown();
                 let text = self.paste.text.clone();
                 let out = self.host.on_paste(&mut self.log, &text);
                 if let Some(n) = paste_slot(&out) {
@@ -2100,6 +2238,34 @@ impl<'a> InputArea<'a> {
                     self.paste.start = Some(at);
                     self.paste.fold = Some(n);
                 }
+                return;
+            }
+            // A folded run stays behind its token while its characters keep arriving together. A key that comes
+            // after a pause is the person typing again: the token's text is already safe, so the run ends here
+            // and this character lands after the token — before, it was folded into a body nobody could see.
+            if self.paste.fold.is_some() {
+                if self.paste.tight {
+                    self.hide_shown();
+                    return;
+                }
+                self.settle_paste(Instant::now());
+            }
+        } else if self.paste.fold.is_some() {
+            // A run handed over slowly that has already folded (a loaded console, a proxy): its characters join
+            // the body behind the token, so no line of it walks into the box.
+            return;
+        } else if self.paste.is_block() {
+            // A block a console hands over slower than a burst is folded the moment it crosses the rule — twelve
+            // lines or twelve hundred characters — not at its end. Before, every line of a big paste walked into
+            // the box one key at a time and only folded once the whole thing had arrived.
+            self.hide_shown();
+            let text = self.paste.text.clone();
+            let out = self.host.on_paste(&mut self.log, &text);
+            if let Some(n) = paste_slot(&out) {
+                let at = self.buffer.cursor;
+                self.insert_at(at, &out);
+                self.paste.start = Some(at);
+                self.paste.fold = Some(n);
             }
             return;
         }
@@ -2177,7 +2343,7 @@ impl<'a> InputArea<'a> {
     fn paste_newline(&mut self, now: Instant) {
         if self.paste.active() {
             self.paste.push_char('\n', now);
-            if !self.paste.burst {
+            if !self.paste.burst && self.paste.fold.is_none() {
                 // A person's Enter, inside a run of their own typing: counted
                 // with the characters, or the run no longer matches the input.
                 let before = self.buffer.text.len();
@@ -2300,11 +2466,26 @@ impl<'a> InputArea<'a> {
 
     /// A run that has gone quiet: a paste is written now, whole; typing has already been written.
     fn finish_paste(&mut self, now: Instant) -> bool {
-        if !self.paste.active() {
-            return false;
-        }
         if now.duration_since(self.paste.last_at) < PASTE_SETTLE {
             return false; // more of it is still on its way
+        }
+        let changed = self.settle_paste(now);
+        if changed {
+            klog(&format!(
+                "SETTLE box_len={} box={} run_text_len={}",
+                self.buffer.text.len(),
+                preview(&self.buffer.text),
+                self.paste.text.len()
+            ));
+        }
+        changed
+    }
+
+    /// The run is over: written out, folded, or left where the person put it. `finish_paste` waits for the run to
+    /// go quiet; a key that proves the person is typing again calls this at once.
+    fn settle_paste(&mut self, now: Instant) -> bool {
+        if !self.paste.active() {
+            return false;
         }
         let mut changed = false;
         // A console that hands a paste over slowly is past its keep-alive speed, not a person typing a
@@ -2327,9 +2508,12 @@ impl<'a> InputArea<'a> {
                 .start
                 .unwrap_or(self.buffer.cursor)
                 .min(self.buffer.text.len());
-            // What a slow console already wrote into the input goes back out; a burst wrote nothing.
-            if self.paste.inserted > 0 {
-                self.take_run_text();
+            // What a slow console — or the echo above — already wrote into the input goes back out. When the
+            // person edited around the run while it arrived, their text stays exactly where they left it and the
+            // run is not written a second time.
+            if self.paste.inserted > 0 && self.take_run_text().is_none() {
+                self.paste.clear();
+                return changed;
             }
             let out = self.host.on_paste(&mut self.log, &text);
             self.insert_at(start, &out);
@@ -2343,19 +2527,30 @@ impl<'a> InputArea<'a> {
     }
 
     /// Whether this Enter belongs to a paste rather than to the person.
-    /// Whether this Enter belongs to a paste rather than to the person: a run that arrived at a rate no hand
-    /// reaches is a paste, and its line break is a new line of that text.
-    fn paste_takes_enter(&self, now: Instant) -> bool {
+    ///
+    /// Only a run that has already folded into a placeholder, or one long enough that its text could be nothing
+    /// but a paste, takes the Enter as its own line break. Speed alone is not enough: an input method commits a
+    /// word at machine speed too, and taking that Enter away is what made a Chinese sentence impossible to send.
+    fn paste_takes_enter(&mut self, now: Instant) -> bool {
         if self.paste.active() {
-            let chars = self.paste.text.chars().count() as f64;
-            let seconds = self.paste.started.elapsed().as_secs_f64().max(0.001);
-            // A keystroke or two is a person whatever its timing; a block arriving at machine speed is a paste.
-            if chars >= PASTE_RATE_MIN_CHARS && chars / seconds >= PASTE_RATE {
+            // A folded run, or one already grown into a block, is a paste whatever speed it arrived at: its line
+            // break is a new line of the text, never a send. (A slow block would otherwise submit half a message
+            // the moment an Enter landed mid-paste.)
+            if self.paste.fold.is_some() || self.paste.is_block() {
                 return true;
+            }
+            if self.paste.burst {
+                // The console types a pasted line break right after the line; a person pauses before pressing Enter.
+                let on_its_heels = now.duration_since(self.paste.last_at) <= PASTE_LINE_GAP;
+                if on_its_heels {
+                    return true;
+                }
             }
         }
         // A console may hand over the newline that ended a paste in a batch of its own, after the text settled.
+        // One Enter only: the next one is the person's, even if it comes soon.
         self.enter_carry
+            .take()
             .is_some_and(|at| now.duration_since(at) <= PASTE_ENTER_CARRY)
     }
 
@@ -2384,8 +2579,10 @@ impl<'a> InputArea<'a> {
     }
 
     fn text_changed(&mut self) {
-        // Typing is a new action: an earlier Ctrl-C or Esc must not count as the first half of a double press.
+        // Typing is a new action: an earlier Ctrl-C or Esc must not count as the first half of a double press,
+        // and a selection of the old text means nothing against the new.
         self.last_esc = None;
+        self.sel = None;
         self.menu_closed = false;
         self.help = false;
         let before = self.buffer.text[..self.buffer.cursor].to_string();
@@ -2465,6 +2662,17 @@ impl<'a> InputArea<'a> {
                 self.buffer.append_history(&kept);
             }
         }
+        // The message is taken out of the box the moment it is handed over: sending it must leave the input empty,
+        // not keep the text there until the next prompt happens to reset it. A path that cannot send (unsigned in,
+        // queued, an image mid-turn) sets `prefill` and puts it back on the next prompt, so nothing is lost by
+        // clearing here; the paste carry goes too, so a paste's tail cannot land in a box that was just emptied.
+        klog(&format!(
+            "SUBMIT bytes={} text={}",
+            text.len(),
+            preview(&text)
+        ));
+        self.buffer.reset("");
+        self.reset_paste();
         Read::Text(text)
     }
 
@@ -2506,6 +2714,11 @@ impl<'a> InputArea<'a> {
 
     /// Put `text` in the input, before whatever is being typed there.
     pub fn give_back(&mut self, text: &str) {
+        klog(&format!(
+            "GIVE_BACK bytes={} text={}",
+            text.len(),
+            preview(text)
+        ));
         let typed = self.buffer.text.clone();
         let joined = if typed.trim().is_empty() {
             text.to_string()
@@ -2544,7 +2757,14 @@ impl<'a> InputArea<'a> {
     /// Read one message: draws the screen, takes the keys, and returns what ended it. The host's turn runs in a
     /// thread of its own meanwhile, so what it prints goes to the log while this waits.
     pub fn read(&mut self, prefill: &str) -> Read {
+        klog(&format!(
+            "READ prefill_bytes={} prefill={}",
+            prefill.len(),
+            preview(prefill)
+        ));
         self.buffer.reset(prefill);
+        // A new message starts with nothing carried over from the last one: no half-seen run, no paste's newline.
+        self.reset_paste();
         self.menu_closed = false;
         self.help = false;
         self.text_changed();
@@ -2711,8 +2931,10 @@ impl<'a> InputArea<'a> {
         self.bar_grab.take().is_some()
     }
 
-    /// The wheel over the input block: one notch is one history entry, older for a notch up, as ↑ and ↓ are. With
-    /// the `/` or `@` menu open it moves through the menu instead, which is the other list the input shows.
+    /// The wheel over the input block: one notch is one message back, older for a notch up. Only what the person
+    /// wrote is walked — a `/command` in the history is stepped over, so the wheel never stops on one; ↑ and ↓
+    /// still take every entry, a command included. With the `/` or `@` menu open the wheel moves through the
+    /// menu instead, which is the other list the input shows.
     /// One wheel notch at screen row `row`: the log when the pointer is over it, the input's history when it is
     /// over the input block. The two never move each other.
     pub fn wheel_at(&mut self, row: usize, _col: usize, up: bool) {
@@ -2731,12 +2953,69 @@ impl<'a> InputArea<'a> {
             }
             return;
         }
-        if older > 0 {
-            self.buffer.history_up();
-        } else {
-            self.buffer.history_down();
-        }
+        self.buffer.history_wheel(older);
         self.text_changed();
+    }
+
+    /// One mouse event: the wheel, the scrollbar, and a selection in the log or in the box.
+    fn mouse(&mut self, m: MouseEvent) -> bool {
+        if !self.host.mouse_capture() {
+            return false;
+        }
+        let (col, row) = (m.column as usize, m.row as usize);
+        let input_top = self.input_top();
+        // Two scrollable things share the screen, so the pointer says which one the wheel is for: over the
+        // log it moves through what has been printed, over the input block it walks the input's history.
+        let over_log = row < input_top;
+        match m.kind {
+            MouseEventKind::ScrollUp if over_log => self.log.scroll(3),
+            MouseEventKind::ScrollDown if over_log => self.log.scroll(-3),
+            MouseEventKind::ScrollUp => self.wheel_at(row, col, true),
+            MouseEventKind::ScrollDown => self.wheel_at(row, col, false),
+            // The scrollbar wins on its columns: a press on the thumb holds it, a press on the track puts
+            // it there by its middle. Anywhere else the press and drag are a selection.
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !self.bar_press(row, col) {
+                    if over_log {
+                        self.sel = None;
+                        self.log.press(row, col);
+                    } else {
+                        // A press in the box starts selecting what is written there, as one in the log does.
+                        let span = self.input_span();
+                        if row >= span.0 && row < span.1 {
+                            let at = self.input_pointer(span, row, col);
+                            self.sel = Some((at, at));
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.bar_grab.is_some() {
+                    let before = self.log.offset;
+                    self.bar_drag(row);
+                    if self.log.offset == before {
+                        // The pointer is still inside the same row the thumb already covers.
+                        return false;
+                    }
+                } else if let Some((anchor, _)) = self.sel {
+                    let span = self.input_span();
+                    self.sel = Some((anchor, self.input_pointer(span, row, col)));
+                } else if over_log {
+                    self.log.drag(row, col);
+                }
+            }
+            MouseEventKind::Up(_) => {
+                if !self.bar_release() {
+                    if self.sel.is_some() {
+                        self.finish_selection();
+                    } else {
+                        self.log.release();
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Take one terminal event and act on it.
@@ -2751,6 +3030,12 @@ impl<'a> InputArea<'a> {
                 true
             }
             Event::Paste(data) => {
+                klog(&format!(
+                    "PASTE bytes={} box_len={} data={}",
+                    data.len(),
+                    self.buffer.text.len(),
+                    preview(&data)
+                ));
                 let data = data.replace("\r\n", "\n").replace('\r', "\n");
                 if self.finding.is_some() {
                     self.find.push_str(&data.replace('\n', " "));
@@ -2774,49 +3059,29 @@ impl<'a> InputArea<'a> {
                 }
                 true
             }
-            Event::Mouse(m) => {
-                if !self.host.mouse_capture() {
-                    return false;
-                }
-                let (col, row) = (m.column as usize, m.row as usize);
-                let input_top = self.input_top();
-                // Two scrollable things share the screen, so the pointer says which one the wheel is for: over the
-                // log it moves through what has been printed, over the input block it walks the input's history.
-                let over_log = row < input_top;
-                match m.kind {
-                    MouseEventKind::ScrollUp if over_log => self.log.scroll(3),
-                    MouseEventKind::ScrollDown if over_log => self.log.scroll(-3),
-                    MouseEventKind::ScrollUp => self.wheel_at(row, col, true),
-                    MouseEventKind::ScrollDown => self.wheel_at(row, col, false),
-                    // The scrollbar wins on its columns: a press on the thumb holds it, a press on the track puts
-                    // it there by its middle. Anywhere else the press and drag are a selection.
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        if !self.bar_press(row, col) && over_log {
-                            self.log.press(row, col);
-                        }
-                    }
-                    MouseEventKind::Drag(MouseButton::Left) => {
-                        if self.bar_grab.is_some() {
-                            let before = self.log.offset;
-                            self.bar_drag(row);
-                            if self.log.offset == before {
-                                // The pointer is still inside the same row the thumb already covers.
-                                return false;
-                            }
-                        } else if over_log {
-                            self.log.drag(row, col);
-                        }
-                    }
-                    MouseEventKind::Up(_) => {
-                        if !self.bar_release() {
-                            self.log.release();
-                        }
-                    }
-                    _ => return false,
-                }
-                true
+            Event::Mouse(m) => self.mouse(m),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let before = self.buffer.text.len();
+                let handled = self.key(key);
+                klog(&format!(
+                    "KEY code={:?} mods={:?} kind={:?} state={:?} handled={} box {}->{} cursor={} box={} run[active={} burst={} tight={} fold={:?} text_len={}]",
+                    key.code,
+                    key.modifiers,
+                    key.kind,
+                    key.state,
+                    handled,
+                    before,
+                    self.buffer.text.len(),
+                    self.buffer.cursor,
+                    preview(&self.buffer.text),
+                    self.paste.active(),
+                    self.paste.burst,
+                    self.paste.tight,
+                    self.paste.fold,
+                    self.paste.text.len()
+                ));
+                handled
             }
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
             _ => false,
         }
     }
@@ -3258,12 +3523,22 @@ impl<'a> InputArea<'a> {
     /// input, and the menu, the shortcut list or the footer under it.
     fn bottom_rows(&mut self) -> usize {
         let mut rows = 1; // the rule above the input
+        // The frame draws a separator row whenever the model works, then the stage or the activity lines and the
+        // blank under them. Counting them as they are drawn keeps the block where \`input_top\` says it is.
+        if self.host.busy() {
+            rows += 1;
+        }
         if self.slam.is_some() {
             rows += meter::STAGE_ROWS;
         } else if self.host.busy() {
             rows += 1 + self.host.activity_rows();
         }
-        rows += 1 + self.input_rows().max(1); // the input, and the rule under it
+        // The input, and the rule under it — or the single row Ctrl-F searches on, which replaces it.
+        rows += if self.finding.is_some() {
+            2
+        } else {
+            1 + self.input_rows().max(1)
+        };
         rows += if self.menu_visible() {
             self.menu_lines().len().max(1)
         } else if self.help {
@@ -3279,16 +3554,7 @@ impl<'a> InputArea<'a> {
         let p = self.host.palette();
         let width = self.width.max(8);
         let text = &self.buffer.text;
-        let shell = self.shell_mode();
-        let marks = if !shell {
-            0
-        } else if text.starts_with("!!") {
-            2
-        } else if text.starts_with('!') {
-            1
-        } else {
-            0
-        };
+        let marks = self.input_marks();
         let (ranges, mut row, mut col) = wrap_input(text, width, self.buffer.cursor);
         let mut rows: Vec<Line> = Vec::new();
         for (i, (start, end)) in ranges.iter().enumerate() {
@@ -3316,6 +3582,23 @@ impl<'a> InputArea<'a> {
             }
             let skip = if *start == 0 { marks } else { 0 };
             self.add_input_text(&mut line, &text[*start + skip..*end], p);
+            // A selection is drawn reversed on the cells of the characters it covers, the same mark the log uses.
+            if let Some((lo, hi)) = self.selection() {
+                let from = lo.clamp(*start + skip, *end);
+                let to = hi.clamp(*start + skip, *end);
+                if to > from {
+                    let head = self.input_prefix() + style::width(&text[*start + skip..from]);
+                    let tail = self.input_prefix() + style::width(&text[*start + skip..to]);
+                    line = line.highlight(
+                        head,
+                        tail,
+                        &Style {
+                            reverse: true,
+                            ..Style::default()
+                        },
+                    );
+                }
+            }
             rows.push(line);
             // The shell's `!` sits in the prefix, so the cursor column loses those cells on that row.
             if i == 0 && marks > 0 && row == 0 {
@@ -3347,6 +3630,123 @@ impl<'a> InputArea<'a> {
 
     fn input_rows(&self) -> usize {
         self.input_lines().len().clamp(1, MAX_INPUT_ROWS)
+    }
+
+    /// The mark cells the input's first row carries (`!` of a shell command), counted as the drawing counts them.
+    fn input_marks(&self) -> usize {
+        let text = &self.buffer.text;
+        if !self.shell_mode() {
+            0
+        } else if text.starts_with("!!") {
+            2
+        } else if text.starts_with('!') {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// The cells the box's prefix takes on its first row: the `!` marks and the space after them. Two cells for a
+    /// message, three for `!!` — counting two for those put every column on that row one cell off.
+    fn input_prefix(&self) -> usize {
+        match self.input_marks() {
+            0 => 2,             // "› "
+            marks => marks + 1, // "! " or "!! "
+        }
+    }
+
+    /// The input's rows as byte ranges, and the first one the box shows: the same walk and the same window the
+    /// drawing uses, so a click lands on the character under the pointer even after the box has scrolled.
+    fn input_window(&self) -> (Vec<(usize, usize)>, usize) {
+        let width = self.width.max(8);
+        let (ranges, row, _) = wrap_input(&self.buffer.text, width, self.buffer.cursor);
+        let visible = ranges.len().clamp(1, MAX_INPUT_ROWS);
+        (ranges, window_start(row, visible))
+    }
+
+    /// The screen rows the input's text covers: the ones the last frame drew it on. The rule under the box and
+    /// whatever sits below it are not part of it, so a press there is not a selection.
+    fn input_span(&self) -> (usize, usize) {
+        // While Ctrl-F searches, the row the input was drawn on is a search box: nothing there is selectable text.
+        if self.finding.is_some() {
+            return (0, 0);
+        }
+        if let Some((first, _, rows)) = self.input_drawn {
+            return (first, first + rows.max(1));
+        }
+        // Nothing drawn yet: the box would sit at the bottom of the screen, under the rule above it.
+        let bottom = self.height.saturating_sub(2);
+        (bottom.saturating_sub(self.input_rows()), bottom)
+    }
+
+    /// The row of the text that the box's first screen row shows: where a click starts counting from.
+    fn input_top_row(&self) -> usize {
+        match self.input_drawn {
+            Some((_, first, _)) => first,
+            None => self.input_window().1,
+        }
+    }
+
+    /// The byte of the input the cell at `row` points at: the start of the character under the pointer, or the end
+    /// of what that row holds.
+    fn input_offset_at(&self, row: usize, cell: usize) -> Option<usize> {
+        let (ranges, _) = self.input_window();
+        let (start, end) = *ranges.get(row)?;
+        let skip = if start == 0 { self.input_marks() } else { 0 };
+        let chunk = &self.buffer.text[start + skip..end];
+        let target = cell.saturating_sub(self.input_prefix());
+        let mut col = 0;
+        for (i, ch) in chunk.char_indices() {
+            let w = style::char_width(ch);
+            if col + w > target {
+                return Some(start + skip + i);
+            }
+            col += w;
+        }
+        Some(end)
+    }
+
+    /// Where the pointer is, in the input's bytes: clamped to either end when it has left the box, so a drag that
+    /// runs past the box still selects to that end.
+    fn input_pointer(&self, span: (usize, usize), row: usize, cell: usize) -> usize {
+        let (first, last) = span;
+        let text_len = self.buffer.text.len();
+        if row < first {
+            return 0;
+        }
+        if row >= last {
+            return text_len;
+        }
+        self.input_offset_at(self.input_top_row() + (row - first), cell)
+            .unwrap_or(text_len)
+    }
+
+    /// The selected bytes, smallest first.
+    fn selection(&self) -> Option<(usize, usize)> {
+        let (a, b) = self.sel?;
+        Some(if a <= b { (a, b) } else { (b, a) })
+    }
+
+    /// A drag in the box ends with its text copied, as a drag over the log does; a click without a drag only puts
+    /// the cursor where it landed.
+    fn finish_selection(&mut self) {
+        let Some((lo, hi)) = self.selection() else {
+            return;
+        };
+        // Cell columns become byte offsets, and an offset can land inside a character (or past the text when the
+        // box was redrawn while the pointer moved): step back to the start of the character and clamp.
+        let len = self.buffer.text.len();
+        let lo = char_start(&self.buffer.text, lo.min(len));
+        let hi = char_start(&self.buffer.text, hi.min(len));
+        if hi > lo {
+            let text = self.buffer.text[lo..hi].to_string();
+            self.log.copied = Some(text);
+            self.sel = Some((lo, hi));
+            return;
+        }
+        self.sel = None;
+        self.buffer.cursor = lo;
+        self.text_changed();
     }
 
     /// One chunk of input, with pasted text and images drawn as one accent-coloured token.
@@ -3759,6 +4159,13 @@ impl<'a> InputArea<'a> {
             self.put_width(&mut out, row, line, text_width);
             row += 1;
         }
+        // The rows the log does not fill are cleared, so the block stays at the bottom of the screen. Left unpadded
+        // it floated directly under the last line, while \`input_top\` still reserved its rows at the bottom: a click
+        // in the box was then taken for a click in the log, and the wheel over the box scrolled the log.
+        while row < log_height {
+            self.put_width(&mut out, row, &Line::new(), text_width);
+            row += 1;
+        }
         // A scrollbar down the right edge of the pane, so it can be seen whether there is more above or below,
         // and how far back the view is. Nothing is drawn when everything fits, and a bar that has not moved is
         // not written again: a still bar must not flicker.
@@ -3828,6 +4235,10 @@ impl<'a> InputArea<'a> {
             // The input scrolls inside its box: the window ends on the cursor's row when the text is long, so
             // typing past the twelfth row keeps the cursor in view instead of pinning it to the top.
             let first = window_start(cursor_at, visible);
+            // What the mouse handler maps a click through: the rows the box was really drawn on, and which row of
+            // the text is at the top of them. The block follows the log when the log is short, so a second guess
+            // at the layout would put the box somewhere the pointer is not.
+            self.input_drawn = Some((row, first, visible));
             for (i, line) in lines.iter().skip(first).take(visible).enumerate() {
                 self.put(&mut out, row, line);
                 if first + i == cursor_at {
@@ -5452,8 +5863,9 @@ mod soft_wrap_tests {
 }
 
 #[cfg(test)]
-mod paste_tests {
-    //! A paste the Windows console types as key presses: one character per key event, the line break as Enter.
+mod input_tests {
+    //! What the input box does with keys, pastes and the mouse: a paste typed as key presses, a word an input
+    //! method commits at once, and a selection dragged across the text.
 
     use super::*;
 
@@ -5833,10 +6245,10 @@ mod paste_tests {
         assert!(drawn.contains("Pasted"), "the token is drawn: {drawn:?}");
     }
 
-    /// The person moving the cursor while a paste arrives must not leave pieces of it behind: the paste keeps
-    /// A paste the person moves the cursor through is still one piece: nothing is cut, nothing duplicated.
+    /// A paste the person moves the cursor through is never written twice. The text is in the box as it
+    /// arrives, so what they edit around is what stays: the run is not put back at the place it began.
     #[test]
-    fn a_paste_the_cursor_moves_through_is_left_whole() {
+    fn a_paste_the_cursor_moves_through_is_not_written_twice() {
         let mut host = Folding { bodies: Vec::new() };
         let mut area = area(&mut host, ScreenLog::new());
         area.width = 80;
@@ -5857,7 +6269,7 @@ fourth line",
         std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
         area.finish_paste(Instant::now());
         let text = area.buffer.text.clone();
-        for line in ["first line", "second line", "third line", "fourth line"] {
+        for line in ["first line", "second lin", "third line", "fourth lin"] {
             assert_eq!(text.matches(line).count(), 1, "{line} once in {text:?}");
         }
     }
@@ -5940,7 +6352,11 @@ fourth line",
         area.width = 80;
         area.height = 24;
         for i in 0..15 {
-            area.type_text(&format!("line {i}: ab"));
+            // A console types a paste as keys: one character per event, so the first line is already a burst
+            // before its line break arrives.
+            for c in format!("line {i}: ab").chars() {
+                area.type_char_at(c);
+            }
             area.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
         }
         std::thread::sleep(PASTE_SETTLE + Duration::from_millis(20));
@@ -5951,5 +6367,355 @@ fourth line",
         assert!(!text.ends_with('\n'), "no blank rows below: {text:?}");
         let (rows, _, _) = area.input_layout();
         assert_eq!(rows.len(), 1, "one row: {text:?}");
+    }
+
+    /// The screen row a frame draws `needle` on, from the cursor moves the frame writes (1-based in the frame,
+    /// 0-based here). What the mouse handler thinks the input covers must be the rows the frame really used.
+    fn drawn_row(frame: &str, needle: &str) -> Option<usize> {
+        let at = frame.find(needle)?;
+        let before = &frame[..at];
+        let pat = regex_lite::Regex::new(r"\x1b\[(\d+);1H").ok()?;
+        pat.captures_iter(before)
+            .last()
+            .and_then(|caps| caps.get(1)?.as_str().parse::<usize>().ok())
+            .map(|n| n - 1)
+    }
+
+    /// The whole path on a full screen: a long log with the box at the bottom, the rows the frame really drew, and
+    /// a drag over them that copies. The row a click maps through is the row the box is on - not a second guess
+    /// at the layout, which was wrong as soon as the log was short enough for the block to follow it.
+    #[test]
+    fn a_drag_over_the_drawn_box_copies_on_a_full_screen() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut log = ScreenLog::new();
+        log.width = 80;
+        for i in 0..60 {
+            log.write(&format!("line {i}\n"));
+        }
+        log.rewrap(80);
+        let mut area = area(&mut host, log);
+        area.width = 80;
+        area.height = 24;
+        typed(&mut area, "hello world");
+        let frame = String::from_utf8_lossy(&area.frame()).into_owned();
+        let drawn = drawn_row(&frame, "hello world").expect("the box is on screen");
+        let (first, last) = area.input_span();
+        assert!(
+            first <= drawn && drawn < last,
+            "drawn at row {drawn}, the click maps {first}..{last}"
+        );
+        area.mouse(mouse(MouseEventKind::Down(MouseButton::Left), drawn, 2));
+        area.mouse(mouse(MouseEventKind::Drag(MouseButton::Left), drawn, 7));
+        area.mouse(mouse(MouseEventKind::Up(MouseButton::Left), drawn, 7));
+        assert_eq!(
+            area.log.take_copied().as_deref(),
+            Some("hello"),
+            "the word the drag covered is copied"
+        );
+    }
+
+    /// A key that comes once the run has gone quiet is the person typing again: it lands after the token instead
+    /// of disappearing into a paste body nobody can see. Characters that keep arriving together are still the
+    /// paste's own and stay behind the token.
+    #[test]
+    fn a_key_after_a_fold_is_typed_and_not_swallowed() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        typed(&mut area, &"x".repeat(PASTE_FOLD_CHARS + 8));
+        assert!(
+            area.buffer.text.starts_with("[Pasted text #1"),
+            "the block folded: {:?}",
+            area.buffer.text
+        );
+        // Still inside the settle window, but after a pause no burst can cross.
+        std::thread::sleep(PASTE_BURST_GAP + Duration::from_millis(30));
+        typed(&mut area, "说");
+        assert!(
+            area.buffer.text.ends_with("说"),
+            "the key is in the box: {:?}",
+            area.buffer.text
+        );
+    }
+
+    /// A character that arrives on the heels of a folded run is still the paste's own: it stays behind the token.
+    #[test]
+    fn a_character_on_the_heels_of_a_fold_stays_behind_the_token() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        typed(&mut area, &"x".repeat(PASTE_FOLD_CHARS + 8));
+        let before = area.buffer.text.clone();
+        typed(&mut area, "y");
+        assert_eq!(
+            area.buffer.text, before,
+            "the character belongs to the paste, not to the box"
+        );
+    }
+
+    /// While Ctrl-F searches, the single search row is where the input's rows would be, and nothing there is a
+    /// selectable input: the block stays at the bottom and a click does not copy a search for a sentence.
+    #[test]
+    fn the_search_row_takes_one_row_and_holds_no_selection() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        typed(&mut area, "hello world");
+        area.finding = Some("typing");
+        area.find = "hello".into();
+        let frame = String::from_utf8_lossy(&area.frame()).into_owned();
+        let drawn = drawn_row(&frame, "search: ").expect("the search row is on screen");
+        assert_eq!(
+            drawn,
+            area.input_top() + 1,
+            "the search row is where the input's first row was"
+        );
+        assert_eq!(area.input_span(), (0, 0), "nothing there is selectable");
+    }
+
+    /// A row the log does not reach — the cleared space above the box on a short log — is not a selection.
+    #[test]
+    fn a_press_on_the_cleared_space_selects_nothing() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut log = ScreenLog::new();
+        log.width = 80;
+        log.write("one line\n");
+        log.rewrap(80);
+        let mut area = area(&mut host, log);
+        area.width = 80;
+        area.height = 24;
+        let frame = String::from_utf8_lossy(&area.frame()).into_owned();
+        let drawn = drawn_row(&frame, "one line").expect("the log is on screen");
+        let (first, _) = area.input_span();
+        assert!(first > drawn + 1, "there are cleared rows between them");
+        area.mouse(mouse(MouseEventKind::Down(MouseButton::Left), drawn + 2, 0));
+        assert!(area.log.sel.is_none(), "no anchor is set on a blank row");
+    }
+
+    /// A short log draws the box higher up the screen; a click there still maps into the text it is drawn on.
+    #[test]
+    fn a_click_maps_through_the_box_wherever_the_frame_drew_it() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        typed(&mut area, "hello world");
+        let frame = String::from_utf8_lossy(&area.frame()).into_owned();
+        let drawn = drawn_row(&frame, "hello world").expect("the box is on screen");
+        let (first, last) = area.input_span();
+        assert!(
+            first <= drawn && drawn < last,
+            "drawn at row {drawn}, the click maps {first}..{last}"
+        );
+        area.mouse(mouse(MouseEventKind::Down(MouseButton::Left), drawn, 2));
+        area.mouse(mouse(MouseEventKind::Drag(MouseButton::Left), drawn, 13));
+        area.mouse(mouse(MouseEventKind::Up(MouseButton::Left), drawn, 13));
+        assert_eq!(
+            area.log.take_copied().as_deref(),
+            Some("hello world"),
+            "the whole line is copied"
+        );
+    }
+
+    fn mouse(kind: MouseEventKind, row: usize, column: usize) -> MouseEvent {
+        MouseEvent::new(kind, column as u16, row as u16, KeyModifiers::empty())
+    }
+
+    /// An input method commits a word several characters at once, at machine speed: it is written into the box
+    /// at once, and the Enter after it is the person sending, not a line break of the "paste".
+    #[test]
+    fn a_word_from_an_input_method_is_shown_at_once_and_its_enter_sends() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 40;
+        area.height = 12;
+        typed(&mut area, "你好世界");
+        assert_eq!(
+            area.buffer.text, "你好世界",
+            "the box holds the word the moment it is committed"
+        );
+        // A person reads what they typed before they press Enter; only a console's paste puts a line break
+        // straight after the text.
+        std::thread::sleep(PASTE_LINE_GAP + Duration::from_millis(20));
+        enter(&mut area);
+        assert!(
+            area.done.is_some(),
+            "Enter after a committed word sends it: {:?}",
+            area.buffer.text
+        );
+    }
+
+    /// A drag across the box copies exactly the characters it covered, as a drag across the log does.
+    #[test]
+    fn a_drag_in_the_box_copies_what_it_covers() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 40;
+        area.height = 12;
+        typed(&mut area, "hello world");
+        let (first, last) = area.input_span();
+        assert!(first < last, "the box has a row: {first}..{last}");
+        area.mouse(mouse(MouseEventKind::Down(MouseButton::Left), first, 2));
+        area.mouse(mouse(MouseEventKind::Drag(MouseButton::Left), first, 7));
+        area.mouse(mouse(MouseEventKind::Up(MouseButton::Left), first, 7));
+        assert_eq!(
+            area.log.take_copied().as_deref(),
+            Some("hello"),
+            "the first word is what the drag covered"
+        );
+        assert_eq!(area.buffer.text, "hello world", "the input is unchanged");
+    }
+
+    /// A press without a drag only puts the cursor where it landed: no copy of nothing.
+    #[test]
+    fn a_click_in_the_box_moves_the_cursor_without_copying() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 40;
+        area.height = 12;
+        typed(&mut area, "hello world");
+        let (first, _) = area.input_span();
+        area.mouse(mouse(MouseEventKind::Down(MouseButton::Left), first, 8));
+        area.mouse(mouse(MouseEventKind::Up(MouseButton::Left), first, 8));
+        assert!(area.log.take_copied().is_none(), "nothing was copied");
+        assert_eq!(area.buffer.cursor, 6, "the cursor is after \"hello \"");
+        assert!(area.sel.is_none(), "no selection is left behind");
+    }
+
+    /// The wheel walks the messages only: a `/command` in the history is stepped over, while ↑ still takes it.
+    #[test]
+    fn the_wheel_walks_messages_and_steps_over_commands() {
+        let mut b = InputBuffer::new();
+        b.set_history(vec![
+            "what I asked before".to_string(),
+            "/model".to_string(),
+            "an older question".to_string(),
+            "/help".to_string(),
+            "the oldest question".to_string(),
+        ]);
+        b.history_wheel(1);
+        assert_eq!(b.text, "what I asked before");
+        b.history_wheel(1);
+        assert_eq!(
+            b.text, "an older question",
+            "the /model between is stepped over"
+        );
+        b.history_wheel(-1);
+        assert_eq!(b.text, "what I asked before");
+        b.history_wheel(-1);
+        assert_eq!(b.text, "", "a walk down returns to the draft");
+        b.history_wheel(1);
+        b.history_up();
+        assert_eq!(b.text, "/model", "↑ still takes every entry");
+    }
+
+    /// A selection over a soft-wrapped line copies the text as it was written: one line, not one per row.
+    #[test]
+    fn a_selection_over_a_soft_wrap_copies_one_line() {
+        let mut log = ScreenLog::new();
+        log.write("// a comment long enough to wrap over three rows of the pane\n");
+        log.write("second line\n");
+        log.rewrap(20);
+        log.press(0, 2);
+        log.drag(1, 6);
+        let text = log.selected();
+        assert!(
+            !text.contains('\n'),
+            "a soft wrap is not a line break: {text:?}"
+        );
+        assert!(text.starts_with(" a comment long"), "{text:?}");
+    }
+
+    /// A block a console hands over slower than a burst still folds the moment it crosses the rule, not at its
+    /// end: the token is in the box while most of the block is still on its way, so nothing walks in line by line.
+    #[test]
+    fn a_slow_block_folds_as_soon_as_it_crosses_the_rule() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        // Twenty lines, each character arriving after the burst gap: a loaded console, never a burst.
+        for i in 0..20 {
+            for c in format!(
+                "line {i}
+"
+            )
+            .chars()
+            {
+                area.type_char_at(c);
+                area.paste.last_at = Instant::now() - Duration::from_millis(35);
+            }
+            if i == 12 {
+                // Past the twelfth line the block has crossed the rule: the token is already the box's text,
+                // though the rest of the block is still to come.
+                assert!(
+                    area.buffer.text.contains("[Pasted text #"),
+                    "folded at the crossing, not at the end: {:?}",
+                    area.buffer.text
+                );
+            }
+        }
+        area.paste.last_at = Instant::now() - Duration::from_millis(500);
+        area.finish_paste(Instant::now());
+        let text = area.buffer.text.clone();
+        assert!(
+            text.contains("[Pasted text #1 +20 lines]"),
+            "body whole: {text:?}"
+        );
+        let (rows, _, _) = area.input_layout();
+        assert_eq!(rows.len(), 1, "one row, no crawled lines: {text:?}");
+    }
+
+    /// A message handed to the session leaves the box empty the moment it is submitted, not one prompt later:
+    /// the text was sent, so it must not linger under the cursor for the person to backspace away.
+    #[test]
+    fn a_sent_message_leaves_the_box_empty() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        // What the box holds when a person presses Enter: text typed at human speed, no paste run open.
+        area.buffer.restore("hello there", 11);
+        enter(&mut area);
+        assert!(
+            matches!(area.done, Some(Read::Text(ref t)) if t == "hello there"),
+            "the message goes to the session"
+        );
+        assert!(
+            area.buffer.text.is_empty(),
+            "the box is empty once the message is sent: {:?}",
+            area.buffer.text
+        );
+        assert!(!area.paste.active(), "no paste carry is left behind");
+    }
+
+    /// A console hands a pasted line break over as a carriage return as often as a line feed, and Windows hands
+    /// a paste over with CR. The block still folds by its lines: counted as breaks, the token appears with the
+    /// rest of the text behind it, never as a wall of run-together lines walking down the box.
+    #[test]
+    fn a_block_pasted_with_carriage_returns_folds() {
+        let cr = char::from(13u8);
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 80;
+        area.height = 24;
+        for i in 0..30 {
+            for c in format!("line {i} some output here").chars() {
+                area.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty()));
+            }
+            area.key(KeyEvent::new(KeyCode::Char(cr), KeyModifiers::empty()));
+        }
+        area.paste.last_at = Instant::now() - Duration::from_millis(500);
+        area.finish_paste(Instant::now());
+        let text = area.buffer.text.clone();
+        assert!(
+            text.contains("[Pasted text #1 +30 lines]"),
+            "a CR-newline block folds by its lines: {text:?}"
+        );
+        assert!(
+            text.len() < 80,
+            "the box holds the token, not the wall of text: {text:?}"
+        );
     }
 }

@@ -3,6 +3,70 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.20] - 2026-12-15
+
+Follows FreeHand 0.1.5 (`a5e3ebe`).
+
+### Added
+
+- An image attachment is prepared locally: up to 20 MB is accepted, and only a picture over the sending budget is
+  decoded, turned upright and shrunk until it fits (`src/attachments.rs`, the `image` crate where FreeHand uses
+  Pillow). The terminal, the page and the desktop all end up with the same bytes, and a picture that already fits
+  is sent untouched.
+- `image_max_bytes` is a setting like `context_window`: per connection, and per model in `model_options`. Eight
+  images per message, as in FreeHand.
+- The picker and the composer say which connection a model comes from, with the model ID's prefix when a
+  connection has several sources.
+- An image preview can be copied and saved.
+
+### Fixed
+
+- Typing is echoed as it arrives. A run of characters is no longer held in memory until the run ends, so an input
+  method that commits a word at machine speed no longer leaves the box a beat behind the person typing.
+- Enter after a word is the person sending it. Only a run whose newline follows its last character without a pause
+  (a console typing a paste as keys), or one already folded into a token, takes the Enter as its own line break;
+  before, eight characters that arrived quickly were enough to turn a message into a newline.
+- Text in the input box can be selected with the mouse and is copied when the button is released; a press without
+  a drag puts the cursor where it landed. Before, the press was only ever offered to the log, so nothing in the
+  input could be selected or copied.
+- The block at the bottom of the screen stays at the bottom: the rows a short log does not fill are cleared, so
+  the input no longer floats directly under the last line. Its rows were reserved at the bottom while it was drawn
+  higher up, which is why a click in the box was taken for a click in the log.
+- The rows the block takes are counted as the frame draws them, the separator above the activity line and the
+  blank under it included; while the model worked, the footer and the input were laid out one row lower than
+  `input_top` said they were.
+- A selection over a soft-wrapped line is copied as it was written: one line, not one line per row of the pane.
+- The wheel over the input walks the messages only: a `/command` in the history is stepped over instead of
+  stopping the scroll. ↑ and ↓ still take every entry, a command included.
+- A key pressed after a paste has folded into its token lands in the box, after the token. A pause ends the run:
+  before, up to four hundred milliseconds of typing went into a body nobody could see.
+- A copied selection stays on screen and is cut on character boundaries: a column that landed inside a character
+  could panic the interface instead of copying.
+- The cells of a `!!` shell command are counted as the three the prefix takes, so a click on that row no longer
+  points one character to the left.
+- A paste's trailing newline is taken once: the Enter after it is the person's, and sends.
+- `image_max_bytes` of zero (or absent) means no limit rather than one byte, which refused every picture.
+- A file dragged into the terminal is read through the attachment limit, so a stray multi-gigabyte file cannot be
+  read into memory to be refused.
+- A picture that makes the decoder or the encoder fail is reported, not able to take the interface down with it.
+- A paste that arrives while the cursor is moved is never written twice: when the person edited around it, their
+  text stays and the run is not put back at the place it began.
+- `git push --set-upstream` puts `--` before the remote and the branch, and a branch or remote whose name starts
+  with `-` is refused (FreeHand `2b4cef1`).
+- Rewind and undo restore only the paths they mean to: every pathspec is `:(literal)`, so a file whose name git
+  reads as a glob can no longer overwrite files the turn never touched 
+- On Windows a paste now arrives whole: the crossterm fork (PR #1030) turns on VT input while bracketed paste is
+  enabled, so a large paste becomes one placeholder at once instead of crawling down the box a line at a time
+  (upstream #737, #1217). A block that arrives as key presses slower than a burst folds the moment it crosses
+  the rule, not at its end; a paste whose line breaks are carriage returns is counted by its lines like one with
+  line feeds, so it folds too.
+- Shift+Enter and Ctrl+Enter break the line on Windows again: with VT input on, Enter and Shift+Enter were the
+  same byte unless the terminal speaks the Kitty keyboard protocol. The fork also carries eitsupi/crossterm#1,
+  so Push/PopKeyboardEnhancementFlags reach Windows and Windows Terminal (via `WT_SESSION`) reports the
+  modifier. Windows Terminal 1.25 or newer.
+- A message leaves the input box the moment it is sent, instead of staying in it until the next prompt resets the
+  box (a reminder, a queued message, or a session switch could leave the sent text under the cursor).
+
 ## [0.3.19] - 2026-12-13
 
 Follows FreeHand 0.1.5 (`c6cf586`).

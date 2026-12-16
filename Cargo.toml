@@ -1,6 +1,6 @@
 [package]
 name = "handfree"
-version = "0.3.19"
+version = "0.3.20"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -17,9 +17,12 @@ path = "src/main.rs"
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 libc = "0.2"
 pulldown-cmark = { version = "0.13.6", default-features = false }
+# A picture dropped into the terminal that is larger than the sending budget has to be decoded and re-encoded
+# here, as FreeHand does with Pillow. Pure Rust decoders only, and only the four formats an attachment may be.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
-base64 = "0.22"
+sha2 = "0.11"
+base64 = "0.23"
 unicode-width = "0.2"
 regex-lite = "0.1"
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
@@ -37,7 +40,19 @@ rustls-native-certs = "0.7"
 # From git because `osc52` — `crossterm::clipboard`, what `/copy` uses — is not in a release yet. Pinned to the
 # commit rather than `branch = "master"`: a branch is a moving reference, so `cargo update` would silently change
 # the terminal layer under a tree nobody reviewed, and a force-push upstream could change it retroactively.
-crossterm = { git = "https://github.com/crossterm-rs/crossterm", rev = "de206a81d68662c2c77db27b39235a21a453c324", default-features = false, features = ["bracketed-paste", "events", "osc52"] }
+# It is our fork of crossterm (github.com/zcg/crossterm, branch handfree-wt-kitty): eitsupi's crossterm PR #1030
+# plus two extras.
+#  - PR #1030 ("ANSI parsing support on Windows"): fixes #737, where Windows gave a paste as a stream of
+#    Event::Char instead of Event::Paste, and the slowness of #1217, where a paste was read one console record at
+#    a time. It keeps the Win32 input path as the default and turns VT input on only while bracketed paste is
+#    enabled, so a modern Windows terminal delivers a paste whole.
+#  - A port of eitsupi/crossterm#1 ("Enable Kitty Keyboard on Windows"): with VT input active, Enter and
+#    Shift+Enter are both a bare carriage return unless the terminal reports the modifier. The patch lets
+#    Push/PopKeyboardEnhancementFlags write their sequence on Windows (they returned Unsupported before) and
+#    detects Windows Terminal via WT_SESSION, so Shift+Enter is a line break again (Windows Terminal 1.25+).
+# Pinned by commit, not branch. The commit is a descendant of the crossterm commit this tree used before
+# (de206a8), so nothing from that pin is missing. When both PRs land upstream, point this back at crossterm-rs.
+crossterm = { git = "https://github.com/zcg/crossterm", rev = "79f201ff141fc2197ceb91deb14fd0a34474abbd", default-features = false, features = ["bracketed-paste", "events", "osc52"] }
 # The workbench's terminal: a real PTY on both platforms (ConPTY on Windows, forkpty on Unix), so editors,
 # pagers and top work in the page and resizes reach the shell. Default features are empty; serde support is unused.
 portable-pty = { version = "0.9", default-features = false }

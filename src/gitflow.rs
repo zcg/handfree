@@ -172,7 +172,7 @@ fn default_branch(root: &Path, remote: &str) -> String {
 /// The open or last pull request of `branch`, through the GitHub CLI when it is installed and signed in. A
 /// minute's cache: the header asks after every turn, and `gh` asks the network.
 pub fn pull_request(root: &Path, branch: &str) -> Option<Value> {
-    if branch.is_empty() || platform::which("gh").is_none() {
+    if branch.is_empty() || branch.starts_with('-') || platform::which("gh").is_none() {
         return None;
     }
     let key = (root.to_string_lossy().into_owned(), branch.to_string());
@@ -421,6 +421,7 @@ pub fn push(root: &Path) -> Result<String, GitError> {
         "Switch to a branch before pushing.",
         400,
     )?;
+    require(!branch.starts_with('-'), "Invalid branch name.", 400)?;
     if !try_git(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_empty() {
         return git(root, &["push"], 120);
     }
@@ -438,7 +439,13 @@ pub fn push(root: &Path) -> Result<String, GitError> {
     } else {
         remotes[0].clone()
     };
-    git(root, &["push", "--set-upstream", &remote, &branch], 120)
+    // `--` before the names: a remote or branch called `-f` would otherwise be read as a flag of `git push`.
+    require(!remote.starts_with('-'), "Invalid remote name.", 400)?;
+    git(
+        root,
+        &["push", "--set-upstream", "--", &remote, &branch],
+        120,
+    )
 }
 
 /// A pull request of the current branch into the default one: with the GitHub CLI when there is one, else the
@@ -588,6 +595,7 @@ pub fn merge_back(worktree: &Path) -> Result<Value, GitError> {
     )?;
     let branch = try_git(&root, &["branch", "--show-current"]);
     require(!branch.is_empty(), "The worktree is not on a branch.", 400)?;
+    require(!branch.starts_with('-'), "Invalid branch name.", 400)?;
     require(
         try_git(&root, &["status", "--porcelain=v1", "--untracked-files=no"]).is_empty(),
         "Commit the worktree's changes first: only commits are merged.",

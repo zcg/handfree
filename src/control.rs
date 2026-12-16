@@ -34,7 +34,7 @@ pub const OUTPUT_MAX: usize = 20000;
 const TAIL_EVERY: Duration = Duration::from_millis(200);
 /// How often the journal is looked at for what another Freehand process does.
 const WATCH_EVERY: Duration = Duration::from_millis(500);
-pub const IMAGES_MAX: usize = 8;
+pub const IMAGES_MAX: usize = crate::attachments::IMAGES_MAX;
 const IMAGE_FILE_MAX: u64 = 20_000_000;
 const BUFFER_MAX: usize = 500;
 /// Characters of a diff the page is sent; the whole of it is in the folder's snapshot repository.
@@ -659,7 +659,12 @@ fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value>
             },
         );
     } else {
-        for key in ["context_window", "max_output_tokens", "request_extra"] {
+        for key in [
+            "context_window",
+            "max_output_tokens",
+            "image_max_bytes",
+            "request_extra",
+        ] {
             changed.insert(
                 key.into(),
                 defaults.get(key).cloned().unwrap_or(Value::Null),
@@ -1157,6 +1162,7 @@ impl Controller {
             "elsewhere": state.elsewhere && !state.busy,
             "pinned": info.as_ref().is_some_and(|s| truthy(s.data.get("pinned").unwrap_or(&Value::Null))),
             "archived": info.as_ref().is_some_and(|s| truthy(s.data.get("archived").unwrap_or(&Value::Null))),
+            "image_max_bytes": crate::attachments::budget(&cfg),
             "model": model,
             "reasoning_effort": cfg.get("reasoning_effort"),
             "efforts": model_efforts(&cfg, pending_model.as_str()),

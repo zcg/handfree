@@ -143,7 +143,8 @@ const BODY_MAX: u64 = 64_000_000;
 const HEAD_MAX: usize = 64 * 1024;
 /// One request line, or one header line.
 const LINE_MAX: usize = 8 * 1024;
-const IMAGE_MAX: usize = 4_000_000;
+/// Prepared attachments and local file previews: what one image may be once it is ready to send.
+const IMAGE_MAX: usize = crate::attachments::OUTPUT_MAX;
 const FILES_MAX: usize = 20000;
 const MAX_LISTED: usize = 60;
 const DOWNLOAD_MAX: u64 = 100_000_000;
@@ -243,6 +244,19 @@ impl From<ControlError> for ApiError {
 
 fn service_text(cfg: &Map<String, Value>, auth_kind: &str) -> String {
     control::service_text(cfg, auth_kind)
+}
+
+/// The saved connections, by id, under the names the picker and the composer show them by.
+fn connection_names(settings: &Map<String, Value>) -> Value {
+    let mut names = Map::new();
+    if let Some(profiles) = settings.get("connections").and_then(Value::as_object) {
+        for (id, profile) in profiles {
+            if let Some(name) = profile.get("name").and_then(Value::as_str) {
+                names.insert(id.clone(), json!(name));
+            }
+        }
+    }
+    Value::Object(names)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1021,9 +1035,13 @@ impl Hub {
             "version": crate::cli::VERSION, "message_modes": ["steer", "queue"],
             "cwd": cwd.map(|c| c.display().to_string()), "no_project": no_project,
             "home": home::user_home().display().to_string(), "sessions": rows,
+            "image_input_max": crate::attachments::INPUT_MAX,
+            "image_max_bytes": crate::attachments::budget_of(&fresh),
             "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
             "models_scope": Value::Null, "service": service_text(&fresh, ""),
             "connection": fresh.get("connection_id").cloned().unwrap_or(json!("current")),
+            // An open conversation can still use a different connection from the new-session default.
+            "connection_names": connection_names(&settings),
             "projects": projects, "projects_total": total, "pinned": pinned,
             "trust": cwd.and_then(settings::trust), "project": cwd.map(settings::project_key),
             "efforts": ["low", "medium", "high", "xhigh", "max"],

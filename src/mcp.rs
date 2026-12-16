@@ -1168,7 +1168,10 @@ mod tests {
         };
         let spec = json!({"command": command, "args": args});
         let mut server = Stdio::start(&spec).expect("the shell starts");
-        for _ in 0..100 {
+        // Five seconds, not one: this runs beside every other test in the binary, and a loaded machine can take
+        // a moment to reap a process that exits at once. The check is that the exit is noticed, not that it is
+        // fast.
+        for _ in 0..500 {
             if !server.alive() {
                 break;
             }

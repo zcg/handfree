@@ -1098,9 +1098,11 @@ impl Snapshots {
         }
         for (source, paths) in by_source {
             for chunk in paths.chunks(200) {
-                let mut args: Vec<&str> = vec!["checkout", source, "--"];
-                args.extend(chunk.iter().copied());
-                self.git_unlocked(&args)?;
+                // `:(literal)` before every path: git reads a name with `*` or `?` in it as a glob, and would then
+                // check out (and so overwrite) files the turn never touched.
+                let mut args: Vec<String> = vec!["checkout".into(), source.into(), "--".into()];
+                args.extend(chunk.iter().map(|p| format!(":(literal){p}")));
+                self.git_unlocked(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
             }
         }
         // The files as they were, should the person want back what the overwrite replaced.
@@ -1148,9 +1150,10 @@ impl Snapshots {
                 }
             }
             for chunk in to_checkout.chunks(200) {
-                let mut args: Vec<&str> = vec!["checkout", commit, "--"];
-                args.extend(chunk.iter().copied());
-                self.git_unlocked(&args)?;
+                // `:(literal)` again: a name git reads as a glob would put back files the rewind never touched.
+                let mut args: Vec<String> = vec!["checkout".into(), commit.into(), "--".into()];
+                args.extend(chunk.iter().map(|p| format!(":(literal){p}")));
+                self.git_unlocked(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
             }
             Ok(changes)
         })

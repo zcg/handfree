@@ -4,6 +4,7 @@ mod account;
 mod acp;
 mod acp_mcp;
 mod agent;
+mod attachments;
 mod auth;
 mod calltrace;
 mod cancel;

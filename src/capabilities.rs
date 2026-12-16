@@ -155,14 +155,14 @@ impl ModelCapabilities {
 pub fn resolve(cfg: &Config) -> ModelCapabilities {
     let model = cfg.model();
     let provider = ProviderKind::of(cfg).unwrap_or(ProviderKind::Responses);
-    let max_image_bytes = cfg
-        .number("image_max_bytes")
-        .map_or(4_000_000, |n| n as usize)
-        .max(1);
+    // The same budget the sender uses: clamped to the envelope, and zero or nothing means no limit rather than a
+    // limit of one byte, which refused every picture the person dropped in.
+    let max_image_bytes = crate::attachments::budget(cfg);
+    // No more than one message can carry, whatever the model says: eight are what the envelope holds.
     let max_images = cfg
         .number("image_max_count")
-        .map_or(8, |n| n as usize)
-        .clamp(1, 64);
+        .map_or(crate::attachments::IMAGES_MAX, |n| n as usize)
+        .clamp(1, crate::attachments::IMAGES_MAX);
     let mut caps = ModelCapabilities {
         model: model.clone(),
         provider,

@@ -976,27 +976,20 @@ impl Interactive {
             );
             return String::new();
         }
-        let limit = caps.max_image_bytes;
-        if crate::export::image_mime(&data).is_empty() {
-            Self::flash(
-                log,
-                self.palette(),
-                &format!("{label} is not a png, jpeg, gif or webp image"),
-            );
-            return String::new();
-        }
-        if data.len() > limit {
-            Self::flash(
-                log,
-                self.palette(),
-                &format!(
-                    "{label} is {}, above the {} limit",
-                    Self::size_text(data.len()),
-                    Self::size_text(limit)
-                ),
-            );
-            return String::new();
-        }
+        // A picture larger than the sending budget is shrunk here, once, rather than refused: what the box
+        // shows and what the model gets are then the same bytes, whichever interface the person used.
+        let limit = crate::attachments::budget(&self.agent.cfg).min(caps.max_image_bytes);
+        let data = match crate::attachments::prepare(data, limit) {
+            Ok(data) => data,
+            Err(why) => {
+                Self::flash(
+                    log,
+                    self.palette(),
+                    &format!("{label} was not attached ({why})"),
+                );
+                return String::new();
+            }
+        };
         if !caps.accepts_images() {
             Self::flash(
                 log,
@@ -1023,8 +1016,11 @@ impl Interactive {
     /// (text, images as (label, bytes), attachment labels to show, problems).
     fn compose(&mut self, text: &str) -> Composed {
         let text = self.expand_pastes(text);
-        let mut images = Vec::new();
+        let budget = crate::attachments::budget(&self.agent.cfg);
+        let caps = self.agent.capabilities();
+        let mut problems = Vec::new();
         let mut labels = Vec::new();
+        let mut images: Vec<(String, Vec<u8>)> = Vec::new();
         let mut seen: Vec<usize> = Vec::new();
         let mut rest = text.as_str();
         while let Some(at) = rest.find("[Image #") {
@@ -1041,46 +1037,47 @@ impl Interactive {
             if !seen.contains(&n) && n >= 1 && n <= self.images.len() {
                 seen.push(n);
                 let (label, data) = self.images[n - 1].clone();
-                labels.push(format!(
-                    "[Image #{n}] {label} · {}",
-                    Self::size_text(data.len())
-                ));
-                images.push((label, data));
+                if images.len() >= caps.max_images {
+                    problems.push(format!(
+                        "Only {} images can be attached per message.",
+                        caps.max_images
+                    ));
+                    break;
+                }
+                // Prepared for the budget in force when it was picked; the model may have changed since.
+                match crate::attachments::prepare(data, budget) {
+                    Ok(data) => {
+                        labels.push(format!(
+                            "[Image #{n}] {label} · {}",
+                            Self::size_text(data.len())
+                        ));
+                        images.push((label, data));
+                    }
+                    Err(why) => problems.push(format!("{label} was not attached ({why})")),
+                }
             }
             rest = &rest[at + 8 + digits.len() + 1..];
         }
-        let max = self
-            .agent
-            .cfg
-            .number("image_max_bytes")
-            .unwrap_or(4_000_000.0) as usize;
-        let (found, problems) = inputs::find_images(&text, &self.cwd, max);
-        let caps = self.agent.capabilities();
-        let mut problems = problems;
+        let (found, notes) = inputs::find_images(
+            &text,
+            &self.cwd,
+            budget,
+            caps.max_images.saturating_sub(images.len()),
+        );
+        problems.extend(notes);
         if !caps.accepts_images() && !found.is_empty() {
             problems.push(format!(
                 "{} does not accept images natively; they are saved and passed as local files for bash (or switch models with /model).",
                 caps.model
             ));
         }
-        for (path, _) in found {
-            if images.len() >= caps.max_images {
-                problems.push(format!(
-                    "{} was not attached: {} images at most for {}",
-                    path.display(),
-                    caps.max_images,
-                    caps.model
-                ));
-                continue;
-            }
-            if let Ok(data) = std::fs::read(&path) {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                labels.push(format!("{name} · {}", Self::size_text(data.len())));
-                images.push((name, data));
-            }
+        for (path, data) in found {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            labels.push(format!("{name} · {}", Self::size_text(data.len())));
+            images.push((name, data));
         }
         (text, images, labels, problems)
     }
@@ -3249,8 +3246,10 @@ impl Host for Interactive {
             let mut tokens = String::new();
             for path in paths {
                 let shown = path.display().to_string();
+                // Read through the attachments budget: a drag of a stray 2 GB file must not be read into memory
+                // just to be refused.
                 if inputs::looks_like_image(&path)
-                    && let Ok(bytes) = std::fs::read(&path)
+                    && let Ok(bytes) = crate::attachments::read(&path)
                 {
                     let name = path
                         .file_name()
@@ -3581,7 +3580,29 @@ pub(crate) fn pasted_token(n: usize, text: &str) -> String {
 
 /// Lines in pasted text as an editor counts them: a newline at the end starts no line of its own.
 fn paste_lines(data: &str) -> usize {
-    data.trim_end_matches('\n').matches('\n').count() + 1
+    // A console hands a pasted line break over as a carriage return as often as a line feed, and Windows hands a
+    // paste over with CR: counted here as one break, so a block pasted with CR newlines is still counted by its
+    // lines. (CR LF is one break, not two.) A break at the very end starts no line of its own.
+    let mut lines = 1;
+    let mut after_cr = false;
+    for c in data.trim_end_matches(['\r', '\n']).chars() {
+        match c {
+            '\r' => {
+                if !after_cr {
+                    lines += 1;
+                }
+                after_cr = true;
+            }
+            '\n' => {
+                if !after_cr {
+                    lines += 1;
+                }
+                after_cr = false;
+            }
+            _ => after_cr = false,
+        }
+    }
+    lines
 }
 
 /// Removes terminal escape runs (OSC, CSI, DCS/SOS/PM/APC and their introducers) from a paste. Ordinary text,

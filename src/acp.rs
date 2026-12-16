@@ -37,7 +37,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Characters of a command's output sent to an interface; the whole is in the session.
 const OUTPUT_MAX: usize = 20000;
-const IMAGES_MAX: usize = 8;
+const IMAGES_MAX: usize = crate::attachments::IMAGES_MAX;
 /// How long a closing connection waits for the turn it cancelled.
 const TURN_JOIN_S: f64 = 10.0;
 /// What an editor shows as this agent's name, and what `initialize` tells it.

@@ -10,7 +10,8 @@ runtime/auth.py	498	src/auth.rs	account	done: ChatGPT sign-in (PKCE, loopback ca
 runtime/copilot.py	200	-	core	not planned: the Copilot provider's one-turn SDK session bridge; it wraps a private SDK, and the three protocols handfree speaks cover the services this is pointed at
 runtime/copilot_bridge.py	271	-	core	not planned: see copilot.py
 meter.py	333	src/meter.rs	tui	done: the terminal's context-meter animation; pricing and cost accounting live in agent.py and are ported in src/pricing.rs (scripts/gen_pricing.py --check compares the table with FreeHand's)
-inputs.py	294	src/inputs.rs	tui	done: input completion, history, clipboard and image paths
+inputs.py	294	src/inputs.rs	tui	done: input completion, history, clipboard, and image paths read through src/attachments.rs
+attachments.py	64	src/attachments.rs	tui	done: the budgets (20 MB in, 4 MB out, eight images), a picture that fits sent untouched, and an oversized one decoded, turned upright and shrunk until it fits - the image crate in Pillow's place
 hooks.py	113	src/hooks.rs	core	done: on_session_start, pre_bash, post_bash, post_turn
 session.py	1087	src/session.rs, src/settings.rs, src/models.rs, src/export.rs	core, account	done: on-disk layout, create, info, find, for_cwd, all_sessions, fork, set_title, context block (AGENTS.md; skills from src/skills.rs, including disable-model-invocation, MCP note from src/mcp.rs), trust, new_config, credentials_problem, save_setting, save_session_setting, auto_title, trash, export_markdown, models refresh and catalog sync; `sessions rm` deletes outright, as freehand's does
 connections.py	383	src/connections.rs	account, web	done: profiles, materialize, activate, switch_provider, validate, mutate and overview; the browser page edits connections and lists a connection's models (`/api/models`)
@@ -29,7 +30,7 @@ snapshots.py	543	src/snapshots.rs	web	done: a checkpoint before every turn in on
 gitflow.py	230	src/gitflow.rs	web	done: the header's one-click commit, push and pull request, the branch, and a worktree of its own for a new conversation
 terminals.py	108	src/terminals.rs	web	done: the shell runs on a real PTY on both platforms through portable-pty (ConPTY on Windows 10 1809+, forkpty on Unix), so editors, pagers, top and resizes work in the page; terminal_child.py stays folded in, and what still differs is the browser-side emulator: this port renders with its own small VT parser (src/web/terminal.js), not a full xterm.js
 terminal_child.py	17	src/terminals.rs	web	done: folded in; nothing to run in a fresh interpreter where the shell keeps the PTY
-tui.py	1737	src/tui/	tui	done: the thread, the activity line, the input between two rules, pickers, the footer, scrollback, search and the mouse; Esc Esc puts the last message back (file undo is the browser page's)
+tui.py	1737	src/tui/	tui	done: the thread, the activity line, the input between two rules, pickers, the footer, scrollback, search and the mouse; Esc Esc puts the last message back (file undo is the browser page's); the input box echoes what is typed as it arrives and can be selected with the mouse (copied on release); the wheel over the input walks the messages only, stepping over `/commands`
 suggestions.py	155	src/suggestions.rs	tui	done: one paid request per completed turn, cached in .state/suggestion.json; the page asks for it
 style.py	170	src/style.rs	tui	done: palettes, the mark and the brand
 terminal_theme.py	123	src/style.rs	tui	done: light, dark or the terminal's own colours
