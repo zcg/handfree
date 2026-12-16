@@ -547,7 +547,7 @@ impl Agent {
             let mut parts = vec![json!({"type": "input_text", "text": text.clone()})];
             for (_, data) in &images {
                 let path = crate::export::store_image(&self.h, data);
-                parts.push(caps.image_part(data, &path));
+                parts.push(caps.image_part(data, path.as_deref()));
             }
             self.items.push(self.provider.user(parts));
             self.journal(
@@ -2892,10 +2892,10 @@ mod pending_tests {
             log.lock().unwrap().push((kind.to_string(), data.clone()));
         }));
 
-        inbox
-            .lock()
-            .unwrap()
-            .push("look at this".into(), vec![("clipboard".into(), PNG.to_vec())]);
+        inbox.lock().unwrap().push(
+            "look at this".into(),
+            vec![("clipboard".into(), PNG.to_vec())],
+        );
         assert!(
             crate::export::stored_images(&root).is_empty(),
             "a queued image is not written until its message is delivered"
@@ -2903,7 +2903,10 @@ mod pending_tests {
 
         agent.deliver_pending();
 
-        let item = agent.items.last().expect("the message is in the transcript");
+        let item = agent
+            .items
+            .last()
+            .expect("the message is in the transcript");
         assert_eq!(item["role"], "user");
         assert_eq!(item["content"][0]["type"], "input_text");
         assert_eq!(item["content"][0]["text"], "look at this");
@@ -2911,7 +2914,11 @@ mod pending_tests {
         let stored = crate::export::stored_images(&root);
         assert_eq!(stored.len(), 1, "one file for the one image: {stored:?}");
         assert_eq!(fs::read(&stored[0]).unwrap(), PNG);
-        let name = stored[0].file_name().unwrap().to_string_lossy().into_owned();
+        let name = stored[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(name.ends_with(".png"), "{name}");
 
         let journal = fs::read_to_string(root.join("log").join("journal.jsonl")).unwrap();
@@ -2936,10 +2943,10 @@ mod pending_tests {
     #[test]
     fn a_queued_image_taken_back_writes_no_file() {
         let (mut agent, inbox, root) = agent_with_inbox();
-        inbox
-            .lock()
-            .unwrap()
-            .push("look at this".into(), vec![("clipboard".into(), PNG.to_vec())]);
+        inbox.lock().unwrap().push(
+            "look at this".into(),
+            vec![("clipboard".into(), PNG.to_vec())],
+        );
         assert!(inbox.lock().unwrap().take_back("look at this"));
         agent.deliver_pending();
         assert!(agent.items.is_empty(), "the message was taken back");

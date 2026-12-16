@@ -5624,7 +5624,9 @@ mod terminal_tests {
         // stack, so flags pushed before it are gone for the whole session - Shift+Enter then arrives as a
         // plain Enter and sends. The push must follow the switch, and the pop must come before the way out.
         let pushed = enter.find("[>1u").expect("the protocol is pushed on");
-        let alt_in = enter.find("[?1049h").expect("the alternate screen is entered");
+        let alt_in = enter
+            .find("[?1049h")
+            .expect("the alternate screen is entered");
         assert!(
             pushed > alt_in,
             "the protocol is pushed after the alternate screen is entered: {enter:?}"
@@ -6236,8 +6238,9 @@ mod input_tests {
         assert_eq!(area.buffer.text, "[Image #1] and this is more");
     }
 
-    /// Whatever the console sends, in whatever order: typing, bursts, Enters, edits and a clipboard paste, the
-    /// input must stay a consistent buffer and never panic.
+    /// Whatever the console sends, in whatever order: typing, bursts, Enters and edits, the input must stay a
+    /// consistent buffer and never panic. The keys stay away from Ctrl-V: it reads the real clipboard, which is
+    /// slow and whatever the machine happens to hold.
     #[test]
     fn a_mix_of_keys_never_panics_and_keeps_the_buffer_consistent() {
         let mut host = Folding { bodies: Vec::new() };
@@ -6257,7 +6260,7 @@ mod input_tests {
                 0 => KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
                 1 => KeyEvent::new(KeyCode::Backspace, KeyModifiers::empty()),
                 2 => KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
-                3 => KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+                3 => KeyEvent::new(KeyCode::Delete, KeyModifiers::empty()),
                 4 => KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
                 5 => KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()),
                 6 => KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()),

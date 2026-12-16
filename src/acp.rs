@@ -825,7 +825,7 @@ fn turn(
     let mut parts = vec![json!({"type": "input_text", "text": text})];
     for (_, data) in &images {
         let path = export::store_image(dir, data);
-        parts.push(caps.image_part(data, &path));
+        parts.push(caps.image_part(data, path.as_deref()));
     }
 
     // As `Agent::submit` does, with the prompt's images in the message it starts from.

@@ -84,20 +84,36 @@ impl ModelCapabilities {
     }
 
     /// The part to put in the user message: a native image when the model takes one, otherwise a text note
-    /// naming the saved file. The file is stored either way.
-    pub fn image_part(&self, data: &[u8], path: &std::path::Path) -> Value {
+    /// naming the saved file. `path` is `None` when the session could not keep the file: a model that takes
+    /// images still gets the native part, and one that needs the file is told it was not saved rather than sent
+    /// to a path that is not there.
+    pub fn image_part(&self, data: &[u8], path: Option<&std::path::Path>) -> Value {
         if self.accepts_images()
             && let Some(part) = crate::inputs::image_part(data)
         {
             return part;
         }
-        json!({"type": "input_text", "text": self.local_image_note(&path.display().to_string())})
+        match path {
+            Some(path) => {
+                json!({"type": "input_text", "text": self.local_image_note(&path.display().to_string())})
+            }
+            None => json!({"type": "input_text", "text": self.unsaved_image_note()}),
+        }
     }
 
     /// What the model reads instead of a native image part when it cannot take one.
     pub fn local_image_note(&self, path: &str) -> String {
         format!(
             "[harness] {} does not accept images natively. The attached image is saved at {path}. Inspect it locally with bash (for example python with Pillow, tesseract, or ffmpeg) or ask the person to switch to a vision model. Local processing is always an option.",
+            self.model
+        )
+    }
+
+    /// What the model reads when it cannot take a native image and the session could not keep the file: it must
+    /// not be sent to a path that does not exist, and the person is the one who can attach it again.
+    pub fn unsaved_image_note(&self) -> String {
+        format!(
+            "[harness] {} does not accept images natively, and the attached image could not be saved with the session. Tell the person it was not attached and ask them to attach it again (or to switch to a vision model); do not look for a file.",
             self.model
         )
     }
@@ -520,15 +536,41 @@ mod tests {
             "model": "gpt-4o",
             "model_capabilities": {"images": true}
         })))
-        .image_part(png, path);
+        .image_part(png, Some(path));
         assert_eq!(native["type"], "input_image");
         let local = resolve(&config(json!({
             "model": "deepseek-chat",
             "model_capabilities": {"images": false}
         })))
-        .image_part(png, path);
+        .image_part(png, Some(path));
         assert_eq!(local["type"], "input_text");
         assert!(local["text"].as_str().unwrap().contains("images/0001.png"));
+    }
+
+    #[test]
+    fn an_image_that_could_not_be_saved_is_not_named_by_a_made_up_path() {
+        let png = b"\x89PNG\r\n\x1a\n";
+        let native = resolve(&config(json!({
+            "model": "gpt-4o",
+            "model_capabilities": {"images": true}
+        })))
+        .image_part(png, None);
+        assert_eq!(
+            native["type"], "input_image",
+            "the model still gets the picture"
+        );
+        let local = resolve(&config(json!({
+            "model": "deepseek-chat",
+            "model_capabilities": {"images": false}
+        })))
+        .image_part(png, None);
+        assert_eq!(local["type"], "input_text");
+        let note = local["text"].as_str().unwrap();
+        assert!(note.contains("could not be saved"), "{note}");
+        assert!(
+            !note.contains("images/"),
+            "never names a file that is not there: {note}"
+        );
     }
 
     #[test]

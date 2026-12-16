@@ -3,6 +3,22 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.24] - 2026-12-16
+
+Follows FreeHand 0.1.5 (`5f69ac9`).
+
+### Fixed
+
+- Taking back a queued message in the page answers at once instead of hanging: `unqueue` asked for the state while
+  still holding the queue's lock.
+- The preview pictures of queued messages (`.state/queue/images/`) are deleted when the message is taken back,
+  delivered or the turn ends, instead of staying with the session; a file left by a process that ended mid-turn is
+  swept when the session is next opened.
+- An image the session could not save is reported to the model as not saved instead of being pointed at a path that
+  does not exist, and a failed write leaves no partial file behind.
+- The input fuzz test no longer reads the real clipboard through Ctrl-V, so it runs in a fraction of a second and
+  does not depend on what the machine has copied.
+
 ## [0.3.23] - 2026-12-16
 
 Follows FreeHand 0.1.5 (`5f69ac9`).

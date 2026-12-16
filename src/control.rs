@@ -443,9 +443,58 @@ pub fn stored_images(dir: &Path) -> Vec<PathBuf> {
     export::stored_images(dir)
 }
 
-/// Keeps an image with the session, under the next free number (what the page later asks for by name).
-pub fn store_image(dir: &Path, data: &[u8]) -> PathBuf {
+/// Keeps an image with the session, under the next free number (what the page later asks for by name), or
+/// `None` when the session cannot keep the file.
+pub fn store_image(dir: &Path, data: &[u8]) -> Option<PathBuf> {
     export::store_image(dir, data)
+}
+
+/// Where a queued message's preview pictures live while the page shows it: one file per image under
+/// `.state/queue/images`, written when `send` queues a message that carries images.
+fn queue_picture_dir(dir: &Path) -> PathBuf {
+    dir.join(".state").join("queue").join("images")
+}
+
+/// A preview picture is a file name inside `queue_picture_dir`, never a path that climbs out of it.
+fn queue_picture_name(picture: &str) -> bool {
+    !picture.is_empty() && Path::new(picture).components().count() == 1
+}
+
+/// Removes the preview pictures `entries` (waiting entries just dropped from the queue) name. A preview is only
+/// for showing a message while it waits: once the message is delivered, taken back or the turn ends, the picture
+/// goes with the entry, so a queue leaves no files behind.
+fn remove_queue_pictures(dir: &Path, entries: &[Value]) {
+    let folder = queue_picture_dir(dir);
+    for entry in entries {
+        for image in entry["images"].as_array().into_iter().flatten() {
+            if let Some(picture) = image["picture"].as_str().filter(|p| queue_picture_name(p)) {
+                let _ = fs::remove_file(folder.join(picture));
+            }
+        }
+    }
+    let _ = fs::remove_dir(&folder);
+}
+
+/// Removes previews a process that ended mid-turn left behind. A day is well past any turn whose queue could
+/// still be waiting in another window, so a live queue is never touched.
+fn sweep_old_queue_pictures(dir: &Path) {
+    const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+    let folder = queue_picture_dir(dir);
+    let Ok(entries) = fs::read_dir(&folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_AFTER);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir(&folder);
 }
 
 /// An image part in the transcript's own format, or None when the bytes are not an image.
@@ -973,6 +1022,7 @@ impl Controller {
         });
         lock(&controller.inner).journal_size = controller.journal_size();
         controller.remember_view(&controller.agent.0.lock().unwrap_or_else(|e| e.into_inner()));
+        sweep_old_queue_pictures(session_dir);
         let watcher = Arc::clone(&controller);
         std::thread::spawn(move || watcher.watch());
         Ok(controller)
@@ -1507,7 +1557,13 @@ impl Controller {
                     .as_deref()
                     .unwrap_or_default()
                     .iter()
-                    .map(|(name, data)| json!({"name": name, "picture": store_image(&self.dir.join(".state").join("queue"), data).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()}))
+                    .filter_map(|(name, data)| {
+                        let picture = store_image(&self.dir.join(".state").join("queue"), data)?
+                            .file_name()?
+                            .to_string_lossy()
+                            .into_owned();
+                        Some(json!({"name": name, "picture": picture}))
+                    })
                     .collect();
                 inner.queued.push(text.clone());
                 inner.waiting.push(json!({"id": home::uuid4_hex(), "text": text, "mode": mode, "images": attachments}));
@@ -1615,8 +1671,12 @@ impl Controller {
         };
         inner.state.queued = inner.queued.clone();
         inner.state.waiting = inner.waiting.clone();
-        let event = json!({"type": "unqueued", "text": text, "queue_id": removed.as_ref().map(|e| e["id"].clone()).unwrap_or(Value::Null), "state": self.state()});
+        if let Some(entry) = &removed {
+            remove_queue_pictures(&self.dir, std::slice::from_ref(entry));
+        }
+        // `state()` takes `inner` itself, so it must run after this lock is let go.
         drop(inner);
+        let event = json!({"type": "unqueued", "text": text, "queue_id": removed.as_ref().map(|e| e["id"].clone()).unwrap_or(Value::Null), "state": self.state()});
         self.emit(event);
         Ok(())
     }
@@ -1782,6 +1842,9 @@ impl Controller {
                 }
                 inner.state.queued = inner.queued.clone();
                 inner.state.waiting = inner.waiting.clone();
+                if let Some(entry) = &entry {
+                    remove_queue_pictures(&self.dir, std::slice::from_ref(entry));
+                }
                 let pics: Vec<Value> = next_images
                     .iter()
                     .filter_map(|(_, data)| image_part(data))
@@ -1819,6 +1882,7 @@ impl Controller {
                 .flat_map(|(_, imgs)| imgs.iter())
                 .map(|(name, data)| json!({"name": name, "data": base64::engine::general_purpose::STANDARD.encode(data), "url": image_part(data).map(|p| p["image_url"].clone()).unwrap_or(Value::Null)}))
                 .collect();
+            remove_queue_pictures(&self.dir, &inner.waiting);
             inner.queued.clear();
             inner.waiting.clear();
             inner.deferred.clear();
@@ -1889,7 +1953,7 @@ impl Controller {
         let mut parts = vec![];
         for (_, data) in images {
             let path = store_image(&self.dir, data);
-            parts.push(caps.image_part(data, &path));
+            parts.push(caps.image_part(data, path.as_deref()));
         }
         let mut text = text.to_string();
         let fresh = lock(&self.inner).fresh;
@@ -2017,6 +2081,7 @@ impl Controller {
                         .map(|p| json!({"name": "image", "data": p["image_url"].as_str().and_then(|u| u.split_once(',').map(|(_, d)| d.to_string())).unwrap_or_default(), "url": p["image_url"]}))
                         .collect();
                     let give_back = inner.queued.clone();
+                    remove_queue_pictures(&self.dir, &inner.waiting);
                     inner.deferred.clear();
                     inner.queued.clear();
                     inner.waiting.clear();
@@ -3075,6 +3140,103 @@ mod tests {
         std::fs::create_dir_all(&root).expect("a temp session");
         let controller = Controller::open(&root, &root).expect("a controller");
         assert!(controller.shell("   ", false).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+    fn temp_session(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-{tag}-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        std::fs::create_dir_all(&root).expect("a temp session");
+        root
+    }
+
+    /// A message queued with images while the turn runs shows a preview picture from `.state/queue/images`;
+    /// taking the message back deletes that picture with the queue entry, so nothing is left behind.
+    #[test]
+    fn a_queued_message_takes_its_preview_picture_away_when_it_is_taken_back() {
+        let root = temp_session("queue-picture");
+        let controller = Controller::open(&root, &root).expect("a controller");
+        lock(&controller.inner).state.busy = true;
+        let result = controller
+            .send(
+                "look at this",
+                vec![("clipboard".into(), PNG.to_vec())],
+                "queue",
+            )
+            .expect("a queued send");
+        assert_eq!(result, "queued");
+        let pictures = queue_picture_dir(&root);
+        assert_eq!(
+            fs::read_dir(&pictures).expect("preview pictures").count(),
+            1,
+            "one preview picture while the message waits"
+        );
+        controller.unqueue("look at this", "").expect("taken back");
+        assert!(
+            fs::read_dir(&pictures)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .next()
+                .is_none(),
+            "the preview picture goes with the message"
+        );
+        assert!(lock(&controller.inner).waiting.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Dropping one waiting entry removes only the pictures that entry names.
+    #[test]
+    fn a_dropped_queue_entry_removes_only_its_own_picture() {
+        let root = temp_session("queue-pictures");
+        let pictures = queue_picture_dir(&root);
+        fs::create_dir_all(&pictures).expect("picture folder");
+        fs::write(pictures.join("0001.png"), PNG).expect("first picture");
+        fs::write(pictures.join("0002.png"), PNG).expect("second picture");
+        let removed = json!({
+            "text": "look at this",
+            "images": [{"name": "clipboard", "picture": "0001.png"}]
+        });
+        remove_queue_pictures(&root, &[removed]);
+        assert!(
+            !pictures.join("0001.png").exists(),
+            "the removed entry's picture is gone"
+        );
+        assert!(
+            pictures.join("0002.png").exists(),
+            "another waiting message keeps its picture"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A preview left by a process that ended mid-turn is swept when the session is opened, but a fresh one
+    /// that may still belong to another window's queue is left alone.
+    #[test]
+    fn opening_a_session_sweeps_only_stale_queue_pictures() {
+        use std::time::{Duration, SystemTime};
+        let root = temp_session("queue-stale");
+        let pictures = queue_picture_dir(&root);
+        fs::create_dir_all(&pictures).expect("picture folder");
+        let old = pictures.join("0001.png");
+        let fresh = pictures.join("0002.png");
+        fs::write(&old, PNG).expect("old picture");
+        fs::write(&fresh, PNG).expect("fresh picture");
+        let aged = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .expect("old picture")
+            .set_modified(aged)
+            .expect("backdated");
+        let controller = Controller::open(&root, &root).expect("a controller");
+        assert!(!old.exists(), "a day-old preview is cleared on open");
+        assert!(fresh.exists(), "a fresh preview may still be in use");
+        drop(controller);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -880,7 +880,7 @@ impl Interactive {
                 // kept with the session, as the export and the page read them back: one file per part, so the
                 // folder and the journal's image count stay in step
                 let path = crate::export::store_image(&dir, data);
-                parts.push(caps.image_part(data, &path));
+                parts.push(caps.image_part(data, path.as_deref()));
             }
             // Run by `submit` while it still holds the session lock: saved after that, this could replace the turn
             // another process had started meanwhile. What was on screen when the person stopped the turn stays in
@@ -963,9 +963,19 @@ impl Interactive {
     /// agent, and the images the message carries. A text-only message steers a running response when one can take
     /// it; one with images waits for the next step, where the agent stores the pictures with the session and puts
     /// them in with the text.
-    fn queue(&mut self, typed: String, model: String, images: Vec<(String, Vec<u8>)>, labels: Vec<String>) {
+    fn queue(
+        &mut self,
+        typed: String,
+        model: String,
+        images: Vec<(String, Vec<u8>)>,
+        labels: Vec<String>,
+    ) {
         self.inbox.lock().unwrap().push(model.clone(), images);
-        self.sent_as.push(SentAs { typed: typed.clone(), model, labels });
+        self.sent_as.push(SentAs {
+            typed: typed.clone(),
+            model,
+            labels,
+        });
         self.queued.push(typed);
     }
 

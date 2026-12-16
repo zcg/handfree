@@ -328,10 +328,12 @@ pub fn stored_images(dir: &Path) -> Vec<PathBuf> {
 /// Keeps an image with the session, under the next free number (what the page later asks for by name). The name is
 /// the number padded to four digits and the extension the bytes call for, so `stored_images`, which sorts the
 /// folder, lists them in the order they were stored. Two writers at once cannot take the same number: the file is
-/// created new, and a number already taken moves on to the next one.
-pub fn store_image(dir: &Path, data: &[u8]) -> PathBuf {
+/// created new, and a number already taken moves on to the next one. Returns `None` when the file could not be
+/// written: the caller still has the bytes, so it can say the picture was not saved instead of naming a file that
+/// is not there, and a failed write leaves no half file behind.
+pub fn store_image(dir: &Path, data: &[u8]) -> Option<PathBuf> {
     let folder = dir.join("images");
-    let _ = fs::create_dir_all(&folder);
+    fs::create_dir_all(&folder).ok()?;
     let ext = match image_mime(data) {
         "image/png" => ".png",
         "image/jpeg" => ".jpg",
@@ -364,13 +366,17 @@ pub fn store_image(dir: &Path, data: &[u8]) -> PathBuf {
         {
             Ok(mut file) => {
                 use std::io::Write;
-                let _ = file.write_all(data);
-                return path;
+                if file.write_all(data).is_err() {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return None;
+                }
+                return Some(path);
             }
             // another writer may have chosen this number meanwhile
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
-            // anything else (no permission, no such folder): give the number up rather than spin on it
-            Err(_) => return path,
+            // anything else (no permission, no such folder, a full disk): no picture was kept
+            Err(_) => return None,
         }
     }
 }
