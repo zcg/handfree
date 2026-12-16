@@ -563,3 +563,114 @@ fn skills_are_listed_from_the_persons_directory_and_a_trusted_project() {
         "{trusted}"
     );
 }
+
+/// A configured MCP server that redirects is reported as such, and the address it names never receives the
+/// configured headers.
+#[test]
+fn a_redirecting_mcp_server_is_reported_and_its_target_never_gets_the_credentials() {
+    for status in ["301", "302", "303", "307", "308"] {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_url = format!(
+            "http://127.0.0.1:{}/elsewhere",
+            target.local_addr().unwrap().port()
+        );
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_url = format!(
+            "http://127.0.0.1:{}/mcp",
+            origin.local_addr().unwrap().port()
+        );
+        let answer = format!("{status} Redirect");
+        let redirect_to = target_url.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = origin.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let head = format!(
+                    "HTTP/1.1 {answer}\r\nLocation: {redirect_to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+            }
+        });
+        let home = Home::new("mcp-redirect");
+        let added = home.handfree(&[
+            "mcp",
+            "add",
+            "redirect",
+            "--url",
+            &origin_url,
+            "--header",
+            "Authorization=Bearer ${SECRET}",
+        ]);
+        assert_eq!(code(&added), 0, "{}", err(&added));
+        let listed = home.handfree(&["mcp", "tools", "redirect"]);
+        assert_eq!(code(&listed), 1, "{}", out(&listed));
+        let message = err(&listed);
+        assert!(
+            message.contains(&format!("redirected (HTTP {status}) to {target_url};")),
+            "{message}"
+        );
+        assert!(
+            message.contains("Check the complete endpoint with the service provider"),
+            "{message}"
+        );
+        assert!(
+            target.accept().is_err(),
+            "the redirect target never receives the request"
+        );
+    }
+}
+
+/// A redirect to a relative location names it as given.
+#[test]
+fn a_relative_mcp_redirect_is_reported_as_given() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_url = format!(
+        "http://127.0.0.1:{}/mcp",
+        origin.local_addr().unwrap().port()
+    );
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = origin.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.trim().split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let head = "HTTP/1.1 302 Found\r\nLocation: /service/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+        }
+    });
+    let home = Home::new("mcp-redirect-relative");
+    let added = home.handfree(&["mcp", "add", "relative", "--url", &origin_url]);
+    assert_eq!(code(&added), 0, "{}", err(&added));
+    let listed = home.handfree(&["mcp", "tools", "relative"]);
+    assert_eq!(code(&listed), 1);
+    let message = err(&listed);
+    assert!(
+        message.contains("redirected (HTTP 302) to /service/;"),
+        "{message}"
+    );
+}

@@ -3,6 +3,26 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.21] - 2026-12-16
+
+Follows FreeHand 0.1.5 (`5f69ac9`).
+
+### Added
+
+- The `login` service presets include AI/ML API (FreeHand #253): an OpenAI-compatible chat service at
+  `https://api.aimlapi.com/v1`, key `AIMLAPI_API_KEY`, listed after OpenRouter. Regenerating the table from the
+  tracked FreeHand also brings the presets it already had: Amazon Bedrock, Bedrock (OpenAI API), Azure OpenAI and
+  Azure Foundry Claude.
+
+### Fixed
+
+- An MCP server over HTTP that redirects is reported as such, and the address it names never receives the
+  configured headers: redirects are no longer followed (FreeHand #588).
+- A folded Conversations heading in the page shows the same working or unread dot a folded project does, with the
+  count in its tooltip (FreeHand #702).
+- In the page, a sent message's images and files are grouped above its bubble, and the placeholder text a
+  message carries when it has only images is not shown (FreeHand #680).
+
 ## [0.3.20] - 2026-12-15
 
 Follows FreeHand 0.1.5 (`a5e3ebe`).

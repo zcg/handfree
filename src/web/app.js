@@ -1234,15 +1234,14 @@ function sentFileList(files, remove) {
   }
   return list;
 }
+// The server supplies this text for the model when only images were sent.
+const IMAGE_ONLY_TEXT = "(see the image)";
 function userNode(ev) {
   const node = el("div", "you" + (ev.queued ? " queued" : ""));
   if (ev.queued) node.append(el("span", "tag", "Sent while the model worked"));
   const message = splitMessageFiles(ev.text);
-  if (message.files.length) {
-    node.classList.add("has-files");
-    node.append(sentFileList(message.files));
-  }
-  if (message.text) node.append(el("span", "text", message.text));
+  const hasImages = ev.pics?.length || ev.pictures?.length || ev.images;
+  if (message.files.length || hasImages) node.classList.add("has-attachments");
   if (ev.pics && ev.pics.length) {
     const pics = el("div", "pics");
     for (const url of ev.pics) { const img = el("img"); img.src = url; img.alt = "attached image"; pics.append(img); }
@@ -1261,6 +1260,10 @@ function userNode(ev) {
     node.append(pics);
   } else if (ev.images) {
     node.append(el("span", "tag", cap(plural(ev.images, "image")) + " attached"));
+  }
+  if (message.files.length) node.append(sentFileList(message.files));
+  if (message.text && !(hasImages && ev.text === IMAGE_ONLY_TEXT)) {
+    node.append(el("span", "text", message.text));
   }
   // under the message, when the pointer is over it: copy it, or rewind to before it
   const actions = el("div", "acts");
@@ -3049,6 +3052,26 @@ function sessionRow(s, meta) {
   return row;
 }
 
+// When the rows are out of sight, working takes priority over finished but unread, as in Activity.
+function addFoldedDot(label, sessions) {
+  const working = sessions.filter((s) => s.busy).length;
+  const fresh = sessions.filter((s) => !s.busy && s.id in seen && s.updated > seen[s.id] + 1).length;
+  if (!working && !fresh) return;
+  const dot = el("span", "dot " + (working ? "working" : "unread"));
+  if (working) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
+  dot.title = working ? `${plural(working, "conversation")} working`
+    : `${plural(fresh, "conversation")} finished since you last looked`;
+  dot.setAttribute("role", "img");
+  dot.setAttribute("aria-label", dot.title);
+  label.after(dot);
+}
+
+function drawConversationDot() {
+  const label = $("conversations-heading");
+  label.parentElement.querySelector(".dot")?.remove();
+  if (view.sectionsFolded.has("conversations")) addFoldedDot(label, view.overview?.no_project?.sessions || []);
+}
+
 function projectHead(p, open) {
   const head = el("div", "proj-head");
   head.setAttribute("role", "button");
@@ -3076,21 +3099,7 @@ function projectHead(p, open) {
   const mark = icon(open ? "folderOpen" : "folder");
   mark.classList.add("fold-mark");
   head.append(mark, el("span", "name", p.name), tools);
-  // folded, a project still says that a conversation in it is working, or has finished since it was looked at:
-  // its rows, which say so, are out of sight
-  if (!open) {
-    const working = p.sessions.filter((s) => s.busy).length;
-    const fresh = p.sessions.filter((s) => !s.busy && s.id in seen && s.updated > seen[s.id] + 1).length;
-    if (working || fresh) {
-      const dot = el("span", "dot " + (working ? "working" : "unread"));
-      if (working) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
-      dot.title = working ? `${plural(working, "conversation")} working`
-        : `${plural(fresh, "conversation")} finished since you last looked`;
-      dot.setAttribute("role", "img");
-      dot.setAttribute("aria-label", dot.title);
-      head.querySelector(".name").after(dot);
-    }
-  }
+  if (!open) addFoldedDot(head.querySelector(".name"), p.sessions);
   const fold = () => {
     if (open) view.folded.add(p.path); else view.folded.delete(p.path);
     keep("folded", [...view.folded]);
@@ -3193,6 +3202,7 @@ function drawSessionLists() {
   }
   for (const s of orderSessions(pinned)) pinnedList.append(sessionRow(s, s.project));
   if (!none) appendSessions(conversations, loose);
+  drawConversationDot();
   for (const p of projects) {
     const open = !view.folded.has(p.path);
     const box = el("section", "proj" + (open ? " open" : "") + (p.path === view.cwd ? " here" : ""));
@@ -3257,6 +3267,7 @@ function setupSection(id) {
     head.setAttribute("aria-expanded", String(!on));
     if (on) view.sectionsFolded.add(id); else view.sectionsFolded.delete(id);
     keep("sectionsFolded", [...view.sectionsFolded]);
+    if (id === "conversations") drawConversationDot();
   };
   const act = () => {
     const where = stuck(id);
@@ -4333,7 +4344,7 @@ async function send(mode = "steer") {
       // New services publish the authoritative queue over SSE, including to other tabs. Never add a
       // receipt from a late HTTP acknowledgement: the model may already have consumed that message.
       if (!Array.isArray(view.state?.queued_messages)) {
-        const entry = { text: body.text || "(see the image)", mode, images };
+        const entry = { text: body.text || IMAGE_ONLY_TEXT, mode, images };
         view.waiting.push(waitingNode(entry));
         syncOutbox();
       }

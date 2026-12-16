@@ -350,7 +350,10 @@ impl Http {
             .flatten()
             .map(|(k, v)| (k.clone(), if literal { py_str(v) } else { expand(v) }))
             .collect();
+        // No redirects: a redirect would re-send the configured headers to whatever address it names, and they
+        // are for this address only.
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(timeout)
             .timeout_read(timeout)
             .build();
@@ -380,9 +383,29 @@ impl Http {
         if let Some(version) = &self.version {
             request = request.set("MCP-Protocol-Version", version);
         }
+        // ureq answers a 3xx as Ok when redirects are off, so the redirect is checked on both arms.
+        let redirected = |code: u16, response: &ureq::Response| -> Option<String> {
+            matches!(code, 301 | 302 | 303 | 307 | 308).then(|| {
+                let where_to = response
+                    .header("Location")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("another address");
+                format!(
+                    "the server redirected (HTTP {code}) to {where_to}; redirects are not followed, because the configured headers are for this address only. Check the complete endpoint with the service provider before changing the server's url"
+                )
+            })
+        };
         let response = match request.send_string(&unicode(message)) {
-            Ok(response) => response,
+            Ok(response) => {
+                if let Some(message) = redirected(response.status(), &response) {
+                    return fail(message);
+                }
+                response
+            }
             Err(ureq::Error::Status(code, response)) => {
+                if let Some(message) = redirected(code, &response) {
+                    return fail(message);
+                }
                 let body = response.into_string().unwrap_or_default();
                 let detail: String = body.chars().take(500).collect();
                 let detail = detail.trim();
