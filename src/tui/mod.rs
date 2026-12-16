@@ -68,21 +68,52 @@ fn enter_terminal(out: &mut impl Write) -> std::io::Result<()> {
     out.write_all(b"[?5522l")?;
     #[cfg(windows)]
     out.write_all(KEYBOARD_RESET)?;
-    // crossterm's push writes `ESC[>1u`; our fork makes it reach Windows too (the branch's own command
-    // refused there). With it, the terminal reports a modified key, so Shift+Enter is a line break, not a send.
+    // Enter the alternate screen first: the Kitty keyboard protocol keeps one flag stack per screen, and
+    // `?1049h` switches to the alternate screen's own stack. Pushed before the switch, the flag lands on the
+    // main screen's stack and the alternate screen begins with none - Enter and Shift+Enter are the same
+    // carriage return again and Shift+Enter sends the message. After it, the flag stays active for the whole
+    // session, and `restore_terminal` pops it before leaving the alternate screen.
+    enter_alternate_screen(out)?;
+    queue!(
+        out,
+        event::EnableBracketedPaste,
+        terminal::Clear(terminal::ClearType::All),
+        cursor::Hide
+    )
+}
+
+/// Enters the alternate screen and pushes the keyboard protocol onto its stack, in that order: the terminal
+/// keeps a separate flag stack per screen, and entering the alternate screen switches to it.
+fn enter_alternate_screen(out: &mut impl Write) -> std::io::Result<()> {
+    queue!(out, terminal::EnterAlternateScreen)?;
+    write_keyboard_protocol_push(out)
+}
+
+/// Pushes the Kitty keyboard protocol's DISAMBIGUATE flag onto the current screen's flag stack. The stacks
+/// are per screen: `?1049h` and `?1049l` switch between the main and alternate ones, so this is called after
+/// entering the alternate screen (and again after coming back to it), never before it - a flag pushed on the
+/// main screen is not in effect on the alternate screen, and Shift+Enter would arrive there as a plain Enter.
+///
+/// crossterm's push writes `ESC[>1u`; our fork makes it reach Windows too (the branch's own command refused
+/// there). With it, the terminal reports a modified key, so Shift+Enter is a line break, not a send.
+fn write_keyboard_protocol_push(out: &mut impl Write) -> std::io::Result<()> {
     queue!(
         out,
         event::PushKeyboardEnhancementFlags(
             event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         )
-    )?;
-    queue!(
-        out,
-        event::EnableBracketedPaste,
-        terminal::EnterAlternateScreen,
-        terminal::Clear(terminal::ClearType::All),
-        cursor::Hide
     )
+}
+
+/// Pops the flag `write_keyboard_protocol_push` pushed from the current screen's stack, before leaving the
+/// alternate screen (the terminal drops that screen's stack on the way out, or swaps it away). On Windows
+/// this is also the reset that clears an inherited protocol, so the flag cannot survive a program that died.
+fn write_keyboard_protocol_pop(out: &mut impl Write) -> std::io::Result<()> {
+    #[cfg(unix)]
+    queue!(out, event::PopKeyboardEnhancementFlags)?;
+    #[cfg(windows)]
+    out.write_all(KEYBOARD_RESET)?;
+    Ok(())
 }
 
 /// A diagnostic, off unless `HANDFREE_KEYLOG` names a file: what the terminal layer actually delivered (each key,
@@ -117,10 +148,7 @@ fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
     // cursor::Show, LeaveAlternateScreen. They are written directly so this can be checked without a console; the
     // order is the part that matters.
     out.write_all(b"[?5522l[?2004l")?;
-    #[cfg(unix)]
-    queue!(out, event::PopKeyboardEnhancementFlags)?;
-    #[cfg(windows)]
-    out.write_all(KEYBOARD_RESET)?;
+    write_keyboard_protocol_pop(out)?;
     out.write_all(MOUSE_OFF)?;
     out.write_all(b"[?25h[?1049l")?;
     out.flush()
@@ -3433,17 +3461,19 @@ impl<'a> InputArea<'a> {
             return;
         };
         let mut out = std::io::stdout();
+        // The editor runs on the main screen: the keyboard protocol is popped from the alternate screen's
+        // stack before leaving it (the terminal drops that stack on the way out, or swaps it away), and
+        // pushed again once the alternate screen is back - or every Shift+Enter after the editor is a plain
+        // Enter that sends.
+        let _ = write_keyboard_protocol_pop(&mut out);
         let _ = queue!(out, terminal::LeaveAlternateScreen, cursor::Show);
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
         let status = std::process::Command::new(program).args(args).status();
         let _ = terminal::enable_raw_mode();
         let mut out = std::io::stdout();
-        let _ = queue!(
-            out,
-            terminal::EnterAlternateScreen,
-            terminal::Clear(terminal::ClearType::All)
-        );
+        let _ = enter_alternate_screen(&mut out);
+        let _ = queue!(out, terminal::Clear(terminal::ClearType::All));
         let _ = out.flush();
         match status {
             Ok(code) if code.success() => {
@@ -5590,6 +5620,21 @@ mod terminal_tests {
                 );
             }
         }
+        // The keyboard flags are kept per screen: `?1049h` switches to the alternate screen's own (empty)
+        // stack, so flags pushed before it are gone for the whole session - Shift+Enter then arrives as a
+        // plain Enter and sends. The push must follow the switch, and the pop must come before the way out.
+        let pushed = enter.find("[>1u").expect("the protocol is pushed on");
+        let alt_in = enter.find("[?1049h").expect("the alternate screen is entered");
+        assert!(
+            pushed > alt_in,
+            "the protocol is pushed after the alternate screen is entered: {enter:?}"
+        );
+        let popped = leave.find("[<1u").expect("the protocol is popped on");
+        let alt_out = leave.find("[?1049l").expect("the alternate screen is left");
+        assert!(
+            popped < alt_out,
+            "the protocol is popped before the alternate screen is left: {leave:?}"
+        );
     }
 
     /// The mouse is asked for button motion, and never for all motion: a terminal that reports a pointer moving

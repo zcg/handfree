@@ -3,6 +3,18 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.22] - 2026-12-16
+
+Follows FreeHand 0.1.5 (`5f69ac9`).
+
+### Fixed
+
+- Shift+Enter makes a new line in the input again: the Kitty keyboard protocol keeps one flag stack per screen,
+  and the flag was pushed before the alternate screen was entered, so `?1049h` switched to the alternate
+  screen's empty stack and Shift+Enter arrived as a plain Enter that sent the message. The flag is now pushed
+  after the alternate screen is entered, popped before it is left, and pushed again when Ctrl-G returns from
+  the editor.
+
 ## [0.3.21] - 2026-12-16
 
 Follows FreeHand 0.1.5 (`5f69ac9`).
