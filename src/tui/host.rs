@@ -100,6 +100,14 @@ struct Live {
     said_at: usize,
 }
 
+/// A message typed while a turn runs: what was typed, what the model gets, and the labels of its images
+/// (shown under the message when the model's next step delivers it).
+struct SentAs {
+    typed: String,
+    model: String,
+    labels: Vec<String>,
+}
+
 /// The session.
 pub struct Interactive {
     dir: PathBuf,
@@ -123,7 +131,7 @@ pub struct Interactive {
     turn_gen: Arc<std::sync::atomic::AtomicU64>,
     turn_t0: f64,
     queued: Vec<String>,
-    sent_as: Vec<(String, String)>,
+    sent_as: Vec<SentAs>,
     /// Messages typed while a turn runs, shared with the turn thread's agent, which takes them at its next model
     /// step. `take_back` removes from it until the model has; what it never takes comes back to the input.
     inbox: Arc<Mutex<crate::agent::Inbox>>,
@@ -615,14 +623,16 @@ impl Interactive {
                 }
                 "delivered" => {
                     let text = data["text"].as_str().unwrap_or_default().to_string();
-                    if let Some(at) = self.sent_as.iter().position(|(_, model)| model == &text) {
-                        let typed = self.sent_as.remove(at).0;
-                        if let Some(i) = self.queued.iter().position(|t| *t == typed) {
+                    let mut labels: Vec<String> = Vec::new();
+                    if let Some(at) = self.sent_as.iter().position(|s| s.model == text) {
+                        let sent = self.sent_as.remove(at);
+                        labels = sent.labels;
+                        if let Some(i) = self.queued.iter().position(|t| *t == sent.typed) {
                             self.queued.remove(i);
                         }
                     }
                     self.flush_reply(log, p);
-                    Self::user(log, p, &text, &[]);
+                    Self::user(log, p, &text, &labels);
                 }
                 "unsent" => {
                     let models: Vec<String> = data
@@ -636,8 +646,8 @@ impl Interactive {
                         .unwrap_or_default();
                     let mut restored: Vec<String> = Vec::new();
                     for model in models {
-                        let typed = match self.sent_as.iter().position(|(_, m)| m == &model) {
-                            Some(i) => self.sent_as.remove(i).0,
+                        let typed = match self.sent_as.iter().position(|s| s.model == model) {
+                            Some(i) => self.sent_as.remove(i).typed,
                             None => model,
                         };
                         if let Some(i) = self.queued.iter().position(|t| *t == typed) {
@@ -949,10 +959,13 @@ impl Interactive {
         )
     }
 
-    /// What is waiting for the model's next step: the typed text for the display, the model's text for the agent.
-    fn queue(&mut self, typed: String, model: String) {
-        self.inbox.lock().unwrap().push(model.clone(), Vec::new());
-        self.sent_as.push((typed.clone(), model));
+    /// What is waiting for the model's next step: the typed text for the display, the model's text for the
+    /// agent, and the images the message carries. A text-only message steers a running response when one can take
+    /// it; one with images waits for the next step, where the agent stores the pictures with the session and puts
+    /// them in with the text.
+    fn queue(&mut self, typed: String, model: String, images: Vec<(String, Vec<u8>)>, labels: Vec<String>) {
+        self.inbox.lock().unwrap().push(model.clone(), images);
+        self.sent_as.push(SentAs { typed: typed.clone(), model, labels });
         self.queued.push(typed);
     }
 
@@ -1166,17 +1179,13 @@ impl Interactive {
         let (model_text, images, labels, problems) =
             self.compose(model_text.as_deref().unwrap_or(text));
         if self.busy() {
-            if !images.is_empty() {
-                Self::say(
-                    &mut area.log,
-                    self.palette(),
-                    "Images go with a new message once the model is done (esc stops it); your message is back in the input.",
-                    "warn",
-                );
-                self.prefill = text.to_string();
-                return None;
+            // A message with images waits for the model's next step as a text one does: the inbox never steers a
+            // message that carries images, and the agent stores the pictures with the session when it delivers
+            // the message, before the next call.
+            for note in problems {
+                Self::say(&mut area.log, self.palette(), &note, "warn");
             }
-            self.queue(stripped.clone(), model_text);
+            self.queue(stripped.clone(), model_text, images, labels);
             return None;
         }
         Self::user(&mut area.log, self.palette(), &stripped, &labels);
@@ -3176,11 +3185,11 @@ impl Host for Interactive {
         self.in_reply = false;
         // Messages typed during the stopped turn belong to the person, not to the next turn's inbox. What the
         // model had not taken goes back to the input; what it had taken is already in the old turn's transcript.
-        let pending: Vec<(String, Vec<Value>)> = self.inbox.lock().unwrap().take();
+        let pending = self.inbox.lock().unwrap().take();
         let mut back: Vec<String> = Vec::new();
         for (model, _) in pending {
-            if let Some(at) = self.sent_as.iter().position(|(_, sent)| sent == &model) {
-                let typed = self.sent_as.remove(at).0;
+            if let Some(at) = self.sent_as.iter().position(|s| s.model == model) {
+                let typed = self.sent_as.remove(at).typed;
                 self.queued.retain(|text| text != &typed);
                 back.push(typed);
             }
@@ -3320,7 +3329,7 @@ impl Host for Interactive {
     fn expand_last(&mut self) {}
 
     fn take_back(&mut self) -> Option<String> {
-        let model = self.sent_as.last()?.1.clone();
+        let model = self.sent_as.last()?.model.clone();
         {
             let mut inbox = self.inbox.lock().unwrap();
             if !inbox.take_back(&model) {

@@ -3,6 +3,17 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.23] - 2026-12-16
+
+Follows FreeHand 0.1.5 (`5f69ac9`).
+
+### Added
+
+- A message that carries images can be sent while the model works: it waits in the inbox as a text-only one
+  does and is delivered with the model's next step, instead of being refused (upstream FreeHand's terminal
+  refuses it). Its images are stored with the session and journaled when the message is delivered, so one
+  taken back (↑) or never sent leaves no file behind; the page's steer path stores its images the same way.
+
 ## [0.3.22] - 2026-12-16
 
 Follows FreeHand 0.1.5 (`5f69ac9`).

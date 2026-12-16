@@ -1540,16 +1540,13 @@ impl Controller {
         };
         if queued {
             if mode == "steer" {
-                let parts: Vec<Value> = images
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|(_, data)| image_part(data))
-                    .collect();
+                // The inbox carries the images' own bytes; the agent writes them with the session and builds
+                // the parts when it delivers the message at the next step (as a message typed in the terminal
+                // is delivered), so a message the turn never takes leaves no file behind.
                 self.inbox
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(text.clone(), parts);
+                    .push(text.clone(), images.take().unwrap_or_default());
             }
             self.emit(json!({"type": "queue_changed", "state": self.state()}));
             return Ok("queued");

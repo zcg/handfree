@@ -492,7 +492,7 @@ impl Agent {
     }
 
     /// What the person queued while this turn ran, in delivery order; taken once.
-    fn take_pending(&mut self) -> Vec<(String, Vec<Value>)> {
+    fn take_pending(&mut self) -> Vec<(String, Vec<inbox::QueuedImage>)> {
         self.inbox.as_ref().map_or_else(Vec::new, |inbox| {
             inbox.lock().unwrap_or_else(|e| e.into_inner()).take()
         })
@@ -534,15 +534,21 @@ impl Agent {
 
     /// Put what the person queued while this turn ran into the transcript before the next model step, as
     /// FreeHand's inbox does: a user message, journaled `queued: true` so the export says it came mid-turn, and
-    /// announced with a `delivered` event the interface shows.
+    /// announced with a `delivered` event the interface shows. The images are written to the session now, one
+    /// file per image as `start_turn` writes a message's own: a queued message that is taken back or never
+    /// sent leaves no file behind, and the folder stays in step with the journal's image count.
     fn deliver_pending(&mut self) {
         let pending = self.take_pending();
         if pending.is_empty() {
             return;
         }
+        let caps = self.capabilities();
         for (text, images) in pending {
             let mut parts = vec![json!({"type": "input_text", "text": text.clone()})];
-            parts.extend(images.iter().cloned());
+            for (_, data) in &images {
+                let path = crate::export::store_image(&self.h, data);
+                parts.push(caps.image_part(data, &path));
+            }
             self.items.push(self.provider.user(parts));
             self.journal(
                 "user",
@@ -2849,6 +2855,95 @@ mod capability_tests {
         assert!(note.contains("gpt-4o"), "{note}");
         assert!(note.contains("images: yes"), "{note}");
         assert!(note.contains("video: no"), "{note}");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    /// A PNG's magic bytes are all the image part and the stored file's extension look at.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+    fn agent_with_inbox() -> (Agent, Arc<Mutex<Inbox>>, PathBuf) {
+        let root = std::env::temp_dir().join(format!("handfree-pending-{}", home::random_hex(6)));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("prompt.md"), "You are a coding agent.\n").unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        agent.cfg.set("model", json!("gpt-4o"));
+        agent.cfg.set("model_capabilities", json!({"images": true}));
+        agent.refresh_capabilities();
+        let inbox = Arc::new(Mutex::new(Inbox::new()));
+        agent.set_inbox(inbox.clone());
+        (agent, inbox, root)
+    }
+
+    /// A message queued with an image while a turn runs is delivered at the next model step: the image is
+    /// stored once in the session, the journal's image count matches that folder, and the `delivered`
+    /// observation carries the count. Nothing is stored before the message is delivered.
+    #[test]
+    fn a_queued_message_with_an_image_is_stored_and_journaled_when_it_is_delivered() {
+        let (mut agent, inbox, root) = agent_with_inbox();
+        let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        agent.set_observer(Box::new(move |kind, data| {
+            log.lock().unwrap().push((kind.to_string(), data.clone()));
+        }));
+
+        inbox
+            .lock()
+            .unwrap()
+            .push("look at this".into(), vec![("clipboard".into(), PNG.to_vec())]);
+        assert!(
+            crate::export::stored_images(&root).is_empty(),
+            "a queued image is not written until its message is delivered"
+        );
+
+        agent.deliver_pending();
+
+        let item = agent.items.last().expect("the message is in the transcript");
+        assert_eq!(item["role"], "user");
+        assert_eq!(item["content"][0]["type"], "input_text");
+        assert_eq!(item["content"][0]["text"], "look at this");
+        assert_eq!(item["content"][1]["type"], "input_image");
+        let stored = crate::export::stored_images(&root);
+        assert_eq!(stored.len(), 1, "one file for the one image: {stored:?}");
+        assert_eq!(fs::read(&stored[0]).unwrap(), PNG);
+        let name = stored[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with(".png"), "{name}");
+
+        let journal = fs::read_to_string(root.join("log").join("journal.jsonl")).unwrap();
+        let rec: Value =
+            serde_json::from_str(journal.lines().last().expect("a journal line")).unwrap();
+        assert_eq!(rec["kind"], "user");
+        assert_eq!(rec["queued"], json!(true));
+        assert_eq!(rec["images"], json!(1));
+
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|(kind, data)| kind == "delivered"
+                && data["text"] == "look at this"
+                && data["images"] == json!(1)),
+            "{seen:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A message with images that is taken back before the model's next step is never delivered: no image
+    /// file is written, so the session's images folder keeps matching the journal.
+    #[test]
+    fn a_queued_image_taken_back_writes_no_file() {
+        let (mut agent, inbox, root) = agent_with_inbox();
+        inbox
+            .lock()
+            .unwrap()
+            .push("look at this".into(), vec![("clipboard".into(), PNG.to_vec())]);
+        assert!(inbox.lock().unwrap().take_back("look at this"));
+        agent.deliver_pending();
+        assert!(agent.items.is_empty(), "the message was taken back");
+        assert!(crate::export::stored_images(&root).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }
