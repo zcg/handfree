@@ -4,6 +4,10 @@
 /// 128 KiB and pushes back on the socket instead of buffering a whole response in memory before anyone reads it.
 const QUEUED_CHUNKS: usize = 4;
 
+/// The largest body `read_all` will accumulate. A service answer is expected to be far smaller; this is only a
+/// ceiling against a broken or hostile endpoint that streams forever.
+pub const RESPONSE_MAX: u64 = 64 * 1024 * 1024;
+
 use super::SendError;
 use crate::cancel;
 use std::io::{BufReader, Read};
@@ -469,7 +473,16 @@ pub fn post(
 /// The rest of a response body as text.
 pub fn read_all(resp: &mut Response) -> Result<String, SendError> {
     let mut raw = Vec::new();
-    resp.body.read_to_end(&mut raw).map_err(read_failure)?;
+    resp.body
+        .by_ref()
+        .take(RESPONSE_MAX + 1)
+        .read_to_end(&mut raw)
+        .map_err(read_failure)?;
+    if raw.len() as u64 > RESPONSE_MAX {
+        return Err(SendError::Interrupted(
+            "the service's answer is too large to read".into(),
+        ));
+    }
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 

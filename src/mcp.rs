@@ -27,6 +27,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub const PROTOCOL: &str = "2025-06-18";
 pub const TIMEOUT_S: f64 = 120.0;
 const STDERR_LINES: usize = 40;
+/// One JSON-RPC line or HTTP body beyond this is a broken or hostile server, not a reply to buffer forever.
+const LINE_MAX: u64 = 8 * 1024 * 1024;
+const BODY_MAX: u64 = 64 * 1024 * 1024;
 
 /// What went wrong with a server, in words for whoever ran the command.
 #[derive(Debug, PartialEq)]
@@ -455,8 +458,12 @@ impl Http {
             let mut raw = Vec::new();
             loop {
                 raw.clear();
-                if reader.read_until(b'\n', &mut raw).map_err(&unreachable)? == 0 {
+                let mut limited = (&mut reader).take(LINE_MAX + 1);
+                if limited.read_until(b'\n', &mut raw).map_err(&unreachable)? == 0 {
                     break;
+                }
+                if raw.len() as u64 > LINE_MAX {
+                    return fail("the server sent a line too large to read");
                 }
                 let line = String::from_utf8_lossy(&raw);
                 let line = line.trim_end_matches(['\r', '\n']);
@@ -472,7 +479,13 @@ impl Http {
             }
         } else {
             let mut body = Vec::new();
-            reader.read_to_end(&mut body).map_err(unreachable)?;
+            (&mut reader)
+                .take(BODY_MAX + 1)
+                .read_to_end(&mut body)
+                .map_err(unreachable)?;
+            if body.len() as u64 > BODY_MAX {
+                return fail("the server's answer is too large to read");
+            }
             let text = String::from_utf8_lossy(&body);
             if !text.trim().is_empty() {
                 self.take(&text);

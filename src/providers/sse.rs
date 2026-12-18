@@ -2,7 +2,7 @@
 
 use super::SendError;
 use super::http::read_failure;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::time::{Duration, Instant};
 
 /// The idle limit of a stream, counted in reply data rather than in bytes.
@@ -56,6 +56,10 @@ fn keepalive(data: &str) -> bool {
         .is_some_and(|kind| kind == "ping" || kind == "keepalive")
 }
 
+/// The largest single SSE line accepted. A header or data line beyond this is a broken or hostile stream, not a
+/// reply to keep buffering in memory.
+const SSE_LINE_MAX: usize = 8 * 1024 * 1024;
+
 /// Reads (event, data) pairs from a server-sent-events stream and hands each to `each`; `each` returns `Ok(true)`
 /// to stop reading. With a watch, a stream that carries only keep-alives for its limit fails as a silent one
 /// would, so the call is retried instead of waiting forever.
@@ -69,9 +73,15 @@ pub fn for_each(
     let mut raw = Vec::new();
     loop {
         raw.clear();
-        let n = reader.read_until(b'\n', &mut raw).map_err(read_failure)?;
+        let mut limited = (&mut reader).take(SSE_LINE_MAX as u64 + 1);
+        let n = limited.read_until(b'\n', &mut raw).map_err(read_failure)?;
         if n == 0 {
             break;
+        }
+        if raw.len() > SSE_LINE_MAX {
+            return Err(SendError::Interrupted(
+                "an event from the service is too large to read".into(),
+            ));
         }
         if let Some(w) = watch.as_deref_mut()
             && w.idle().is_some()
