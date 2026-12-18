@@ -1870,12 +1870,30 @@ fn token_urlsafe(bytes: usize) -> String {
     )
 }
 
-/// A model list for the browser: the connection's saved list when it has one, with the reasoning efforts each
-/// listed model takes at this service.
+/// A model list for the browser: fetched from the connection when the picker opens (the TUI's `/model` does the
+/// same), merged with the saved list and the current model. On a failed fetch the cached list is returned with
+/// `models_error` so the picker still opens and can say what went wrong.
 fn models_reply(cfg: &Map<String, Value>) -> Api<Value> {
     let config = crate::config::Config(cfg.clone());
+    let provider = config.text_or("provider", "openai-responses");
+    let kind = crate::providers::ProviderKind::parse(Some(&provider))
+        .unwrap_or(crate::providers::ProviderKind::Responses);
+    let base = config.text_or("api_base", kind.api_base());
+    let token = crate::agent::list_token_for(&config);
+    let (fresh, error) =
+        crate::models::models_now(token.as_deref().unwrap_or(""), &base, &provider);
     let mut models = crate::connections::saved_models(cfg).unwrap_or_default();
-    // The model a connection is set to is one it offers, even when no list was saved for it.
+    for model in &fresh {
+        let name = model["slug"]
+            .as_str()
+            .or_else(|| model["id"].as_str())
+            .or_else(|| model["name"].as_str())
+            .unwrap_or_default();
+        if !name.is_empty() && !models.iter().any(|m| m == name) {
+            models.push(name.to_string());
+        }
+    }
+    // The model a connection is set to is one it offers, even when no list could be fetched.
     if let Some(current) = cfg
         .get("model")
         .and_then(Value::as_str)
@@ -1893,7 +1911,7 @@ fn models_reply(cfg: &Map<String, Value>) -> Api<Value> {
     }
     Ok(
         json!({"models": models, "current": cfg.get("model").cloned().unwrap_or(Value::Null),
-               "models_scope": Value::Null, "efforts": efforts}),
+               "models_scope": Value::Null, "efforts": efforts, "models_error": error}),
     )
 }
 
@@ -3514,6 +3532,45 @@ mod tests {
         assert!(!same_secret("abd", "abc"));
         assert!(!same_secret("", "abc"));
         assert!(!same_secret("abc", ""));
+    }
+
+    #[test]
+    fn models_reply_fetches_a_fresh_list_when_the_browser_opens_it() {
+        use std::io::{Read, Write};
+        let _home = crate::settings::test_home::scratch_home("server-models");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let provider = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"data":[{"id":"fresh-model","name":"Fresh Model"}]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        });
+        let cfg = json!({
+            "provider": "openai-responses",
+            "api_base": format!("http://{addr}/v1"),
+            "auth": "none",
+            "model": "known-model"
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let reply = models_reply(&cfg).unwrap();
+        provider.join().unwrap();
+        let models: Vec<&str> = reply["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(models.contains(&"fresh-model"), "{models:?}");
+        assert!(models.contains(&"known-model"), "{models:?}");
+        assert!(reply["models_error"].is_null(), "{}", reply["models_error"]);
     }
 
     #[test]

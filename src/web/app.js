@@ -4587,7 +4587,7 @@ function prefetchModels() {
       }
       view.models = got.models || [];
       view.modelEfforts = got.efforts || {};
-      view.modelsError = null;
+      view.modelsError = got.models_error || null;
       drawModel();                                  // the chip can now tell whether its prefix distinguishes a source
     })
     .catch((err) => { if (current() && !view.models) view.modelsError = err.message; })
@@ -4827,7 +4827,8 @@ function pickModelAndEffort() {
       list.append(modelRow(name, listed, null, i));
     });
     if (view.models && !view.models.length && !typed) {
-      list.append(el("p", "empty", "This service does not list its models. Type a model's name to use it."));
+      list.append(el("p", "empty", view.modelsError
+        || "This service does not list its models. Type a model's name to use it."));
     }
     // The same filter over the other connections' groups, each fetched on its own below. Groups are drawn in the
     // order their answers arrived, the still-loading ones below: a late answer appends its rows, it never inserts

@@ -389,6 +389,48 @@ fn is_break(word: &str) -> bool {
     matches!(word, "&&" | "||" | ";" | "|" | "then" | "do")
 }
 
+/// Whether the ChatGPT sign-in signs a config's calls: only OpenAI's own address, and not when the config names a
+/// key of its own. A gateway or a local server must never be sent the person's ChatGPT token.
+pub fn signs_with_chatgpt(cfg: &Config) -> bool {
+    if ProviderKind::of(cfg).ok() != Some(ProviderKind::Responses) {
+        return false;
+    }
+    let mode = cfg.text_or("auth", "auto");
+    if mode != "auto" {
+        return mode == "chatgpt";
+    }
+    let default = ProviderKind::Responses;
+    if cfg
+        .text_or("api_base", default.api_base())
+        .trim_end_matches('/')
+        != default.api_base()
+    {
+        return false;
+    }
+    if let Some(env) = cfg.text("api_key_env")
+        && env != default.api_key_env()
+        && auth::api_key(env).is_some()
+    {
+        return false;
+    }
+    auth::Store::new().has_login()
+}
+
+/// The token a model list asks with, without a refresh: the ChatGPT sign-in where the plan signs this config,
+/// else its key. Mirrors `Agent::credentials`, which is what the next request uses.
+pub fn list_token_for(cfg: &Config) -> Option<String> {
+    if signs_with_chatgpt(cfg) {
+        return auth::Store::new().access_token(false).ok();
+    }
+    let mode = cfg.text_or("auth", "auto");
+    if mode == "auto" || mode == "api_key" {
+        let kind = ProviderKind::of(cfg).unwrap_or(ProviderKind::Responses);
+        let env = crate::providers::key_env(cfg, kind)?;
+        return auth::api_key(&env);
+    }
+    None
+}
+
 impl Agent {
     pub fn open(root: &Path) -> std::io::Result<Agent> {
         let log_dir = root.join("log");
@@ -927,44 +969,13 @@ impl Agent {
     /// Whether the ChatGPT sign-in signs this config's calls: only OpenAI's own address, and not when the config
     /// names a key of its own. A gateway or a local server must never be sent the person's ChatGPT token.
     fn plan_signs(&self) -> bool {
-        if ProviderKind::of(&self.cfg).ok() != Some(ProviderKind::Responses) {
-            return false;
-        }
-        let mode = self.cfg.text_or("auth", "auto");
-        if mode != "auto" {
-            return mode == "chatgpt";
-        }
-        let default = ProviderKind::Responses;
-        if self
-            .cfg
-            .text_or("api_base", default.api_base())
-            .trim_end_matches('/')
-            != default.api_base()
-        {
-            return false;
-        }
-        if let Some(env) = self.cfg.text("api_key_env")
-            && env != default.api_key_env()
-            && auth::api_key(env).is_some()
-        {
-            return false;
-        }
-        auth::Store::new().has_login()
+        signs_with_chatgpt(&self.cfg)
     }
 
     /// The token a model list asks with, without a refresh: the ChatGPT sign-in where the plan signs this config,
     /// else its key. Mirror `credentials`, which is what the next request uses.
     pub fn list_token(&self) -> Option<String> {
-        if self.plan_signs() {
-            return auth::Store::new().access_token(false).ok();
-        }
-        let mode = self.cfg.text_or("auth", "auto");
-        if mode == "auto" || mode == "api_key" {
-            let kind = ProviderKind::of(&self.cfg).unwrap_or(ProviderKind::Responses);
-            let env = crate::providers::key_env(&self.cfg, kind)?;
-            return auth::api_key(&env);
-        }
-        None
+        list_token_for(&self.cfg)
     }
 
     /// The secret for the next call and which credential it is: "chatgpt", "api_key" or "none".
