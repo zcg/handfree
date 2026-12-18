@@ -1726,21 +1726,24 @@ impl Workbench {
                                 .or_else(|| crate::auth::api_key(&env))
                                 .unwrap_or_default()
                         };
-                        if let Ok(listed) =
-                            crate::models::refresh_models(&token, &base, provider.name())
-                        {
-                            for model in listed {
-                                let id = model
-                                    .get("slug")
-                                    .or_else(|| model.get("id"))
-                                    .and_then(Value::as_str);
-                                if let Some(id) = id.filter(|id| !id.is_empty())
-                                    && !models.iter().any(|m| m == id)
-                                {
-                                    models.push(id.to_string());
-                                }
+                        let (listed, error) =
+                            crate::models::models_now(&token, &base, provider.name());
+                        for model in listed {
+                            let id = model
+                                .get("slug")
+                                .or_else(|| model.get("id"))
+                                .and_then(Value::as_str);
+                            if let Some(id) = id.filter(|id| !id.is_empty())
+                                && !models.iter().any(|m| m == id)
+                            {
+                                models.push(id.to_string());
                             }
                         }
+                        return Ok(json!({
+                            "models": models,
+                            "current": config.get("model").cloned().unwrap_or(Value::Null),
+                            "models_error": error
+                        }));
                     }
                     return Ok(
                         json!({"models": models, "current": config.get("model").cloned().unwrap_or(Value::Null)}),
