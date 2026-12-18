@@ -144,36 +144,62 @@ pub fn make_parents(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `path` under `root` as a new regular file: a link in its place is replaced, not written through.
+/// Writes `path` under `root` as a new regular file. A link or hard link in its place is replaced, not written
+/// through: the bytes go to a temporary file in the same folder and are renamed over the target, so another
+/// name for the old inode (a hard link outside the root) keeps its old contents.
 pub fn write_bytes(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
     make_parents(root, path)?;
     let path = check_within(root, path, false)?;
-    if let Ok(info) = fs::symlink_metadata(&path)
-        && (is_link(&info) || !info.is_file())
-    {
-        remove(root, &path)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut options = fs::OpenOptions::new();
-        options
+    let parent = path
+        .parent()
+        .ok_or_else(|| outside(format!("{} has no parent folder", path.display())))?;
+    let existing = match fs::symlink_metadata(&path) {
+        Ok(info) if is_link(&info) || !info.is_file() => {
+            remove(root, &path)?;
+            None
+        }
+        Ok(info) => Some(info),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(outside(format!("cannot inspect {}: {e}", path.display()))),
+    };
+    let mut made: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..16 {
+        let tmp = parent.join(format!(
+            ".handfree-write-{}-{}",
+            std::process::id(),
+            crate::home::random_hex(8)
+        ));
+        match fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW);
-        let mut file = options
-            .open(&path)
-            .map_err(|e| outside(format!("cannot write {}: {e}", path.display())))?;
-        file.write_all(data)
-            .map_err(|e| outside(format!("cannot write {}: {e}", path.display())))?;
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                made = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(outside(format!("cannot write {}: {e}", path.display()))),
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let mut file = fs::File::create(&path)
-            .map_err(|e| outside(format!("cannot write {}: {e}", path.display())))?;
-        file.write_all(data)
-            .map_err(|e| outside(format!("cannot write {}: {e}", path.display())))?;
+    let Some((tmp, mut file)) = made else {
+        return Err(outside(format!(
+            "cannot create a temporary file for {}",
+            path.display()
+        )));
+    };
+    let finish = (|| -> std::io::Result<()> {
+        file.write_all(data)?;
+        file.flush()?;
+        if let Some(info) = &existing {
+            fs::set_permissions(&tmp, info.permissions())?;
+        }
+        drop(file);
+        fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = finish {
+        let _ = fs::remove_file(&tmp);
+        return Err(outside(format!("cannot write {}: {e}", path.display())));
     }
     Ok(())
 }
@@ -284,6 +310,20 @@ mod tests {
         let target = outside.join("kept.txt");
         fs::write(&target, b"keep").unwrap();
         symlink(&target, root.join("f.txt")).unwrap();
+        write_bytes(&root, &root.join("f.txt"), b"new").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn writing_over_a_hard_link_replaces_it_not_the_outside_file() {
+        let root = scratch();
+        let outside = scratch();
+        let target = outside.join("outside.txt");
+        fs::write(&target, b"keep").unwrap();
+        fs::hard_link(&target, root.join("f.txt")).unwrap();
         write_bytes(&root, &root.join("f.txt"), b"new").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"new");
