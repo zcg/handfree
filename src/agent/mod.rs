@@ -937,27 +937,43 @@ impl Agent {
         self.edited_pending = self.meta.get("transcript_edit_pending").is_some_and(truthy);
         let p = self.h.join("transcript.json");
         let mut loaded_items = 0usize;
-        if let Ok(raw) = fs::read(&p) {
-            match serde_json::from_slice::<Value>(&raw)
+        let last_good = || {
+            read_json(&self.state_dir.join("transcript.last_good.json"))
+                .and_then(|g| g["items"].as_array().cloned())
+                .unwrap_or_default()
+        };
+        match fs::read(&p) {
+            Ok(raw) => match serde_json::from_slice::<Value>(&raw)
                 .ok()
                 .and_then(|d| d["items"].as_array().cloned())
             {
+                // Without metadata, a valid but empty transcript may be what an old bug left behind. The last
+                // good copy is the only other witness; use it rather than treat the conversation as gone.
+                Some(items) if !had_meta && items.is_empty() => {
+                    self.items = last_good();
+                    loaded_items = self.items.len();
+                    self.transcript_sha = String::new();
+                }
                 Some(items) => {
                     loaded_items = items.len();
                     self.items = items;
                     self.transcript_sha = sha256_hex(&raw);
                 }
                 None => {
-                    let good = read_json(&self.state_dir.join("transcript.last_good.json"));
-                    self.items = good
-                        .and_then(|g| g["items"].as_array().cloned())
-                        .unwrap_or_default();
+                    self.items = last_good();
                     loaded_items = self.items.len();
                     self.transcript_sha = String::new();
                 }
+            },
+            // A transcript that disappeared while its metadata did too: the backup is the remaining copy.
+            Err(_) if !had_meta => {
+                self.items = last_good();
+                loaded_items = self.items.len();
+                self.transcript_sha = String::new();
             }
-            self.saved_len = self.items.len();
+            Err(_) => {}
         }
+        self.saved_len = self.items.len();
         if !had_meta && loaded_items > 0 {
             self.notes.push(format!(
                 "[harness] .state/meta.json was missing or unreadable; recovered {loaded_items} transcript item(s)."
@@ -3572,6 +3588,28 @@ mod busy_tests {
                 .join(".state")
                 .join("transcript.last_good.json")
                 .exists()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_transcript_without_meta_falls_back_to_last_good() {
+        let root = session_dir();
+        fs::write(root.join("transcript.json"), r#"{"items":[]}"#).unwrap();
+        fs::write(
+            root.join(".state").join("transcript.last_good.json"),
+            json!({"items": [{"role": "user", "content": [{"type": "input_text", "text": "keep me"}]}]})
+                .to_string(),
+        )
+        .unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        assert!(agent.load_state());
+        assert_eq!(agent.items.len(), 1);
+        assert!(
+            fs::read_to_string(root.join("transcript.json"))
+                .unwrap()
+                .contains("[]")
         );
         let _ = fs::remove_dir_all(&root);
     }
