@@ -377,6 +377,31 @@ mod tests {
     }
 
     #[test]
+    fn rewriting_an_ordinary_file_keeps_it_in_place() {
+        let root = scratch();
+        let path = root.join("f.txt");
+        fs::write(&path, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            let before = fs::metadata(&path).unwrap();
+            write_bytes(&root, &path, b"new").unwrap();
+            let after = fs::metadata(&path).unwrap();
+            assert_eq!(
+                before.ino(),
+                after.ino(),
+                "an ordinary file must not be replaced"
+            );
+            assert_eq!(after.permissions().mode() & 0o777, 0o640);
+        }
+        #[cfg(not(unix))]
+        write_bytes(&root, &path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn writing_over_a_hard_link_replaces_it_not_the_outside_file() {
         let root = scratch();
         let outside = scratch();
