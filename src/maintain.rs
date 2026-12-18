@@ -424,7 +424,13 @@ pub fn run_gc(args: &[String]) -> i32 {
     /// Whether another process holds this session's turn lock. If it does (or the lock cannot be taken), a
     /// cleanup must leave the folder and its outputs alone: deleting them under a running turn loses records.
     fn session_is_locked(dir: &Path) -> bool {
-        match home::FileLock::acquire(&dir.join(".state").join("session.lock"), false) {
+        let lock_path = dir.join(".state").join("session.lock");
+        // Do not create a lock file just to ask: `gc --dry-run` must not change the tree, and a session that never
+        // ran has no lock to contend with.
+        if !lock_path.is_file() {
+            return false;
+        }
+        match home::FileLock::acquire(&lock_path, false) {
             Ok(Some(lock)) => {
                 drop(lock);
                 false
