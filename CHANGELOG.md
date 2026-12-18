@@ -3,6 +3,36 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.28] - 2026-12-18
+
+### Security
+
+- `sessions rm` now refuses a session whose turn lock is held instead of deleting a running session.
+- `login` and `logout` serialize credential-file updates with `auth.lock`, and logout merges its token clear
+  under the lock so a concurrently saved API key or refreshed token is not overwritten.
+- `safepath` writes through a temporary file and rename, so a hard link inside a root cannot overwrite a file
+  outside it.
+- `serde_json` is updated to 1.0.157 and `serde` to 1.0.230, clearing the RustSec advisories.
+- Preview connections are bounded by `CONNECTIONS_MAX` and given read/write timeouts.
+
+### Fixed
+
+- A missing or corrupt `.state/meta.json` no longer discards a valid `transcript.json` or lets the next save
+  overwrite it with an empty conversation.
+- TUI `!command` drains stdout and stderr concurrently (no deadlock on a full pipe), bounds captured and live
+  output, uses the configured shell, and Esc/Ctrl-C kills the command tree instead of leaving it running.
+- Hooks run through the platform shell (so they work on Windows) and drain both pipes; timed-out hooks kill their
+  process tree.
+- MCP requests keep one absolute deadline, so a stream of notifications cannot extend a request forever.
+- Anthropic model pagination has a total deadline, cursor-repeat detection and a page cap.
+- Bash tools, MCP stdio servers, ACP workers, git workbench commands, control shells and limits probes are put in
+  process trees so cancellation and timeout reach descendants.
+- HTTP response readers use a bounded queue with backpressure instead of buffering a whole body before the
+  consumer reads it.
+- A session with an invalid `config.json` refuses to start rather than silently falling back to the default
+  OpenAI address.
+- The browser model picker fetches the current connection's model list when opened, like the TUI `/model`.
+
 ## [0.3.27] - 2026-12-18
 
 ### Changed

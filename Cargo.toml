@@ -1,6 +1,6 @@
 [package]
 name = "handfree"
-version = "0.3.27"
+version = "0.3.28"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
