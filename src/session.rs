@@ -413,7 +413,9 @@ pub fn count_elsewhere(cwd: &Path) -> usize {
         let Some(recorded) = data.get("cwd").and_then(Value::as_str) else {
             continue;
         };
-        if path_key(Path::new(recorded)) != here {
+        if path_key(Path::new(recorded)) != here
+            && (d.join(".state").join("meta.json").exists() || d.join("messages.json").exists())
+        {
             count += 1;
         }
     }

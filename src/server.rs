@@ -1159,6 +1159,8 @@ impl Hub {
         let mut names: Option<Vec<String>> = None;
         if let Ok(out) = std::process::Command::new("git")
             .args([
+                "-c",
+                "core.fsmonitor=false",
                 "ls-files",
                 "-z",
                 "--cached",

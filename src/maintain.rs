@@ -19,9 +19,12 @@ const TRASHED_AT: &str = ".trashed-at";
 
 /// Every byte under `path` (the file itself, or everything below a directory), as FreeHand's `_dir_bytes` counts it.
 pub fn dir_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
+    if crate::safepath::is_link(&meta) {
+        return 0;
+    }
     if meta.is_file() {
         return meta.len();
     }
@@ -32,9 +35,15 @@ pub fn dir_bytes(path: &Path) -> u64 {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if crate::safepath::is_link(&meta) {
+                continue;
+            }
             if meta.is_dir() {
-                stack.push(entry.path());
+                stack.push(path);
             } else {
                 total += meta.len();
             }
@@ -399,7 +408,7 @@ pub fn run_gc(args: &[String]) -> i32 {
             ));
             return;
         }
-        let link = path.is_symlink();
+        let link = crate::safepath::is_link_path(path);
         let size = if link { 0 } else { dir_bytes(path) };
         *freed += size;
         actions.push(format!(
@@ -522,9 +531,9 @@ pub fn run_gc(args: &[String]) -> i32 {
     }
     // 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     let snaps = home.join("snapshots");
-    if snaps.is_dir() && !snaps.is_symlink() {
+    if snaps.is_dir() && !crate::safepath::is_link_path(&snaps) {
         for repo in sorted_entries(&snaps) {
-            if repo.is_symlink() || !repo.is_dir() {
+            if crate::safepath::is_link_path(&repo) || !repo.is_dir() {
                 continue; // a snapshot repository is a real folder Freehand made
             }
             let Some(name) = repo
@@ -535,7 +544,7 @@ pub fn run_gc(args: &[String]) -> i32 {
                 continue;
             };
             let wf = repo.join("workdir");
-            if wf.is_file() && !wf.is_symlink() {
+            if wf.is_file() && !crate::safepath::is_link_path(&wf) {
                 let target = fs::read_to_string(&wf)
                     .unwrap_or_default()
                     .trim()
@@ -676,5 +685,30 @@ mod proxy_tests {
             proxy_display("localhost,127.0.0.1,.corp.example"),
             "localhost,127.0.0.1,.corp.example"
         );
+    }
+}
+
+#[cfg(test)]
+mod gc_tests {
+    #[cfg(unix)]
+    #[test]
+    fn dir_bytes_does_not_follow_a_link_out_of_the_tree() {
+        use super::super::dir_bytes;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "handfree-dirbytes-{}-{}",
+            std::process::id(),
+            super::super::home::now() as u64
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("big"), vec![0u8; 4096]).unwrap();
+        fs::write(root.join("a"), b"12345").unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        assert_eq!(dir_bytes(&root), 5);
+        let _ = fs::remove_dir_all(&base);
     }
 }
