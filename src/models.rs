@@ -5,7 +5,7 @@ use crate::config::truthy;
 use crate::providers::ProviderKind;
 use crate::{home, pyjson, settings};
 use serde_json::{Map, Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
 
@@ -65,14 +65,19 @@ fn write_cache(data: &Value) -> Result<(), String> {
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 
 fn anthropic_models(key: &str, base: &str, timeout: Duration) -> Result<Vec<Value>, String> {
+    let deadline = Instant::now() + timeout;
     let mut models = vec![];
     let mut after: Option<String> = None;
-    loop {
+    for _ in 0..100 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("listing models timed out".to_string());
+        }
         let mut url = format!("{}/v1/models", base.trim_end_matches('/'));
         if let Some(id) = &after {
             url.push_str(&format!("?after_id={id}"));
         }
-        let page = auth::http_agent(timeout)
+        let page = auth::http_agent(left)
             .get(&url)
             .set("Authorization", &format!("Bearer {key}"))
             .set("anthropic-version", ANTHROPIC_VERSION)
@@ -96,10 +101,16 @@ fn anthropic_models(key: &str, base: &str, timeout: Duration) -> Result<Vec<Valu
                                "input_modalities": provider_modalities(m)}));
         }
         match (page["has_more"].as_bool(), page["last_id"].as_str()) {
-            (Some(true), Some(last)) => after = Some(last.to_string()),
+            (Some(true), Some(last)) if after.as_deref() != Some(last) => {
+                after = Some(last.to_string())
+            }
+            (Some(true), Some(_)) => {
+                return Err("the model list repeated its cursor".to_string());
+            }
             _ => return Ok(models),
         }
     }
+    Err("the model list has too many pages".to_string())
 }
 
 /// The key a connection's own model list is cached under: the protocol and the address, without a trailing slash.
@@ -449,6 +460,37 @@ mod tests {
         assert!(second_error.is_none(), "{second_error:?}");
         assert_eq!(second[0]["slug"], "second");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn anthropic_pagination_stops_on_a_repeated_cursor() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"data":[{"id":"m"}],"has_more":true,"last_id":"same"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let err = refresh_models_within(
+            "key",
+            &base,
+            ProviderKind::Anthropic.name(),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("repeated its cursor"), "{err}");
     }
 
     #[test]
