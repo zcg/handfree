@@ -97,7 +97,7 @@ pub fn run(args: &[String]) -> i32 {
         if !parsed.flag("--yes") && !confirm(&format!("Delete session {name} ({title})? [y/N] ")) {
             return 1;
         }
-        if let Err(e) = crate::safepath::remove(&crate::home::sessions_dir(), &dir) {
+        if let Err(e) = remove_session(&crate::home::sessions_dir(), &dir) {
             eprintln!("cannot delete {}: {e}", dir.display());
             return 1;
         }
@@ -161,4 +161,62 @@ pub fn run(args: &[String]) -> i32 {
         );
     }
     0
+}
+
+/// Deletes a session only when no other process holds its turn lock, so `sessions rm` cannot pull a running
+/// session out from under the agent writing it.
+fn remove_session(root: &Path, dir: &Path) -> Result<(), String> {
+    let lock_path = dir.join(".state").join("session.lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let lock = crate::home::FileLock::acquire(&lock_path, false)
+        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+    let Some(_lock) = lock else {
+        return Err(
+            "the model is working in that session in another Freehand; stop it there first"
+                .to_string(),
+        );
+    };
+    crate::safepath::remove(root, dir).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    fn scratch() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-rm-lock-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn rm_refuses_a_locked_running_session() {
+        let root = scratch();
+        let dir = root.join("20261218-203541-7a06f2");
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        fs::write(dir.join("session.json"), "{}").unwrap();
+        fs::write(dir.join("config.json"), "{}").unwrap();
+        let lock = crate::home::FileLock::acquire(&dir.join(".state").join("session.lock"), false)
+            .unwrap()
+            .expect("the test takes the lock");
+        let err = remove_session(&root, &dir).unwrap_err();
+        assert!(err.contains("working in that session"), "{err}");
+        assert!(dir.join("session.json").exists() && dir.join("config.json").exists());
+        drop(lock);
+        remove_session(&root, &dir).unwrap();
+        assert!(!dir.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 }
