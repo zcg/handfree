@@ -1,5 +1,9 @@
 //! One POST to a model API, with the failures sorted the way the retry logic needs them.
 
+/// Chunks a response reader may run ahead of its consumer. With 32 KiB per chunk this bounds the queued body to
+/// 128 KiB and pushes back on the socket instead of buffering a whole response in memory before anyone reads it.
+const QUEUED_CHUNKS: usize = 4;
+
 use super::SendError;
 use crate::cancel;
 use std::io::{BufReader, Read};
@@ -85,7 +89,7 @@ pub struct CancelReader {
 
 impl CancelReader {
     fn new(reader: Box<dyn Read + Send>) -> CancelReader {
-        let (tx, chunks) = std::sync::mpsc::channel();
+        let (tx, chunks) = std::sync::mpsc::sync_channel(QUEUED_CHUNKS);
         let reader = std::thread::spawn(move || {
             let mut reader = reader;
             let mut buf = vec![0u8; 32 * 1024];
@@ -489,6 +493,34 @@ mod tests {
         assert_eq!(host_of("http://127.0.0.1:4000/v1"), "127.0.0.1");
         assert_eq!(host_of("https://API.openai.com/v1"), "api.openai.com");
         assert_eq!(host_of("http://[::1]:80/x"), "::1");
+    }
+
+    #[test]
+    fn a_response_body_is_not_read_far_ahead_of_its_consumer() {
+        use std::io;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Endless(Arc<AtomicUsize>);
+        impl Read for Endless {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let n = out.len().min(32 * 1024).max(1);
+                out[..n].fill(b'x');
+                self.0.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        let produced = Arc::new(AtomicUsize::new(0));
+        let reader = CancelReader::new(Box::new(Endless(produced.clone())));
+        std::thread::sleep(Duration::from_millis(100));
+        let ahead = produced.load(Ordering::SeqCst);
+        assert!(ahead > 0, "the reader did not start");
+        assert!(
+            ahead <= (QUEUED_CHUNKS + 2) * 32 * 1024,
+            "queued {ahead} bytes without a consumer"
+        );
+        drop(reader);
     }
 
     #[test]
