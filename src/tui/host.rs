@@ -22,7 +22,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// The dot, the pipe, the branch and the close the thread is drawn with.
 const DOT: &str = "●";
@@ -201,13 +200,6 @@ impl Interactive {
         let resumed = agent.start()?;
         agent.cfg.update(overrides);
         agent.login_hint = login_hint_for(&agent.cfg).into(); // a failed sign-in is fixed from here, without leaving
-        // The provider's model list is fetched once, in the background, so the first /model opens on it.
-        {
-            let provider = agent.cfg.text_or("provider", "openai-responses");
-            let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
-            let base = agent.cfg.text_or("api_base", kind.api_base());
-            crate::models::prefetch_models(agent.list_token().unwrap_or_default(), base, provider);
-        }
         let settings = settings::load_settings();
         let theme_setting = settings
             .get("theme")
@@ -2010,18 +2002,15 @@ impl Interactive {
         }
     }
 
-    /// /model and Alt-P: the models this session's provider offers, plus what was typed. The list is asked with the
-    /// same credential the next request would use, and an error is shown rather than leaving just the current model.
-    /// The connection's models as last cached, and whether a background refresh was started for this open.
-    /// The picker never waits for the network: it shows the cache and says it is refreshing when it is.
-    fn models_for(&self, token: Option<&str>, base: &str, provider: &str) -> (Vec<Value>, bool) {
-        let cached = crate::models::cached_models(base, provider);
-        let refreshing = crate::models::refresh_models_in_background(
-            token.unwrap_or("").to_string(),
-            base.to_string(),
-            provider.to_string(),
-        );
-        (cached, refreshing)
+    /// The list a picker offers now: fetched from the connection when the picker opens (no timer, no freshness
+    /// window), or the cached list with the error when the service cannot be listed at that moment.
+    fn picker_models(
+        &self,
+        token: Option<&str>,
+        base: &str,
+        provider: &str,
+    ) -> (Vec<Value>, Option<String>) {
+        crate::models::models_now(token.unwrap_or(""), base, provider)
     }
 
     fn model_picker(&mut self, area: &mut InputArea, _typed: &str) {
@@ -2030,6 +2019,8 @@ impl Interactive {
         let provider = self.agent.cfg.text_or("provider", "openai-responses");
         let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
         let base = self.agent.cfg.text_or("api_base", kind.api_base());
+        let token = self.agent.list_token();
+        let (listed, error) = self.picker_models(token.as_deref(), &base, &provider);
         let contexts = crate::settings::models_cache();
         let mut rows: Vec<(String, String)> = vec![(
             current.clone(),
@@ -2052,18 +2043,6 @@ impl Interactive {
                 base.as_str()
             }
         );
-        let token = self.agent.list_token();
-        let exact = crate::models::has_cached_list(&base, &provider);
-        let (mut listed, refreshing) = self.models_for(token.as_deref(), &base, &provider);
-        // The first open of a connection has nothing to show yet: the local gateway answers in well under the
-        // wait, so it opens on the real list without the person having to reopen it.
-        if !exact
-            && refreshing
-            && crate::models::wait_for_list(&base, &provider, Duration::from_millis(250))
-        {
-            listed = crate::models::cached_models(&base, &provider);
-        }
-        let empty = listed.is_empty();
         for model in listed {
             let name = model["slug"]
                 .as_str()
@@ -2087,13 +2066,7 @@ impl Interactive {
             };
             rows.push((name.clone(), Self::model_detail_in(&contexts, &note, &name)));
         }
-        if refreshing {
-            subtitle.push_str(if empty {
-                " · fetching the list in the background; reopen in a moment"
-            } else {
-                " · refreshing the list in the background"
-            });
-        } else if empty && let Some(error) = crate::models::last_error(&base, &provider) {
+        if let Some(error) = &error {
             subtitle.push_str(&format!(" · {error}"));
         }
         let pick = super::select(
@@ -2311,6 +2284,13 @@ impl Interactive {
         current: Option<&str>,
     ) -> Option<String> {
         let p = self.palette();
+        let kind = ProviderKind::parse(Some(provider)).unwrap_or(ProviderKind::Responses);
+        let base = if base.trim().is_empty() {
+            kind.api_base()
+        } else {
+            base
+        };
+        let (listed, error) = self.picker_models(token, base, provider);
         let contexts = crate::settings::models_cache();
         let mut rows: Vec<(String, String)> = Vec::new();
         if let Some(current) = current.filter(|m| !m.is_empty()) {
@@ -2328,25 +2308,10 @@ impl Interactive {
             }
         }
         let mut seen: HashSet<String> = rows.iter().map(|r| r.0.clone()).collect();
-        let kind = ProviderKind::parse(Some(provider)).unwrap_or(ProviderKind::Responses);
-        let base = if base.trim().is_empty() {
-            kind.api_base()
-        } else {
-            base
-        };
         let mut subtitle = format!(
             "{provider} · {} · Enter picks · typing filters",
             if base.is_empty() { "its address" } else { base }
         );
-        let exact = crate::models::has_cached_list(base, provider);
-        let (mut listed, refreshing) = self.models_for(token, base, provider);
-        if !exact
-            && refreshing
-            && crate::models::wait_for_list(base, provider, Duration::from_millis(250))
-        {
-            listed = crate::models::cached_models(base, provider);
-        }
-        let empty = listed.is_empty();
         for model in listed {
             let name = model["slug"]
                 .as_str()
@@ -2370,13 +2335,7 @@ impl Interactive {
             };
             rows.push((name.clone(), Self::model_detail_in(&contexts, &note, &name)));
         }
-        if refreshing {
-            subtitle.push_str(if empty {
-                " · fetching the list in the background; reopen in a moment"
-            } else {
-                " · refreshing the list in the background"
-            });
-        } else if empty && let Some(error) = crate::models::last_error(base, provider) {
+        if let Some(error) = &error {
             subtitle.push_str(&format!(" · {error}"));
         }
         let pick = super::select(

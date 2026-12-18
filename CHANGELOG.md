@@ -3,6 +3,16 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.27] - 2026-12-18
+
+### Changed
+
+- The model picker no longer relies on a timed cache: the session-start prefetch, the 30-minute TTL, the
+  `models_stamp.json` check stamp and the one-minute failure quiet are gone. Opening `/model` (or choosing a model
+  under `/provider`) asks the current connection's `/models` each time, so a model added to or changed on an AI
+  gateway appears on the next open. If the request fails, the picker opens on the cached list and shows the error.
+- An unchanged list still does not rewrite `models.json`.
+
 ## [0.3.26] - 2026-12-18
 
 ### Added

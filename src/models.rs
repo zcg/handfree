@@ -5,10 +5,7 @@ use crate::config::truthy;
 use crate::providers::ProviderKind;
 use crate::{home, pyjson, settings};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
 
@@ -67,7 +64,7 @@ fn write_cache(data: &Value) -> Result<(), String> {
 /// What the Anthropic SDK that FreeHand uses sends: a Bearer key and this API version.
 const ANTHROPIC_VERSION: &str = "2026-10-21";
 
-fn anthropic_models(key: &str, base: &str) -> Result<Vec<Value>, String> {
+fn anthropic_models(key: &str, base: &str, timeout: Duration) -> Result<Vec<Value>, String> {
     let mut models = vec![];
     let mut after: Option<String> = None;
     loop {
@@ -75,7 +72,7 @@ fn anthropic_models(key: &str, base: &str) -> Result<Vec<Value>, String> {
         if let Some(id) = &after {
             url.push_str(&format!("?after_id={id}"));
         }
-        let page = auth::http_agent(FETCH_TIMEOUT)
+        let page = auth::http_agent(timeout)
             .get(&url)
             .set("Authorization", &format!("Bearer {key}"))
             .set("anthropic-version", ANTHROPIC_VERSION)
@@ -110,118 +107,9 @@ pub fn list_key(api_base: &str, provider_name: &str) -> String {
     format!("{provider_name}|{}", api_base.trim_end_matches('/'))
 }
 
-/// How long a provider's list is trusted. Half an hour keeps `/model` instant while still noticing a model the
-/// gateway added during the day.
-pub const REFRESH_AFTER_S: f64 = 30.0 * 60.0;
-
-/// Whether a list is old enough to fetch again; no list at all is always stale.
-fn is_stale(age: Option<f64>) -> bool {
-    age.is_none_or(|age| age >= REFRESH_AFTER_S)
-}
-
-/// When each connection's list was last checked, in a tiny file of its own. Keeping it out of `models.json` is
-/// what lets an unchanged list be thrown away without rewriting the whole (several thousand model) cache.
-fn stamp_path() -> PathBuf {
-    home::home().join("models_stamp.json")
-}
-
-fn record_check(key: &str) -> Result<(), String> {
-    let path = stamp_path();
-    let mut stamps = match home::read_json(&path) {
-        Some(Value::Object(map)) => map,
-        _ => Map::new(),
-    };
-    stamps.insert(key.to_string(), json!(home::now()));
-    home::atomic_write_json(&path, &Value::Object(stamps))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
-}
-
-/// How long ago this connection's list was checked: the small stamp file first, the old in-cache field for
-/// sessions written before the split.
-fn list_age(api_base: &str, provider_name: &str) -> Option<f64> {
-    let key = list_key(api_base, provider_name);
-    let stamped = home::read_json(&stamp_path()).and_then(|v| v.get(&key).and_then(Value::as_f64));
-    let at = stamped.or_else(|| {
-        settings::with_models(|cache| {
-            cache
-                .get("provider_lists_at")
-                .and_then(|times| times.get(&key))
-                .and_then(Value::as_f64)
-        })
-    });
-    at.map(|at| home::now() - at)
-}
-
-/// Waits, for a first open with nothing cached, until the background fetch has written the list. The caller caps
-/// the wait; the interface keeps working either way.
-pub fn wait_for_list(api_base: &str, provider_name: &str, timeout: Duration) -> bool {
-    let until = Instant::now() + timeout;
-    loop {
-        if has_cached_list(api_base, provider_name) {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-static REFRESHING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-
-/// How long a failed list stays quiet: a gateway that is down must not be asked again on every picker and every
-/// session start.
-const FAIL_QUIET: Duration = Duration::from_secs(60);
-static FAILED: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
-
-fn failed_recently(key: &str) -> bool {
-    let mut slot = FAILED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(failed) = slot.as_mut() else {
-        return false;
-    };
-    match failed.get(key) {
-        Some((at, _)) if at.elapsed() < FAIL_QUIET => true,
-        Some(_) => {
-            failed.remove(key);
-            false
-        }
-        None => false,
-    }
-}
-
-fn note_failure(key: &str, error: &str) {
-    let error: String = error.chars().take(160).collect();
-    let mut slot = FAILED.lock().unwrap_or_else(|e| e.into_inner());
-    slot.get_or_insert_with(HashMap::new)
-        .insert(key.to_string(), (Instant::now(), error));
-}
-
-fn note_success(key: &str) {
-    if let Some(failed) = FAILED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        failed.remove(key);
-    }
-}
-
-/// The last failure of this connection's list, while it is still recent, for the picker to show.
-pub fn last_error(api_base: &str, provider_name: &str) -> Option<String> {
-    let key = list_key(api_base, provider_name);
-    let slot = FAILED.lock().unwrap_or_else(|e| e.into_inner());
-    slot.as_ref()?
-        .get(&key)
-        .filter(|(at, _)| at.elapsed() < FAIL_QUIET)
-        .map(|(_, error)| error.clone())
-}
-
-/// Whether this connection has a list of its own, as opposed to the all-models fallback below.
-pub fn has_cached_list(api_base: &str, provider_name: &str) -> bool {
-    settings::with_models(|cache| {
-        cache
-            .get("provider_lists")
-            .and_then(|lists| lists.get(list_key(api_base, provider_name)))
-            .and_then(Value::as_array)
-            .is_some_and(|list| !list.is_empty())
-    })
-}
+/// How long `/model` waits for a connection's current list before showing the cached one. The list is fetched when
+/// the picker is opened, not on a timer, so a model added to or changed on the gateway shows up on the next open.
+pub const PICKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The model list this connection last published, from `models.json`, without touching the network. The catalog's
 /// five thousand entries are metadata for models no provider listed; they are never this connection's list.
@@ -260,75 +148,27 @@ pub fn cached_models(api_base: &str, provider_name: &str) -> Vec<Value> {
     })
 }
 
-/// Fetches a connection's list in a thread of its own, at most once at a time. Returns whether a fetch was
-/// started, so the interface can say it is refreshing instead of waiting for it.
-pub fn refresh_models_in_background(
-    token: String,
-    api_base: String,
-    provider_name: String,
-) -> bool {
-    let key = list_key(&api_base, &provider_name);
-    if failed_recently(&key) {
-        return refreshing(&key);
-    }
-    if !is_stale(list_age(&api_base, &provider_name)) {
-        return false;
-    }
-    if start_refresh(token, api_base, provider_name) {
-        return true;
-    }
-    // Another caller (the prefetch at session start) is already fetching: the picker should still wait for it.
-    refreshing(&key)
+/// Fetches a connection's model list now, for an interface the person just opened (`/model`, `/provider`). On
+/// success the fresh list is returned; on failure the cached list is returned with the error so the picker still
+/// opens and says what went wrong.
+pub fn models_now(
+    token: &str,
+    api_base: &str,
+    provider_name: &str,
+) -> (Vec<Value>, Option<String>) {
+    models_now_within(token, api_base, provider_name, PICKER_TIMEOUT)
 }
 
-fn refreshing(key: &str) -> bool {
-    REFRESHING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|running| running.contains(key))
-}
-
-/// Starts the fetch when this connection has no list yet. Called when a session opens, so the first `/model` has
-/// the provider's list instead of making the person reopen the picker.
-pub fn prefetch_models(token: String, api_base: String, provider_name: String) -> bool {
-    if failed_recently(&list_key(&api_base, &provider_name))
-        || !is_stale(list_age(&api_base, &provider_name))
-    {
-        return false;
+fn models_now_within(
+    token: &str,
+    api_base: &str,
+    provider_name: &str,
+    timeout: Duration,
+) -> (Vec<Value>, Option<String>) {
+    match refresh_models_within(token, api_base, provider_name, timeout) {
+        Ok(models) => (models, None),
+        Err(error) => (cached_models(api_base, provider_name), Some(error)),
     }
-    start_refresh(token, api_base, provider_name)
-}
-
-fn start_refresh(token: String, api_base: String, provider_name: String) -> bool {
-    let key = list_key(&api_base, &provider_name);
-    {
-        let mut slot = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
-        if !slot.get_or_insert_with(HashSet::new).insert(key.clone()) {
-            return false;
-        }
-    }
-    std::thread::spawn(move || {
-        // A panic in the fetch must clear this connection's entry, or it would never be refreshed again.
-        struct Done(String);
-        impl Drop for Done {
-            fn drop(&mut self) {
-                if let Some(running) = REFRESHING
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_mut()
-                {
-                    running.remove(&self.0);
-                }
-            }
-        }
-        let _done = Done(key.clone());
-        match refresh_models(&token, &api_base, &provider_name) {
-            Ok(_) => note_success(&key),
-            Err(e) => note_failure(&key, &e),
-        }
-    });
-    true
 }
 
 /// Fetches the model list with its metadata (context windows) and caches it in `$FREEHAND_HOME/models.json`.
@@ -337,13 +177,22 @@ pub fn refresh_models(
     api_base: &str,
     provider_name: &str,
 ) -> Result<Vec<Value>, String> {
+    refresh_models_within(token, api_base, provider_name, FETCH_TIMEOUT)
+}
+
+fn refresh_models_within(
+    token: &str,
+    api_base: &str,
+    provider_name: &str,
+    timeout: Duration,
+) -> Result<Vec<Value>, String> {
     let models: Vec<Value> = if provider_name == ProviderKind::Anthropic.name() {
-        anthropic_models(token, api_base)?
+        anthropic_models(token, api_base, timeout)?
     } else {
         let data = auth::get_json(
             &format!("{}/models", api_base.trim_end_matches('/')),
             (!token.is_empty()).then_some(token),
-            FETCH_TIMEOUT,
+            timeout,
         )
         .map_err(http_text)?;
         match data["models"].as_array().filter(|m| !m.is_empty()) {
@@ -399,9 +248,8 @@ pub fn refresh_models(
         .collect();
     lists.insert(key.clone(), Value::Array(slugs));
     let lists = Value::Object(lists);
-    // The list itself is only written when it or the metadata changed. A check that found the same list updates
-    // the tiny stamp file and throws the parsed copy away, instead of rewriting a megabyte of cache every half
-    // hour.
+    // The list itself is only written when it or the metadata changed, so an unchanged list does not rewrite the
+    // cache.
     let same = cached
         .get("models")
         .and_then(Value::as_object)
@@ -416,7 +264,6 @@ pub fn refresh_models(
         }
         write_cache(&cache)?;
     }
-    record_check(&key)?;
     Ok(models)
 }
 
@@ -558,10 +405,8 @@ fn sync_catalog_into(url: Option<&str>, stamp: &str) -> Result<usize, String> {
     let now = home::now();
     let mut data = json!({"fetched": now, "models": known});
     // A catalog sync refreshes metadata; the provider's own lists (and their order) belong to the connections.
-    for key in ["provider_lists", "provider_lists_at"] {
-        if let Some(value) = previous.get(key) {
-            data[key] = value.clone();
-        }
+    if let Some(value) = previous.get("provider_lists") {
+        data["provider_lists"] = value.clone();
     }
     data[stamp] = json!(now);
     write_cache(&data)?;
@@ -574,60 +419,55 @@ mod tests {
     use crate::settings::test_home::scratch_home;
 
     #[test]
-    fn a_failure_is_quiet_for_a_minute_and_cleared_by_a_success() {
-        let base = "http://fail.invalid/v1";
-        let provider = "openai-responses";
-        let key = list_key(base, provider);
-        note_failure(&key, "boom");
-        assert!(failed_recently(&key));
-        assert_eq!(last_error(base, provider).as_deref(), Some("boom"));
-        note_success(&key);
-        assert!(!failed_recently(&key));
-        assert!(last_error(base, provider).is_none());
+    fn models_now_always_asks_the_service_and_sees_a_changed_list() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let _scratch = scratch_home("models-now");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for reply in ["first", "second"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = json!({"data": [{"id": reply}]}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let (first, first_error) =
+            models_now_within("key", &base, "openai-responses", Duration::from_secs(2));
+        assert!(first_error.is_none(), "{first_error:?}");
+        assert_eq!(first[0]["slug"], "first");
+        // No freshness window: the next open asks the service again and gets the changed list.
+        let (second, second_error) =
+            models_now_within("key", &base, "openai-responses", Duration::from_secs(2));
+        assert!(second_error.is_none(), "{second_error:?}");
+        assert_eq!(second[0]["slug"], "second");
+        server.join().unwrap();
     }
 
     #[test]
-    fn a_check_is_stamped_without_rewriting_models_json() {
-        let scratch = scratch_home("models-stamp");
-        let base = "http://example.invalid/v1";
-        let provider = "openai-responses";
-        let key = list_key(base, provider);
-        record_check(&key).unwrap();
-        let age = list_age(base, provider).expect("a stamp");
-        assert!((0.0..5.0).contains(&age), "{age}");
-        assert!(
-            !scratch.dir.join("home/models.json").is_file(),
-            "a check with no new list does not create the big cache"
-        );
-    }
-
-    #[test]
-    fn a_fetch_already_running_counts_as_refreshing() {
-        let _scratch = scratch_home("models-inflight");
-        let base = "http://example.invalid/v1";
-        let provider = "openai-responses";
-        let key = list_key(base, provider);
-        REFRESHING
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashSet::new)
-            .insert(key.clone());
-        let refreshing = refresh_models_in_background(String::new(), base.into(), provider.into());
-        if let Some(running) = REFRESHING.lock().unwrap().as_mut() {
-            running.remove(&key);
-        }
-        assert!(
-            refreshing,
-            "the picker must wait for the fetch already running"
-        );
-    }
-
-    #[test]
-    fn a_list_is_trusted_for_half_an_hour() {
-        assert!(is_stale(None), "no list is always worth fetching");
-        assert!(!is_stale(Some(0.0)));
-        assert!(!is_stale(Some(REFRESH_AFTER_S - 1.0)));
-        assert!(is_stale(Some(REFRESH_AFTER_S)));
+    fn models_now_falls_back_to_the_cached_list_when_the_service_fails() {
+        let scratch = scratch_home("models-now-fail");
+        let base = "http://127.0.0.1:1/v1";
+        let key = list_key(base, "openai-responses");
+        let mut lists = Map::new();
+        lists.insert(key, json!(["cached-model"]));
+        let data = json!({
+            "models": {"cached-model": {"display_name": "Cached Model"}},
+            "provider_lists": lists
+        });
+        std::fs::write(scratch.dir.join("home/models.json"), data.to_string()).unwrap();
+        let (models, error) =
+            models_now_within("key", base, "openai-responses", Duration::from_millis(300));
+        assert!(error.is_some());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["slug"], "cached-model");
     }
 
     #[test]
@@ -649,10 +489,5 @@ mod tests {
         assert_eq!(listed[0]["slug"], "beta");
         assert_eq!(listed[0]["context_window"], 2000);
         assert_eq!(listed[1]["display_name"], "Alpha");
-        assert!(has_cached_list(
-            "https://api.example.com/v1",
-            "openai-responses"
-        ));
-        assert!(!has_cached_list("https://api.example.com/v1", "anthropic"));
     }
 }
