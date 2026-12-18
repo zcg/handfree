@@ -3,6 +3,21 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.26] - 2026-12-18
+
+### Added
+
+- Parallel bash tool execution: when the model emits several bash calls in one response (the providers already
+  advertise `parallel_tool_calls`), the calls now run concurrently in worker threads, up to `tool_concurrency`
+  (default 4, capped at 16; `1` or `0`/`null` runs them one at a time). Results are journaled and appended to the
+  transcript in the original call order, so every provider's pairing stays valid; `pre_bash` hooks and refused
+  commands are still checked before anything runs, and a cancel kills every running command tree. Commands that
+  need an earlier result belong in a later turn (where the model waits for it) or in one chained command.
+- `tool_concurrency` is copied into new sessions from `config.json` like the other harness settings.
+- During parallel batches the Anthropic prompt-cache keep-alive refresh runs in the background, so it never delays
+  dispatching the next queued command or handling a finished one; the TUI shows the running command count while a
+  batch works.
+
 ## [0.3.25] - 2026-12-18
 
 Follows FreeHand 0.1.5 (`f0e2395`).

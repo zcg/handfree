@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
-const USER_SETTINGS: [&str; 26] = [
+const USER_SETTINGS: [&str; 27] = [
     "model",
     "reasoning_effort",
     "api_base",
     "auth",
     "api_key_env",
     "bash_timeout_s",
+    "tool_concurrency",
     "request_extra",
     // The shell commands run in. It is a machine-level choice rather than a per-connection one, so it is copied
     // into every new session whatever provider is active: `shell` in ~/.freehand/config.json then decides what

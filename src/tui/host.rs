@@ -469,6 +469,15 @@ impl Interactive {
                         live.doing = "Thinking".into();
                     }
                 }
+                "tools_batch" => {
+                    let count = data["count"].as_u64().unwrap_or(0);
+                    if count > 0 {
+                        live.doing = format!("Running {count} commands");
+                        live.tool = None;
+                        live.writing = false;
+                        live.block = None;
+                    }
+                }
                 "tool_start" => {
                     let name = data["name"].as_str().unwrap_or_default().to_string();
                     let args = &data["args"];

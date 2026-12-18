@@ -1932,7 +1932,300 @@ impl Agent {
         self.out_dir.join(format!("t{:03}_c{k}.txt", self.turn()))
     }
 
-    fn tool_bash(&mut self, args: &Value, k: usize) -> Result<String, BashError> {
+    /// Most bash calls from one model response that run at the same time: `tool_concurrency` (default 4), capped at
+    /// 16 so a very large setting cannot start a process per core; 1 or less runs every call in order.
+    fn tool_concurrency(&self) -> usize {
+        let value = self.cfg.get("tool_concurrency");
+        let n = if truthy(value) {
+            number(value).unwrap_or(4.0).trunc()
+        } else {
+            1.0
+        };
+        if n <= 1.0 { 1 } else { (n as usize).min(16) }
+    }
+
+    /// Prepares one call of a parallel batch on the main thread: parses its arguments, runs the pre-command checks,
+    /// and gathers a BashJob when it is a bash call that should run on a worker.
+    fn prepare_parallel_call(&mut self, call: &providers::ToolCall, k: usize) -> ParallelCall {
+        let name = call.name();
+        let raw_args = if call.arguments.is_empty() {
+            "{}"
+        } else {
+            call.arguments.as_str()
+        };
+        let (args, mut result) = match serde_json::from_str::<Value>(raw_args) {
+            Ok(args) => {
+                let invalid = call
+                    .invalid
+                    .clone()
+                    .or_else(|| transcript::invalid_arguments(&name, &args));
+                (args, invalid)
+            }
+            Err(_) => (
+                json!({}),
+                Some(format!(
+                    "{name}: arguments are not valid JSON ({})",
+                    pyjson::decode_error(raw_args)
+                )),
+            ),
+        };
+        add_int(&mut self.meta, "tool_calls", 1);
+        let output_path =
+            (name == "bash" && result.is_none()).then(|| self.out_path(k).display().to_string());
+        let mut immediate = result.take();
+        let mut refused = None;
+        let mut job = None;
+        if immediate.is_none() {
+            if name == "bash" {
+                match self.prepare_bash(&args, k) {
+                    PrepareBash::Job(prepared) => job = Some(prepared),
+                    PrepareBash::Immediate(text) => immediate = Some(text),
+                    PrepareBash::Refused(why) => {
+                        refused = Some(why.clone());
+                        immediate = Some(format!("bash: not run — {why}"));
+                    }
+                }
+            } else {
+                immediate = Some(format!("unknown tool {name}"));
+            }
+        }
+        ParallelCall {
+            call_id: call.call_id.clone(),
+            name: call.name.clone(),
+            args,
+            output_path,
+            job,
+            immediate,
+            refused,
+        }
+    }
+
+    /// The result a bash call reports when its process could not be started or failed to wait.
+    fn bash_failure(&mut self, name: &str, raw_name: &Value, e: std::io::Error) -> String {
+        let text = format!("{name}: the tool call failed (OSError: {e})");
+        let clipped: String = text.chars().take(3000).collect();
+        self.journal("tool_error", json!({"tool": raw_name, "error": clipped}));
+        text
+    }
+
+    /// Runs several calls from one model response: bash calls run in parallel up to `limit`, other calls get their
+    /// result at once. Results are journaled and appended to the transcript in the original call order, so the
+    /// transcript stays valid for every provider and the journal pairs each call with its result.
+    fn run_parallel_tool_calls(
+        &mut self,
+        calls: &[providers::ToolCall],
+        limit: usize,
+    ) -> Result<(), Stop> {
+        let mut prepared: Vec<ParallelCall> = Vec::with_capacity(calls.len());
+        for (i, call) in calls.iter().enumerate() {
+            if cancel::requested() {
+                return Err(Stop::Cancelled);
+            }
+            prepared.push(self.prepare_parallel_call(call, i + 1));
+        }
+        let jobs = prepared.iter().filter(|p| p.job.is_some()).count();
+        if jobs > 0 {
+            self.observe("tools_batch", json!({"count": jobs}));
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, std::io::Result<(i32, bool, f64)>)>();
+        let running = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut active = 0usize;
+        let mut next_job = 0usize;
+        let mut outcomes: Vec<Option<std::io::Result<(i32, bool, f64)>>> =
+            (0..prepared.len()).map(|_| None).collect();
+        let mut plan = self.keepalive_plan();
+        let mut flight: Option<RefreshFlight> = None;
+        loop {
+            while active < limit {
+                while next_job < prepared.len() && prepared[next_job].job.is_none() {
+                    next_job += 1;
+                }
+                if next_job >= prepared.len() {
+                    break;
+                }
+                let ci = next_job;
+                next_job += 1;
+                let Some(job) = prepared[ci].job.clone() else {
+                    continue;
+                };
+                let tx = tx.clone();
+                let running = running.clone();
+                running.fetch_add(1, Ordering::SeqCst);
+                active += 1;
+                std::thread::spawn(move || {
+                    // A panic in one worker must still release its slot and answer the scheduler.
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_bash_job(&job)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(std::io::Error::other(
+                            "the command worker stopped unexpectedly",
+                        ))
+                    });
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    let _ = tx.send((ci, res));
+                });
+            }
+            while active > 0 {
+                match rx.try_recv() {
+                    Ok((ci, res)) => {
+                        outcomes[ci] = Some(res);
+                        active -= 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(f) = &flight {
+                match f.rx.try_recv() {
+                    Ok(result) => {
+                        flight = None;
+                        self.finish_refresh(result);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        flight = None;
+                        self.abort_refresh();
+                        self.journal(
+                            "cache_keepalive",
+                            json!({"ok": false, "status": Value::Null}),
+                        );
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if cancel::requested() {
+                // Workers see the flag within 10ms and kill their trees; wait for them before returning.
+                while active > 0 {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(_) => active -= 1,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => active = 0,
+                    }
+                }
+                self.abort_refresh();
+                return Err(Stop::Cancelled);
+            }
+            if active == 0 {
+                if next_job >= prepared.len() {
+                    break;
+                }
+                continue;
+            }
+            if flight.is_some() {
+                // A refresh is running in the background; keep handling command completions meanwhile.
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok((ci, res)) => {
+                        outcomes[ci] = Some(res);
+                        active -= 1;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        active = 0;
+                        next_job = prepared.len();
+                    }
+                }
+                continue;
+            }
+            // Start a refresh when its interval has passed and it still saves money.
+            if let Some(pl) = plan.as_mut() {
+                if self.wire.cache_wire.is_none() || pl.tries >= pl.cap {
+                    plan = None;
+                } else if let Some(t0) = self.wire.cache_t0 {
+                    if t0.elapsed().as_secs_f64() >= pl.interval {
+                        let after = self.meta.get("cost_usd").and_then(number).unwrap_or(0.0)
+                            + pl.last_tokens as f64 * pl.read;
+                        if after >= pl.stop_at
+                            || pl.budget.is_some_and(|b| after > b)
+                            || t0.elapsed().as_secs_f64() >= 300.0
+                        {
+                            plan = None;
+                        } else {
+                            flight = self.start_refresh();
+                            pl.tries += 1;
+                        }
+                    }
+                } else {
+                    plan = None;
+                }
+            }
+            // Wait for a completion, waking at the next refresh due.
+            let mut wait = Duration::from_millis(20);
+            if let Some(pl) = &plan
+                && let Some(t0) = self.wire.cache_t0
+            {
+                let due = (pl.interval - t0.elapsed().as_secs_f64()).max(0.0);
+                wait = wait.min(Duration::from_secs_f64(due));
+            }
+            match rx.recv_timeout(wait) {
+                Ok((ci, res)) => {
+                    outcomes[ci] = Some(res);
+                    active -= 1;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    active = 0;
+                    next_job = prepared.len();
+                }
+            }
+        }
+        // A refresh still in flight when the commands are done is abandoned unless it just finished.
+        if let Some(f) = flight {
+            match f.rx.try_recv() {
+                Ok(result) => self.finish_refresh(result),
+                _ => self.abort_refresh(),
+            }
+        }
+        if cancel::requested() {
+            return Err(Stop::Cancelled);
+        }
+        for (ci, call) in prepared.into_iter().enumerate() {
+            if cancel::requested() {
+                return Err(Stop::Cancelled);
+            }
+            self.journal(
+                "tool_call",
+                json!({"tool": call.name, "args": pyjson::unicode(&call.args)}),
+            );
+            self.observe(
+                "tool_start",
+                json!({"name": call.name, "args": call.args, "output": call.output_path}),
+            );
+            if let Some(why) = &call.refused {
+                self.journal("tool_refused", json!({"tool": "bash", "reason": why}));
+            }
+            let name_text = match &call.name {
+                Value::String(s) => s.clone(),
+                other => pyjson::default(other),
+            };
+            let result = if let Some(text) = call.immediate {
+                text
+            } else if let Some(job) = &call.job {
+                match outcomes[ci].take() {
+                    Some(Ok((rc, killed, dur))) => self.finish_bash(job, rc, killed, dur),
+                    Some(Err(e)) => {
+                        if cancel::requested() {
+                            return Err(Stop::Cancelled);
+                        }
+                        self.bash_failure(&name_text, &call.name, e)
+                    }
+                    None => format!("{name_text}: the tool call failed (no result)"),
+                }
+            } else {
+                String::new()
+            };
+            let item = self.provider.tool_result(&call.call_id, &result);
+            self.items.push(item);
+            self.observe(
+                "tool_end",
+                json!({"name": call.name, "args": call.args, "result": result}),
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks a bash call and gathers everything it needs, before anything runs: the timeout, workdir, output file,
+    /// environment, pre-command hook and commands that must never run (ones that would end this process).
+    fn prepare_bash(&mut self, args: &Value, k: usize) -> PrepareBash {
         let cmd = match &args["command"] {
             Value::String(s) => s.clone(),
             v if !truthy(v) => String::new(),
@@ -1949,12 +2242,12 @@ impl Agent {
             .map(|t| t.trunc() as i64)
         else {
             let shown: String = pyjson::default(&raw_timeout).chars().take(200).collect();
-            return Ok(format!(
+            return PrepareBash::Immediate(format!(
                 "bash: timeout_s must be a number of seconds, got {shown}; the command was not run"
             ));
         };
         if !(1..=86400).contains(&timeout) {
-            return Ok(format!(
+            return PrepareBash::Immediate(format!(
                 "bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
             ));
         }
@@ -1973,30 +2266,48 @@ impl Agent {
         );
         env.insert("FREEHAND_SESSION".into(), self.h.display().to_string());
         if let Some(blocked) = self.hooks.as_ref().and_then(|h| h.pre_bash(&cmd)) {
-            return Ok(format!("bash: blocked by hook: {blocked}"));
+            return PrepareBash::Immediate(format!("bash: blocked by hook: {blocked}"));
         }
         // A command that ends this process ends the session with it, and says nothing on the way out: the window
         // simply closes mid-turn. Refused by name, with what to do instead.
         if let Some(why) = would_end_this_process(&cmd) {
-            self.journal("tool_refused", json!({"tool": "bash", "reason": why}));
-            return Ok(format!("bash: not run — {why}"));
+            return PrepareBash::Refused(why);
         }
+        PrepareBash::Job(BashJob {
+            prefix: format!("$ {cmd}\n"),
+            shell: self.cfg.text("shell").map(str::to_string),
+            cmd,
+            timeout,
+            cwd,
+            outfile,
+            env: env.into_iter().collect(),
+        })
+    }
+
+    fn tool_bash(&mut self, args: &Value, k: usize) -> Result<String, BashError> {
+        let job = match self.prepare_bash(args, k) {
+            PrepareBash::Job(job) => job,
+            PrepareBash::Immediate(text) => return Ok(text),
+            PrepareBash::Refused(why) => {
+                self.journal("tool_refused", json!({"tool": "bash", "reason": why}));
+                return Ok(format!("bash: not run — {why}"));
+            }
+        };
         let started = Instant::now();
         let t1 = now();
-        let prefix = format!("$ {cmd}\n");
-        let shell = platform::shell(self.cfg.text("shell"))
+        let shell = platform::shell(job.shell.as_deref())
             .map_err(|e| BashError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, e)))?;
         let spawned = (|| -> std::io::Result<std::process::Child> {
-            let out = fs::File::create(&outfile)?;
+            let out = fs::File::create(&job.outfile)?;
             use std::io::Write;
-            (&out).write_all(prefix.as_bytes())?;
+            (&out).write_all(job.prefix.as_bytes())?;
             let mut command = Command::new(&shell.program);
             command
                 .args(&shell.args)
-                .arg(&cmd)
-                .current_dir(&cwd)
+                .arg(&job.cmd)
+                .current_dir(&job.cwd)
                 .env_clear()
-                .envs(&env)
+                .envs(job.env.clone())
                 .stdin(Stdio::null())
                 .stdout(out.try_clone()?)
                 .stderr(out);
@@ -2004,43 +2315,49 @@ impl Agent {
             command.spawn()
         })();
         let mut child = spawned.map_err(BashError::Io)?;
-        let waited = self.wait_command(&mut child, started, timeout);
+        let waited = self.wait_command(&mut child, started, job.timeout);
         if cancel::requested() {
             return Err(BashError::Cancelled);
         }
         let (rc, killed) = waited?;
         let dur = now() - t1;
+        Ok(self.finish_bash(&job, rc, killed, dur))
+    }
+
+    /// After a bash command ended: the post-command hook, its output, the journal record and what the model sees.
+    fn finish_bash(&mut self, job: &BashJob, rc: i32, killed: bool, dur: f64) -> String {
         if let Some(hooks) = self.hooks.as_ref() {
-            hooks.post_bash(&cmd, rc, dur);
+            hooks.post_bash(&job.cmd, rc, dur);
         }
-        let raw = read_output(&outfile).unwrap_or_default();
+        let raw = read_output(&job.outfile).unwrap_or_default();
         let text = String::from_utf8_lossy(&raw).into_owned();
         let text = text
-            .strip_prefix(prefix.as_str())
+            .strip_prefix(job.prefix.as_str())
             .map(str::to_string)
             .unwrap_or(text);
         add_int(&mut self.meta, "bash_calls", 1);
         self.journal(
             "tool_result",
             json!({"tool": "bash", "exit_code": rc, "killed": killed, "duration_s": pyjson::round(dur, 1),
-                   "chars": text.chars().count(), "output": outfile.display().to_string()}),
+                   "chars": text.chars().count(), "output": job.outfile.display().to_string()}),
         );
         let max = self
             .cfg
             .number("tool_output_max_chars")
             .map_or(40000, |n| n as i64)
             .max(0) as usize;
-        let shown = transcript::truncate_middle(&text, max, Some(&outfile.display().to_string()));
+        let shown =
+            transcript::truncate_middle(&text, max, Some(&job.outfile.display().to_string()));
         let tail = if killed {
-            format!("[killed after {timeout}s timeout]")
+            format!("[killed after {}s timeout]", job.timeout)
         } else {
             format!("[exit {rc}, {dur:.1}s]")
         };
-        Ok(if shown.trim().is_empty() {
+        if shown.trim().is_empty() {
             tail
         } else {
             format!("{}\n{tail}", shown.trim_end_matches('\n'))
-        })
+        }
     }
 
     /// Waits for a command while keeping an Anthropic prompt cache warm (`cache_keepalive_s`): at each interval after
@@ -2105,7 +2422,8 @@ impl Agent {
                     if cancel::requested() || Instant::now() >= deadline {
                         break;
                     }
-                    self.refresh_cache(child, deadline)?;
+                    let mut still = || child.try_wait().map(|o| o.is_none()).unwrap_or(false);
+                    self.refresh_cache(&mut still, deadline)?;
                 }
             }
         }
@@ -2159,17 +2477,51 @@ impl Agent {
         }
     }
 
-    /// Refreshes the last Anthropic request's prompt cache with zero output while its command runs. The request runs
-    /// on a worker thread so a stalled call never delays killing the command or a cancel; a refused refresh (400,
-    /// 404, 422) turns keep-alive off for the rest of the session. Usage is counted and journaled.
-    fn refresh_cache(
-        &mut self,
-        child: &mut std::process::Child,
-        deadline: Instant,
-    ) -> Result<(), BashError> {
-        let Some(wire) = self.wire.cache_wire.clone() else {
-            return Ok(());
-        };
+    /// The state that lets a parallel batch keep the prompt cache warm, or `None` when keep-alive is off, the
+    /// cache has nothing to refresh, prices are unknown, or reading the cache would not save over writing it.
+    fn keepalive_plan(&self) -> Option<KeepalivePlan> {
+        self.wire.cache_wire.as_ref()?;
+        let interval =
+            number(self.cfg.get("cache_keepalive_s")).filter(|v| *v > 0.0 && *v < 300.0)?;
+        let last = self
+            .meta
+            .get("last_context_tokens")
+            .and_then(number)
+            .unwrap_or(0.0) as i64;
+        let (read, write) = pricing::rates_at(&self.cfg, last).map_or((0.0, 0.0), |rates| {
+            let read = number(&rates["cached_input"]).unwrap_or(0.0);
+            let write = number(&rates["cache_write"])
+                .or_else(|| number(&rates["input"]))
+                .unwrap_or(0.0);
+            (read, write)
+        });
+        if !(read > 0.0 && read < write) {
+            return None;
+        }
+        let cap = self
+            .cfg
+            .get("cache_keepalive_max")
+            .as_i64()
+            .map_or(200, |n| n.max(0) as usize);
+        let last_tokens = self.wire.cache_tokens;
+        let stop_at = self.meta.get("cost_usd").and_then(number).unwrap_or(0.0)
+            + last_tokens as f64 * (write - read);
+        let budget = number(self.cfg.get("max_cost_usd")).filter(|b| *b != 0.0);
+        Some(KeepalivePlan {
+            interval,
+            read,
+            cap,
+            last_tokens,
+            stop_at,
+            budget,
+            tries: 0,
+        })
+    }
+
+    /// Starts the zero-output refresh of the last Anthropic request's prompt cache on a worker thread. The worker
+    /// sends its result back on the returned channel; `None` when there is nothing to refresh or no credentials.
+    fn start_refresh(&mut self) -> Option<RefreshFlight> {
+        let wire = self.wire.cache_wire.clone()?;
         let token = match self.credentials(false) {
             Ok((Some(token), _)) => token,
             _ => {
@@ -2178,7 +2530,7 @@ impl Agent {
                     "cache_keepalive",
                     json!({"ok": false, "status": Value::Null}),
                 );
-                return Ok(());
+                return None;
             }
         };
         let cfg = self.cfg.clone();
@@ -2187,30 +2539,16 @@ impl Agent {
         std::thread::spawn(move || {
             let _ = tx.send(providers::anthropic::keepalive(&cfg, &token, &wire));
         });
-        let mut outcome: Option<Result<Value, SendError>> = None;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(result) => {
-                    outcome = Some(result);
-                    break;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if Instant::now() >= deadline
-                        || cancel::requested()
-                        || child.try_wait().map_err(BashError::Io)?.is_some()
-                    {
-                        self.wire.cache_wire = None;
-                        return Ok(());
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
+        Some(RefreshFlight { rx })
+    }
+
+    /// Counts a completed refresh, or records the refusal and turns keep-alive off for the session.
+    fn finish_refresh(&mut self, outcome: Result<Value, SendError>) {
         match outcome {
-            Some(Ok(usage)) => {
+            Ok(usage) => {
                 self.account_with(&json!({"usage": usage}), true);
             }
-            Some(Err(err)) => {
+            Err(err) => {
                 let status = match &err {
                     SendError::Status { status, .. } => Some(*status),
                     _ => None,
@@ -2219,8 +2557,44 @@ impl Agent {
                 self.keepalive_off = matches!(status, Some(400 | 404 | 422));
                 self.journal("cache_keepalive", json!({"ok": false, "status": status}));
             }
+        }
+    }
+
+    fn abort_refresh(&mut self) {
+        self.wire.cache_wire = None;
+    }
+
+    /// Refreshes the last Anthropic request's prompt cache with zero output while its command runs. The request runs
+    /// on a worker thread so a stalled call never delays killing the command or a cancel; a refused refresh (400,
+    /// 404, 422) turns keep-alive off for the rest of the session. Usage is counted and journaled.
+    fn refresh_cache(
+        &mut self,
+        still_running: &mut dyn FnMut() -> bool,
+        deadline: Instant,
+    ) -> Result<(), BashError> {
+        let Some(flight) = self.start_refresh() else {
+            return Ok(());
+        };
+        let mut outcome: Option<Result<Value, SendError>> = None;
+        loop {
+            match flight.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => {
+                    outcome = Some(result);
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline || cancel::requested() || !still_running() {
+                        self.abort_refresh();
+                        return Ok(());
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        match outcome {
+            Some(result) => self.finish_refresh(result),
             None => {
-                self.wire.cache_wire = None;
+                self.abort_refresh();
                 self.journal(
                     "cache_keepalive",
                     json!({"ok": false, "status": Value::Null}),
@@ -2781,70 +3155,101 @@ impl Agent {
                 );
             }
             let calls = digest.calls.len();
-            for (k, call) in digest.calls.iter().enumerate() {
-                if cancel::requested() {
-                    return Err(Stop::Cancelled);
-                }
-                let k = k + 1;
-                let name = call.name();
-                let raw_args = if call.arguments.is_empty() {
-                    "{}"
-                } else {
-                    &call.arguments
-                };
-                let (args, mut result) = match serde_json::from_str::<Value>(raw_args) {
-                    Ok(args) => {
-                        let invalid = call
-                            .invalid
-                            .clone()
-                            .or_else(|| transcript::invalid_arguments(&name, &args));
-                        (args, invalid)
-                    }
-                    Err(_) => (
-                        json!({}),
-                        Some(format!(
-                            "{name}: arguments are not valid JSON ({})",
-                            pyjson::decode_error(raw_args)
-                        )),
-                    ),
-                };
-                add_int(&mut self.meta, "tool_calls", 1);
-                self.journal(
-                    "tool_call",
-                    json!({"tool": call.name, "args": pyjson::unicode(&args)}),
-                );
-                let output = (name == "bash" && result.is_none())
-                    .then(|| self.out_path(k).display().to_string());
-                self.observe(
-                    "tool_start",
-                    json!({"name": call.name, "args": args, "output": output}),
-                );
-                if result.is_none() {
-                    result = Some(if name == "bash" {
-                        match self.tool_bash(&args, k) {
-                            Ok(text) => text,
-                            Err(BashError::Cancelled) => return Err(Stop::Cancelled),
-                            Err(BashError::Io(e)) => {
-                                let text = format!("{name}: the tool call failed (OSError: {e})");
-                                let clipped: String = text.chars().take(3000).collect();
-                                self.journal(
-                                    "tool_error",
-                                    json!({"tool": call.name, "error": clipped}),
-                                );
-                                text
-                            }
+            let concurrency = if self.cfg.flag("parallel_tool_calls", true) {
+                self.tool_concurrency()
+            } else {
+                1
+            };
+            let parallel_candidates = if concurrency > 1 {
+                digest
+                    .calls
+                    .iter()
+                    .filter(|call| {
+                        if call.name() != "bash" || call.invalid.is_some() {
+                            return false;
                         }
+                        let raw = if call.arguments.is_empty() {
+                            "{}"
+                        } else {
+                            call.arguments.as_str()
+                        };
+                        serde_json::from_str::<Value>(raw).ok().is_some_and(|args| {
+                            transcript::invalid_arguments("bash", &args).is_none()
+                        })
+                    })
+                    .count()
+            } else {
+                0
+            };
+            if concurrency > 1 && parallel_candidates >= 2 {
+                self.run_parallel_tool_calls(&digest.calls, concurrency)?;
+            } else {
+                for (k, call) in digest.calls.iter().enumerate() {
+                    if cancel::requested() {
+                        return Err(Stop::Cancelled);
+                    }
+                    let k = k + 1;
+                    let name = call.name();
+                    let raw_args = if call.arguments.is_empty() {
+                        "{}"
                     } else {
-                        format!("unknown tool {name}")
-                    });
+                        &call.arguments
+                    };
+                    let (args, mut result) = match serde_json::from_str::<Value>(raw_args) {
+                        Ok(args) => {
+                            let invalid = call
+                                .invalid
+                                .clone()
+                                .or_else(|| transcript::invalid_arguments(&name, &args));
+                            (args, invalid)
+                        }
+                        Err(_) => (
+                            json!({}),
+                            Some(format!(
+                                "{name}: arguments are not valid JSON ({})",
+                                pyjson::decode_error(raw_args)
+                            )),
+                        ),
+                    };
+                    add_int(&mut self.meta, "tool_calls", 1);
+                    self.journal(
+                        "tool_call",
+                        json!({"tool": call.name, "args": pyjson::unicode(&args)}),
+                    );
+                    let output = (name == "bash" && result.is_none())
+                        .then(|| self.out_path(k).display().to_string());
+                    self.observe(
+                        "tool_start",
+                        json!({"name": call.name, "args": args, "output": output}),
+                    );
+                    if result.is_none() {
+                        result = Some(if name == "bash" {
+                            match self.tool_bash(&args, k) {
+                                Ok(text) => text,
+                                Err(BashError::Cancelled) => return Err(Stop::Cancelled),
+                                Err(BashError::Io(e)) => {
+                                    let text =
+                                        format!("{name}: the tool call failed (OSError: {e})");
+                                    let clipped: String = text.chars().take(3000).collect();
+                                    self.journal(
+                                        "tool_error",
+                                        json!({"tool": call.name, "error": clipped}),
+                                    );
+                                    text
+                                }
+                            }
+                        } else {
+                            format!("unknown tool {name}")
+                        });
+                    }
+                    let result = result.unwrap_or_default();
+                    let item = self.provider.tool_result(&call.call_id, &result);
+                    self.items.push(item);
+                    self.observe(
+                        "tool_end",
+                        json!({"name": call.name, "args": args, "result": result}),
+                    );
                 }
-                let result = result.unwrap_or_default();
-                let item = self.provider.tool_result(&call.call_id, &result);
-                self.items.push(item);
-                self.observe(
-                    "tool_end",
-                    json!({"name": call.name, "args": args, "result": result}),
-                );
             }
             self.load_transcript_if_edited("mid-turn");
             self.flush_notes();
@@ -2908,6 +3313,98 @@ enum SummaryFailure {
 enum BashError {
     Cancelled,
     Io(std::io::Error),
+}
+
+/// One bash call gathered on the main thread; a worker thread runs it without touching Agent state.
+#[derive(Clone)]
+struct BashJob {
+    cmd: String,
+    timeout: i64,
+    cwd: PathBuf,
+    outfile: PathBuf,
+    prefix: String,
+    env: Vec<(String, String)>,
+    shell: Option<String>,
+}
+
+/// What preparing one bash call produced: a job to run, a result already known (bad timeout, blocked hook), or a
+/// command refused because it would end this process.
+enum PrepareBash {
+    Job(BashJob),
+    Immediate(String),
+    Refused(String),
+}
+
+/// One call in a parallel batch: either a job that runs on a worker, or a result already known (invalid or unknown
+/// tool, blocked hook, refused command).
+struct ParallelCall {
+    call_id: Value,
+    name: Value,
+    args: Value,
+    /// The output file the page may follow, when this is bash with parsed arguments.
+    output_path: Option<String>,
+    job: Option<BashJob>,
+    immediate: Option<String>,
+    refused: Option<String>,
+}
+
+/// A keep-alive refresh running on its own thread.
+struct RefreshFlight {
+    rx: std::sync::mpsc::Receiver<Result<Value, SendError>>,
+}
+
+/// What a parallel batch needs to know before refreshing the prompt cache, gathered once from the session's
+/// prices and cost before any command in the batch runs.
+struct KeepalivePlan {
+    interval: f64,
+    read: f64,
+    cap: usize,
+    last_tokens: i64,
+    stop_at: f64,
+    budget: Option<f64>,
+    tries: usize,
+}
+
+/// Runs one prepared bash command on a worker thread. Returns (exit code, killed by timeout, duration seconds).
+fn run_bash_job(job: &BashJob) -> std::io::Result<(i32, bool, f64)> {
+    let t1 = now();
+    let shell = platform::shell(job.shell.as_deref())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
+    let out = fs::File::create(&job.outfile)?;
+    use std::io::Write;
+    (&out).write_all(job.prefix.as_bytes())?;
+    let mut command = Command::new(&shell.program);
+    command
+        .args(&shell.args)
+        .arg(&job.cmd)
+        .current_dir(&job.cwd)
+        .env_clear()
+        .envs(job.env.clone())
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out);
+    platform::detach_process_group(&mut command);
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(job.timeout as u64);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((platform::exit_code(status), false, now() - t1));
+        }
+        if cancel::requested() {
+            platform::kill_tree(&child);
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        if Instant::now() >= deadline {
+            platform::kill_tree(&child);
+            let status = child.wait()?;
+            return Ok((platform::exit_code(status), true, now() - t1));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The output file whole, or its two ends with a marker between them when it is too large to read.
@@ -3187,6 +3684,95 @@ mod pending_tests {
         agent.deliver_pending();
         assert!(agent.items.is_empty(), "the message was taken back");
         assert!(crate::export::stored_images(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    fn wait_command(dir: &Path, mine: &str, other: &str, word: &str) -> String {
+        let me = dir.join(mine);
+        let you = dir.join(other);
+        if cfg!(windows) {
+            format!(
+                "Set-Content -Path '{}' -Value 'x'; $ok=$false; for($i=0;$i -lt 150;$i++){{ if(Test-Path '{}'){{ $ok=$true; break }}; Start-Sleep -Milliseconds 50 }}; if($ok){{ Write-Output '{}'; exit 0 }} else {{ exit 1 }}",
+                me.display(),
+                you.display(),
+                word
+            )
+        } else {
+            format!(
+                "touch '{}'; i=0; while [ $i -lt 150 ]; do if [ -f '{}' ]; then echo '{}'; exit 0; fi; i=$((i+1)); sleep 0.05; done; exit 1",
+                me.display(),
+                you.display(),
+                word
+            )
+        }
+    }
+
+    fn bash_call(id: &str, command: String) -> providers::ToolCall {
+        providers::ToolCall {
+            call_id: json!(id),
+            name: json!("bash"),
+            arguments: json!({"command": command, "description": id}).to_string(),
+            invalid: None,
+        }
+    }
+
+    #[test]
+    fn independent_bash_calls_run_together_and_results_keep_call_order() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-parallel-{}-{}",
+            std::process::id(),
+            home::random_hex(4)
+        ));
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        agent.cfg.set("workdir", json!(work.display().to_string()));
+        agent.cfg.set("tool_concurrency", json!(2));
+        agent.cfg.set("bash_timeout_s", json!(10));
+        assert_eq!(agent.tool_concurrency(), 2);
+        agent.cfg.set("tool_concurrency", json!(0));
+        assert_eq!(agent.tool_concurrency(), 1);
+        agent.cfg.set("tool_concurrency", json!(99));
+        assert_eq!(agent.tool_concurrency(), 16);
+        agent.cfg.set("tool_concurrency", json!(2));
+
+        // Each command waits for the other's marker: only commands running at the same time can both succeed.
+        let calls = vec![
+            bash_call("call_a", wait_command(&work, "a.mark", "b.mark", "A-DONE")),
+            bash_call("call_b", wait_command(&work, "b.mark", "a.mark", "B-DONE")),
+        ];
+        agent.run_parallel_tool_calls(&calls, 2).unwrap();
+
+        assert_eq!(agent.items.len(), 2);
+        assert_eq!(agent.items[0]["call_id"], json!("call_a"));
+        assert_eq!(agent.items[1]["call_id"], json!("call_b"));
+        let first = agent.items[0]["output"].as_str().unwrap_or_default();
+        let second = agent.items[1]["output"].as_str().unwrap_or_default();
+        assert!(
+            first.contains("A-DONE") && first.contains("[exit 0"),
+            "{first}"
+        );
+        assert!(
+            second.contains("B-DONE") && second.contains("[exit 0"),
+            "{second}"
+        );
+        assert_eq!(agent.meta["bash_calls"], json!(2));
+        let journal = fs::read_to_string(root.join("log").join("journal.jsonl")).unwrap();
+        let kinds: Vec<String> = journal
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .map(|v| v["kind"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["tool_call", "tool_result", "tool_call", "tool_result"]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
