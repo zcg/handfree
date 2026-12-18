@@ -3,6 +3,14 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.30] - 2026-12-18
+
+### Fixed
+
+- `gc --dry-run` no longer creates a session lock file while asking whether a session is in use.
+- MCP stdio messages have the same 8 MB line ceiling as HTTP messages, so a server cannot buffer an unbounded line.
+- Added a regression test that an ordinary snapshot target is rewritten in place, preserving its inode and Unix mode.
+
 ## [0.3.29] - 2026-12-18
 
 ### Security
