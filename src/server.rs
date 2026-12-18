@@ -1569,10 +1569,22 @@ impl Hub {
             };
             let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
             let me = Arc::clone(self);
+            let live = Arc::new(AtomicUsize::new(0));
             std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
+                for mut stream in listener.incoming().flatten() {
+                    if live.fetch_add(1, Ordering::SeqCst) >= CONNECTIONS_MAX {
+                        live.fetch_sub(1, Ordering::SeqCst);
+                        let _ = stream.write_all(TOO_MANY_CONNECTIONS);
+                        continue;
+                    }
                     let me = Arc::clone(&me);
-                    std::thread::spawn(move || preview_request(&me, stream, port));
+                    let slot = Live(Arc::clone(&live));
+                    std::thread::spawn(move || {
+                        let _slot = slot;
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                        preview_request(&me, stream, port);
+                    });
                 }
             });
             url = Some(format!("http://127.0.0.1:{port}"));
