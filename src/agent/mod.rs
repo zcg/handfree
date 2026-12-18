@@ -3733,8 +3733,10 @@ mod parallel_tests {
         let mut agent = Agent::open(&root).unwrap();
         agent.log_to_stderr = false;
         agent.cfg.set("workdir", json!(work.display().to_string()));
-        agent.cfg.set("tool_concurrency", json!(2));
         agent.cfg.set("bash_timeout_s", json!(10));
+        // Parallel execution is opt-in: the default config keeps bash calls sequential.
+        assert_eq!(agent.tool_concurrency(), 1);
+        agent.cfg.set("tool_concurrency", json!(2));
         assert_eq!(agent.tool_concurrency(), 2);
         agent.cfg.set("tool_concurrency", json!(0));
         assert_eq!(agent.tool_concurrency(), 1);
