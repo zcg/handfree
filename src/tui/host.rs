@@ -437,7 +437,7 @@ impl Interactive {
             return;
         }
         {
-            let mut live = live.lock().unwrap();
+            let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
             match kind {
                 "model_call" => {
                     live.doing = "Thinking".into();
@@ -456,7 +456,10 @@ impl Interactive {
                             live.block = None;
                         }
                         live.said.push_str(delta);
-                        events.lock().unwrap().push(("text".into(), json!(delta)));
+                        events
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(("text".into(), json!(delta)));
                     } else if event == "response.reasoning_summary_text.delta" {
                         live.doing = "Thinking".into();
                     }
@@ -503,11 +506,14 @@ impl Interactive {
                 "retry" => {
                     live.doing =
                         format!("Retrying: {}", data["reason"].as_str().unwrap_or_default());
-                    events.lock().unwrap().push(("retry".into(), data.clone()));
+                    events
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(("retry".into(), data.clone()));
                 }
                 "transport_fallback" => {
                     live.doing = "Reconnecting".into();
-                    events.lock().unwrap().push((
+                    events.lock().unwrap_or_else(|e| e.into_inner()).push((
                         "note".into(),
                         json!("The connection dropped; trying again."),
                     ));
@@ -517,7 +523,7 @@ impl Interactive {
                     .lock()
                     .unwrap()
                     .push(("compaction".into(), data.clone())),
-                "compaction_failed" => events.lock().unwrap().push((
+                "compaction_failed" => events.lock().unwrap_or_else(|e| e.into_inner()).push((
                     "note".into(),
                     json!(format!(
                         "Compaction failed: {}",
@@ -532,7 +538,10 @@ impl Interactive {
                     .lock()
                     .unwrap()
                     .push(("delivered".into(), data.clone())),
-                "login" => events.lock().unwrap().push(("login".into(), data.clone())),
+                "login" => events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(("login".into(), data.clone())),
                 "log" => {}
                 _ => {}
             }
@@ -542,7 +551,7 @@ impl Interactive {
     /// Print what the working thread queued, in order, into `log` — the one the input area draws, which is not
     /// the session's own. Everything the model does reaches the screen only here.
     fn drain(&mut self, log: &mut ScreenLog) {
-        let queued = std::mem::take(&mut *self.events.lock().unwrap());
+        let queued = std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()));
         // The turn's last word is `turn`: if the thread has finished and its closing line is not in this batch, the
         // loop is not draining while the turn runs, and the reply was never shown. That is invisible to a build and
         // to any test that does not run a turn, so make it loud in a debug build.
@@ -825,7 +834,7 @@ impl Interactive {
         self.busy.store(true, Ordering::SeqCst);
         self.deferred_notice = false;
         self.turn_t0 = home::now();
-        *self.live.lock().unwrap() = Live {
+        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = Live {
             doing: "Thinking".into(),
             ..Live::default()
         };
@@ -848,7 +857,7 @@ impl Interactive {
                 Ok(agent) => agent,
                 Err(e) => {
                     if current.load(Ordering::SeqCst) == generation {
-                        events.lock().unwrap().push((
+                        events.lock().unwrap_or_else(|e| e.into_inner()).push((
                             "note".into(),
                             json!(format!("cannot open the session: {e}")),
                         ));
@@ -941,7 +950,7 @@ impl Interactive {
             // What the model's last step did not take: the turn is over, so it goes back to the input rather than
             // waiting invisibly for the next one.
             let unsent: Vec<String> = {
-                let mut inbox = inbox.lock().unwrap();
+                let mut inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
                 inbox.take().into_iter().map(|(text, _)| text).collect()
             };
             if !unsent.is_empty() && current.load(Ordering::SeqCst) == generation {
@@ -979,7 +988,10 @@ impl Interactive {
         images: Vec<(String, Vec<u8>)>,
         labels: Vec<String>,
     ) {
-        self.inbox.lock().unwrap().push(model.clone(), images);
+        self.inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(model.clone(), images);
         self.sent_as.push(SentAs {
             typed: typed.clone(),
             model,
@@ -1301,7 +1313,10 @@ impl Interactive {
         );
         if self.busy() {
             // the model sees the output at its next step, but it is not one of the person's queued messages
-            self.inbox.lock().unwrap().push(shared.clone(), Vec::new());
+            self.inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(shared.clone(), Vec::new());
         } else {
             self.agent.append_note(&shared);
         }
@@ -3051,7 +3066,7 @@ impl Host for Interactive {
     fn activity(&mut self, log: &ScreenLog) -> Vec<Line> {
         let p = self.palette();
         let now = home::now();
-        let live = self.live.lock().unwrap();
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         let pulse = 0.5 + 0.5 * (now * 2.0 * std::f64::consts::PI / meter::BREATH).sin();
         let mut line = Line::new();
         line.add(
@@ -3175,7 +3190,7 @@ impl Host for Interactive {
         self.in_reply = false;
         // Messages typed during the stopped turn belong to the person, not to the next turn's inbox. What the
         // model had not taken goes back to the input; what it had taken is already in the old turn's transcript.
-        let pending = self.inbox.lock().unwrap().take();
+        let pending = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).take();
         let mut back: Vec<String> = Vec::new();
         for (model, _) in pending {
             if let Some(at) = self.sent_as.iter().position(|s| s.model == model) {
@@ -3321,7 +3336,7 @@ impl Host for Interactive {
     fn take_back(&mut self) -> Option<String> {
         let model = self.sent_as.last()?.model.clone();
         {
-            let mut inbox = self.inbox.lock().unwrap();
+            let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
             if !inbox.take_back(&model) {
                 return None;
             }
@@ -3778,7 +3793,7 @@ fn report(
     events: &Arc<Mutex<Vec<(String, Value)>>>,
     t0: f64,
 ) {
-    let mut events = events.lock().unwrap();
+    let mut events = events.lock().unwrap_or_else(|e| e.into_inner());
     match outcome {
         Ok(outcome) => {
             let ok = matches!(outcome.status.as_str(), "replied" | "done");
