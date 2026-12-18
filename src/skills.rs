@@ -299,6 +299,35 @@ pub fn skills_from(root: &Path, source: SkillRootKind) -> Vec<Skill> {
     out
 }
 
+/// Scans every root at once. A machine can hold hundreds of skills (hundreds of `SKILL.md` files, several
+/// megabytes read and parsed); done one after another on Windows that is the quarter second a session takes to
+/// show its input. The result is in root order, so the priority rule below is unchanged.
+fn scan_roots(roots: &[(PathBuf, SkillRootKind)]) -> Vec<(SkillRootKind, Vec<Skill>)> {
+    if roots.len() <= 1 {
+        return roots
+            .iter()
+            .map(|(root, kind)| (*kind, skills_from(root, *kind)))
+            .collect();
+    }
+    let handles: Vec<_> = roots
+        .iter()
+        .map(|(root, kind)| {
+            let root = root.clone();
+            let kind = *kind;
+            std::thread::spawn(move || (kind, skills_from(&root, kind)))
+        })
+        .collect();
+    handles
+        .into_iter()
+        .map(|h| {
+            h.join().unwrap_or_else(|_| {
+                // A panic in a scan must not take the session down: that root simply contributes nothing.
+                (SkillRootKind::FreehandHome, Vec::new())
+            })
+        })
+        .collect()
+}
+
 /// One entry per name; the first root (in `skill_roots` priority order) wins, so a project skill shadows a global
 /// one of the same name.
 pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
@@ -307,8 +336,8 @@ pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
 
 fn skills_in(roots: &[(PathBuf, SkillRootKind)]) -> Vec<Skill> {
     let mut found: Vec<Skill> = Vec::new();
-    for (root, kind) in roots {
-        for skill in skills_from(root, *kind) {
+    for (_, skills) in scan_roots(roots) {
+        for skill in skills {
             if !found
                 .iter()
                 .any(|s| s.name.eq_ignore_ascii_case(&skill.name))
@@ -322,8 +351,8 @@ fn skills_in(roots: &[(PathBuf, SkillRootKind)]) -> Vec<Skill> {
 
 fn registries_in(roots: &[(PathBuf, SkillRootKind)]) -> Vec<(Skill, Vec<Skill>)> {
     let mut entries: Vec<(Skill, Vec<Skill>)> = Vec::new();
-    for (root, kind) in roots {
-        for skill in skills_from(root, *kind) {
+    for (_, skills) in scan_roots(roots) {
+        for skill in skills {
             match entries
                 .iter_mut()
                 .find(|(w, _)| w.name.eq_ignore_ascii_case(&skill.name))

@@ -106,27 +106,190 @@ pub fn clip_title(line: &str, limit: usize) -> String {
     format!("{}…", cut.trim_end_matches([' ', ',', ';', ':', '-']))
 }
 
-/// The person's first words in the session, without the context block that precedes them.
+/// The person's first words in the session, without the context block that precedes them. Only the start of
+/// `transcript.json` is read: a long session's transcript can be tens of megabytes, and a list of sessions needs
+/// the first user message of each, not the whole conversation.
 fn first_user_text(dir: &Path) -> String {
-    let Some(transcript) = read_json(&dir.join("transcript.json")) else {
+    use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    /// The text of a message's `content`: a bare string, or an array of parts carrying `text`.
+    struct Content;
+    impl<'de> DeserializeSeed<'de> for Content {
+        type Value = String;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Content {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("message content")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
+            Ok(v)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<String, A::Error> {
+            let mut out = String::new();
+            while let Some(part) = seq.next_element::<Value>()? {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+            Ok(out)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<String, E> {
+            Ok(String::new())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<String, E> {
+            Ok(String::new())
+        }
+    }
+
+    struct Item<'a>(&'a mut Option<String>);
+    impl<'de> DeserializeSeed<'de> for Item<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Item<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a transcript item")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut role = String::new();
+            let mut text = String::new();
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "role" => role = map.next_value::<Option<String>>()?.unwrap_or_default(),
+                    "content" => text = map.next_value_seed(Content)?,
+                    _ => {
+                        map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+            }
+            if role == "user" {
+                let title = if text.trim().is_empty() {
+                    String::new()
+                } else {
+                    let after = text.rsplit("</context>").next().unwrap_or("").trim();
+                    clip_title(first_line(after), 80)
+                };
+                *self.0 = Some(title);
+            }
+            Ok(())
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(())
+        }
+    }
+
+    /// The `items` array: stops as soon as the first user message has been read, without parsing the rest.
+    struct Items<'a>(&'a mut Option<String>);
+    impl<'de> DeserializeSeed<'de> for Items<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Items<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("transcript items")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let found = self.0;
+            while found.is_none() {
+                if seq.next_element_seed(Item(found))?.is_none() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+    }
+
+    struct Top<'a>(&'a mut Option<String>);
+    impl<'de> DeserializeSeed<'de> for Top<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Top<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a transcript")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let found = self.0;
+            while found.is_none() {
+                if seq.next_element_seed(Item(found))?.is_none() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let found = self.0;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "items" {
+                    map.next_value_seed(Items(found))?;
+                    break;
+                }
+                map.next_value::<de::IgnoredAny>()?;
+            }
+            Ok(())
+        }
+        fn visit_none<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
+    }
+
+    let Ok(file) = fs::File::open(dir.join("transcript.json")) else {
         return String::new();
     };
-    for item in transcript["items"].as_array().into_iter().flatten() {
-        if item["role"] != "user" {
-            continue;
-        }
-        let text = match &item["content"] {
-            Value::String(s) => s.clone(),
-            Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
-            _ => String::new(),
-        };
-        if text.trim().is_empty() {
-            return String::new();
-        }
-        let after = text.rsplit("</context>").next().unwrap_or("").trim();
-        return clip_title(first_line(after), 80);
-    }
-    String::new()
+    let mut found: Option<String> = None;
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    // Once the first user message is found the rest of the file is left unread, so the deserializer may stop
+    // with a syntax error; that is expected and the title found so far stands.
+    let _ = Top(&mut found).deserialize(&mut de);
+    found.unwrap_or_default()
 }
 
 pub fn info(dir: &Path) -> Option<SessionInfo> {
@@ -211,41 +374,76 @@ pub fn all_sessions() -> Vec<SessionInfo> {
     newest_first(found.collect())
 }
 
-/// Sessions started in `cwd`, most recently used first.
+/// Sessions started in `cwd`, most recently used first. The folder a session was started in is read from its
+/// small `session.json` first, so a session in another folder never has its transcript or metadata opened at all.
 pub fn for_cwd(cwd: &Path, interactive_only: bool) -> Vec<SessionInfo> {
-    let found = session_dirs()
-        .into_iter()
-        .filter_map(|d| info(&d))
-        .filter(|s| {
-            s.cwd()
-                .is_some_and(|recorded| same_path(Path::new(recorded), cwd))
-                && (s.turns != 0 || s.has_messages)
-                && (s.interactive() || !interactive_only)
-        });
-    newest_first(found.collect())
+    let here = path_key(cwd);
+    let mut found: Vec<SessionInfo> = Vec::new();
+    for d in session_dirs() {
+        let Some(data) = read_json(&d.join("session.json")) else {
+            continue;
+        };
+        let Some(recorded) = data.get("cwd").and_then(Value::as_str) else {
+            continue;
+        };
+        if path_key(Path::new(recorded)) != here {
+            continue;
+        }
+        if interactive_only && !data.get("interactive").is_some_and(truthy) {
+            continue;
+        }
+        if let Some(s) = info(&d)
+            && (s.turns != 0 || s.has_messages)
+        {
+            found.push(s);
+        }
+    }
+    newest_first(found)
+}
+
+/// How many sessions are in other folders than `cwd`, read from the small `session.json` files only: what the
+/// resume list's hint says, without opening any other folder's transcript or metadata.
+pub fn count_elsewhere(cwd: &Path) -> usize {
+    let here = path_key(cwd);
+    let mut count = 0usize;
+    for d in session_dirs() {
+        let Some(data) = read_json(&d.join("session.json")) else {
+            continue;
+        };
+        let Some(recorded) = data.get("cwd").and_then(Value::as_str) else {
+            continue;
+        };
+        if path_key(Path::new(recorded)) != here {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// A path as a comparable key: resolved when it exists (a short 8.3 name or a link becomes its target), folded
+/// to one spelling of the separators and, on Windows, one case.
+fn path_key(path: &Path) -> String {
+    // Canonicalize when both sides exist (this also resolves a short 8.3 name), else compare the spellings.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // A Unix path may itself contain a backslash, so only Windows folds the separator onto `/`.
+    let text = if cfg!(windows) {
+        path.to_string_lossy().replace('\\', "/")
+    } else {
+        path.to_string_lossy().into_owned()
+    };
+    let text = text.strip_prefix("//?/").unwrap_or(&text).to_string();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
 }
 
 /// Whether two paths name the same directory, whatever the spelling: a session records its `cwd` as the tool that
 /// created it wrote it (the Python tool and a shell write forward slashes, a Windows process has backslashes, and a
 /// drive letter may differ in case), so the two are compared as paths rather than as strings.
 pub fn same_path(recorded: &Path, here: &Path) -> bool {
-    fn key(path: &Path) -> String {
-        // Canonicalize when both sides exist (this also resolves a short 8.3 name), else compare the spellings.
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        // A Unix path may itself contain a backslash, so only Windows folds the separator onto `/`.
-        let text = if cfg!(windows) {
-            path.to_string_lossy().replace('\\', "/")
-        } else {
-            path.to_string_lossy().into_owned()
-        };
-        let text = text.strip_prefix("//?/").unwrap_or(&text).to_string();
-        if cfg!(windows) {
-            text.to_lowercase()
-        } else {
-            text
-        }
-    }
-    key(recorded) == key(here)
+    path_key(recorded) == path_key(here)
 }
 
 /// The one session directory whose name starts with `prefix`.
@@ -785,6 +983,31 @@ mod tests {
         if cfg!(windows) {
             assert!(environment(&cwd, Some("cmd")).contains("shell: cmd (commands run in cmd /c)"));
         }
+    }
+
+    #[test]
+    fn the_title_is_read_without_reading_the_whole_transcript() {
+        let dir = std::env::temp_dir().join(format!(
+            "handfree-title-{}-{}",
+            std::process::id(),
+            now() as u64
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut items = vec![json!({"type": "function_call", "name": "bash"})];
+        items.push(json!({"role": "user", "content": [{"type": "input_text", "text": "a"}, {"type": "input_text", "text": "b"}]}));
+        for i in 0..2000 {
+            items.push(json!({"role": "assistant", "content": [{"type": "output_text", "text": "x".repeat(64)}], "n": i}));
+        }
+        fs::write(
+            dir.join("transcript.json"),
+            serde_json::to_vec(&json!({"items": items})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first_user_text(&dir), "ab");
+        let body = br#"{"items":[{"role":"user","content":[{"type":"input_text","text":"<context>c</context>\n\nhello world"}]},{"role":"assistant","content":"x"}]}"#;
+        fs::write(dir.join("transcript.json"), body).unwrap();
+        assert_eq!(first_user_text(&dir), "hello world");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

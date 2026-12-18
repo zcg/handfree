@@ -21,7 +21,7 @@ file to.
   ⣠⠴⠚⣇⣠⠤⠖⠒⠂    D:\Projects\my-project
 ```
 
-It tracks FreeHand 0.1.5 (`5f69ac9`). The core harness, providers, sessions, browser page and ACP are ported; the Electron desktop app, the Copilot provider and model brand icons remain out of scope. The model is told which inputs it accepts; images go natively when supported, and otherwise stay local files the model can inspect.
+It tracks FreeHand 0.1.5 (`f0e2395`). The core harness, providers, sessions, browser page and ACP are ported; the Electron desktop app, the Copilot provider and model brand icons remain out of scope. The model is told which inputs it accepts; images go natively when supported, and otherwise stay local files the model can inspect.
 
 
 ![handfree in a terminal](docs/assets/readme-demo.jpg)

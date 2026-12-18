@@ -89,7 +89,7 @@ pub fn run(args: RunArgs) -> i32 {
             }
         }
     };
-    let interactive = match Interactive::open(&dir, &cwd, &overrides, first) {
+    let mut interactive = match Interactive::open(&dir, &cwd, &overrides, first) {
         Ok(interactive) => interactive,
         Err(problem) => {
             eprintln!("{problem}");
@@ -206,13 +206,16 @@ pub fn resume(args: &[String]) -> i32 {
                 eprintln!("No sessions yet; `handfree` starts one.");
                 return 1;
             }
-            let elsewhere = session::all_sessions()
-                .into_iter()
-                .filter(|s| {
-                    !s.cwd()
-                        .is_some_and(|c| session::same_path(Path::new(c), &cwd))
-                })
-                .count();
+            let elsewhere = if all {
+                rows.iter()
+                    .filter(|s| {
+                        !s.cwd()
+                            .is_some_and(|c| session::same_path(Path::new(c), &cwd))
+                    })
+                    .count()
+            } else {
+                session::count_elsewhere(&cwd)
+            };
             // As `handfree` itself does: no terminal, no interface. The ids are the way in from a script.
             if !std::io::stdin().is_terminal()
                 || !std::io::stdout().is_terminal()
@@ -305,18 +308,19 @@ fn resolve(prefix: &str) -> Result<String, i32> {
 /// What the picker and the non-terminal listing show for a session: the same id, relative time and title that
 /// `handfree sessions list` prints, in the order it prints them.
 fn listed(cwd: &Path, all: bool) -> Vec<session::SessionInfo> {
-    let sessions = session::all_sessions();
-    let (here, elsewhere): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|s| {
-        s.cwd()
-            .is_some_and(|c| session::same_path(Path::new(c), cwd))
-    });
+    let here = session::for_cwd(cwd, true);
     if all {
         // Every folder's, this one's first: they are the ones the person was in.
+        let here_ids: Vec<&Path> = here.iter().map(|s| s.path.as_path()).collect();
+        let elsewhere: Vec<session::SessionInfo> = session::all_sessions()
+            .into_iter()
+            .filter(|s| !here_ids.contains(&s.path.as_path()))
+            .collect();
         return here.into_iter().chain(elsewhere).collect();
     }
     if here.is_empty() {
         // Nothing here: every folder's, rather than "nothing to resume" for someone who just walked in.
-        return elsewhere;
+        return session::all_sessions();
     }
     here
 }

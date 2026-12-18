@@ -382,21 +382,33 @@ pub fn run_gc(args: &[String]) -> i32 {
     let mut freed: u64 = 0;
     let mut actions: Vec<String> = vec![];
 
-    fn remove(path: &Path, label: &str, dry: bool, freed: &mut u64, actions: &mut Vec<String>) {
-        let size = dir_bytes(path);
+    /// Removes *path*, which must be inside Freehand's home through real folders only: a link on the way (a
+    /// session's log/ pointing elsewhere, say) is never followed, and a link itself is removed, not its target.
+    fn remove(
+        path: &Path,
+        label: &str,
+        dry: bool,
+        freed: &mut u64,
+        actions: &mut Vec<String>,
+        home: &Path,
+    ) {
+        if crate::safepath::check_within(home, path, false).is_err() {
+            actions.push(format!(
+                "  skipped {label}: it is reached through a link or is not under {}",
+                home.display()
+            ));
+            return;
+        }
+        let link = path.is_symlink();
+        let size = if link { 0 } else { dir_bytes(path) };
         *freed += size;
         actions.push(format!(
             "  {} {label} ({})",
             if dry { "would remove" } else { "removed" },
             fmt_bytes(size)
         ));
-        if !dry {
-            let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
-            if is_dir {
-                let _ = fs::remove_dir_all(path);
-            } else {
-                let _ = fs::remove_file(path);
-            }
+        if !dry && let Err(e) = crate::safepath::remove(home, path) {
+            actions.push(format!("  could not remove {label}: {e}"));
         }
     }
 
@@ -424,6 +436,7 @@ pub fn run_gc(args: &[String]) -> i32 {
                     dry,
                     &mut freed,
                     &mut actions,
+                    &home,
                 );
             } else {
                 // A session in the trash can still be moved back, so its trace stays with it. A name clash in
@@ -468,6 +481,7 @@ pub fn run_gc(args: &[String]) -> i32 {
                     dry,
                     &mut freed,
                     &mut actions,
+                    &home,
                 );
             }
         }
@@ -501,16 +515,17 @@ pub fn run_gc(args: &[String]) -> i32 {
                     dry,
                     &mut freed,
                     &mut actions,
+                    &home,
                 );
             }
         }
     }
     // 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     let snaps = home.join("snapshots");
-    if snaps.is_dir() {
+    if snaps.is_dir() && !snaps.is_symlink() {
         for repo in sorted_entries(&snaps) {
-            if !repo.is_dir() {
-                continue;
+            if repo.is_symlink() || !repo.is_dir() {
+                continue; // a snapshot repository is a real folder Freehand made
             }
             let Some(name) = repo
                 .file_name()
@@ -520,7 +535,7 @@ pub fn run_gc(args: &[String]) -> i32 {
                 continue;
             };
             let wf = repo.join("workdir");
-            if wf.is_file() {
+            if wf.is_file() && !wf.is_symlink() {
                 let target = fs::read_to_string(&wf)
                     .unwrap_or_default()
                     .trim()
@@ -536,6 +551,7 @@ pub fn run_gc(args: &[String]) -> i32 {
                         dry,
                         &mut freed,
                         &mut actions,
+                        &home,
                     );
                     continue;
                 }
@@ -558,7 +574,7 @@ pub fn run_gc(args: &[String]) -> i32 {
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        remove(&old_log, &name, dry, &mut freed, &mut actions);
+        remove(&old_log, &name, dry, &mut freed, &mut actions, &home);
     }
 
     if !actions.is_empty() {

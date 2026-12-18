@@ -102,6 +102,12 @@ struct Wire {
     compacting: bool,
     turn: i64,
     observer: Option<Observer>,
+    /// Anthropic: the exact request whose prompt cache was filled, its size in tokens, and when it began. Set only
+    /// while tools run; a long command refreshes it with zero output so the next call reads the cache instead of
+    /// writing the whole context again.
+    cache_wire: Option<Value>,
+    cache_tokens: i64,
+    cache_t0: Option<Instant>,
 }
 
 impl Wire {
@@ -142,6 +148,12 @@ impl Exchange for Wire {
 
     fn cancelled(&self) -> bool {
         cancel::requested()
+    }
+
+    fn remember_cache(&mut self, wire: Option<Value>, tokens: i64, started: Option<Instant>) {
+        self.cache_wire = wire;
+        self.cache_tokens = tokens;
+        self.cache_t0 = started;
     }
 }
 
@@ -198,6 +210,8 @@ pub struct Agent {
     ws_off: bool,
     pub meta: Map<String, Value>,
     wire: Wire,
+    /// The Anthropic service refused the zero-output cache refresh (400/404/422): do not ask again this session.
+    keepalive_off: bool,
     summary_request: Option<SummaryRequest>,
     request_ends: Vec<usize>,
     no_stream_options: bool,
@@ -420,7 +434,11 @@ impl Agent {
                 compacting: false,
                 turn: 0,
                 observer: None,
+                cache_wire: None,
+                cache_tokens: 0,
+                cache_t0: None,
             },
+            keepalive_off: false,
             summary_request: None,
             request_ends: Vec::new(),
             no_stream_options: false,
@@ -1030,6 +1048,7 @@ impl Agent {
             .to_string();
         let result = match self.summary_request.as_mut() {
             Some(s) => {
+                let keepalive = truthy(s.cfg.get("cache_keepalive_s")) && !self.keepalive_off;
                 let req = Request {
                     cfg: &s.cfg,
                     prompt: &s.prompt,
@@ -1040,6 +1059,7 @@ impl Agent {
                     no_stream_options: &mut self.no_stream_options,
                     token,
                     chatgpt,
+                    keepalive,
                 };
                 providers::send(self.provider, req, &mut self.wire)
             }
@@ -1109,6 +1129,7 @@ impl Agent {
         session_id: &str,
     ) -> Result<Value, SendError> {
         if self.can_steer() {
+            let keepalive = truthy(self.cfg.get("cache_keepalive_s")) && !self.keepalive_off;
             let (url, headers, body) = {
                 let req = Request {
                     cfg: &self.cfg,
@@ -1120,6 +1141,7 @@ impl Agent {
                     no_stream_options: &mut self.no_stream_options,
                     token,
                     chatgpt,
+                    keepalive,
                 };
                 providers::responses::request_parts(&req, chatgpt)
             };
@@ -1136,6 +1158,7 @@ impl Agent {
                 other => return other,
             }
         }
+        let keepalive = truthy(self.cfg.get("cache_keepalive_s")) && !self.keepalive_off;
         let req = Request {
             cfg: &self.cfg,
             prompt: &self.prompt,
@@ -1146,6 +1169,7 @@ impl Agent {
             no_stream_options: &mut self.no_stream_options,
             token,
             chatgpt,
+            keepalive,
         };
         providers::send(self.provider, req, &mut self.wire)
     }
@@ -1504,6 +1528,13 @@ impl Agent {
     }
 
     fn account(&mut self, resp: &Value) {
+        self.account_with(resp, false);
+    }
+
+    /// Counts one response's usage. `keepalive` is a zero-output cache refresh made while a command runs: it is
+    /// paid for and counted toward the session total, but it is not a model call (it does not move the model-call
+    /// counter, the context size or the journal's `model_call`).
+    fn account_with(&mut self, resp: &Value, keepalive: bool) {
         let u = &resp["usage"];
         let inp = int(&u["input_tokens"]);
         let cached = int(&u["input_tokens_details"]["cached_tokens"]);
@@ -1521,22 +1552,56 @@ impl Agent {
                 }
             },
         };
-        let m = &mut self.meta;
-        add_int(m, "model_calls", 1);
-        add_int(m, "input_tokens", inp);
-        add_int(m, "cached_tokens", cached);
-        add_int(m, "cache_write_tokens", written);
-        add_int(m, "output_tokens", out);
-        add_int(m, "reasoning_tokens", reasoning);
-        let total = m.get("cost_usd").and_then(number).unwrap_or(0.0) + cost;
-        m.insert("cost_usd".into(), json!(pyjson::round(total, 6)));
-        m.insert("last_context_tokens".into(), json!(inp));
+        let cache_tokens = self.wire.cache_tokens;
+        let hit = keepalive && cached >= cache_tokens && written == 0 && out == 0;
+        if keepalive && !hit {
+            // Even a partial rewrite can cost more than many reads. Don't pay for another one.
+            self.wire.cache_wire = None;
+        }
+        {
+            let m = &mut self.meta;
+            if !keepalive {
+                add_int(m, "model_calls", 1);
+            }
+            add_int(m, "input_tokens", inp);
+            add_int(m, "cached_tokens", cached);
+            add_int(m, "cache_write_tokens", written);
+            add_int(m, "output_tokens", out);
+            add_int(m, "reasoning_tokens", reasoning);
+            let total = m.get("cost_usd").and_then(number).unwrap_or(0.0) + cost;
+            m.insert("cost_usd".into(), json!(pyjson::round(total, 6)));
+            if keepalive {
+                add_int(m, "cache_keepalives", 1);
+                let kcost = m
+                    .get("cache_keepalive_cost_usd")
+                    .and_then(number)
+                    .unwrap_or(0.0)
+                    + cost;
+                m.insert(
+                    "cache_keepalive_cost_usd".into(),
+                    json!(pyjson::round(kcost, 6)),
+                );
+            }
+        }
+        if keepalive {
+            self.journal(
+                "cache_keepalive",
+                json!({"ok": true, "hit": hit, "input_tokens": inp, "cached_tokens": cached,
+                       "cache_write_tokens": written, "output_tokens": out,
+                       "cost_usd": if has_cost { json!(pyjson::round(cost, 6)) } else { Value::Null }}),
+            );
+            return;
+        }
         let latency = resp["_latency_s"].as_f64().unwrap_or(0.0);
-        let total_latency = m.get("model_latency_s").and_then(number).unwrap_or(0.0) + latency;
-        m.insert(
-            "model_latency_s".into(),
-            json!(pyjson::round(total_latency, 1)),
-        );
+        {
+            let m = &mut self.meta;
+            m.insert("last_context_tokens".into(), json!(inp));
+            let total_latency = m.get("model_latency_s").and_then(number).unwrap_or(0.0) + latency;
+            m.insert(
+                "model_latency_s".into(),
+                json!(pyjson::round(total_latency, 1)),
+            );
+        }
         self.context_est = None;
         let mut fields = Map::new();
         fields.insert("request".into(), json!(self.wire.req));
@@ -1919,12 +1984,12 @@ impl Agent {
         let started = Instant::now();
         let t1 = now();
         let prefix = format!("$ {cmd}\n");
-        let run = (|| -> std::io::Result<(i32, bool)> {
+        let shell = platform::shell(self.cfg.text("shell"))
+            .map_err(|e| BashError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, e)))?;
+        let spawned = (|| -> std::io::Result<std::process::Child> {
             let out = fs::File::create(&outfile)?;
             use std::io::Write;
             (&out).write_all(prefix.as_bytes())?;
-            let shell = platform::shell(self.cfg.text("shell"))
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
             let mut command = Command::new(&shell.program);
             command
                 .args(&shell.args)
@@ -1936,34 +2001,14 @@ impl Agent {
                 .stdout(out.try_clone()?)
                 .stderr(out);
             platform::detach_process_group(&mut command);
-            let mut child = command.spawn()?;
-            let deadline = started + Duration::from_secs(timeout as u64);
-            loop {
-                if let Some(status) = child.try_wait()? {
-                    return Ok((platform::exit_code(status), false));
-                }
-                if cancel::requested() {
-                    platform::kill_tree(&child);
-                    child.wait()?;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "cancelled",
-                    ));
-                }
-                if Instant::now() >= deadline {
-                    // The child leads its own process group (Unix) or tree (Windows), so this reaches
-                    // everything it started.
-                    platform::kill_tree(&child);
-                    let status = child.wait()?;
-                    return Ok((platform::exit_code(status), true));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            command.spawn()
         })();
+        let mut child = spawned.map_err(BashError::Io)?;
+        let waited = self.wait_command(&mut child, started, timeout);
         if cancel::requested() {
             return Err(BashError::Cancelled);
         }
-        let (rc, killed) = run.map_err(BashError::Io)?;
+        let (rc, killed) = waited?;
         let dur = now() - t1;
         if let Some(hooks) = self.hooks.as_ref() {
             hooks.post_bash(&cmd, rc, dur);
@@ -1996,6 +2041,193 @@ impl Agent {
         } else {
             format!("{}\n{tail}", shown.trim_end_matches('\n'))
         })
+    }
+
+    /// Waits for a command while keeping an Anthropic prompt cache warm (`cache_keepalive_s`): at each interval after
+    /// the last request began, a zero-output request refreshes it if that still costs less than writing the context
+    /// again. Cancellation and the command's deadline are never delayed by a refresh in flight.
+    fn wait_command(
+        &mut self,
+        child: &mut std::process::Child,
+        started: Instant,
+        timeout: i64,
+    ) -> Result<(i32, bool), BashError> {
+        let deadline = started + Duration::from_secs(timeout as u64);
+        let interval = number(self.cfg.get("cache_keepalive_s"));
+        let armed =
+            self.wire.cache_wire.is_some() && interval.is_some_and(|v| v > 0.0 && v < 300.0);
+        if armed {
+            let interval = interval.unwrap_or(240.0);
+            let last = self
+                .meta
+                .get("last_context_tokens")
+                .and_then(number)
+                .unwrap_or(0.0) as i64;
+            let (read, write) = pricing::rates_at(&self.cfg, last).map_or((0.0, 0.0), |rates| {
+                let read = number(&rates["cached_input"]).unwrap_or(0.0);
+                let write = number(&rates["cache_write"])
+                    .or_else(|| number(&rates["input"]))
+                    .unwrap_or(0.0);
+                (read, write)
+            });
+            if read > 0.0 && read < write {
+                let cap = self
+                    .cfg
+                    .get("cache_keepalive_max")
+                    .as_i64()
+                    .map_or(200, |n| n.max(0) as usize);
+                let last_tokens = self.wire.cache_tokens;
+                let stop_at = self.meta.get("cost_usd").and_then(number).unwrap_or(0.0)
+                    + last_tokens as f64 * (write - read);
+                let budget = number(self.cfg.get("max_cost_usd")).filter(|b| *b != 0.0);
+                for _ in 0..cap {
+                    if self.wire.cache_wire.is_none() {
+                        break;
+                    }
+                    let Some(t0) = self.wire.cache_t0 else { break };
+                    let due = (interval - t0.elapsed().as_secs_f64()).max(0.0);
+                    let now = Instant::now();
+                    if now + Duration::from_secs_f64(due) >= deadline {
+                        break;
+                    }
+                    if let Some(done) = Self::poll_child(child, now + Duration::from_secs_f64(due))?
+                    {
+                        return Ok(done);
+                    }
+                    let after = self.meta.get("cost_usd").and_then(number).unwrap_or(0.0)
+                        + last_tokens as f64 * read;
+                    if after >= stop_at || budget.is_some_and(|b| after > b) {
+                        break;
+                    }
+                    if t0.elapsed().as_secs_f64() >= 300.0 {
+                        break; // already expired: refreshing would buy another write
+                    }
+                    if cancel::requested() || Instant::now() >= deadline {
+                        break;
+                    }
+                    self.refresh_cache(child, deadline)?;
+                }
+            }
+        }
+        // The command runs to its end or its deadline; a cancel or timeout kills the whole tree.
+        loop {
+            if let Some(status) = child.try_wait().map_err(BashError::Io)? {
+                return Ok((platform::exit_code(status), false));
+            }
+            if cancel::requested() {
+                platform::kill_tree(child);
+                let _ = child.wait();
+                return Err(BashError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                )));
+            }
+            if Instant::now() >= deadline {
+                // The child leads its own process group (Unix) or tree (Windows), so this reaches everything it
+                // started.
+                platform::kill_tree(child);
+                let status = child.wait().map_err(BashError::Io)?;
+                return Ok((platform::exit_code(status), true));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits for `child` until `until`; `Some((rc, killed))` when it ended, `None` when the time ran out. Cancellation
+    /// kills the tree and returns an interrupted error at once.
+    fn poll_child(
+        child: &mut std::process::Child,
+        until: Instant,
+    ) -> Result<Option<(i32, bool)>, BashError> {
+        loop {
+            if let Some(status) = child.try_wait().map_err(BashError::Io)? {
+                return Ok(Some((platform::exit_code(status), false)));
+            }
+            if cancel::requested() {
+                platform::kill_tree(child);
+                let _ = child.wait();
+                return Err(BashError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                )));
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Ok(None);
+            }
+            std::thread::sleep((until - now).min(Duration::from_millis(10)));
+        }
+    }
+
+    /// Refreshes the last Anthropic request's prompt cache with zero output while its command runs. The request runs
+    /// on a worker thread so a stalled call never delays killing the command or a cancel; a refused refresh (400,
+    /// 404, 422) turns keep-alive off for the rest of the session. Usage is counted and journaled.
+    fn refresh_cache(
+        &mut self,
+        child: &mut std::process::Child,
+        deadline: Instant,
+    ) -> Result<(), BashError> {
+        let Some(wire) = self.wire.cache_wire.clone() else {
+            return Ok(());
+        };
+        let token = match self.credentials(false) {
+            Ok((Some(token), _)) => token,
+            _ => {
+                self.wire.cache_wire = None;
+                self.journal(
+                    "cache_keepalive",
+                    json!({"ok": false, "status": Value::Null}),
+                );
+                return Ok(());
+            }
+        };
+        let cfg = self.cfg.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.wire.cache_t0 = Some(Instant::now());
+        std::thread::spawn(move || {
+            let _ = tx.send(providers::anthropic::keepalive(&cfg, &token, &wire));
+        });
+        let mut outcome: Option<Result<Value, SendError>> = None;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => {
+                    outcome = Some(result);
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline
+                        || cancel::requested()
+                        || child.try_wait().map_err(BashError::Io)?.is_some()
+                    {
+                        self.wire.cache_wire = None;
+                        return Ok(());
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        match outcome {
+            Some(Ok(usage)) => {
+                self.account_with(&json!({"usage": usage}), true);
+            }
+            Some(Err(err)) => {
+                let status = match &err {
+                    SendError::Status { status, .. } => Some(*status),
+                    _ => None,
+                };
+                self.wire.cache_wire = None;
+                self.keepalive_off = matches!(status, Some(400 | 404 | 422));
+                self.journal("cache_keepalive", json!({"ok": false, "status": status}));
+            }
+            None => {
+                self.wire.cache_wire = None;
+                self.journal(
+                    "cache_keepalive",
+                    json!({"ok": false, "status": Value::Null}),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Holds the session's advisory lock, so two processes cannot run turns in one session at once.
@@ -2217,6 +2449,10 @@ impl Agent {
         self.refresh_capabilities();
         self.load_prompt();
         self.request_ends.clear();
+        self.wire.cache_wire = None;
+        self.wire.cache_tokens = 0;
+        self.wire.cache_t0 = None;
+        self.keepalive_off = false;
         self.edited_pending = false;
         if previous != model || src != dst {
             let caps = self.capabilities();

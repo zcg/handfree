@@ -34,6 +34,13 @@ fn ensure_private_home(path: &Path) {
     if seen.contains(path) {
         return;
     }
+    // On Windows setting a protected DACL propagates inheritance to every file under the folder, and the home
+    // holds hundreds of session files; doing that on every process made every command wait seconds before it
+    // began. A home that already grants this user alone is left alone.
+    if path.is_dir() && platform::file_mode(path) & 0o777 == 0o700 {
+        seen.insert(path.to_path_buf());
+        return;
+    }
     if create_private_dir(path).is_ok() {
         seen.insert(path.to_path_buf());
     }

@@ -3,6 +3,47 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.25] - 2026-12-18
+
+Follows FreeHand 0.1.5 (`f0e2395`).
+
+### Added
+
+- Anthropic prompt-cache keep-alive while a long command runs (FreeHand #715): `cache_keepalive_s` (default 240s;
+  `0` or `null` disables) refreshes the last cached request with zero output every interval, and
+  `cache_keepalive_max` caps refreshes per command. Refreshes are counted and journaled as `cache_keepalive`;
+  partial rewrites, an expired cache, unknown prices, the next read's savings or `max_cost_usd` stop them, and a
+  refresh that misses or is refused (400/404/422) turns it off for the rest of the session. It never delays a
+  cancel or a command timeout.
+
+### Security
+
+- Git reads made by the Git panel and header (FreeHand #743) run with hooks, signature checks and content filters
+  turned off and `--no-optional-locks`; submodules are compared by commit, and a changed file whose attributes name
+  a filter that was turned off is shown as "not checked".
+- A push goes exactly to the remote branch shown before confirming, as one explicit refspec after `--` with the
+  receive-pack program fixed and `ext::` transports disabled; a target that changed after confirming is refused
+  with 409 (`expect`).
+- `handfree gc`, session deletion, workspace removal and trash purge never follow a symlink out of FreeHand's home
+  or workspaces folder (`src/safepath.rs`).
+- Undo and rewind check every path before changing anything, refuse a restore that would go through a link, and
+  write in place of a link (replacing the link) rather than through it.
+- The helper-launch hardening in #743 (`pylaunch.py`) does not apply: handfree is one binary with no Python helper
+  processes.
+
+### Fixed
+
+- The workspace Shift+Enter list-continuation edit keeps the caret and scroll position in long drafts (FreeHand
+  #703): list markers are edited in place instead of replacing the whole draft, and the last line is revealed only
+  when the caret is at the end.
+- Starting a session, resuming one and the `/` menu are much faster: `git_root` is cached per process, skill roots
+  are scanned in parallel, the menu's commands are cached for the session instead of rebuilt on every message, and
+  the Windows home ACL is only rewritten when the folder is not already private (it had propagated inheritance
+  across every session file on every command).
+- Session lists and the resume picker only read metadata for this folder's sessions, filter by the recorded
+  `cwd` before opening anything else, and read only the start of a transcript for a missing title (the whole
+  transcript used to be parsed for every untitled session).
+
 ## [0.3.24] - 2026-12-16
 
 Follows FreeHand 0.1.5 (`5f69ac9`).

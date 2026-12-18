@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "handfree"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "base64 0.23.1",
  "crossterm",
@@ -337,6 +337,7 @@ dependencies = [
  "regex-lite",
  "rustls",
  "rustls-native-certs",
+ "serde",
  "serde_json",
  "sha2",
  "unicode-width",

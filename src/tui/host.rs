@@ -163,6 +163,9 @@ pub struct Interactive {
     fresh: bool,
     /// Whether a title has been asked for: one try per session opened, a failed one is not repeated.
     titling: bool,
+    /// The `/` menu's commands: built once for the session's folder and trust, not rebuilt on every read pass
+    /// (scanning every skill root costs a few hundred milliseconds, and the input loop asks on every message).
+    menu: Vec<(String, String)>,
 }
 
 /// Gives the terminal back however the session ends.
@@ -255,6 +258,7 @@ impl Interactive {
             first: first.clone(),
             fresh,
             titling: false,
+            menu: Vec::new(),
         };
         if first.is_some() && settings::credentials_problem(&interactive.agent.cfg).is_some() {
             // the message waits in the input while the person signs in first
@@ -266,7 +270,10 @@ impl Interactive {
 
     /// The commands the `/` menu lists: the session's own, then the ones that are messages (yours, the project's
     /// when it is trusted, the skills by name).
-    pub fn menu_commands(&self) -> Vec<(String, String)> {
+    pub fn menu_commands(&mut self) -> Vec<(String, String)> {
+        if !self.menu.is_empty() {
+            return self.menu.clone();
+        }
         let mut commands = COMMANDS
             .iter()
             .map(|(name, about)| (name.to_string(), about.to_string()))
@@ -280,6 +287,7 @@ impl Interactive {
             };
             commands.push((format!("/{}", command.name), about));
         }
+        self.menu = commands.clone();
         commands
     }
 
@@ -1739,13 +1747,18 @@ impl Interactive {
                 .take(50)
                 .collect();
         }
-        let elsewhere = crate::session::all_sessions()
-            .into_iter()
-            .filter(|s| {
-                !s.cwd()
-                    .is_some_and(|c| crate::session::same_path(std::path::Path::new(c), &self.cwd))
-            })
-            .count();
+        let elsewhere = if wanted_all {
+            found
+                .iter()
+                .filter(|s| {
+                    !s.cwd().is_some_and(|c| {
+                        crate::session::same_path(std::path::Path::new(c), &self.cwd)
+                    })
+                })
+                .count()
+        } else {
+            crate::session::count_elsewhere(&self.cwd)
+        };
         if found.is_empty() {
             Self::say(&mut area.log, p, "No earlier sessions.", "dim");
             return;

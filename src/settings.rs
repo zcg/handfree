@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
-const USER_SETTINGS: [&str; 24] = [
+const USER_SETTINGS: [&str; 26] = [
     "model",
     "reasoning_effort",
     "api_base",
@@ -39,6 +39,8 @@ const USER_SETTINGS: [&str; 24] = [
     "model_options",
     "service_tier",
     "extra_skill_roots",
+    "cache_keepalive_s",
+    "cache_keepalive_max",
 ];
 pub const PROVIDER_SETTINGS: [&str; 10] = [
     "model",
@@ -546,17 +548,41 @@ pub fn credentials_problem(cfg: &Config) -> Option<String> {
     ))
 }
 
+/// `git_root` is asked several times while a session starts (trust, skills, commands, the context block), and on
+/// Windows every `git` process costs tens of milliseconds. The answer for one folder is kept for this process: a
+/// folder does not become a repository while a session is opening.
+fn git_root_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, Option<PathBuf>>> {
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, Option<PathBuf>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Git run in a folder nobody has looked at yet: a repository's own config can name a command (core.fsmonitor)
 /// that `git status` would run, so opening a folder would run code from it.
 pub fn git_root(cwd: &Path) -> Option<PathBuf> {
+    let key = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    if let Some(found) = git_root_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        return found.clone();
+    }
     let out = Command::new("git")
         .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
         .current_dir(cwd)
         .stderr(std::process::Stdio::null())
         .output()
-        .ok()?;
-    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !root.is_empty()).then(|| PathBuf::from(root))
+        .ok();
+    let root = out.and_then(|out| {
+        let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !root.is_empty()).then(|| PathBuf::from(root))
+    });
+    git_root_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, root.clone());
+    root
 }
 
 /// What a trust decision is recorded for: the repository a folder is in, or the folder itself.

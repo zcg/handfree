@@ -205,6 +205,20 @@ pub fn rates_for(cfg: &Config) -> Option<Value> {
     builtin(&base_model(&model)).or_else(|| cached_pricing(&model))
 }
 
+/// The rates that apply to a call of `input` tokens: the long-context rates when the model has them and the call
+/// is above their threshold, else the standard ones. `None` when the model has no price known.
+pub fn rates_at(cfg: &Config, input: i64) -> Option<Value> {
+    let pricing = rates_for(cfg)?;
+    let above = number(&pricing["long_above"])
+        .filter(|a| *a != 0.0)
+        .unwrap_or(LONG_CONTEXT_ABOVE);
+    if crate::config::truthy(&pricing["long"]) && input as f64 > above.trunc() {
+        Some(pricing["long"].clone())
+    } else {
+        Some(pricing)
+    }
+}
+
 /// The cost of one call: input neither read from nor written to the cache at the input rate, cache reads and writes
 /// at theirs (a write at the input rate when no write rate is given), output at the output rate.
 pub fn cost(pricing: &Value, input: i64, cached: i64, written: i64, output: i64) -> f64 {

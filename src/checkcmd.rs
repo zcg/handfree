@@ -96,6 +96,7 @@ fn reasoning_round_trip(
             no_stream_options: &mut no_stream_options,
             token: Some(token),
             chatgpt: false,
+            keepalive: false,
         };
         providers::send(ProviderKind::Responses, req, &mut Quiet).map_err(|e| format!("{e:?}"))
     }

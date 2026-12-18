@@ -647,6 +647,53 @@ fn sorted_fields(value: &Value) -> Value {
     }
 }
 
+/// Anthropic's reported usage in the Responses shape every provider normalizes to: the input count includes cache
+/// reads and writes, which are broken out beside it.
+pub fn usage(data: &Value) -> Value {
+    let u = &data["usage"];
+    let int = |v: &Value| v.as_i64().unwrap_or(0);
+    let read = int(&u["cache_read_input_tokens"]);
+    let written = int(&u["cache_creation_input_tokens"]);
+    json!({
+        "input_tokens": int(&u["input_tokens"]) + read + written,
+        "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+        "output_tokens": int(&u["output_tokens"]),
+        "output_tokens_details": {"reasoning_tokens": 0},
+    })
+}
+
+/// Refreshes the prompt cache of a request that ended in `tool_use`: the same Messages request with zero output
+/// tokens, non-streaming. It never generates a reply. Returns the normalized usage.
+pub fn keepalive(
+    cfg: &crate::config::Config,
+    token: &str,
+    wire: &Value,
+) -> Result<Value, SendError> {
+    let mut body = wire.clone();
+    if let Some(map) = body.as_object_mut() {
+        map.insert("max_tokens".into(), json!(0));
+        map.remove("stream");
+    }
+    let base = cfg.text_or("api_base", "https://api.anthropic.com");
+    let url = format!("{}/v1/messages?beta=true", base.trim_end_matches('/'));
+    let headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("Accept".into(), "application/json".into()),
+        ("x-api-key".into(), token.to_string()),
+        ("anthropic-version".into(), VERSION.into()),
+    ];
+    let timeout = response_timeout(cfg).min(30.0);
+    let mut resp = http::post(&url, &headers, pyjson::default(&body).as_bytes(), timeout)?;
+    let text = http::read_all(&mut resp)?;
+    let data: Value =
+        serde_json::from_str(&text).map_err(|e| SendError::Unparseable(e.to_string()))?;
+    Ok(usage(&data))
+}
+
+fn int(v: &Value) -> i64 {
+    v.as_i64().unwrap_or(0)
+}
+
 pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
     let cfg = req.cfg;
     let Some(token) = req.token else {
@@ -686,6 +733,7 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
         ("x-api-key".into(), token.to_string()),
         ("anthropic-version".into(), VERSION.into()),
     ];
+    let started = std::time::Instant::now(); // generation time counts against the cache lifetime
     let mut resp = match http::post(
         &url,
         &headers,
@@ -716,13 +764,21 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
     req.request_ends.push(messages.len());
     let excess = req.request_ends.len().saturating_sub(3);
     req.request_ends.drain(..excess);
-    let u = &data["usage"];
-    let int = |v: &Value| v.as_i64().unwrap_or(0);
-    let (read, written) = (
-        int(&u["cache_read_input_tokens"]),
-        int(&u["cache_creation_input_tokens"]),
-    );
+    let usage = usage(&data);
     let stop = data["stop_reason"].as_str().unwrap_or_default();
+    ex.remember_cache(None, 0, None);
+    if stop == "tool_use" && req.keepalive {
+        let tokens = int(&usage["input_tokens_details"]["cached_tokens"])
+            + int(&usage["input_tokens_details"]["cache_write_tokens"]);
+        if tokens > 0 {
+            // The transcript can change after the call. A different prefix would pay for a new write.
+            let mut cache_wire = wire.clone();
+            if let Some(map) = cache_wire.as_object_mut() {
+                map.remove("stream");
+            }
+            ex.remember_cache(Some(cache_wire), tokens, Some(started));
+        }
+    }
     let mut details = Map::new();
     details.insert("reason".into(), json!(stop));
     if truthy(&data["stop_details"]) {
@@ -745,18 +801,24 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
         "incomplete_details": if matches!(stop, "max_tokens" | "refusal" | "model_context_window_exceeded") { Value::Object(details) } else { Value::Null },
         "refusal": refusal,
         "input_transformations": data["input_transformations"],
-        "usage": {
-            "input_tokens": int(&u["input_tokens"]) + read + written,
-            "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-            "output_tokens": int(&u["output_tokens"]),
-            "output_tokens_details": {"reasoning_tokens": 0},
-        },
+        "usage": usage,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_keeps_cache_reads_and_writes_inside_the_input_count() {
+        let data = json!({"usage": {"input_tokens": 10, "cache_read_input_tokens": 20,
+                                    "cache_creation_input_tokens": 5, "output_tokens": 3}});
+        let u = usage(&data);
+        assert_eq!(u["input_tokens"], 35);
+        assert_eq!(u["input_tokens_details"]["cached_tokens"], 20);
+        assert_eq!(u["input_tokens_details"]["cache_write_tokens"], 5);
+        assert_eq!(u["output_tokens"], 3);
+    }
 
     #[test]
     fn system_messages_on_new_models_only() {

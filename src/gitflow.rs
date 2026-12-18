@@ -127,14 +127,23 @@ fn git(cwd: &Path, args: &[&str], timeout: u64) -> Result<String, GitError> {
     run(cwd, GIT[0], &all, timeout)
 }
 
-/// Git in `cwd`, or an empty string when it fails: what the fields that only inform the header use.
+/// Git in `cwd`, or an empty string when it fails: what the fields that only inform the header use. These are
+/// reads the header makes by itself, so nothing the repository's config names is run (`workbench::read_git`).
 fn try_git(cwd: &Path, args: &[&str]) -> String {
-    git(cwd, args, 20).unwrap_or_default().trim().to_string()
+    // names=[]: none of the commands the header reads with converts file contents, so no filter applies
+    crate::workbench::read_git(cwd, args, 20, Some(&[]))
+        .map(|out| out.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn from_workbench(e: crate::workbench::WorkbenchError) -> GitError {
+    GitError::new(e.message, e.status)
 }
 
 /// The repository `cwd` is in, as a resolved path.
 fn git_root(cwd: &Path) -> Result<PathBuf, GitError> {
-    let out = git(cwd, &["rev-parse", "--show-toplevel"], 20)?;
+    let out = crate::workbench::read_git(cwd, &["rev-parse", "--show-toplevel"], 20, Some(&[]))
+        .map_err(from_workbench)?;
     Ok(proc::realpath(Path::new(out.trim())))
 }
 
@@ -236,16 +245,12 @@ pub fn summary(cwd: &Path, pr: bool) -> Value {
         Err(_) => return json!({"repo": false}),
     };
     let branch = try_git(&root, &["branch", "--show-current"]);
-    let files: Vec<String> = git(
-        &root,
-        &["status", "--porcelain=v1", "--untracked-files=normal"],
-        20,
-    )
-    .unwrap_or_default()
-    .lines()
-    .filter(|l| !l.is_empty())
-    .map(str::to_string)
-    .collect();
+    let names = crate::workbench::filters(&root);
+    let files: Vec<String> = crate::workbench::status_rows(&root, &names)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| r["path"].as_str().map(str::to_string))
+        .collect();
     let remotes: Vec<String> = try_git(&root, &["remote"])
         .lines()
         .map(str::to_string)
@@ -278,15 +283,7 @@ pub fn summary(cwd: &Path, pr: bool) -> Value {
     };
     let base = default_branch(&root, &remote);
     let main = main_worktree(&root);
-    let changed: Vec<String> = files
-        .iter()
-        .take(20)
-        .map(|line| {
-            let rest = line.chars().skip(3).collect::<String>();
-            let name = rest.rsplit(" -> ").next().unwrap_or("").to_string();
-            name.trim_matches('"').to_string()
-        })
-        .collect();
+    let changed: Vec<String> = files.iter().take(20).cloned().collect();
     let mut out = Map::new();
     out.insert("repo".into(), json!(true));
     out.insert("root".into(), json!(root.to_string_lossy()));
@@ -333,6 +330,22 @@ pub fn summary(cwd: &Path, pr: bool) -> Value {
         None
     };
     out.insert("pr".into(), pull.unwrap_or(Value::Null));
+    let target = if upstream.is_empty() {
+        None
+    } else {
+        crate::workbench::push_target(&root, &branch)
+    };
+    let push_to = if let Some((remote, reference)) = target {
+        format!(
+            "{remote}/{}",
+            reference.strip_prefix("refs/heads/").unwrap_or(&reference)
+        )
+    } else if !remote.is_empty() && !branch.is_empty() && upstream.is_empty() {
+        format!("{remote}/{branch}")
+    } else {
+        String::new()
+    };
+    out.insert("push_to".into(), json!(push_to));
     let mut out = Value::Object(out);
     let quick = quick_action(&out);
     if let Some(map) = out.as_object_mut() {
@@ -414,17 +427,66 @@ pub fn commit_all(root: &Path, message: &str) -> Result<String, GitError> {
     )
 }
 
-pub fn push(root: &Path) -> Result<String, GitError> {
+fn valid_remote_text(raw: &str, remotes: &[String]) -> bool {
+    let mut chars = raw.chars();
+    let head_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    head_ok
+        && raw.chars().count() <= 200
+        && !raw.contains("..")
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+        && remotes.iter().any(|r| r == raw)
+}
+
+/// A remote the repository has configured, by its exact name: never an option, an empty or an unknown name.
+fn remote_name(raw: Option<&Value>, remotes: &[String]) -> Result<String, GitError> {
+    let text = raw.and_then(Value::as_str);
+    require(
+        text.is_some_and(|raw| valid_remote_text(raw, remotes)),
+        "Invalid remote name.",
+        400,
+    )?;
+    let name = text.unwrap_or_default().to_string();
+    require(
+        remotes.iter().any(|r| r == &name),
+        "Choose a configured remote.",
+        400,
+    )?;
+    Ok(name)
+}
+
+fn configured_remote(raw: &str, remotes: &[String]) -> Result<String, GitError> {
+    require(valid_remote_text(raw, remotes), "Invalid remote name.", 400)?;
+    require(
+        remotes.iter().any(|r| r == raw),
+        "Choose a configured remote.",
+        400,
+    )?;
+    Ok(raw.to_string())
+}
+
+fn valid_branch(root: &Path, name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && try_git(root, &["check-ref-format", "--branch", name]) == name
+}
+
+/// Where a push of the current branch goes: (branch, remote, remote branch, set upstream). Read from the
+/// repository's state alone, so it can be shown before the person confirms and checked again right before.
+pub fn push_plan(
+    root: &Path,
+    upstream: Option<&Value>,
+) -> Result<(String, String, String, bool), GitError> {
     let branch = try_git(root, &["branch", "--show-current"]);
     require(
         !branch.is_empty(),
         "Switch to a branch before pushing.",
         400,
     )?;
-    require(!branch.starts_with('-'), "Invalid branch name.", 400)?;
-    if !try_git(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_empty() {
-        return git(root, &["push"], 120);
-    }
+    require(valid_branch(root, &branch), "Invalid branch name.", 400)?;
     let remotes: Vec<String> = try_git(root, &["remote"])
         .lines()
         .map(str::to_string)
@@ -434,23 +496,95 @@ pub fn push(root: &Path) -> Result<String, GitError> {
         "Add a remote in the Git panel before pushing.",
         400,
     )?;
+    if let Some(raw) = upstream {
+        return Ok((
+            branch.clone(),
+            remote_name(Some(raw), &remotes)?,
+            branch,
+            true,
+        ));
+    }
+    if !try_git(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_empty() {
+        let Some((remote, reference)) = crate::workbench::push_target(root, &branch) else {
+            return Err(GitError::new(
+                "Git's configuration does not name one branch this push would update. Push from a terminal.",
+                409,
+            ));
+        };
+        let into = reference
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&reference)
+            .to_string();
+        return Ok((
+            branch.clone(),
+            configured_remote(&remote, &remotes)?,
+            into,
+            false,
+        ));
+    }
     let remote = if remotes.iter().any(|r| r == "origin") {
         "origin".to_string()
     } else {
         remotes[0].clone()
     };
-    // `--` before the names: a remote or branch called `-f` would otherwise be read as a flag of `git push`.
-    require(!remote.starts_with('-'), "Invalid remote name.", 400)?;
-    git(
-        root,
-        &["push", "--set-upstream", "--", &remote, &branch],
-        120,
-    )
+    Ok((
+        branch.clone(),
+        configured_remote(&remote, &remotes)?,
+        branch,
+        true,
+    ))
+}
+
+/// Push the current branch to the one remote branch push_plan() names, as one explicit refspec after `--`: a
+/// remote or branch name can never be read as an option, and push.default or a remote's push refspecs cannot
+/// widen it. `expect` ("remote/branch", as the confirmation showed it) must still be the target, or nothing is
+/// pushed and the person confirms again.
+pub fn push(
+    root: &Path,
+    upstream: Option<&Value>,
+    expect: Option<&Value>,
+) -> Result<String, GitError> {
+    let (branch, remote, into, track) = push_plan(root, upstream)?;
+    if let Some(expect) = expect {
+        let shown = format!("{remote}/{into}");
+        require(
+            expect.as_str().is_some_and(|e| e == shown),
+            format!(
+                "The push target changed to {shown} after you confirmed. Nothing was pushed; check the branch and remote, then push again."
+            ),
+            409,
+        )?;
+    }
+    require(
+        valid_branch(root, &into),
+        "Invalid remote branch name.",
+        400,
+    )?;
+    let refspec = format!("refs/heads/{branch}:refs/heads/{into}");
+    let mut args: Vec<String> = vec![
+        "-c".into(),
+        "protocol.ext.allow=never".into(),
+        "push".into(),
+        "--receive-pack=git-receive-pack".into(),
+    ];
+    if track {
+        args.push("--set-upstream".into());
+    }
+    args.push("--".into());
+    args.push(remote);
+    args.push(refspec);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    git(root, &refs, 120)
 }
 
 /// A pull request of the current branch into the default one: with the GitHub CLI when there is one, else the
 /// compare page in the browser, where the person writes it.
-pub fn create_pr(root: &Path, title: &str, body: &str) -> Result<Value, GitError> {
+pub fn create_pr(
+    root: &Path,
+    title: &str,
+    body: &str,
+    expect: Option<&Value>,
+) -> Result<Value, GitError> {
     let s = summary(root, false);
     let branch = s["branch"].as_str().unwrap_or_default();
     let base = s["default"].as_str().unwrap_or_default();
@@ -469,7 +603,7 @@ pub fn create_pr(root: &Path, title: &str, body: &str) -> Result<Value, GitError
     if !s["upstream"].as_str().is_some_and(|u| !u.is_empty())
         || s["ahead"].as_i64().unwrap_or(0) != 0
     {
-        push(root)?;
+        push(root, None, expect)?;
     }
     forget_pull_request(root, branch);
     if s["gh"].as_bool().unwrap_or(false) {
@@ -663,4 +797,66 @@ fn sanitized(name: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    fn git_in(dir: &Path, args: &[&str]) -> bool {
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn push_names_only_its_confirmed_target_and_refuses_a_changed_one() {
+        if crate::platform::which("git").is_none() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "handfree-push-{}-{}",
+            std::process::id(),
+            home::now() as u64
+        ));
+        let remote = base.join("remote.git");
+        let work = base.join("work");
+        fs::create_dir_all(&work).unwrap();
+        assert!(git_in(
+            &base,
+            &["init", "--bare", "-q", remote.to_str().unwrap()]
+        ));
+        assert!(git_in(&work, &["init", "-q"]));
+        let _ = git_in(&work, &["config", "user.email", "t@example.com"]);
+        let _ = git_in(&work, &["config", "user.name", "T"]);
+        std::fs::write(work.join("a.txt"), "one\n").unwrap();
+        let _ = git_in(&work, &["add", "-A"]);
+        let _ = git_in(&work, &["commit", "-qm", "init"]);
+        let _ = git_in(&work, &["branch", "-M", "main"]);
+        let _ = git_in(
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        assert!(git_in(&work, &["push", "-qu", "origin", "main"]));
+        let s = summary(&work, false);
+        assert_eq!(s["push_to"], json!("origin/main"));
+        let err = push(&work, None, Some(&json!("origin/other"))).unwrap_err();
+        assert_eq!(err.status, 409);
+        for name in ["--receive-pack=./evil.sh", "-o", "", "unknown"] {
+            let err = push_plan(&work, Some(&json!(name))).unwrap_err();
+            assert_eq!(err.status, 400, "remote {name:?}");
+        }
+        std::fs::write(work.join("a.txt"), "two\n").unwrap();
+        let _ = git_in(&work, &["add", "-A"]);
+        let _ = git_in(&work, &["commit", "-qm", "two"]);
+        push(&work, None, Some(&json!("origin/main"))).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -37,6 +37,7 @@ mod pricing;
 mod progress;
 mod providers;
 mod pyjson;
+mod safepath;
 mod server;
 mod session;
 mod sessions;

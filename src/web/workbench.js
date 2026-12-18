@@ -643,14 +643,16 @@
         } else await refresh();
       };
       const remote = async (action) => {
+        const where = action === "push" && data.push_to ? ` Push goes to ${data.push_to}.` : "";
         if (await danger(cap(action), "Use this branch's configured remote? Git credentials and hooks are used. "
-          + "Pull is fast-forward only; push never force-pushes.", cap(action))) {
+          + "Pull is fast-forward only; push never force-pushes." + where, cap(action))) {
           let upstream = "";
           if (action === "push" && !data.upstream) {
             upstream = await askText("Set upstream", "Remote name for this branch", data.remotes[0] || "origin");
             if (!upstream) return;
           }
-          await op(action, { confirm: true, upstream });
+          await op(action, { confirm: true, upstream,
+            ...(action === "push" && data.push_to && !upstream ? { expect: data.push_to } : {}) });
         }
       };
       const summary = el("span", "git-branch");
@@ -704,6 +706,11 @@
             name.replaceChildren(el("span", `git-st st-${code[0] === "?" ? "U" : code[0]}`, code), el("span", "",
               f.path));
             const line = row(check, name);
+            if (f.unchecked) {
+              line.title = tr("A content filter this repository configures was not run, so this file may not have "
+                + "changed", "此仓库配置的内容过滤器未运行，该文件可能并未改动");
+              line.append(el("span", "git-unchecked", tr("not checked", "未计算")));
+            }
             line.dataset.path = f.path;
             if (f.index !== " " && f.index !== "?") line.append(button("Staged", () => show(f, true)));
             list.append(line);

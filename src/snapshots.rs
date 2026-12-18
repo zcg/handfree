@@ -1076,19 +1076,16 @@ impl Snapshots {
         let mut by_source: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for step in steps {
             match &step.result {
-                None => self.remove(&step.path),
+                None => self.remove(&step.path)?,
                 Some(Version::Blob(bytes)) => {
-                    self.clear_dir(&step.path);
+                    self.clear_dir(&step.path)?;
                     let target = self.workdir.join(&step.path);
-                    if let Some(parent) = target.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    fs::write(&target, bytes).map_err(|e| {
+                    crate::safepath::write_bytes(&self.workdir, &target, bytes).map_err(|e| {
                         SnapshotError(format!("cannot write {}: {e}", target.display()))
                     })?;
                 }
                 Some(Version::Entry(_, _)) => {
-                    self.clear_dir(&step.path);
+                    self.clear_dir(&step.path)?;
                     by_source
                         .entry(step.source.as_str())
                         .or_default()
@@ -1143,9 +1140,9 @@ impl Snapshots {
             let mut to_checkout: Vec<&str> = Vec::new();
             for (state, path) in &changes {
                 if state == "A" {
-                    self.remove(path);
+                    self.remove(path)?;
                 } else {
-                    self.clear_dir(path);
+                    self.clear_dir(path)?;
                     to_checkout.push(path);
                 }
             }
@@ -1179,6 +1176,15 @@ impl Snapshots {
         let mut walk = || -> Result<(), UndoError> {
             for (_, path) in changes {
                 let target = self.workdir.join(path);
+                // Every path is checked before anything changes: a link on the way would carry the restore out of
+                // the working folder, so the whole restore is refused rather than done in part.
+                if crate::safepath::check_within(&self.workdir, &target, false).is_err() {
+                    return Err(SnapshotError(format!(
+                        "Cannot restore files: {path} is reached through a link or lies outside {}. No files were changed; checkpoints were kept.",
+                        self.workdir.display()
+                    ))
+                    .into());
+                }
                 // Old file paths can now be inside a repository, even when that repository is not selected.
                 for parent in target.ancestors().skip(1) {
                     if parent == self.workdir || checked.contains(parent) {
@@ -1209,20 +1215,14 @@ impl Snapshots {
         })
     }
 
-    fn remove(&self, path: &str) {
+    fn remove(&self, path: &str) -> Result<(), SnapshotError> {
         let target = self.workdir.join(path);
-        let is_dir = fs::symlink_metadata(&target)
-            .map(|m| m.file_type().is_dir())
-            .unwrap_or(false);
-        if is_dir {
-            let _ = fs::remove_dir_all(&target);
-        } else {
-            let _ = fs::remove_file(&target);
-        }
+        crate::safepath::remove(&self.workdir, &target)
+            .map_err(|e| SnapshotError(format!("cannot remove {}: {e}", target.display())))?;
         // A folder the restored path was the last file of goes too.
         let mut parent = target.parent().map(Path::to_path_buf);
         while let Some(dir) = parent {
-            if dir == self.workdir || !dir.is_dir() {
+            if dir == self.workdir || dir.is_symlink() || !dir.is_dir() {
                 break;
             }
             let empty = fs::read_dir(&dir)
@@ -1233,16 +1233,19 @@ impl Snapshots {
             }
             parent = dir.parent().map(Path::to_path_buf);
         }
+        Ok(())
     }
 
-    fn clear_dir(&self, path: &str) {
+    fn clear_dir(&self, path: &str) -> Result<(), SnapshotError> {
         let target = self.workdir.join(path);
         if fs::symlink_metadata(&target)
             .map(|m| m.file_type().is_dir())
             .unwrap_or(false)
         {
-            let _ = fs::remove_dir_all(&target);
+            crate::safepath::remove(&self.workdir, &target)
+                .map_err(|e| SnapshotError(format!("cannot remove {}: {e}", target.display())))?;
         }
+        Ok(())
     }
 }
 

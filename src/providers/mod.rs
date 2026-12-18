@@ -282,6 +282,9 @@ pub struct Request<'a> {
     pub token: Option<&'a str>,
     /// Signed in with ChatGPT rather than an API key.
     pub chatgpt: bool,
+    /// Anthropic: keep the request's prompt cache warm while a command runs (`cache_keepalive_s`, and not turned off
+    /// by a service that refused the zero-output refresh).
+    pub keepalive: bool,
 }
 
 /// Where a running call leaves its steer function, so the interface can push a message into the response it is
@@ -295,6 +298,15 @@ pub trait Exchange {
     /// A streamed event, in the Responses API's event names.
     fn on_stream(&mut self, kind: &str, data: &Value) -> Result<(), SendError>;
     fn cancelled(&self) -> bool;
+    /// Anthropic: the exact request whose prompt cache was filled (and how many tokens it holds), and when the
+    /// request began. `None` clears it. A long command may refresh this request with zero output.
+    fn remember_cache(
+        &mut self,
+        _wire: Option<Value>,
+        _tokens: i64,
+        _started: Option<std::time::Instant>,
+    ) {
+    }
 }
 
 pub fn send(kind: ProviderKind, req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {

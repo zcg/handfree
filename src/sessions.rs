@@ -97,11 +97,14 @@ pub fn run(args: &[String]) -> i32 {
         if !parsed.flag("--yes") && !confirm(&format!("Delete session {name} ({title})? [y/N] ")) {
             return 1;
         }
-        if let Err(e) = fs::remove_dir_all(&dir) {
+        if let Err(e) = crate::safepath::remove(&crate::home::sessions_dir(), &dir) {
             eprintln!("cannot delete {}: {e}", dir.display());
             return 1;
         }
-        let _ = fs::remove_dir_all(crate::calltrace::trace_dir(&dir));
+        let trace = crate::calltrace::trace_dir(&dir);
+        if let Some(parent) = trace.parent() {
+            let _ = crate::safepath::remove(parent, &trace);
+        }
         println!("Deleted {name}");
         return 0;
     }
@@ -109,14 +112,13 @@ pub fn run(args: &[String]) -> i32 {
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let rows: Vec<_> = session::all_sessions()
-        .into_iter()
-        .filter(|r| {
-            all || r
-                .cwd()
-                .is_some_and(|recorded| session::same_path(Path::new(recorded), Path::new(&cwd)))
-        })
-        .collect();
+    let rows: Vec<_> = if all {
+        session::all_sessions()
+    } else {
+        // Only this folder's sessions: the folder is read from each small session.json first, so another
+        // folder's transcript or metadata is never opened.
+        session::for_cwd(Path::new(&cwd), false)
+    };
     let shown = if limit < 0 {
         rows.len().saturating_sub(limit.unsigned_abs() as usize)
     } else {
