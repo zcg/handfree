@@ -693,13 +693,13 @@ mod gc_tests {
     #[cfg(unix)]
     #[test]
     fn dir_bytes_does_not_follow_a_link_out_of_the_tree() {
-        use super::super::dir_bytes;
+        use super::dir_bytes;
         use std::fs;
         use std::os::unix::fs::symlink;
         let base = std::env::temp_dir().join(format!(
             "handfree-dirbytes-{}-{}",
             std::process::id(),
-            super::super::home::now() as u64
+            crate::home::now() as u64
         ));
         let root = base.join("root");
         let outside = base.join("outside");
