@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT_S: f64 = 15.0;
 const MAX_TIMEOUT_S: f64 = 120.0;
+/// After a hook exits, how long its output readers may take to finish. A hook that leaves a background process
+/// holding its pipes is not waited for indefinitely.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
 
 pub struct Hook {
     pub command: String,
@@ -69,8 +72,14 @@ enum Outcome {
 fn run(hook: &Hook, body: &[u8], cwd: Option<&Path>) -> std::io::Result<Outcome> {
     let shell = crate::platform::shell(None)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
+    // Hooks are commands, not interactive sessions. A login shell would read the person's profile and change the
+    // environment (and sometimes print to stdout); keep the POSIX `-c` semantics the hooks had before Windows.
+    let mut args = shell.args.clone();
+    if crate::platform::shell_family(None) == crate::platform::Family::Posix {
+        args = vec!["-c".into()];
+    }
     let mut cmd = Command::new(&shell.program);
-    cmd.args(&shell.args)
+    cmd.args(&args)
         .arg(&hook.command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -108,7 +117,7 @@ fn run(hook: &Hook, body: &[u8], cwd: Option<&Path>) -> std::io::Result<Outcome>
         let _ = err_tx.send(Vec::new());
     }
     let deadline = Instant::now() + Duration::from_secs_f64(hook.timeout_s);
-    let grace = Duration::from_millis(200);
+    let grace = PIPE_GRACE;
     let finish = |exited: Option<i32>| -> Outcome {
         let stdout = out_rx.recv_timeout(grace).unwrap_or_default();
         let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
