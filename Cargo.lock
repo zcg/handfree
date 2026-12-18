@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "handfree"
-version = "0.3.28"
+version = "0.3.29"
 dependencies = [
  "base64 0.23.1",
  "crossterm",

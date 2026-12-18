@@ -3,6 +3,25 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.29] - 2026-12-18
+
+### Security
+
+- Session GC and trash purge now skip a session whose turn lock is held; `trash` tries the move while holding the
+  lock, so a turn cannot start between the check and the rename.
+- `safepath` keeps ordinary files in place (preserving ACLs and extended metadata on Windows) and replaces only
+  files with more than one hard link, using the Windows hard-link count.
+- Provider responses, SSE lines and MCP HTTP lines/bodies now have explicit size ceilings.
+- TUI mutexes recover from poisoning instead of panicking on every later frame.
+
+### Fixed
+
+- An empty transcript with missing/corrupt metadata falls back to `transcript.last_good.json`.
+- Hooks keep POSIX `-c` semantics instead of running a profile-reading login shell, and their output readers get
+  one second to finish after the hook exits.
+- The connection editor asks for models with the picker's 10-second deadline and cached fallback instead of a
+  60-second blocking refresh.
+
 ## [0.3.28] - 2026-12-18
 
 ### Security
