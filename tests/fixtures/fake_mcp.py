@@ -1,4 +1,4 @@
-import json, os, sys
+import json, os, sys, time
 
 def send(message):
     sys.stdout.write(json.dumps(message) + "\n")
@@ -32,6 +32,12 @@ for line in sys.stdin:
         elif params["name"] == "fail":
             send({"jsonrpc": "2.0", "id": m["id"], "result": {"isError": True, "content": [
                 {"type": "text", "text": "it broke"}]}})
+        elif params["name"] == "chatty":
+            for n in range(16):
+                send({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": n}})
+                time.sleep(0.05)
+            send({"jsonrpc": "2.0", "id": m["id"], "result": {"content": [
+                {"type": "text", "text": "late"}]}})
         else:
             send({"jsonrpc": "2.0", "id": m["id"], "error": {
                 "code": -32602, "message": "Unknown tool: " + params["name"]}})

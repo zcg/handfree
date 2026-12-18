@@ -589,8 +589,16 @@ impl Client {
             message["params"] = params;
         }
         self.transport.send(&message)?;
+        let deadline = Instant::now() + self.timeout;
         loop {
-            let message = self.transport.receive(self.timeout)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return fail(format!(
+                    "no answer from the server in {} seconds",
+                    fmt_g(self.timeout.as_secs_f64())
+                ));
+            }
+            let message = self.transport.receive(remaining)?;
             if message.get("method").is_some() {
                 if let Some(id) = message.get("id") {
                     let reply = if message["method"] == "ping" {

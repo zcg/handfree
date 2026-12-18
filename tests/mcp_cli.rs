@@ -232,6 +232,13 @@ fn tools_are_listed_and_called_over_standard_input_and_output() {
     assert!(out(&piped).starts_with("from stdin |"));
     let failed = home.handfree(&["mcp", "call", "files", "fail"]);
     assert_eq!((code(&failed), out(&failed)), (1, "it broke\n".to_string()));
+    let chatty = home.handfree(&["mcp", "call", "files", "chatty", "--timeout", "0.2"]);
+    assert_eq!(code(&chatty), 1);
+    assert!(
+        err(&chatty).contains("no answer from the server in"),
+        "{}",
+        err(&chatty)
+    );
     let unknown = home.handfree(&["mcp", "call", "files", "nope"]);
     assert_eq!(code(&unknown), 1);
     assert!(err(&unknown).contains("files: Unknown tool: nope"));
