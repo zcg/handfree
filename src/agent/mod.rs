@@ -619,7 +619,7 @@ impl Agent {
         self.save_transcript(true);
     }
 
-    pub fn load_config(&mut self) {
+    pub fn load_config(&mut self) -> Result<(), String> {
         let p = self.h.join("config.json");
         let raw = match fs::read(&p) {
             Ok(raw) => raw,
@@ -648,17 +648,18 @@ impl Agent {
             Ok(data) => {
                 let mut cfg = Config::defaults();
                 cfg.update(&data);
-                if !data
-                    .get("api_key_env")
-                    .is_some_and(crate::config::truthy)
-                {
+                if !data.get("api_key_env").is_some_and(crate::config::truthy) {
                     // Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by
                     // the address.
                     cfg.set("api_key_env", Value::Null);
                 }
                 self.cfg = cfg;
+                Ok(())
             }
-            Err(e) => self.notes.push(format!("[harness] config.json is not valid JSON ({e}); the previous settings stay in effect.")),
+            Err(e) => Err(format!(
+                "{} is not valid ({e}); fix it before opening this session",
+                p.display()
+            )),
         }
     }
 
@@ -2714,7 +2715,7 @@ impl Agent {
     pub fn start(&mut self) -> Result<bool, String> {
         let resumed = self.load_state();
         self.state_loaded = true;
-        self.load_config();
+        self.load_config()?;
         self.provider = ProviderKind::of(&self.cfg)?;
         self.refresh_capabilities();
         self.load_prompt();
@@ -3571,6 +3572,20 @@ mod busy_tests {
                 .join(".state")
                 .join("transcript.last_good.json")
                 .exists()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_session_config_stops_start_instead_of_using_defaults() {
+        let root = session_dir();
+        fs::write(root.join("config.json"), "{not json").unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        let err = agent.start().unwrap_err();
+        assert!(
+            err.contains("config.json") && err.contains("not valid"),
+            "{err}"
         );
         let _ = fs::remove_dir_all(&root);
     }
