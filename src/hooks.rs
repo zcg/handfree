@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT_S: f64 = 15.0;
@@ -66,8 +67,10 @@ enum Outcome {
 }
 
 fn run(hook: &Hook, body: &[u8], cwd: Option<&Path>) -> std::io::Result<Outcome> {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
+    let shell = crate::platform::shell(None)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
+    let mut cmd = Command::new(&shell.program);
+    cmd.args(&shell.args)
         .arg(&hook.command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -75,37 +78,58 @@ fn run(hook: &Hook, body: &[u8], cwd: Option<&Path>) -> std::io::Result<Outcome>
     if let Some(dir) = cwd.filter(|d| d.is_dir()) {
         cmd.current_dir(dir);
     }
+    crate::platform::detach_process_group(&mut cmd);
     let mut child = cmd.spawn()?;
+    crate::platform::contain(&child);
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(body);
+        let body = body.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&body);
+        });
     }
-    let mut out = child.stdout.take();
-    let mut err = child.stderr.take();
-    let reader = std::thread::spawn(move || {
-        let mut o = Vec::new();
-        let mut e = Vec::new();
-        if let Some(s) = out.as_mut() {
-            let _ = s.read_to_end(&mut o);
-        }
-        if let Some(s) = err.as_mut() {
-            let _ = s.read_to_end(&mut e);
-        }
-        (o, e)
-    });
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            let _ = out_tx.send(buf);
+        });
+    } else {
+        let _ = out_tx.send(Vec::new());
+    }
+    if let Some(mut err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            let _ = err_tx.send(buf);
+        });
+    } else {
+        let _ = err_tx.send(Vec::new());
+    }
     let deadline = Instant::now() + Duration::from_secs_f64(hook.timeout_s);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let (stdout, stderr) = reader.join().unwrap_or_default();
-            return Ok(Outcome::Exited {
-                code: status.code().unwrap_or(-1),
+    let grace = Duration::from_millis(200);
+    let finish = |exited: Option<i32>| -> Outcome {
+        let stdout = out_rx.recv_timeout(grace).unwrap_or_default();
+        let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
+        match exited {
+            Some(code) => Outcome::Exited {
+                code,
                 stdout,
                 stderr,
-            });
+            },
+            None => Outcome::TimedOut,
+        }
+    };
+    loop {
+        if let Some(status) = child.try_wait()? {
+            crate::platform::release_tree(&child);
+            return Ok(finish(Some(status.code().unwrap_or(-1))));
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            crate::platform::kill_tree(&child);
             let _ = child.wait();
-            return Ok(Outcome::TimedOut);
+            return Ok(finish(None));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -199,5 +223,20 @@ impl SessionHooks {
             ("duration_s", json!(pyjson::round(duration_s, 3))),
         ];
         run_event("post_bash", self.payload(&extra), Some(&self.cwd), false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::test_home::scratch_home;
+
+    #[test]
+    fn a_blocking_hook_runs_and_reports_its_exit_status() {
+        let scratch = scratch_home("hook-exit");
+        let config = json!({"hooks": {"pre_bash": [{"command": "exit 7"}]}});
+        std::fs::write(scratch.dir.join("home/config.json"), config.to_string()).unwrap();
+        let result = run_event("pre_bash", Map::new(), None, true);
+        assert_eq!(result.as_deref(), Some("hook exited with status 7"));
     }
 }
