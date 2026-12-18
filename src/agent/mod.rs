@@ -2324,6 +2324,7 @@ impl Agent {
             command.spawn()
         })();
         let mut child = spawned.map_err(BashError::Io)?;
+        platform::contain(&child);
         let waited = self.wait_command(&mut child, started, job.timeout);
         if cancel::requested() {
             return Err(BashError::Cancelled);
@@ -2438,8 +2439,17 @@ impl Agent {
         }
         // The command runs to its end or its deadline; a cancel or timeout kills the whole tree.
         loop {
-            if let Some(status) = child.try_wait().map_err(BashError::Io)? {
-                return Ok((platform::exit_code(status), false));
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    platform::release_tree(child);
+                    return Ok((platform::exit_code(status), false));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    platform::kill_tree(child);
+                    let _ = child.wait();
+                    return Err(BashError::Io(e));
+                }
             }
             if cancel::requested() {
                 platform::kill_tree(child);
@@ -2467,8 +2477,17 @@ impl Agent {
         until: Instant,
     ) -> Result<Option<(i32, bool)>, BashError> {
         loop {
-            if let Some(status) = child.try_wait().map_err(BashError::Io)? {
-                return Ok(Some((platform::exit_code(status), false)));
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    platform::release_tree(child);
+                    return Ok(Some((platform::exit_code(status), false)));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    platform::kill_tree(child);
+                    let _ = child.wait();
+                    return Err(BashError::Io(e));
+                }
             }
             if cancel::requested() {
                 platform::kill_tree(child);
@@ -3394,10 +3413,20 @@ fn run_bash_job(job: &BashJob) -> std::io::Result<(i32, bool, f64)> {
         .stderr(out);
     platform::detach_process_group(&mut command);
     let mut child = command.spawn()?;
+    platform::contain(&child);
     let deadline = Instant::now() + Duration::from_secs(job.timeout as u64);
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok((platform::exit_code(status), false, now() - t1));
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                platform::release_tree(&child);
+                return Ok((platform::exit_code(status), false, now() - t1));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                platform::kill_tree(&child);
+                let _ = child.wait();
+                return Err(e);
+            }
         }
         if cancel::requested() {
             platform::kill_tree(&child);

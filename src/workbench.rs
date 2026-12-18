@@ -359,6 +359,7 @@ fn run(cwd: &Path, args: &[String], timeout: u64) -> Result<String> {
     command
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
+    crate::platform::detach_process_group(&mut command);
     let mut child = command.spawn().map_err(|_| {
         WorkbenchError::new(
             format!(
@@ -368,13 +369,17 @@ fn run(cwd: &Path, args: &[String], timeout: u64) -> Result<String> {
             409,
         )
     })?;
+    crate::platform::contain(&child);
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => {
+                crate::platform::release_tree(&child);
+                break;
+            }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
+                    crate::platform::kill_tree(&child);
                     let _ = child.wait();
                     return Err(WorkbenchError::new(
                         "The operation timed out. Check the terminal before trying it again.",
@@ -384,6 +389,8 @@ fn run(cwd: &Path, args: &[String], timeout: u64) -> Result<String> {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
+                crate::platform::kill_tree(&child);
+                let _ = child.wait();
                 return Err(WorkbenchError::new(
                     format!("The operation failed ({e})."),
                     409,

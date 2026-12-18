@@ -166,6 +166,7 @@ impl Stdio {
         if truthy(&spec["cwd"]) {
             cmd.current_dir(py_str(&spec["cwd"]));
         }
+        crate::platform::detach_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| {
             let argv: Vec<String> = std::iter::once(command.clone())
                 .chain(args.iter().cloned())
@@ -176,6 +177,7 @@ impl Stdio {
                 io_reason(&e)
             ))
         })?;
+        crate::platform::contain(&child);
         let errors = Arc::new(Mutex::new(VecDeque::new()));
         let broken = Arc::new(AtomicBool::new(false));
         let (sender, inbox) = mpsc::channel();
@@ -228,7 +230,14 @@ impl Stdio {
         if self.broken.load(Ordering::SeqCst) {
             return false;
         }
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                crate::platform::release_tree(&self.child);
+                false
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
     }
 
     fn said(&self) -> String {
@@ -287,6 +296,7 @@ impl Stdio {
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
+                    crate::platform::release_tree(&self.child);
                     let (code, signal) = crate::platform::exit_code_parts(status);
                     return exit_status_text(code, signal);
                 }
@@ -303,15 +313,19 @@ impl Stdio {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(_)) => {
+                    crate::platform::release_tree(&self.child);
+                    return;
+                }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5))
                 }
                 _ => break,
             }
         }
-        let _ = self.child.kill();
+        crate::platform::kill_tree(&self.child);
         let _ = self.child.wait();
+        crate::platform::release_tree(&self.child);
     }
 }
 

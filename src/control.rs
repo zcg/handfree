@@ -1754,12 +1754,18 @@ impl Controller {
         let mut child = runner
             .spawn()
             .map_err(|e| ControlError::new(format!("the command could not run: {e}")))?;
+        crate::platform::contain(&child);
         let mut stopped = false;
         let status = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break status,
+                Ok(Some(status)) => {
+                    crate::platform::release_tree(&child);
+                    break status;
+                }
                 Ok(None) => {}
                 Err(e) => {
+                    crate::platform::kill_tree(&child);
+                    let _ = child.wait();
                     return Err(ControlError::new(format!(
                         "the command could not be watched: {e}"
                     )));
@@ -1768,7 +1774,9 @@ impl Controller {
             if crate::cancel::requested() {
                 crate::platform::kill_tree(&child);
                 stopped = true;
-                break child.wait().map_err(|e| ControlError::new(e.to_string()))?;
+                let status = child.wait().map_err(|e| ControlError::new(e.to_string()))?;
+                crate::platform::release_tree(&child);
+                break status;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };

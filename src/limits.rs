@@ -115,13 +115,15 @@ fn rpc(
     calls: &[(&str, Option<Value>)],
     timeout: Duration,
 ) -> Result<Vec<Value>, String> {
-    let mut child = Command::new(command[0])
+    let mut runner = Command::new(command[0]);
+    runner
         .args(&command[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::null());
+    platform::detach_process_group(&mut runner);
+    let mut child = runner.spawn().map_err(|e| e.to_string())?;
+    platform::contain(&child);
     let mut stdin = child.stdin.take().expect("stdin is piped");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
     // A server that never answers must not hold the request: the deadline ends it from another thread, which is
@@ -131,12 +133,14 @@ fn rpc(
         let mut child = child;
         while Instant::now() < deadline {
             if matches!(child.try_wait(), Ok(Some(_))) {
+                platform::release_tree(&child);
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         platform::kill_tree(&child);
         let _ = child.wait();
+        platform::release_tree(&child);
     });
     let mut reply = |want: i64| -> Result<Value, String> {
         let mut line = String::new();

@@ -553,6 +553,7 @@ fn start_worker(name: &str, spec: &Value) -> Result<Worker> {
         .stderr(Stdio::null());
     platform::detach_process_group(&mut command);
     let mut child = command.spawn().map_err(|_| failed())?;
+    platform::contain(&child);
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or_else(failed)?;
     let (sender, replies) = mpsc::channel::<Option<Vec<u8>>>();
