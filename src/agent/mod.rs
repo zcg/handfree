@@ -1932,12 +1932,12 @@ impl Agent {
         self.out_dir.join(format!("t{:03}_c{k}.txt", self.turn()))
     }
 
-    /// Most bash calls from one model response that run at the same time: `tool_concurrency` (default 4), capped at
-    /// 16 so a very large setting cannot start a process per core; 1 or less runs every call in order.
+    /// Most bash calls from one model response that run at the same time: `tool_concurrency` (default 1, serial),
+    /// capped at 16 so a very large setting cannot start a process per core; 1 or less runs every call in order.
     fn tool_concurrency(&self) -> usize {
         let value = self.cfg.get("tool_concurrency");
         let n = if truthy(value) {
-            number(value).unwrap_or(4.0).trunc()
+            number(value).unwrap_or(1.0).trunc()
         } else {
             1.0
         };
@@ -3739,6 +3739,8 @@ mod parallel_tests {
         agent.cfg.set("tool_concurrency", json!(2));
         assert_eq!(agent.tool_concurrency(), 2);
         agent.cfg.set("tool_concurrency", json!(0));
+        assert_eq!(agent.tool_concurrency(), 1);
+        agent.cfg.set("tool_concurrency", json!("not a number"));
         assert_eq!(agent.tool_concurrency(), 1);
         agent.cfg.set("tool_concurrency", json!(99));
         assert_eq!(agent.tool_concurrency(), 16);

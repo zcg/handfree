@@ -427,7 +427,7 @@ pub fn commit_all(root: &Path, message: &str) -> Result<String, GitError> {
     )
 }
 
-fn valid_remote_text(raw: &str, remotes: &[String]) -> bool {
+fn valid_remote_text(raw: &str) -> bool {
     let mut chars = raw.chars();
     let head_ok = chars
         .next()
@@ -438,14 +438,13 @@ fn valid_remote_text(raw: &str, remotes: &[String]) -> bool {
         && raw
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
-        && remotes.iter().any(|r| r == raw)
 }
 
 /// A remote the repository has configured, by its exact name: never an option, an empty or an unknown name.
 fn remote_name(raw: Option<&Value>, remotes: &[String]) -> Result<String, GitError> {
     let text = raw.and_then(Value::as_str);
     require(
-        text.is_some_and(|raw| valid_remote_text(raw, remotes)),
+        text.is_some_and(valid_remote_text),
         "Invalid remote name.",
         400,
     )?;
@@ -459,7 +458,7 @@ fn remote_name(raw: Option<&Value>, remotes: &[String]) -> Result<String, GitErr
 }
 
 fn configured_remote(raw: &str, remotes: &[String]) -> Result<String, GitError> {
-    require(valid_remote_text(raw, remotes), "Invalid remote name.", 400)?;
+    require(valid_remote_text(raw), "Invalid remote name.", 400)?;
     require(
         remotes.iter().any(|r| r == raw),
         "Choose a configured remote.",

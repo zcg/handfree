@@ -413,9 +413,17 @@ pub fn count_elsewhere(cwd: &Path) -> usize {
         let Some(recorded) = data.get("cwd").and_then(Value::as_str) else {
             continue;
         };
-        if path_key(Path::new(recorded)) != here
-            && (d.join(".state").join("meta.json").exists() || d.join("messages.json").exists())
-        {
+        if path_key(Path::new(recorded)) == here {
+            continue;
+        }
+        let turns = read_json(&d.join(".state").join("meta.json"))
+            .map(|m| crate::config::int_of(&m["turn"]))
+            .unwrap_or(0);
+        let messages = read_json(&d.join("messages.json"))
+            .and_then(|r| r.as_array().and_then(|a| a.last().cloned()))
+            .and_then(|last| last.get("time").cloned())
+            .is_some();
+        if turns != 0 || messages {
             count += 1;
         }
     }
