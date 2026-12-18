@@ -779,6 +779,7 @@ pub fn login(store: &Store, opts: &LoginOptions) -> Result<(Record, bool), AuthE
             "signed in as a different account; use `handfree login --new-account` to add it",
         );
     }
+    let _lock = store.lock().map_err(AuthError::Failed)?;
     let mut data = store.load().map_err(AuthError::Failed)?;
     let mut acct = data["accounts"][&subject]
         .as_object()
@@ -800,15 +801,31 @@ pub fn login(store: &Store, opts: &LoginOptions) -> Result<(Record, bool), AuthE
 /// Revokes the refresh token, then clears the tokens; keeps the issued client ID and the host ID. Returns whether
 /// revocation was confirmed.
 pub fn logout(store: &Store) -> Result<bool, String> {
-    let mut data = store.load()?;
-    let Some(acct) = active_record(&data)
-        .filter(|a| a.get("refresh_token").is_some_and(truthy))
-        .cloned()
-    else {
-        return Ok(true);
+    // Read under the credential lock so a concurrent refresh or login is seen whole, then revoke over the network
+    // without holding it (a slow revocation must not block API-key saves or token refreshes).
+    let (subject, refresh_token, client_id) = {
+        let _lock = store.lock()?;
+        let data = store.load()?;
+        let Some(subject) = data
+            .get("active")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return Ok(true);
+        };
+        let Some(acct) = active_record(&data)
+            .filter(|a| a.get("refresh_token").is_some_and(truthy))
+            .cloned()
+        else {
+            return Ok(true);
+        };
+        (
+            subject,
+            text(&acct, "refresh_token").unwrap_or_default(),
+            text(&acct, "client_id").unwrap_or_default(),
+        )
     };
-    let refresh_token = text(&acct, "refresh_token").unwrap_or_default();
-    let client_id = text(&acct, "client_id").unwrap_or_default();
     let mut revoked = false;
     for attempt in 0..3u64 {
         let outcome = get_json(
@@ -840,8 +857,27 @@ pub fn logout(store: &Store) -> Result<bool, String> {
             Err(_) => std::thread::sleep(Duration::from_secs(attempt + 1)),
         }
     }
-    clear_tokens(active_record_mut(&mut data).expect("active record exists"));
-    store.save(&data)?;
+    // Reload under the lock and only clear the account whose same refresh token we revoked: a key saved, a new
+    // login, or a rotated token that happened during the network call must survive.
+    let _lock = store.lock()?;
+    let mut data = store.load()?;
+    let mut clear = false;
+    if let Some(account) = data["accounts"]
+        .get_mut(&subject)
+        .and_then(Value::as_object_mut)
+        && account
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|token| token == refresh_token)
+    {
+        let mut record = account.clone();
+        clear_tokens(&mut record);
+        *account = record;
+        clear = true;
+    }
+    if clear {
+        store.save(&data)?;
+    }
     Ok(revoked)
 }
 

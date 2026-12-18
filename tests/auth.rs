@@ -3,6 +3,7 @@
 mod support;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::process::Stdio;
 use support::*;
 
 fn auth_json(s: &Scratch) -> Value {
@@ -689,4 +690,46 @@ fn a_run_on_the_plan_refreshes_an_expired_sign_in_before_calling_the_model() {
         auth_json(&s)["accounts"]["user-1"]["access_token"],
         "access-1"
     );
+}
+
+#[test]
+fn logout_keeps_a_key_saved_while_revocation_is_in_flight() {
+    let (s, auth) = (Scratch::new("logout-race"), FakeAuth::start());
+    signed_in(&s, 3600.0);
+    *auth.revoke_release.0.lock().unwrap() = false;
+    let logout = handfree_command(&s, &["logout"], &[("FREEHAND_AUTH_BASE", &auth.server.url)])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !auth
+        .revoke_entered
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "logout never reached revocation"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let saved = handfree(
+        &s,
+        &["login", "--key-env", "GATEWAY_API_KEY"],
+        &[],
+        "keep-this-key
+",
+    );
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    {
+        let (lock, cond) = &*auth.revoke_release;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+    }
+    let out = logout.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let data = auth_json(&s);
+    assert_eq!(data["api_keys"]["GATEWAY_API_KEY"], "keep-this-key");
+    let account = &data["accounts"]["user-1"];
+    assert!(account.get("refresh_token").is_none() && account.get("access_token").is_none());
 }

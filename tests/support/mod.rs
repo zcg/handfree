@@ -210,6 +210,8 @@ pub struct FakeAuth {
     pub scope: Arc<Mutex<String>>,
     pub refresh_error: Arc<Mutex<Option<String>>>,
     pub issued: Arc<Mutex<u32>>,
+    pub revoke_entered: Arc<std::sync::atomic::AtomicBool>,
+    pub revoke_release: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
 pub fn fake_jwt(claims: &Value) -> String {
@@ -243,13 +245,17 @@ impl FakeAuth {
         ));
         let refresh_error = Arc::new(Mutex::new(None::<String>));
         let issued = Arc::new(Mutex::new(0u32));
+        let revoke_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revoke_release = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
         let base: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-        let (n, s, r, i, b) = (
+        let (n, s, r, i, b, re, rr) = (
             nonce.clone(),
             scope.clone(),
             refresh_error.clone(),
             issued.clone(),
             base.clone(),
+            revoke_entered.clone(),
+            revoke_release.clone(),
         );
         let handler: Arc<Handler> = Arc::new(move |req: &Request| {
             let base = b.lock().unwrap().clone();
@@ -264,7 +270,15 @@ impl FakeAuth {
                         {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol", "visibility": "list", "context_window": 500000},
                         {"slug": "internal-x", "display_name": "X", "visibility": "hide"}]}),
                 ),
-                ("POST", "/oauth/revoke") => (200, json!({})),
+                ("POST", "/oauth/revoke") => {
+                    re.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let (lock, cond) = &*rr;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cond.wait(go).unwrap();
+                    }
+                    (200, json!({}))
+                }
                 ("POST", "/api/accounts/oauth/token") => {
                     let form = req.form();
                     if form.get("grant_type").map(String::as_str) == Some("refresh_token")
@@ -297,6 +311,8 @@ impl FakeAuth {
             scope,
             refresh_error,
             issued,
+            revoke_entered,
+            revoke_release,
         }
     }
 
