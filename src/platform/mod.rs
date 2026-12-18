@@ -733,6 +733,19 @@ fn unlock_file(file: &fs::File) {
 
 // ---- time --------------------------------------------------------------------------------------------------- //
 
+/// How many names point at this open file's data, where the platform can say.
+pub fn link_count(file: &fs::File) -> io::Result<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink().min(u32::MAX as u64) as u32)
+    }
+    #[cfg(windows)]
+    {
+        win::link_count(file)
+    }
+}
+
 /// `%Y-%m-%dT%H:%M:%SZ` of a Unix time.
 pub fn iso_utc(seconds: f64) -> String {
     let whole = seconds.floor() as i64;

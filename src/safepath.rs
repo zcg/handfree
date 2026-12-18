@@ -144,15 +144,12 @@ pub fn make_parents(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `path` under `root` as a new regular file. A link or hard link in its place is replaced, not written
-/// through: the bytes go to a temporary file in the same folder and are renamed over the target, so another
-/// name for the old inode (a hard link outside the root) keeps its old contents.
+/// Writes `path` under `root` as a new regular file. A link is replaced, not written through. An ordinary file
+/// is written in place, keeping its ACL and extended metadata; a file with more than one hard link is replaced
+/// through a temporary file, so a hard link outside the root cannot be changed through the in-root name.
 pub fn write_bytes(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
     make_parents(root, path)?;
     let path = check_within(root, path, false)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| outside(format!("{} has no parent folder", path.display())))?;
     let existing = match fs::symlink_metadata(&path) {
         Ok(info) if is_link(&info) || !info.is_file() => {
             remove(root, &path)?;
@@ -162,6 +159,71 @@ pub fn write_bytes(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(outside(format!("cannot inspect {}: {e}", path.display()))),
     };
+    if existing
+        .as_ref()
+        .is_none_or(|info| !multiple_links(&path, info))
+    {
+        return write_direct(&path, data)
+            .map_err(|e| outside(format!("cannot write {}: {e}", path.display())));
+    }
+    replace_multiply_linked(&path, data)
+        .map_err(|e| outside(format!("cannot write {}: {e}", path.display())))
+}
+
+#[cfg(unix)]
+fn multiple_links(_path: &Path, info: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    info.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn multiple_links(path: &Path, _info: &fs::Metadata) -> bool {
+    // If the count cannot be read, replace through a temporary file: the safe direction for a hard-link question.
+    fs::File::open(path)
+        .ok()
+        .and_then(|file| crate::platform::link_count(&file).ok())
+        .is_none_or(|links| links > 1)
+}
+
+/// Opens a path without following a link on its last name, writes `data`, and checks the opened file again: a
+/// hard link created between the metadata check and the open is refused rather than written through.
+fn write_direct(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let opened = file.metadata()?;
+    if is_link(&opened) || !opened.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the path changed into a link or a non-file while it was being written",
+        ));
+    }
+    if crate::platform::link_count(&file)? > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the file gained another hard link while it was being written",
+        ));
+    }
+    file.write_all(data)
+}
+
+/// The replacement path for a file with more than one hard link: the new inode gets the old permissions, and the
+/// other names of the old inode keep their old bytes.
+fn replace_multiply_linked(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent folder"))?;
     let mut made: Option<(PathBuf, fs::File)> = None;
     for _ in 0..16 {
         let tmp = parent.join(format!(
@@ -179,27 +241,24 @@ pub fn write_bytes(root: &Path, path: &Path, data: &[u8]) -> Result<()> {
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(outside(format!("cannot write {}: {e}", path.display()))),
+            Err(e) => return Err(e),
         }
     }
     let Some((tmp, mut file)) = made else {
-        return Err(outside(format!(
-            "cannot create a temporary file for {}",
-            path.display()
-        )));
+        return Err(std::io::Error::other("could not create a temporary file"));
     };
     let finish = (|| -> std::io::Result<()> {
         file.write_all(data)?;
         file.flush()?;
-        if let Some(info) = &existing {
+        if let Ok(info) = fs::metadata(path) {
             fs::set_permissions(&tmp, info.permissions())?;
         }
         drop(file);
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, path)
     })();
     if let Err(e) = finish {
         let _ = fs::remove_file(&tmp);
-        return Err(outside(format!("cannot write {}: {e}", path.display())));
+        return Err(e);
     }
     Ok(())
 }

@@ -27,7 +27,8 @@ use windows_sys::Win32::Security::{
     OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSID, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_OVERLAPPED, GetFullPathNameW, LOCKFILE_EXCLUSIVE_LOCK,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_OVERLAPPED,
+    GetFileInformationByHandle, GetFullPathNameW, LOCKFILE_EXCLUSIVE_LOCK,
     LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
     UnlockFileEx, WriteFile,
 };
@@ -495,6 +496,19 @@ pub fn unlock_file(file: &fs::File) {
 }
 
 // -- the OS version -------------------------------------------------------------------------------------------- //
+
+/// How many directory entries name this file's data (hard links). `std`'s Windows metadata does not expose this
+/// stably yet; `GetFileInformationByHandle` does, for a file already open without following a link in its place.
+pub fn link_count(file: &fs::File) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns a valid handle for the duration of this call, and the structure is the one the API
+    // initializes.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        return Err(last_error());
+    }
+    Ok(info.nNumberOfLinks)
+}
 
 pub fn os_info() -> (String, String, String) {
     // `RtlGetVersion` rather than `GetVersionExW`: the latter answers 6.2.9200 (Windows 8) on Windows 10 and 11
