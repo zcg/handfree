@@ -25,17 +25,15 @@ fn outside(message: impl Into<String>) -> OutsideRoot {
 
 /// Whether this entry is a link (a symlink, or on Windows a junction/reparse point) rather than a real entry.
 fn is_link(info: &fs::Metadata) -> bool {
-    if info.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if info.file_attributes() & 0x400 != 0 {
-            return true;
-        }
+        info.file_type().is_symlink() || info.file_attributes() & 0x400 != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        info.file_type().is_symlink()
+    }
 }
 
 /// An absolute, lexically cleaned path: `.` and `..` are resolved as text, without touching the filesystem.
