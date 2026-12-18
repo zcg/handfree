@@ -880,24 +880,27 @@ impl Agent {
         );
     }
 
-    /// Resumes after a restart; returns whether a previous state existed.
+    /// Resumes after a restart; returns whether a previous state existed. The transcript is authoritative:
+    /// a missing or corrupt meta.json must not throw away a valid conversation.
     pub fn load_state(&mut self) -> bool {
-        let Some(Value::Object(meta)) = read_json(&self.state_dir.join("meta.json")).filter(truthy)
-        else {
-            return false;
-        };
-        for (k, v) in meta {
-            self.meta.insert(k, v);
+        let meta = read_json(&self.state_dir.join("meta.json")).filter(truthy);
+        let had_meta = matches!(meta, Some(Value::Object(_)));
+        if let Some(Value::Object(meta)) = meta {
+            for (k, v) in meta {
+                self.meta.insert(k, v);
+            }
         }
         self.wire.turn = self.turn();
         self.edited_pending = self.meta.get("transcript_edit_pending").is_some_and(truthy);
         let p = self.h.join("transcript.json");
+        let mut loaded_items = 0usize;
         if let Ok(raw) = fs::read(&p) {
             match serde_json::from_slice::<Value>(&raw)
                 .ok()
                 .and_then(|d| d["items"].as_array().cloned())
             {
                 Some(items) => {
+                    loaded_items = items.len();
                     self.items = items;
                     self.transcript_sha = sha256_hex(&raw);
                 }
@@ -906,12 +909,18 @@ impl Agent {
                     self.items = good
                         .and_then(|g| g["items"].as_array().cloned())
                         .unwrap_or_default();
+                    loaded_items = self.items.len();
                     self.transcript_sha = String::new();
                 }
             }
             self.saved_len = self.items.len();
         }
-        true
+        if !had_meta && loaded_items > 0 {
+            self.notes.push(format!(
+                "[harness] .state/meta.json was missing or unreadable; recovered {loaded_items} transcript item(s)."
+            ));
+        }
+        had_meta || loaded_items > 0
     }
 
     // ---- model ---------------------------------------------------------------------------------------------- //
@@ -3522,6 +3531,30 @@ mod busy_tests {
                 .join(".state")
                 .join("transcript.last_good.json")
                 .exists()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_meta_keeps_the_valid_transcript() {
+        let root = session_dir();
+        let transcript = root.join("transcript.json");
+        let data = json!({"items": [{"role": "user", "content": [{"type": "input_text", "text": "valuable history"}]}]});
+        fs::write(&transcript, data.to_string()).unwrap();
+        fs::write(root.join(".state").join("meta.json"), "{broken").unwrap();
+
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        assert!(agent.load_state());
+        assert_eq!(agent.items.len(), 1);
+
+        agent.save_transcript(true);
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&transcript).unwrap()).unwrap();
+        assert_eq!(saved["items"].as_array().unwrap().len(), 1);
+        assert!(
+            fs::read_to_string(&transcript)
+                .unwrap()
+                .contains("valuable history")
         );
         let _ = fs::remove_dir_all(&root);
     }
