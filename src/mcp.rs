@@ -188,8 +188,23 @@ impl Stdio {
         let stdout_errors = errors.clone();
         let stdout_broken = broken.clone();
         std::thread::spawn(move || {
-            for raw in BufReader::new(stdout).split(b'\n') {
-                let Ok(raw) = raw else { break };
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut raw = Vec::new();
+                let n = match (&mut reader).take(LINE_MAX + 1).read_until(b'\n', &mut raw) {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                if raw.len() as u64 > LINE_MAX {
+                    push_error(
+                        &stdout_errors,
+                        "the server sent a line too large to read".to_string(),
+                    );
+                    break;
+                }
                 let line = String::from_utf8_lossy(&raw).trim().to_string();
                 if line.is_empty() {
                     continue;
