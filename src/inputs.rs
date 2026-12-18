@@ -6,8 +6,11 @@ use crate::platform;
 use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub const MAX_FILES: usize = 20000;
@@ -556,53 +559,168 @@ pub fn shown_so_far(chunks: &[Vec<u8>], limit: usize) -> String {
         .join("\n")
 }
 
+const LIVE_CHUNKS: usize = 256;
+const CAPTURE_FLOOR: usize = 256 * 1024;
+const CAPTURE_CEIL: usize = 16 * 1024 * 1024;
+
+/// A shell command's output kept as its head and tail, with a bounded middle dropped: enough for the screen and
+/// for the middle-truncated result without holding an arbitrarily large command's output in memory.
+struct Capture {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    cap: usize,
+    total: u64,
+}
+
+impl Capture {
+    fn new(max_chars: usize) -> Capture {
+        let cap = max_chars
+            .saturating_mul(4)
+            .clamp(CAPTURE_FLOOR, CAPTURE_CEIL);
+        Capture {
+            head: Vec::new(),
+            tail: Vec::new(),
+            cap,
+            total: 0,
+        }
+    }
+
+    fn push(&mut self, mut data: &[u8]) {
+        self.total += data.len() as u64;
+        if self.head.len() < self.cap {
+            let take = (self.cap - self.head.len()).min(data.len());
+            self.head.extend_from_slice(&data[..take]);
+            data = &data[take..];
+        }
+        if !data.is_empty() {
+            self.tail.extend_from_slice(data);
+            if self.tail.len() > self.cap {
+                let drop = self.tail.len() - self.cap;
+                self.tail.drain(..drop);
+            }
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.tail.is_empty() {
+            return String::from_utf8_lossy(&self.head).into_owned();
+        }
+        let omitted = self
+            .total
+            .saturating_sub((self.head.len() + self.tail.len()) as u64);
+        format!(
+            "{}
+… [{omitted} bytes omitted] …
+{}",
+            String::from_utf8_lossy(&self.head),
+            String::from_utf8_lossy(&self.tail)
+        )
+    }
+}
+
+fn drain_pipe(
+    mut reader: impl Read + Send + 'static,
+    capture: Arc<Mutex<Capture>>,
+    output: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+    done: mpsc::Sender<()>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let data = buf[..n].to_vec();
+                    capture
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(&data);
+                    if let Some(list) = &output {
+                        let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+                        list.push(data);
+                        if list.len() > LIVE_CHUNKS {
+                            let excess = list.len() - LIVE_CHUNKS;
+                            list.drain(..excess);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+}
+
 /// Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
-/// `started` is given the process, so that it can be stopped (the page's Esc); `output` gets the output as it comes,
-/// for the screen to show it live.
+/// Both output pipes are drained at once, the live output is pushed chunk by chunk, and `stop` kills the whole
+/// process tree and ends the wait instead of leaving the command running in the background.
 pub fn run_shell(
     command: &str,
     cwd: &Path,
     configured: Option<&str>,
     max_chars: usize,
-    started: Option<&mut dyn FnMut(&std::process::Child)>,
-    output: Option<&mut Vec<Vec<u8>>>,
+    stop: &Arc<AtomicBool>,
+    output: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
 ) -> Result<(i32, String), String> {
-    use std::io::Read;
-    let command_text = command.to_string();
     let shell = platform::shell(configured)?;
-    let mut command = Command::new(&shell.program);
-    command
-        .args(&shell.args)
-        .arg(command_text)
+    let mut cmd = Command::new(&shell.program);
+    cmd.args(&shell.args)
+        .arg(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    platform::detach_process_group(&mut command);
-    let mut child = command
+    platform::detach_process_group(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", shell.program.display()))?;
-    if let Some(started) = started {
-        started(&child);
+    platform::contain(&child);
+    let capture = Arc::new(Mutex::new(Capture::new(max_chars)));
+    let (done_tx, done_rx) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        drain_pipe(out, capture.clone(), output.clone(), done_tx.clone());
     }
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut both = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_end(&mut both);
+    if let Some(err) = child.stderr.take() {
+        drain_pipe(err, capture.clone(), output.clone(), done_tx);
     }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_end(&mut both);
+    let mut stopped = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                platform::release_tree(&child);
+                break Some(status);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                platform::kill_tree(&child);
+                let _ = child.wait();
+                platform::release_tree(&child);
+                return Err(format!("{} did not finish: {e}", shell.program.display()));
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            platform::kill_tree(&child);
+            let _ = child.wait();
+            platform::release_tree(&child);
+            stopped = true;
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let deadline = Instant::now() + Duration::from_millis(250);
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let _ = done_rx.recv_timeout(left);
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("{} did not finish: {e}", shell.program.display()))?;
-    for chunk in both.chunks(65536) {
-        chunks.push(chunk.to_vec());
+    if stopped {
+        return Err("the command was stopped".into());
     }
-    if let Some(output) = output {
-        output.extend(chunks.iter().cloned());
-    }
-    let text = String::from_utf8_lossy(&both).into_owned();
+    let status = status.expect("running command has a status or was stopped");
+    let text = capture.lock().unwrap_or_else(|e| e.into_inner()).text();
     Ok((
         status.code().unwrap_or(-1),
         crate::agent::transcript::truncate_middle(&text, max_chars, None),
@@ -627,6 +745,53 @@ mod file_index_tests {
         assert!(index.matches("src/", 10).iter().any(|p| p == "src/main.rs"));
         assert!(index.matches("readme", 10).iter().any(|p| p == "README.md"));
         assert!(index.matches("zzz", 10).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn run_shell_drains_both_pipes_and_stops_on_request() {
+        let dir = std::env::temp_dir().join(format!("handfree-shell-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let run_dir = dir.clone();
+        let command = "python3 -c \"import sys; sys.stderr.write('x'*200000); sys.stderr.flush()\""
+            .to_string();
+        std::thread::spawn(move || {
+            let stop = Arc::new(AtomicBool::new(false));
+            let _ = tx.send(run_shell(&command, &run_dir, None, 40_000, &stop, None));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the shell deadlocked on stderr");
+        assert_eq!(result.unwrap().0, 0);
+
+        let (tx, rx) = mpsc::channel();
+        let run_dir = dir.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let command = "python3 -c \"import time; time.sleep(30)\"".to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(run_shell(
+                &command,
+                &run_dir,
+                None,
+                40_000,
+                &worker_stop,
+                None,
+            ));
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        stop.store(true, Ordering::SeqCst);
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a stopped command did not end");
+        assert!(result.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

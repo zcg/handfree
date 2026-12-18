@@ -1236,26 +1236,25 @@ impl Interactive {
         let label = format!("Running {}", first.chars().take(48).collect::<String>());
         let chunks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
         let tail_chunks = chunks.clone();
-        let tail = Box::new(move || inputs::shown_so_far(&tail_chunks.lock().unwrap(), 200_000));
-        let (program, args) = crate::platform::shell(self.agent.cfg.text("shell"))
-            .map_or(("sh".to_string(), vec!["-c".to_string()]), |s| {
-                (s.program.display().to_string(), s.args.clone())
-            });
+        let tail = Box::new(move || {
+            let chunks = tail_chunks.lock().unwrap_or_else(|e| e.into_inner());
+            inputs::shown_so_far(&chunks, 200_000)
+        });
+        let shell_cfg = self.agent.cfg.text("shell").map(str::to_string);
         let work = Box::new({
             let (command, cwd, chunks) = (command.clone(), self.cwd.clone(), chunks.clone());
-            move || {
+            move |stop: Arc<std::sync::atomic::AtomicBool>| {
                 inputs::run_shell(
                     &command,
                     &cwd,
-                    None,
+                    shell_cfg.as_deref(),
                     limit,
-                    None,
-                    Some(&mut chunks.lock().unwrap()),
+                    &stop,
+                    Some(chunks),
                 )
             }
         });
         let (done, got) = super::wait(&mut area.log, self.palette(), &label, work, Some(tail));
-        let _ = (program, args);
         if !done {
             Self::say(
                 &mut area.log,

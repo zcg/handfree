@@ -5008,22 +5008,26 @@ pub fn ask(
 }
 
 /// Run `work` in a thread while a line says what is being waited for, so the screen stays alive (and on the full
-/// screen, what work prints to the log is seen). Returns (true, what work returned); Esc stops waiting and returns
-/// (false, None): the work is left to end by itself, unheard. `tail` gives the output so far (a command's): its
-/// last lines show under the line.
+/// screen, what work prints to the log is seen). Returns (true, what work returned); Esc signals the stop flag
+/// passed to `work`, stops waiting and returns (false, None): work that honours the flag (a command) tears itself
+/// down, while work that ignores it is left to end by itself, unheard. `tail` gives the output so far (a
+/// command's): its last lines show under the line.
 pub fn wait<T: Send + 'static>(
     log: &mut ScreenLog,
     p: &Palette,
     label: &str,
-    work: Box<dyn FnOnce() -> T + Send>,
+    work: Box<dyn FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> T + Send>,
     tail: Option<Box<dyn Fn() -> String + Send>>,
 ) -> (bool, Option<T>) {
     let started = Instant::now();
     let whole = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let box_ = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<T, String>>));
     let for_work = box_.clone();
+    let stop_for_work = stop.clone();
     let worker = std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work(stop_for_work)));
         *for_work.lock().unwrap() =
             Some(result.map_err(|_| "the work stopped unexpectedly".to_string()));
     });
@@ -5033,7 +5037,7 @@ pub fn wait<T: Send + 'static>(
         let secs = started.elapsed().as_secs_f64();
         let (width, height) = terminal::size().unwrap_or((80, 24));
         let (width, height) = (width as usize, height as usize);
-        let keys = " · esc to stop waiting".to_string()
+        let keys = " · esc to stop".to_string()
             + if tail.is_some() {
                 " · ctrl+o all of it"
             } else {
@@ -5081,7 +5085,7 @@ pub fn wait<T: Send + 'static>(
         out
     };
     let mut on_key = {
-        let (stopped, whole) = (stopped.clone(), whole.clone());
+        let (stopped, whole, stop) = (stopped.clone(), whole.clone(), stop.clone());
         move |key: KeyEvent| -> bool {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
@@ -5089,6 +5093,7 @@ pub fn wait<T: Send + 'static>(
                     if ctrl || key.code == KeyCode::Esc =>
                 {
                     stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
                     return true;
                 }
                 KeyCode::Char('o') if ctrl => {
