@@ -504,7 +504,7 @@ mod tests {
         struct Endless(Arc<AtomicUsize>);
         impl Read for Endless {
             fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-                let n = out.len().min(32 * 1024).max(1);
+                let n = out.len().clamp(1, 32 * 1024);
                 out[..n].fill(b'x');
                 self.0.fetch_add(n, Ordering::SeqCst);
                 Ok(n)
