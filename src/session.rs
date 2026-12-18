@@ -689,11 +689,15 @@ pub fn trash(d: &Path) -> Result<PathBuf, String> {
     // Write the timestamp before the session becomes visible to gc.
     fs::write(d.join(TRASHED_AT), b"")
         .map_err(|e| format!("cannot write {}/{}: {e}", d.display(), TRASHED_AT))?;
-    // The lock is held by an open file inside the folder; on Windows the rename only succeeds while the handle
-    // allows the delete, so the lock is dropped first and a turn that starts meanwhile is refused by the rename.
-    drop(_lock);
-    fs::rename(d, &target)
-        .map_err(|e| format!("cannot move {} to {}: {e}", d.display(), target.display()))?;
+    // The lock is held by an open file inside the folder. Try the move while it is held first: a turn cannot
+    // start between the check and the rename then. If the platform refuses that move, release the lock and retry;
+    // the `.trashed-at` marker still tells a late opener that the session is leaving.
+    let mut moved = fs::rename(d, &target);
+    if moved.is_err() {
+        drop(_lock);
+        moved = fs::rename(d, &target);
+    }
+    moved.map_err(|e| format!("cannot move {} to {}: {e}", d.display(), target.display()))?;
     Ok(target)
 }
 
@@ -1018,6 +1022,20 @@ mod tests {
         fs::write(dir.join("transcript.json"), body).unwrap();
         assert_eq!(first_user_text(&dir), "hello world");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trash_moves_a_session_while_holding_the_lock() {
+        let _home = crate::settings::test_home::scratch_home("trash-lock");
+        let dir = crate::home::home()
+            .join("sessions")
+            .join("20261218-203541-7a06f2");
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        fs::write(dir.join("session.json"), "{}").unwrap();
+        let target = trash(&dir).unwrap();
+        assert!(target.join("session.json").is_file());
+        assert!(!dir.exists());
+        let _ = fs::remove_dir_all(target.parent().unwrap());
     }
 
     #[test]
