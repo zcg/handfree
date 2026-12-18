@@ -421,6 +421,19 @@ pub fn run_gc(args: &[String]) -> i32 {
         }
     }
 
+    /// Whether another process holds this session's turn lock. If it does (or the lock cannot be taken), a
+    /// cleanup must leave the folder and its outputs alone: deleting them under a running turn loses records.
+    fn session_is_locked(dir: &Path) -> bool {
+        match home::FileLock::acquire(&dir.join(".state").join("session.lock"), false) {
+            Ok(Some(lock)) => {
+                drop(lock);
+                false
+            }
+            Ok(None) => true,
+            Err(_) => true,
+        }
+    }
+
     // 1. Trash entries older than --days
     let trash = home.join("trash");
     let mut trashed_ids: Vec<String> = vec![];
@@ -439,6 +452,10 @@ pub fn run_gc(args: &[String]) -> i32 {
                     None => continue,
                 };
             if trashed_at < cutoff {
+                if session_is_locked(&entry) {
+                    actions.push(format!("  skipped trash/{name}: the session is in use"));
+                    continue;
+                }
                 remove(
                     &entry,
                     &format!("trash/{name}"),
@@ -518,6 +535,12 @@ pub fn run_gc(args: &[String]) -> i32 {
                 .map(|mut r| r.next().is_some())
                 .unwrap_or(false);
             if mtime < cutoff && has_files {
+                if session_is_locked(&entry) {
+                    actions.push(format!(
+                        "  skipped sessions/{name}/log/outputs: the session is in use"
+                    ));
+                    continue;
+                }
                 remove(
                     &out_dir,
                     &format!("sessions/{name}/log/outputs"),
