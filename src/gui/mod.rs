@@ -10,14 +10,15 @@ use crate::control::Controller;
 use crate::session;
 use fluent_gpui_components::{
     ActiveFluentTheme, Backdrop, ButtonStyle, FluentTheme, FluentThemeColors, InfoBarSeverity,
-    NavItem, NavPaneMode, NavigationView, TextInputState, ThemeMode, UI_FONT_FAMILY, button,
-    copy_button, expander, icon_button, info_bar, navigation_view, progress_bar, scroll_viewer,
-    text_box, theme_ripple_overlay, title_bar,
+    NavItem, NavPaneMode, NavigationView, TextInputEvent, TextInputState, ThemeMode, TypeStyle, UI_FONT_FAMILY,
+    auto_suggest_box, button, card, checkbox, combo_box, copy_button, expander, fluent_text,
+    icon_button, info_bar, navigation_view, progress_bar, rgb_bytes, scroll_viewer, text_box,
+    theme_ripple_overlay, title_bar,
 };
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, Styled, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, px, size,
+    ParentElement, Render, ScrollHandle, SharedString, Styled, Subscription, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, px, size,
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -54,6 +55,15 @@ pub struct AppState {
     events: Option<Receiver<Value>>,
     messages: Vec<ChatMessage>,
     composer: Entity<TextInputState>,
+    search: Entity<TextInputState>,
+    search_text: String,
+    visible_sessions: Vec<SessionEntry>,
+    settings_open: bool,
+    theme_open: bool,
+    backdrop_open: bool,
+    nav_mode: NavPaneMode,
+    provider: String,
+    _subscriptions: Vec<Subscription>,
     busy: bool,
     status: String,
     model: String,
@@ -69,14 +79,32 @@ impl AppState {
     fn new(cx: &mut Context<Self>) -> Self {
         let cwd = std::env::current_dir().unwrap_or_default();
         let composer = cx.new(|cx| TextInputState::new("", cx));
+        let search = cx.new(|cx| TextInputState::new("", cx));
+        let search_subscription = cx.subscribe(&search, |this, _, event: &TextInputEvent, cx| {
+            match event {
+                TextInputEvent::Changed(value) | TextInputEvent::Submit(value) => {
+                    this.search_text = value.clone();
+                }
+            }
+            cx.notify();
+        });
         let mut app = Self {
             cwd: cwd.clone(),
             sessions: Vec::new(),
+            visible_sessions: Vec::new(),
             current: None,
             controller: None,
             events: None,
             messages: Vec::new(),
             composer,
+            search,
+            search_text: String::new(),
+            settings_open: false,
+            theme_open: false,
+            backdrop_open: false,
+            nav_mode: NavPaneMode::Auto,
+            provider: String::new(),
+            _subscriptions: vec![search_subscription],
             busy: false,
             status: String::new(),
             model: String::new(),
@@ -138,6 +166,7 @@ impl AppState {
             });
         }
         self.sessions = entries.clone();
+        self.visible_sessions = entries.clone();
         entries
     }
 
@@ -206,8 +235,8 @@ impl AppState {
         }
     }
 
-    fn select_session(&mut self, index: usize) {
-        if let Some(entry) = self.sessions.get(index).cloned() {
+    fn select_visible(&mut self, index: usize) {
+        if let Some(entry) = self.visible_sessions.get(index).cloned() {
             self.open_session(&entry.path);
         }
     }
@@ -223,6 +252,7 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .unwrap_or("no model")
             .to_string();
+        self.provider = state["provider"].as_str().unwrap_or_default().to_string();
         self.context = match state["context_share"].as_f64() {
             Some(share) => format!("{}% context", (share * 100.0).round() as i64),
             None => state["cost"].as_str().unwrap_or_default().to_string(),
@@ -293,15 +323,6 @@ impl AppState {
         self.tool_open = false;
     }
 
-    fn selected_index(&self) -> usize {
-        let Some(current) = &self.current else {
-            return 0;
-        };
-        self.sessions
-            .iter()
-            .position(|entry| entry.path == *current)
-            .map_or(0, |i| i + 1)
-    }
     fn apply_event(&mut self, event: Value) {
         let kind = event["type"].as_str().unwrap_or_default();
         match kind {
@@ -494,12 +515,51 @@ impl Render for AppState {
         let divider = colors.divider_stroke_default;
         let card_bg = colors.subtle_fill_secondary;
 
+        let needle = self.search_text.trim().to_lowercase();
+        let visible: Vec<SessionEntry> = self
+            .sessions
+            .iter()
+            .filter(|entry| needle.is_empty() || entry.title.to_lowercase().contains(&needle))
+            .cloned()
+            .collect();
+        self.visible_sessions = visible.clone();
         let mut nav_items = vec![NavItem::item(0, Some("Add"), "New session")];
-        for (index, entry) in self.sessions.iter().enumerate() {
+        for (index, entry) in visible.iter().enumerate() {
             nav_items.push(NavItem::item(index + 1, Some("Chat"), entry.title.clone()));
         }
-        let selected = self.selected_index();
+        nav_items.push(NavItem::footer(999, Some("Setting"), "Settings"));
+        let selected = if self.settings_open {
+            999
+        } else {
+            self.current
+                .as_ref()
+                .and_then(|current| visible.iter().position(|entry| entry.path == *current))
+                .map_or(0, |index| index + 1)
+        };
         let nav_view = cx.entity().clone();
+        let search_entity = cx.entity().clone();
+        let search_box = auto_suggest_box("handfree-search", self.search.clone())
+            .placeholder("Search sessions")
+            .suggestions(visible.iter().map(|entry| entry.title.clone()))
+            .on_pick(move |picked, _, cx| {
+                search_entity.update(cx, |app, cx| {
+                    if let Some(entry) = app.sessions.iter().find(|e| e.title == picked.as_ref()) {
+                        let path = entry.path.clone();
+                        app.open_session(&path);
+                    }
+                    app.search.update(cx, |input, cx| input.clear(cx));
+                    cx.notify();
+                });
+            });
+        let settings_view = cx.entity().clone();
+        let settings_toggle = icon_button("handfree-settings", "Setting")
+            .style(ButtonStyle::Subtle)
+            .on_click(move |_, cx| {
+                settings_view.update(cx, |app, cx| {
+                    app.settings_open = true;
+                    cx.notify();
+                });
+            });
         let view_theme = cx.entity().clone();
         let next_mode = if theme.is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
         let theme_icon = if theme.is_dark() { "WeatherSunny" } else { "WeatherMoon" };
@@ -520,7 +580,14 @@ impl Render for AppState {
             .subtitle(subtitle)
             .tall(true)
             .show_pane_toggle(true)
-            .trailing(theme_toggle)
+            .trailing(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(settings_toggle)
+                    .child(theme_toggle),
+            )
             .on_pane_toggle(|window, cx| NavigationView::toggle_pane("handfree-nav", window, cx));
 
         let mut list = div().flex().flex_col().gap(px(14.0)).p(px(24.0)).w_full();
@@ -714,17 +781,29 @@ impl Render for AppState {
             );
         }
         body = body.child(chat).child(composer_row);
+        let body = if self.settings_open {
+            self.render_settings(window, cx)
+        } else {
+            body.into_any_element()
+        };
         let shell = navigation_view("handfree-nav", nav_items, selected)
-            .mode(NavPaneMode::Left)
+            .mode(self.nav_mode)
             .pane_width(280.0)
             .window_title_bar(true)
+            .search(search_box)
             .content(body)
             .on_select(move |idx, _, cx| {
                 nav_view.update(cx, |app, cx| {
-                    if idx == 0 {
-                        app.new_session();
-                    } else {
-                        app.select_session(idx - 1);
+                    match idx {
+                        999 => app.settings_open = true,
+                        0 => {
+                            app.settings_open = false;
+                            app.new_session();
+                        }
+                        _ => {
+                            app.settings_open = false;
+                            app.select_visible(idx - 1);
+                        }
                     }
                     cx.notify();
                 });
@@ -740,6 +819,222 @@ impl Render for AppState {
             .child(tb)
             .child(div().flex_1().w_full().overflow_hidden().child(shell))
             .child(theme_ripple_overlay())
+    }
+}
+
+impl AppState {
+    /// The Fluent Settings page, following the gallery's Settings page: app theme, accent colour, backdrop
+    /// material, navigation mode, Fluent motion and an About card. Changes apply live through `FluentTheme`.
+    fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.fluent_theme().clone();
+        let mode_index = match theme.mode {
+            ThemeMode::System => 0,
+            ThemeMode::Light => 1,
+            ThemeMode::Dark => 2,
+        };
+        let backdrop_index = theme.backdrop.index();
+        let top_nav = self.nav_mode == NavPaneMode::Top;
+        let compact_nav = self.nav_mode == NavPaneMode::Compact;
+
+        let view_mode = cx.entity().clone();
+        let view_mode_sel = cx.entity().clone();
+        let view_backdrop = cx.entity().clone();
+        let view_backdrop_sel = cx.entity().clone();
+        let view_top = cx.entity().clone();
+        let view_compact = cx.entity().clone();
+        let view_anim = cx.entity().clone();
+
+        let accents: [(&str, Option<Hsla>); 6] = [
+            ("Fluent Blue", None),
+            ("Teal", Some(rgb_bytes(0x03, 0x83, 0x87))),
+            ("Forest", Some(rgb_bytes(0x10, 0x7C, 0x10))),
+            ("Plum", Some(rgb_bytes(0x88, 0x17, 0x98))),
+            ("Amber", Some(rgb_bytes(0xCA, 0x50, 0x10))),
+            ("Crimson", Some(rgb_bytes(0xC4, 0x2B, 0x1C))),
+        ];
+        let mut accent_row = div().flex().flex_wrap().gap(px(8.0));
+        for (idx, (name, color)) in accents.into_iter().enumerate() {
+            let view = cx.entity().clone();
+            accent_row = accent_row.child(
+                button(format!("handfree-accent-{idx}"), name)
+                    .style(if theme.custom_accent == color {
+                        ButtonStyle::Accent
+                    } else {
+                        ButtonStyle::Default
+                    })
+                    .on_click(move |_, cx| {
+                        FluentTheme::set_accent(color, cx);
+                        view.update(cx, |_, cx| cx.notify());
+                    }),
+            );
+        }
+        let theme_card = card()
+            .child(fluent_text("App theme").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                fluent_text(format!(
+                    "Current resolved appearance: {}",
+                    if theme.is_dark() { "Dark" } else { "Light" }
+                ))
+                .size(13.0)
+                .secondary(),
+            )
+            .child(
+                combo_box(
+                    "handfree-theme-mode",
+                    ["Use system setting", "Light", "Dark"],
+                )
+                .width(220.0)
+                .selected(Some(mode_index))
+                .open(self.theme_open)
+                .on_toggle(move |open, _, cx| {
+                    view_mode.update(cx, |app, cx| {
+                        app.theme_open = open;
+                        if open {
+                            app.backdrop_open = false;
+                        }
+                        cx.notify();
+                    });
+                })
+                .on_select(move |index, window, cx| {
+                    let mode = match index {
+                        1 => ThemeMode::Light,
+                        2 => ThemeMode::Dark,
+                        _ => ThemeMode::System,
+                    };
+                    let origin = window.mouse_position();
+                    FluentTheme::set_mode_with_ripple(mode, origin, window, cx);
+                    view_mode_sel.update(cx, |app, cx| {
+                        app.theme_open = false;
+                        cx.notify();
+                    });
+                }),
+            );
+
+        let accent_card = card()
+            .child(fluent_text("Accent color").style(TypeStyle::BodyStrong).size(15.0))
+            .child(accent_row);
+        let backdrop_card = card()
+            .child(fluent_text("Window backdrop material").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                combo_box(
+                    "handfree-backdrop",
+                    ["None (Solid)", "Mica", "Mica Alt", "Acrylic", "Acrylic Thin"],
+                )
+                .width(220.0)
+                .selected(Some(backdrop_index))
+                .open(self.backdrop_open)
+                .on_toggle(move |open, _, cx| {
+                    view_backdrop.update(cx, |app, cx| {
+                        app.backdrop_open = open;
+                        if open {
+                            app.theme_open = false;
+                        }
+                        cx.notify();
+                    });
+                })
+                .on_select(move |index, window, cx| {
+                    FluentTheme::set_backdrop(Backdrop::from_index(index), window, cx);
+                    view_backdrop_sel.update(cx, |app, cx| {
+                        app.backdrop_open = false;
+                        cx.notify();
+                    });
+                }),
+            );
+        let motion_card = card()
+            .child(fluent_text("Navigation & motion").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(20.0))
+                    .child(
+                        checkbox("handfree-top-nav", "Top navigation")
+                            .checked(top_nav)
+                            .on_change(move |value, _, cx| {
+                                view_top.update(cx, |app, cx| {
+                                    app.nav_mode = if value {
+                                        NavPaneMode::Top
+                                    } else {
+                                        NavPaneMode::Auto
+                                    };
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        checkbox("handfree-compact-nav", "Compact left pane")
+                            .checked(compact_nav)
+                            .on_change(move |value, _, cx| {
+                                view_compact.update(cx, |app, cx| {
+                                    app.nav_mode = if value {
+                                        NavPaneMode::Compact
+                                    } else {
+                                        NavPaneMode::Auto
+                                    };
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        checkbox(
+                            "handfree-motion",
+                            "Enable Fluent motion",
+                        )
+                        .checked(theme.animations_enabled)
+                        .on_change(move |value, _, cx| {
+                            FluentTheme::set_animations_enabled(value, cx);
+                            view_anim.update(cx, |_, cx| cx.notify());
+                        }),
+                    ),
+            );
+        let about_card = card()
+            .child(fluent_text("About").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                fluent_text(format!(
+                    "handfree {} — Rust port of Microsoft FreeHand, with Fluent Design components on GPUI (gpui-fast).",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .size(13.0)
+                .secondary(),
+            );
+        let page = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .p(px(28.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(fluent_text("Settings").style(TypeStyle::Title).size(28.0))
+                    .child(
+                        fluent_text(
+                            "Appearance, navigation shell, and session files shared with the terminal and page.",
+                        )
+                        .size(13.0)
+                        .secondary(),
+                    ),
+            )
+            .child(theme_card)
+            .child(accent_card)
+            .child(backdrop_card)
+            .child(motion_card)
+            .child(about_card);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                scroll_viewer("handfree-settings-scroll")
+                    .flex_1()
+                    .child(page),
+            )
+            .into_any_element()
     }
 }
 
