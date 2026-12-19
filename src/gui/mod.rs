@@ -4,18 +4,20 @@
 //! This is the first (chat) milestone: Fluent theme + title bar + navigation sidebar of sessions, the live
 //! conversation log (streamed from `Controller::listen()`), and a composer box. It is compiled only with
 //! `--features gui`; the default single binary does not link GPUI or the component library.
+mod md;
+
 use crate::control::Controller;
 use crate::session;
 use fluent_gpui_components::{
-    ActiveFluentTheme, Backdrop, ButtonStyle, FluentTheme, InfoBarSeverity, NavItem, NavPaneMode,
-    NavigationView, TextInputState, ThemeMode, UI_FONT_FAMILY, button, expander, icon_button,
-    info_bar, navigation_view, progress_bar, scroll_viewer, text_box, theme_ripple_overlay,
-    title_bar,
+    ActiveFluentTheme, Backdrop, ButtonStyle, FluentTheme, FluentThemeColors, InfoBarSeverity,
+    NavItem, NavPaneMode, NavigationView, TextInputState, ThemeMode, UI_FONT_FAMILY, button,
+    copy_button, expander, icon_button, info_bar, navigation_view, progress_bar, scroll_viewer,
+    text_box, theme_ripple_overlay, title_bar,
 };
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, Focusable, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    div, px, size,
+    AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, IntoElement,
+    ParentElement, Render, ScrollHandle, SharedString, Styled, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, px, size,
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -537,17 +539,39 @@ impl Render for AppState {
                 Role::Tool => ("Bash", text_secondary),
                 Role::System => ("Session", text_tertiary),
             };
-            let text = div()
+            let assistant = message.role == Role::Assistant;
+            let body = if assistant {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .children(render_markdown(&message.text, ink, colors))
+            } else {
+                div()
+                    .w_full()
+                    .whitespace_normal()
+                    .text_size(px(14.0))
+                    .text_color(ink)
+                    .child(SharedString::from(message.text.clone()))
+            };
+            let mut head = div()
                 .w_full()
-                .whitespace_normal()
-                .text_size(px(14.0))
-                .text_color(ink)
-                .child(SharedString::from(message.text.clone()));
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_xs().text_color(text_tertiary).child(label));
+            if assistant && !message.text.is_empty() {
+                head = head.child(copy_button(
+                    ("handfree-copy", index),
+                    message.text.clone(),
+                ));
+            }
             let card = match message.role {
                 Role::Tool | Role::Thought => div().w_full().child(
                     expander(("handfree-msg", index), label)
                         .expanded(message.role == Role::Tool)
-                        .child(text),
+                        .child(body),
                 ),
                 Role::User => div()
                     .w_full()
@@ -557,15 +581,15 @@ impl Render for AppState {
                     .bg(card_bg)
                     .rounded(px(8.0))
                     .p(px(12.0))
-                    .child(div().text_xs().text_color(text_tertiary).child(label))
-                    .child(text),
+                    .child(head)
+                    .child(body),
                 _ => div()
                     .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(div().text_xs().text_color(text_tertiary).child(label))
-                    .child(text),
+                    .child(head)
+                    .child(body),
             };
             list = list.child(card);
         }
@@ -717,6 +741,90 @@ impl Render for AppState {
             .child(div().flex_1().w_full().overflow_hidden().child(shell))
             .child(theme_ripple_overlay())
     }
+}
+
+/// Display blocks of a Markdown reply as Fluent text/card elements: code blocks get a tinted rounded panel,
+/// quotes an accent bar, tables a tinted grid of text rows.
+fn render_markdown(source: &str, ink: Hsla, colors: &FluentThemeColors) -> Vec<AnyElement> {
+    md::blocks(source)
+        .into_iter()
+        .map(|block| match block {
+            md::Block::Heading(level, text) => div()
+                .w_full()
+                .whitespace_normal()
+                .text_color(ink)
+                .text_size(px(match level {
+                    1 => 20.0,
+                    2 => 17.0,
+                    _ => 15.0,
+                }))
+                .child(SharedString::from(text))
+                .into_any_element(),
+            md::Block::Paragraph(text) => div()
+                .w_full()
+                .whitespace_normal()
+                .text_color(ink)
+                .text_size(px(14.0))
+                .child(SharedString::from(text))
+                .into_any_element(),
+            md::Block::Code(code) => div()
+                .w_full()
+                .whitespace_normal()
+                .font_family("Consolas")
+                .text_color(ink)
+                .text_size(px(13.0))
+                .bg(colors.ctrl_fill_tertiary)
+                .rounded(px(6.0))
+                .p(px(10.0))
+                .child(SharedString::from(code))
+                .into_any_element(),
+            md::Block::Quote(text) => div()
+                .w_full()
+                .whitespace_normal()
+                .text_color(colors.text_secondary)
+                .text_size(px(14.0))
+                .pl(px(10.0))
+                .border_l_1()
+                .border_color(colors.accent_default)
+                .child(SharedString::from(text))
+                .into_any_element(),
+            md::Block::List(items) => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(items.into_iter().map(|item| {
+                    div()
+                        .w_full()
+                        .whitespace_normal()
+                        .text_color(ink)
+                        .text_size(px(14.0))
+                        .child(SharedString::from(format!("• {item}")))
+                }))
+                .into_any_element(),
+            md::Block::Table(rows) => div()
+                .w_full()
+                .whitespace_normal()
+                .text_color(ink)
+                .text_size(px(13.0))
+                .bg(colors.subtle_fill_secondary)
+                .rounded(px(6.0))
+                .p(px(8.0))
+                .child(SharedString::from(
+                    rows.iter()
+                        .map(|row| row.join("  │  "))
+                        .collect::<Vec<_>>()
+                        .join("
+"),
+                ))
+                .into_any_element(),
+            md::Block::Rule => div()
+                .w_full()
+                .h(px(1.0))
+                .bg(colors.divider_stroke_default)
+                .into_any_element(),
+        })
+        .collect()
 }
 
 fn status_severity(status: &str) -> InfoBarSeverity {
