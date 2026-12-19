@@ -189,7 +189,9 @@ fn multiple_links(path: &Path, _info: &fs::Metadata) -> bool {
 /// hard link created between the metadata check and the open is refused rather than written through.
 fn write_direct(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // Do not truncate on open: a hard link added between the metadata check and here must be refused before a
+    // single byte of the existing file is lost. Truncate only after the opened file passes every check.
+    options.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -215,6 +217,8 @@ fn write_direct(path: &Path, data: &[u8]) -> std::io::Result<()> {
             "the file gained another hard link while it was being written",
         ));
     }
+    // Every check passed; now it is safe to discard the old contents.
+    file.set_len(0)?;
     file.write_all(data)
 }
 
