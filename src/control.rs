@@ -2987,12 +2987,15 @@ impl HistoryIndex {
             }
             if prev.0 < len {
                 seek_from = prev.0;
-            } else {
-                st.turns.clear();
-                st.tail.clear();
-                st.lines = 0;
-                st.images = 0;
             }
+        }
+        // Reading from the start (a first call, a rewrite, or a previous half-written record that was never
+        // cached) rebuilds the index from nothing; otherwise only the appended bytes are parsed.
+        if seek_from == 0 {
+            st.turns.clear();
+            st.tail.clear();
+            st.lines = 0;
+            st.images = 0;
         }
         reader.seek(SeekFrom::Start(seek_from))?;
         st.stamp = None;
