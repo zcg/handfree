@@ -78,6 +78,14 @@ pub trait Host {
     fn expand_pastes(&self, text: &str) -> String;
     /// What ↑ brings back of a sent message.
     fn for_history(&self, text: &str) -> String;
+    /// Whether the terminal should be asked for its background (OSC 11) before the next draw.
+    fn take_theme_probe(&mut self) -> bool {
+        false
+    }
+    /// The terminal answered whether its background is light; true when the palette changed.
+    fn report_terminal_theme(&mut self, _light: bool) -> bool {
+        false
+    }
     /// Draw the log again at a new width.
     fn reflow(&mut self, width: usize);
 }
@@ -144,6 +152,8 @@ pub struct Interactive {
     context_estimate: Option<(f64, i64)>,
     theme: &'static str,
     theme_setting: String,
+    /// Set when the next read should ask the terminal for its background (auto theme chosen or first open).
+    theme_probe: bool,
     mouse: bool,
     bar_kind: meter::Kind,
     vim: bool,
@@ -236,6 +246,7 @@ impl Interactive {
             files: Vec::new(),
             context_estimate: None,
             theme,
+            theme_probe: theme_setting == "auto",
             theme_setting,
             mouse: settings
                 .get("mouse")
@@ -1455,6 +1466,7 @@ impl Interactive {
                 ) {
                     self.theme_setting = names[i].to_string();
                     self.theme = style::detect(Some(&self.theme_setting), None);
+                    self.theme_probe = self.theme_setting == "auto";
                     let _ = settings::save_setting("theme", json!(names[i]));
                     Self::say(
                         &mut area.log,
@@ -2885,6 +2897,9 @@ impl Interactive {
         area.width = width as usize;
         area.height = height as usize;
         area.bar_kind = this.bar_kind;
+        // Ask the terminal for its background before the banner is drawn, so an auto theme picks the right
+        // palette for the first frame instead of leaving old colours in the log.
+        area.probe_theme_now();
         this.banner(&mut area.log);
         // A session opened by id — `handfree resume`, `--resume`, `-c` — arrives with its transcript loaded,
         // and the screen used to show only the banner: the conversation was there for the model and nowhere
@@ -3318,6 +3333,25 @@ impl Host for Interactive {
 
     fn mouse_capture(&self) -> bool {
         self.mouse
+    }
+
+    fn take_theme_probe(&mut self) -> bool {
+        let take = self.theme_setting == "auto" && self.theme_probe;
+        self.theme_probe = false;
+        take
+    }
+
+    fn report_terminal_theme(&mut self, light: bool) -> bool {
+        if self.theme_setting != "auto" {
+            return false;
+        }
+        let theme = if light { "light" } else { "dark" };
+        if self.theme == theme {
+            false
+        } else {
+            self.theme = theme;
+            true
+        }
     }
 
     fn expand_pastes(&self, text: &str) -> String {

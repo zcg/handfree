@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 pub mod ansi;
 pub mod host;
 pub mod markdown;
+pub mod theme_probe;
 
 /// Set while the interface owns the terminal, so a panic is reported without tearing the screen down.
 static TUI_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2023,6 +2024,8 @@ pub struct InputArea<'a> {
     /// Where the box was drawn, as (first screen row, first row of its text, rows shown). `None` before the first
     /// frame.
     input_drawn: Option<(usize, usize, usize)>,
+    /// Watches for the terminal's OSC 11 background reply without letting it reach the input.
+    probe: theme_probe::Probe,
     /// What the key that ended the read returned.
     done: Option<Read>,
 }
@@ -2070,6 +2073,7 @@ impl<'a> InputArea<'a> {
             sel: None,
             input_drawn: None,
             bar_drawn: None,
+            probe: theme_probe::Probe::default(),
             done: None,
         }
     }
@@ -2651,6 +2655,40 @@ impl<'a> InputArea<'a> {
 impl<'a> InputArea<'a> {
     /// Read one message: draws the screen, takes the keys, and returns what ended it. The host's turn runs in a
     /// thread of its own meanwhile, so what it prints goes to the log while this waits.
+    /// Ask the terminal for its background (OSC 11) when the theme is `auto`, before drawing, so the first frame
+    /// already has the right palette. Any keys typed while the reply is awaited stay queued in the probe.
+    fn probe_theme_now(&mut self) {
+        if !self.host.take_theme_probe() {
+            return;
+        }
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return;
+        }
+        let mut out = std::io::stdout().lock();
+        if out.write_all(theme_probe::QUERY).and_then(|_| out.flush()).is_err() {
+            return;
+        }
+        self.probe.arm();
+        let deadline = Instant::now() + Duration::from_millis(220);
+        while self.probe.waiting() && Instant::now() < deadline {
+            self.probe.tick();
+            if !self.probe.waiting() {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if event::poll(left.min(Duration::from_millis(20))).unwrap_or(false)
+                && let Ok(ev) = event::read()
+            {
+                self.probe.feed(ev);
+            }
+        }
+        self.probe.tick();
+        if let Some(light) = self.probe.take_detected() {
+            self.host.report_terminal_theme(light);
+        }
+    }
+
     pub fn read(&mut self, prefill: &str) -> Read {
         klog(&format!(
             "READ prefill_bytes={} prefill={}",
@@ -2667,6 +2705,7 @@ impl<'a> InputArea<'a> {
             self.end_find();
         }
         self.log.offset = 0; // back to the newest output
+        self.probe_theme_now();
         if let Some(why) = draw_guarded(&mut || self.draw()) {
             self.flash(&format!("a frame could not be drawn: {why}"), 6.0);
         }
@@ -2705,16 +2744,29 @@ impl<'a> InputArea<'a> {
             // was waiting: a mouse report this interface ignores — `Moved` — is not a reason to redraw the screen,
             // and treating it as one drew a frame for every pixel of pointer movement a terminal reported.
             let mut moved = returned;
+            self.probe.tick();
+            while self.done.is_none() && self.probe.has_ready() {
+                if self.step() {
+                    moved = true;
+                }
+            }
             if event::poll(every).unwrap_or(false) {
                 moved |= self.step();
             }
-            while self.done.is_none() && event::poll(Duration::ZERO).unwrap_or(false) {
+            while self.done.is_none()
+                && (self.probe.has_ready() || event::poll(Duration::ZERO).unwrap_or(false))
+            {
                 if self.step() {
                     moved = true;
                 }
                 if self.done.is_some() {
                     break;
                 }
+            }
+            if let Some(light) = self.probe.take_detected()
+                && self.host.report_terminal_theme(light)
+            {
+                moved = true;
             }
             // A paste the console is typing as keys has no end marker: it ends when it goes quiet.
             if self.finish_paste(Instant::now()) {
@@ -2915,7 +2967,14 @@ impl<'a> InputArea<'a> {
 
     /// Take one terminal event and act on it.
     fn step(&mut self) -> bool {
-        let Ok(ev) = event::read() else { return false };
+        let ev = if let Some(ev) = self.probe.pop_ready() {
+            ev
+        } else {
+            let Ok(ev) = event::read() else { return false };
+            self.probe.feed(ev);
+            let Some(ev) = self.probe.pop_ready() else { return false };
+            ev
+        };
         match ev {
             Event::Resize(w, h) => {
                 self.width = w as usize;
