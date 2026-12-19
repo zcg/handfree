@@ -2026,6 +2026,10 @@ pub struct InputArea<'a> {
     input_drawn: Option<(usize, usize, usize)>,
     /// Watches for the terminal's OSC 11 background reply without letting it reach the input.
     probe: theme_probe::Probe,
+    /// The bytes each screen row was last painted with, so an unchanged row is not written again.
+    row_cache: Vec<Vec<u8>>,
+    /// Paint every row on the next frame: first frame, resize, Ctrl-L, or a scrollbar appearing or going.
+    full_paint: bool,
     /// What the key that ended the read returned.
     done: Option<Read>,
 }
@@ -2074,6 +2078,8 @@ impl<'a> InputArea<'a> {
             input_drawn: None,
             bar_drawn: None,
             probe: theme_probe::Probe::default(),
+            row_cache: Vec::new(),
+            full_paint: true,
             done: None,
         }
     }
@@ -2981,6 +2987,8 @@ impl<'a> InputArea<'a> {
                 self.height = h as usize;
                 self.log.rewrap(self.width);
                 self.host.reflow(self.width);
+                self.full_paint = true;
+                self.bar_drawn = None;
                 true
             }
             Event::Paste(data) => {
@@ -3145,7 +3153,8 @@ impl<'a> InputArea<'a> {
                 return true;
             }
             KeyCode::Char('l') if ctrl => {
-                self.bar_drawn = None; // whatever drew over the screen is drawn again, the bar too
+                self.full_paint = true; // whatever drew over the screen is drawn again, the bar too
+                self.bar_drawn = None;
                 return true;
             }
             KeyCode::Char('o') if ctrl => {
@@ -4074,6 +4083,8 @@ impl<'a> InputArea<'a> {
                 self.width = w;
                 self.height = h;
                 self.log.rewrap(w);
+                self.full_paint = true;
+                self.bar_drawn = None;
             }
         }
         if self.slam.as_ref().is_some_and(|s| s.done()) {
@@ -4105,6 +4116,16 @@ impl<'a> InputArea<'a> {
         // row's clear reaches the bar.
         let shown = log.len();
         let (at, len) = thumb(self.log.total, shown, self.log.offset);
+        // A bar appearing takes the last column away from the rows (and going gives it back): every row has to
+        // be written again with the new width. A full repaint also redraws a still bar's column.
+        let had_bar = self.bar_drawn.is_some();
+        if had_bar != (len > 0) {
+            self.full_paint = true;
+            self.bar_drawn = None;
+        }
+        if self.full_paint {
+            self.bar_drawn = None;
+        }
         let text_width = if len > 0 {
             self.width.saturating_sub(1).max(1)
         } else {
@@ -4112,14 +4133,14 @@ impl<'a> InputArea<'a> {
         };
         let mut row = 0;
         for line in &log {
-            self.put_width(&mut out, row, line, text_width);
+            self.emit_width(&mut out, row, line, text_width);
             row += 1;
         }
         // The rows the log does not fill are cleared, so the block stays at the bottom of the screen. Left unpadded
         // it floated directly under the last line, while \`input_top\` still reserved its rows at the bottom: a click
         // in the box was then taken for a click in the log, and the wheel over the box scrolled the log.
         while row < log_height {
-            self.put_width(&mut out, row, &Line::new(), text_width);
+            self.emit_width(&mut out, row, &Line::new(), text_width);
             row += 1;
         }
         // A scrollbar down the right edge of the pane, so it can be seen whether there is more above or below,
@@ -4138,10 +4159,11 @@ impl<'a> InputArea<'a> {
                 self.put_at(&mut out, r, self.width.saturating_sub(1), &bar);
             }
         }
-        let rule = |shell: bool| {
+        let width = self.width;
+        let rule = move |shell: bool| {
             let mut line = Line::new();
             line.add(
-                &"─".repeat(self.width),
+                &"─".repeat(width),
                 Style::fg(if shell { p.shell } else { p.rule }),
             );
             line
@@ -4150,23 +4172,23 @@ impl<'a> InputArea<'a> {
         if self.host.busy() {
             let mut line = Line::new();
             line.add(" ┆", Style::fg(p.rule));
-            self.put(&mut out, row, &line);
+            self.emit(&mut out, row, &line);
             row += 1;
         }
         if self.slam.is_some() {
             for line in self.stage_lines() {
-                self.put(&mut out, row, &line);
+                self.emit(&mut out, row, &line);
                 row += 1;
             }
         } else if self.host.busy() {
             for line in self.host.activity(&self.log) {
-                self.put(&mut out, row, &line);
+                self.emit(&mut out, row, &line);
                 row += 1;
             }
-            self.put(&mut out, row, &Line::new());
+            self.emit(&mut out, row, &Line::new());
             row += 1;
         }
-        self.put(&mut out, row, &rule(shell));
+        self.emit(&mut out, row, &rule(shell));
         row += 1;
         let finding = self.finding.is_some();
         let mut cursor_row = row;
@@ -4183,7 +4205,7 @@ impl<'a> InputArea<'a> {
             );
             line.add("search: ", Style::fg(p.dim));
             line.add(&self.find, Style::default());
-            self.put(&mut out, row, &line);
+            self.emit(&mut out, row, &line);
             row += 1;
         } else {
             let (lines, cursor_at, col) = self.input_layout();
@@ -4196,7 +4218,7 @@ impl<'a> InputArea<'a> {
             // at the layout would put the box somewhere the pointer is not.
             self.input_drawn = Some((row, first, visible));
             for (i, line) in lines.iter().skip(first).take(visible).enumerate() {
-                self.put(&mut out, row, line);
+                self.emit(&mut out, row, line);
                 if first + i == cursor_at {
                     cursor_row = row;
                 }
@@ -4205,25 +4227,25 @@ impl<'a> InputArea<'a> {
             input_col = Some(col);
             cursor_row = cursor_row.min(self.height.saturating_sub(1));
         }
-        self.put(&mut out, row, &rule(shell));
+        self.emit(&mut out, row, &rule(shell));
         row += 1;
         if self.menu_visible() {
             for line in self.menu_lines() {
-                self.put(&mut out, row, &line);
+                self.emit(&mut out, row, &line);
                 row += 1;
             }
         } else if self.help {
             for line in self.help_lines() {
-                self.put(&mut out, row, &line);
+                self.emit(&mut out, row, &line);
                 row += 1;
             }
         } else {
             let line = self.footer_line();
-            self.put(&mut out, row, &line);
+            self.emit(&mut out, row, &line);
             row += 1;
         }
         while row < self.height {
-            self.put(&mut out, row, &Line::new());
+            self.emit(&mut out, row, &Line::new());
             row += 1;
         }
         let col = if finding {
@@ -4237,6 +4259,8 @@ impl<'a> InputArea<'a> {
             cursor::Show
         );
         let _ = queue!(out, terminal::EndSynchronizedUpdate);
+        self.full_paint = false;
+        self.row_cache.truncate(self.height);
         out
     }
 
@@ -4287,6 +4311,30 @@ impl<'a> InputArea<'a> {
 
     fn put(&self, out: &mut impl Write, row: usize, line: &Line) {
         self.put_width(out, row, line, self.width);
+    }
+
+    /// Render one row and hand it to the frame only when it differs from what that row already shows.
+    fn emit(&mut self, out: &mut Vec<u8>, row: usize, line: &Line) {
+        let mut buf = Vec::new();
+        self.put(&mut buf, row, line);
+        self.commit_row(out, row, buf);
+    }
+
+    /// Render one row cut to `width` cells and hand it to the frame only when it changed.
+    fn emit_width(&mut self, out: &mut Vec<u8>, row: usize, line: &Line, width: usize) {
+        let mut buf = Vec::new();
+        self.put_width(&mut buf, row, line, width);
+        self.commit_row(out, row, buf);
+    }
+
+    fn commit_row(&mut self, out: &mut Vec<u8>, row: usize, bytes: Vec<u8>) {
+        if self.full_paint || self.row_cache.get(row) != Some(&bytes) {
+            out.extend_from_slice(&bytes);
+            if self.row_cache.len() <= row {
+                self.row_cache.resize(row + 1, Vec::new());
+            }
+            self.row_cache[row] = bytes;
+        }
     }
 }
 
@@ -5303,6 +5351,40 @@ mod frame_tests {
             text.contains("first line of the log"),
             "the log is in the frame"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Only the rows that changed are written: an idle second frame carries the update envelope and nothing else,
+    /// and a new log line paints that one row without repainting the line above it.
+    #[test]
+    fn unchanged_rows_are_not_written_twice() {
+        let tmp = std::env::temp_dir().join(format!("handfree-diff-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = Idle {
+            busy: false,
+            interrupted: false,
+        };
+        let mut log = ScreenLog::new();
+        log.rewrap(80);
+        log.write("first line of the log");
+        let mut area = InputArea::new(
+            &mut host,
+            Vec::new(),
+            FileIndex::new(&tmp),
+            crate::inputs::ProjectHistory::new(&tmp, &tmp),
+            log,
+        );
+        area.width = 80;
+        area.height = 24;
+        let first = String::from_utf8(area.frame()).expect("text frame");
+        assert!(first.contains("first line of the log"));
+        let second = String::from_utf8(area.frame()).expect("text frame");
+        assert!(!second.contains("first line of the log"), "unchanged row skipped");
+        assert!(second.len() * 4 < first.len(), "diff frame is small: {} vs {}", second.len(), first.len());
+        area.log.write("\nsecond line of the log");
+        let third = String::from_utf8(area.frame()).expect("text frame");
+        assert!(third.contains("second line of the log"));
+        assert!(!third.contains("first line of the log"), "first row stays skipped");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
