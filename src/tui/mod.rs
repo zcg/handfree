@@ -2718,6 +2718,7 @@ impl<'a> InputArea<'a> {
             self.flash(&format!("a frame could not be drawn: {why}"), 6.0);
         }
         let mut drawn = (self.log.count(), self.log.last_len());
+        let mut power_busy: Option<bool> = None;
         loop {
             if let Some(done) = self.done.take() {
                 return done;
@@ -2752,6 +2753,14 @@ impl<'a> InputArea<'a> {
             // was waiting: a mouse report this interface ignores — `Moved` — is not a reason to redraw the screen,
             // and treating it as one drew a frame for every pixel of pointer movement a terminal reported.
             let mut moved = returned;
+            let working = self.host.busy();
+            if power_busy != Some(working) {
+                power_busy = Some(working);
+                if let Some(notice) = self.host.sync_power(working) {
+                    self.flash(&notice, 4.0);
+                    moved = true;
+                }
+            }
             self.probe.tick();
             while self.done.is_none() && self.probe.has_ready() {
                 if self.step() {

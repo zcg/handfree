@@ -86,6 +86,10 @@ pub trait Host {
     fn report_terminal_theme(&mut self, _light: bool) -> bool {
         false
     }
+    /// Apply `/prevent-sleep` for the current busy state; a failure is returned once for the interface to show.
+    fn sync_power(&mut self, _working: bool) -> Option<String> {
+        None
+    }
     /// Draw the log again at a new width.
     fn reflow(&mut self, width: usize);
 }
@@ -154,6 +158,8 @@ pub struct Interactive {
     theme_setting: String,
     /// Set when the next read should ask the terminal for its background (auto theme chosen or first open).
     theme_probe: bool,
+    /// Optional system sleep inhibitor controlled by `/prevent-sleep`.
+    power: crate::power::PreventSleep,
     mouse: bool,
     bar_kind: meter::Kind,
     vim: bool,
@@ -267,6 +273,7 @@ impl Interactive {
             theme,
             theme_probe: theme_setting == "auto",
             theme_setting,
+            power: crate::power::PreventSleep::load(),
             mouse: settings
                 .get("mouse")
                 .and_then(Value::as_bool)
@@ -1445,6 +1452,21 @@ impl Interactive {
                     false,
                 ) {
                     self.set_config(area, "reasoning_effort", json!(levels[i]));
+                }
+            }
+            "/prevent-sleep" => {
+                let p = self.palette();
+                match self.power.command(rest) {
+                    Ok(message) => match self.power.update(self.busy()) {
+                        Ok(()) => Self::say(&mut area.log, p, &message, "dim"),
+                        Err(e) => Self::say(
+                            &mut area.log,
+                            p,
+                            &format!("Cannot prevent sleep: {e}"),
+                            "warn",
+                        ),
+                    },
+                    Err(e) => Self::say(&mut area.log, p, &e, "warn"),
                 }
             }
             "/thinking" => {
@@ -3373,6 +3395,13 @@ impl Host for Interactive {
         }
     }
 
+    fn sync_power(&mut self, working: bool) -> Option<String> {
+        self.power
+            .update(working)
+            .err()
+            .map(|e| format!("Cannot prevent sleep: {e}"))
+    }
+
     fn expand_pastes(&self, text: &str) -> String {
         let mut text = text.to_string();
         for (n, body) in &self.pastes {
@@ -3439,6 +3468,10 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("/theme", "dark or light colours, or auto (the terminal's)"),
             ("/vim", "vim keys in the input, or back to the usual ones"),
             (
+                "/prevent-sleep",
+                "keep the machine awake: off, while working, or always",
+            ),
+            (
                 "/mouse",
                 "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)",
             ),
@@ -3471,6 +3504,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("/theme", "dark or light colours, or auto (the terminal's)"),
     ("/vim", "vim keys in the input, or back to the usual ones"),
+    (
+        "/prevent-sleep",
+        "keep the machine awake: off, while working, or always",
+    ),
     (
         "/mouse",
         "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)",
@@ -3507,7 +3544,7 @@ const COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Commands that are answered while the model works.
-const BUSY_OK: [&str; 6] = ["/help", "/status", "/usage", "/theme", "/vim", "/mouse"];
+const BUSY_OK: [&str; 7] = ["/help", "/status", "/usage", "/theme", "/vim", "/mouse", "/prevent-sleep"];
 /// The words other coding agents use for these, so that habit does not end in "no command"; not in the menu.
 const ALIASES: &[(&str, &str)] = &[
     ("/exit", "/quit"),

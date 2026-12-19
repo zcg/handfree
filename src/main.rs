@@ -34,6 +34,7 @@ mod meter;
 mod models;
 mod net;
 mod platform;
+mod power;
 mod pricing;
 mod progress;
 mod providers;
