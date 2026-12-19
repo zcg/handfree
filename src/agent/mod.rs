@@ -3796,8 +3796,7 @@ mod busy_tests {
         fs::write(root.join("log").join("outputs").join("t007_c1.txt"), b"out").unwrap();
         fs::write(
             root.join("log").join("journal.jsonl"),
-            "{\"turn\":7,\"kind\":\"user\"}
-",
+            "{\"turn\":7,\"kind\":\"user\"}\n",
         )
         .unwrap();
         // A transcript with content but no cost counter.
