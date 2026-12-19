@@ -88,7 +88,9 @@ impl std::fmt::Display for HttpFail {
 pub fn http_agent(timeout: Duration) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .user_agent(crate::agent::USER_AGENT)
-        .proxy(None)
+        // Sign-in/refresh/revocation must reach the same proxy the shell would use. ureq 2 read the environment
+        // with try_proxy_from_env(true); ureq 3 needs it asked for explicitly, or the agent has no proxy at all.
+        .proxy(ureq::Proxy::try_from_env())
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .tls_config(crate::net::ureq_tls())
