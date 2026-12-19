@@ -1822,8 +1822,14 @@ impl Agent {
             return Err(Stop::Cancelled);
         }
         let text = format!("{}{summary}{}", compaction::PREFIX, compaction::SUFFIX);
+        let mut kept = prepared.kept.clone();
+        if self.provider == ProviderKind::Anthropic {
+            // Thinking is bound to the old prefix. Strip it only on copies: the archive and rollback need the
+            // original transcript untouched.
+            self.provider.strip_reasoning(&mut kept);
+        }
         let mut replacement = vec![self.provider.user_text(&text)];
-        replacement.extend(prepared.kept.iter().cloned());
+        replacement.extend(kept);
         if summary.is_empty()
             || compaction::estimate_items(&replacement) >= compaction::estimate_items(&original)
         {
