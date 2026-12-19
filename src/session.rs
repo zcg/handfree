@@ -660,6 +660,10 @@ pub fn context_block(cwd: &Path, project: bool, configured_shell: Option<&str>) 
 /// The marker a trashed session carries: `gc` measures a session's time in the trash from it.
 pub const TRASHED_AT: &str = ".trashed-at";
 
+/// The transient marker written while a session is being moved to trash. `session_lock` refuses turns while it is
+/// present; it is removed once the move finishes (unlike `TRASHED_AT`, which stays in the trash for `gc`).
+pub const TRASHING: &str = ".trashing";
+
 /// Take a session out of every list by moving it to trash/ under FreeHand's home (as the web's delete does): not
 /// deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere.
 pub fn trash(d: &Path) -> Result<PathBuf, String> {
@@ -686,21 +690,34 @@ pub fn trash(d: &Path) -> Result<PathBuf, String> {
     if target.exists() {
         target = target.with_file_name(format!("{name}-{}", now() as i64));
     }
-    // Write the timestamp before the session becomes visible to gc.
+    // Write the timestamp (which stays with the trashed session for gc's retention check) before the session
+    // becomes visible to gc, and the transient guard that stops a turn starting in the rename gap.
     fs::write(d.join(TRASHED_AT), b"")
         .map_err(|e| format!("cannot write {}/{}: {e}", d.display(), TRASHED_AT))?;
+    if let Err(e) = fs::write(d.join(TRASHING), b"") {
+        let _ = fs::remove_file(d.join(TRASHED_AT));
+        return Err(format!("cannot write {}/{}: {e}", d.display(), TRASHING));
+    }
     // The lock is held by an open file inside the folder. Try the move while it is held first: a turn cannot
     // start between the check and the rename then. If the platform refuses that move, release the lock and retry;
-    // the `.trashed-at` marker still tells a late opener that the session is leaving.
+    // the `.trashing` marker still tells a late opener that the session is leaving.
     let mut moved = fs::rename(d, &target);
     if moved.is_err() {
         drop(_lock);
         moved = fs::rename(d, &target);
     }
-    moved.map_err(|e| format!("cannot move {} to {}: {e}", d.display(), target.display()))?;
-    // The marker only guards the move window. Once the directory is in trash, clear it so a session moved back
-    // by hand can run again, and so gc's age check (which prefers the marker's mtime) still works via directory mtime.
-    let _ = fs::remove_file(target.join(TRASHED_AT));
+    if let Err(e) = moved {
+        // The session stayed where it was: clear both markers so it stays usable.
+        let _ = fs::remove_file(d.join(TRASHING));
+        let _ = fs::remove_file(d.join(TRASHED_AT));
+        return Err(format!(
+            "cannot move {} to {}: {e}",
+            d.display(),
+            target.display()
+        ));
+    }
+    // The move guard only covers the rename window; the timestamp stays in the trash for gc (FreeHand #797/#676).
+    let _ = fs::remove_file(target.join(TRASHING));
     Ok(target)
 }
 
@@ -1037,6 +1054,14 @@ mod tests {
         fs::write(dir.join("session.json"), "{}").unwrap();
         let target = trash(&dir).unwrap();
         assert!(target.join("session.json").is_file());
+        assert!(
+            target.join(TRASHED_AT).is_file(),
+            "the trash timestamp must stay for gc's retention check"
+        );
+        assert!(
+            !target.join(TRASHING).exists(),
+            "the move guard must be cleared after the move"
+        );
         assert!(!dir.exists());
         let _ = fs::remove_dir_all(target.parent().unwrap());
     }

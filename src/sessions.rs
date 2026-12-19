@@ -7,15 +7,15 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-fn confirm(prompt: &str) -> bool {
+/// Reads one answer from stdin: `None` means there was no input at all (EOF), not a "no".
+fn confirm(prompt: &str) -> Option<bool> {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .is_ok_and(|n| n > 0)
-        && line.trim().eq_ignore_ascii_case("y")
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(n) if n > 0 => Some(line.trim().eq_ignore_ascii_case("y")),
+        _ => None,
+    }
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -94,8 +94,15 @@ pub fn run(args: &[String]) -> i32 {
             .map(|s| s.title)
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "untitled".to_string());
-        if !parsed.flag("--yes") && !confirm(&format!("Delete session {name} ({title})? [y/N] ")) {
-            return 1;
+        if !parsed.flag("--yes") {
+            match confirm(&format!("Delete session {name} ({title})? [y/N] ")) {
+                Some(true) => {}
+                Some(false) => return 1,
+                None => {
+                    eprintln!("No answer; nothing was deleted (use -y).");
+                    return 1;
+                }
+            }
         }
         if let Err(e) = remove_session(&crate::home::sessions_dir(), &dir) {
             eprintln!("cannot delete {}: {e}", dir.display());

@@ -371,6 +371,14 @@ fn removing_a_session_removes_its_trace_and_asks_first() {
             && declined.stdout.ends_with("? [y/N] ")
     );
     assert!(s.home().join("sessions").join(&id).exists());
+    let eof = handfree(&s, &["sessions", "rm", &id], &[], "");
+    assert_eq!(eof.code, 1);
+    assert!(
+        eof.stderr.contains("nothing was deleted"),
+        "EOF at the prompt must say nothing was deleted: {}",
+        eof.stderr
+    );
+    assert!(s.home().join("sessions").join(&id).exists());
     let done = handfree(&s, &["sessions", "rm", &id[..15], "-y"], &[], "");
     assert_eq!(done.stdout, format!("Deleted {id}\n"));
     assert!(
