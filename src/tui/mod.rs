@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+pub mod ansi;
 pub mod host;
 pub mod markdown;
 
@@ -496,155 +497,14 @@ impl Line {
     }
 }
 
-/// What a log line's ANSI escapes say, as fragments: prompt_toolkit's `ANSI` reads no OSC, so its words stay.
+/// What a log line's ANSI escapes say, as styled fragments; implemented by the `vte` state machine in `ansi`.
 pub fn parse_ansi(line: &str) -> Line {
-    let line = strip_osc(line);
-    let line = line.rsplit('\r').next().unwrap_or(&line);
-    let mut out = Line::new();
-    let mut style = Style::default();
-    let mut text = String::new();
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\x1b' {
-            text.push(ch);
-            continue;
-        }
-        if chars.peek() != Some(&'[') {
-            continue;
-        }
-        chars.next();
-        let mut code = String::new();
-        while let Some(&c) = chars.peek() {
-            chars.next();
-            if c.is_ascii_digit() || c == ';' || c == ':' {
-                code.push(c);
-            } else {
-                break;
-            }
-        }
-        if !text.is_empty() {
-            out.add(&text, style.clone());
-            text.clear();
-        }
-        let numbers: Vec<&str> = code.split(';').collect();
-        let mut i = 0;
-        while i < numbers.len() {
-            let n = numbers[i];
-            match n {
-                "0" | "" => style = Style::default(),
-                "1" => style.bold = true,
-                "3" => style.italic = true,
-                "4" => style.underline = true,
-                "7" => style.reverse = true,
-                "22" => style.bold = false,
-                "23" => style.italic = false,
-                "24" => style.underline = false,
-                "27" => style.reverse = false,
-                "39" => style.fg = None,
-                "49" => style.bg = None,
-                "38" | "48" => {
-                    // 38;2;r;g;b or 38;5;n
-                    let target = if n == "38" {
-                        &mut style.fg
-                    } else {
-                        &mut style.bg
-                    };
-                    if numbers.get(i + 1) == Some(&"2") && numbers.len() > i + 4 {
-                        let channel = |k: usize| {
-                            numbers
-                                .get(k)
-                                .and_then(|v| v.parse::<u8>().ok())
-                                .unwrap_or(0)
-                        };
-                        *target =
-                            Some(style::hex([channel(i + 2), channel(i + 3), channel(i + 4)]));
-                        i += 4;
-                    } else if numbers.get(i + 1) == Some(&"5") && numbers.len() > i + 2 {
-                        let index = numbers[i + 2].parse::<u8>().unwrap_or(0);
-                        *target = Some(xterm(index));
-                        i += 2;
-                    }
-                }
-                _ => {
-                    if let Ok(index) = n.parse::<u8>() {
-                        if (30..=37).contains(&index) {
-                            style.fg = Some(xterm(index - 30));
-                        } else if (90..=97).contains(&index) {
-                            style.fg = Some(xterm(index - 90 + 8));
-                        } else if (40..=47).contains(&index) {
-                            style.bg = Some(xterm(index - 40));
-                        } else if (100..=107).contains(&index) {
-                            style.bg = Some(xterm(index - 100 + 8));
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if !text.is_empty() {
-        out.add(&text, style);
-    }
-    out
+    ansi::parse_line(line)
 }
 
-/// The 16 colours and the 216-colour cube and greys of a 256-colour index.
-fn xterm(index: u8) -> String {
-    const BASE: [&str; 16] = [
-        "#000000", "#800000", "#008000", "#808000", "#000080", "#800080", "#008080", "#c0c0c0",
-        "#808080", "#ff0000", "#00ff00", "#ffff00", "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
-    ];
-    if index < 16 {
-        return BASE[index as usize].to_string();
-    }
-    if index < 232 {
-        let n = index as u32 - 16;
-        let step = |v: u32| [0, 95, 135, 175, 215, 255][v as usize];
-        return style::hex([step(n / 36), step(n / 6 % 6), step(n % 6)]);
-    }
-    let grey = 8 + (index as u32 - 232) * 10;
-    style::hex([grey as u8, grey as u8, grey as u8])
-}
-
-/// Operating system commands (`ESC ] ... BEL` or `ESC \`) carry no text.
+/// Operating system commands and the other terminal controls carry no text; see `ansi::strip_sequences`.
 fn strip_osc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        // C0 control characters have no printable cell: written raw, BEL rings, BS moves the cursor and CR
-        // rewrites the line. A tab is the one the layout knows how to expand.
-        if ch.is_control() && ch != '\t' && ch != '\x1b' {
-            continue;
-        }
-        if ch != '\x1b' {
-            out.push(ch);
-            continue;
-        }
-        match chars.peek().copied() {
-            // OSC, DCS, SOS, PM and APC run to BEL or ST (ESC backslash): their payload is not text.
-            Some(']' | 'P' | 'X' | '^' | '_') => {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '\x07' {
-                        break;
-                    }
-                    if c == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            // A two- or three-character escape (ESC 7, ESC ( B, ESC ) 0): none of it is text.
-            Some(c) if c != '[' => {
-                chars.next();
-                if matches!(c, '(' | ')' | '*' | '+' | '-' | '.' | '/') {
-                    chars.next();
-                }
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
+    ansi::strip_sequences(text)
 }
 
 /// `text` in lines of at most `width` cells, broken at spaces where there are some: a command the person is

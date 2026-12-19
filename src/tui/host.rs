@@ -3574,60 +3574,10 @@ fn paste_lines(data: &str) -> usize {
     lines
 }
 
-/// Removes terminal escape runs (OSC, CSI, DCS/SOS/PM/APC and their introducers) from a paste. Ordinary text,
-/// including Chinese and Windows paths, is returned byte for byte.
+/// Removes terminal escape runs from a paste; ordinary text, including Chinese and Windows paths, is kept byte
+/// for byte (tabs, line breaks and carriage returns survive for the caller to normalise).
 fn strip_terminal_sequences(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            match chars.peek().copied() {
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\u{7}' {
-                            break;
-                        }
-                        if c == '\u{1b}' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some('P') | Some('Q') | Some('X') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\u{7}' {
-                            break;
-                        }
-                        if c == '\u{1b}' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-        } else if c != '\u{7}' {
-            out.push(c);
-        }
-    }
-    out
+    super::ansi::strip_sequences(text)
 }
 
 /// A user message without the `<context>` block the harness puts in front of the first one: the environment

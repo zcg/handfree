@@ -17,6 +17,9 @@ path = "src/main.rs"
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 libc = "0.2"
 pulldown-cmark = { version = "0.13.6", default-features = false }
+# Terminal control sequences in command output and model text are parsed as data: `vte` is Alacritty's state
+# machine, so private CSI (`ESC[?25l`), OSC/DCS payloads and split sequences never leak characters onto the screen.
+vte = { version = "0.15", default-features = false, features = ["std"] }
 # A picture dropped into the terminal that is larger than the sending budget has to be decoded and re-encoded
 # here, as FreeHand does with Pillow. Pure Rust decoders only, and only the four formats an attachment may be.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
