@@ -1891,9 +1891,10 @@ fn models_reply(cfg: &Map<String, Value>) -> Api<Value> {
     let kind = crate::providers::ProviderKind::parse(Some(&provider))
         .unwrap_or(crate::providers::ProviderKind::Responses);
     let base = config.text_or("api_base", kind.api_base());
-    let token = crate::agent::list_token_for(&config);
-    let (fresh, error) =
-        crate::models::models_now(token.as_deref().unwrap_or(""), &base, &provider);
+    let (fresh, error) = match crate::agent::list_token_for(&config) {
+        Ok(token) => crate::models::models_now(token.as_deref().unwrap_or(""), &base, &provider),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     let mut models = crate::connections::saved_models(cfg).unwrap_or_default();
     for model in &fresh {
         let name = model["slug"]
@@ -2344,19 +2345,19 @@ impl Server {
                 let before = q.get("before").map(String::as_str).unwrap_or("");
                 if matches!(page_mode, Some("recent") | Some("sent")) {
                     // A cursor is "user-index:byte-offset"; validate it before it reaches the index.
-                    let cursor_ok = before.is_empty()
-                        || (before.split_once(':').is_some_and(|(a, b)| {
-                            !a.is_empty()
-                                && a.len() <= 12
-                                && a.bytes().all(|c| c.is_ascii_digit())
-                                && !b.is_empty()
-                                && b.len() <= 20
-                                && b.bytes().all(|c| c.is_ascii_digit())
-                        }));
-                    if !cursor_ok {
+                    let sent_only = page_mode == Some("sent");
+                    let cursor_ok = before.split_once(':').is_some_and(|(a, b)| {
+                        !a.is_empty()
+                            && a.len() <= 12
+                            && a.bytes().all(|c| c.is_ascii_digit())
+                            && !b.is_empty()
+                            && b.len() <= 20
+                            && b.bytes().all(|c| c.is_ascii_digit())
+                    });
+                    // Official #780: a sent-only list always uses a cursor; recent accepts no cursor.
+                    if (sent_only || !before.is_empty()) && !cursor_ok {
                         return Err(ApiError::new(400, "Invalid history cursor."));
                     }
-                    let sent_only = page_mode == Some("sent");
                     if !before.is_empty() || sent_only {
                         // Older pages and the sent-only list are returned without the session's state/ticket.
                         if sent_only {

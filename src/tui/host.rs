@@ -1998,8 +1998,10 @@ impl Interactive {
         let provider = self.agent.cfg.text_or("provider", "openai-responses");
         let kind = ProviderKind::parse(Some(&provider)).unwrap_or(ProviderKind::Responses);
         let base = self.agent.cfg.text_or("api_base", kind.api_base());
-        let token = self.agent.list_token();
-        let (listed, error) = self.picker_models(token.as_deref(), &base, &provider);
+        let (listed, error) = match self.agent.list_token() {
+            Ok(token) => self.picker_models(token.as_deref(), &base, &provider),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         let contexts = crate::settings::models_cache();
         let mut rows: Vec<(String, String)> = vec![(
             current.clone(),
@@ -2249,7 +2251,7 @@ impl Interactive {
         area: &mut InputArea,
         provider: &str,
         base: &str,
-        token: Option<&str>,
+        token: Result<Option<String>, String>,
         saved: &[String],
         current: Option<&str>,
     ) -> Option<String> {
@@ -2260,7 +2262,10 @@ impl Interactive {
         } else {
             base
         };
-        let (listed, error) = self.picker_models(token, base, provider);
+        let (listed, error) = match &token {
+            Ok(token) => self.picker_models(token.as_deref(), base, provider),
+            Err(error) => (Vec::new(), Some(error.clone())),
+        };
         let contexts = crate::settings::models_cache();
         let mut rows: Vec<(String, String)> = Vec::new();
         if let Some(current) = current.filter(|m| !m.is_empty()) {
@@ -2420,15 +2425,15 @@ impl Interactive {
             .to_string();
         let auth = config.get("auth").and_then(Value::as_str).unwrap_or("auto");
         let official = base.trim_end_matches('/') == kind.api_base().trim_end_matches('/');
-        let token = if auth == "chatgpt"
+        let token: Result<Option<String>, String> = if auth == "chatgpt"
             || (auth == "auto"
                 && kind == ProviderKind::Responses
                 && official
                 && crate::auth::Store::new().has_login())
         {
-            crate::auth::Store::new().access_token(false).ok()
+            Ok(crate::auth::Store::new().access_token(false).ok())
         } else {
-            crate::auth::api_key(&env)
+            crate::auth::request_key(&env).map_err(|e| e.to_string())
         };
         let saved: Vec<String> = item["models"]
             .as_array()
@@ -2440,9 +2445,7 @@ impl Interactive {
             })
             .unwrap_or_default();
         let current = config.get("model").and_then(Value::as_str);
-        let Some(model) =
-            self.choose_model(area, &provider, &base, token.as_deref(), &saved, current)
-        else {
+        let Some(model) = self.choose_model(area, &provider, &base, token, &saved, current) else {
             return;
         };
         let mut settings = config.clone();
@@ -2596,12 +2599,12 @@ impl Interactive {
             }
         };
         let mut key: Option<String> = None;
-        let mut token = if login {
-            crate::auth::Store::new().access_token(false).ok()
+        let mut token: Result<Option<String>, String> = if login {
+            Ok(crate::auth::Store::new().access_token(false).ok())
         } else {
-            crate::auth::api_key(&env)
+            crate::auth::request_key(&env).map_err(|e| e.to_string())
         };
-        if !login && token.is_none() {
+        if !login && token.as_ref().is_ok_and(Option::is_none) {
             let subtitle = if env.is_empty() {
                 "Paste it to save it with this connection; Enter skips a key".to_string()
             } else if local {
@@ -2612,10 +2615,9 @@ impl Interactive {
                 )
             };
             key = super::ask(&mut area.log, p, "API key", &subtitle, "", true);
-            token = key.clone();
+            token = Ok(key.clone());
         }
-        let Some(model) = self.choose_model(area, &protocol, &base, token.as_deref(), &[], None)
-        else {
+        let Some(model) = self.choose_model(area, &protocol, &base, token, &[], None) else {
             return;
         };
         let mut config = Map::new();

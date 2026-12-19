@@ -346,7 +346,13 @@ pub fn run(args: &[String]) -> i32 {
         }
         let base = cfg.text_or("api_base", "");
         let env = cfg.text_or("api_key_env", "");
-        let key = auth::api_key(&env);
+        let key = match auth::request_key(&env) {
+            Ok(key) => key,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
         println!(
             "handfree {} check: {prov_name} at {base}",
             crate::cli::VERSION

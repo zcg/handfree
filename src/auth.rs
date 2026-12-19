@@ -85,12 +85,14 @@ impl std::fmt::Display for HttpFail {
     }
 }
 
-pub fn http_agent(timeout: Duration) -> ureq::Agent {
+/// An agent for `url`: sign-in/refresh/revocation must reach the same proxy the shell would use, selected the way
+/// the provider transport and Python's urllib select it (scheme-specific variable, ALL_PROXY fallback, NO_PROXY,
+/// no proxy for loopback). ureq 3 no longer reads the environment by itself (FreeHand #677 / audit 0.3.31).
+pub fn http_agent(url: &str, timeout: Duration) -> ureq::Agent {
+    let proxy = crate::providers::http::proxy_url(url).and_then(|url| ureq::Proxy::new(&url).ok());
     let config = ureq::Agent::config_builder()
         .user_agent(crate::agent::USER_AGENT)
-        // Sign-in/refresh/revocation must reach the same proxy the shell would use. ureq 2 read the environment
-        // with try_proxy_from_env(true); ureq 3 needs it asked for explicitly, or the agent has no proxy at all.
-        .proxy(ureq::Proxy::try_from_env())
+        .proxy(proxy)
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .tls_config(crate::net::ureq_tls())
@@ -138,7 +140,7 @@ fn read_reply(
 
 pub fn post_form(url: &str, fields: &[(&str, &str)], timeout: Duration) -> Result<Value, HttpFail> {
     read_reply(
-        http_agent(timeout)
+        http_agent(url, timeout)
             .post(url)
             .header("Accept", "application/json")
             .send_form(fields.iter().copied()),
@@ -146,7 +148,7 @@ pub fn post_form(url: &str, fields: &[(&str, &str)], timeout: Duration) -> Resul
 }
 
 pub fn get_json(url: &str, token: Option<&str>, timeout: Duration) -> Result<Value, HttpFail> {
-    let mut request = http_agent(timeout)
+    let mut request = http_agent(url, timeout)
         .get(url)
         .header("Accept", "application/json");
     if let Some(token) = token {
@@ -210,8 +212,8 @@ fn clear_tokens(record: &mut Record) {
     }
 }
 
-/// The key named `env_name`: from the environment, else the one `handfree login <service>` saved under that name.
-pub fn api_key(env_name: &str) -> Option<String> {
+/// The raw key named `env_name`: from the environment, else the one `handfree login <service>` saved.
+fn raw_api_key(env_name: &str) -> Option<String> {
     if env_name.is_empty() {
         return None;
     }
@@ -221,11 +223,19 @@ pub fn api_key(env_name: &str) -> Option<String> {
     }
 }
 
+/// The key named `env_name`, with surrounding whitespace trimmed: from the environment, else the one saved under
+/// that name. Mirrors FreeHand's `providers.api_key` (FreeHand #677).
+pub fn api_key(env_name: &str) -> Option<String> {
+    raw_api_key(env_name)
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+}
+
 /// The key to put in a request header. Transport errors can echo the whole header value, so a key with control
 /// characters or non-ASCII bytes is refused here, before it reaches the client, with an error that names only the
 /// environment variable — never the value itself.
 pub fn request_key(env_name: &str) -> Result<Option<String>, AuthError> {
-    let Some(raw) = api_key(env_name) else {
+    let Some(raw) = raw_api_key(env_name) else {
         return Ok(None);
     };
     let key = raw.trim();

@@ -362,7 +362,7 @@ pub fn host_of(url: &str) -> String {
 }
 
 /// The proxy the environment names for `url`, as Python's urllib picks it: none for loopback or a NO_PROXY match.
-fn proxy_url(url: &str) -> Option<String> {
+pub(crate) fn proxy_url(url: &str) -> Option<String> {
     let host = host_of(url);
     if is_loopback(&host) {
         return None;

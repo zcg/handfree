@@ -537,7 +537,13 @@ pub fn run_models(args: &[String]) -> i32 {
                     Ok(models)
                 })
         } else {
-            let key = crate::auth::api_key(&env);
+            let key = match crate::auth::request_key(&env) {
+                Ok(key) => key,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
             if key.is_none() && base.trim_end_matches('/') == prov.api_base().trim_end_matches('/')
             {
                 eprintln!(

@@ -418,17 +418,22 @@ pub fn signs_with_chatgpt(cfg: &Config) -> bool {
 
 /// The token a model list asks with, without a refresh: the ChatGPT sign-in where the plan signs this config,
 /// else its key. Mirrors `Agent::credentials`, which is what the next request uses.
-pub fn list_token_for(cfg: &Config) -> Option<String> {
+pub fn list_token_for(cfg: &Config) -> Result<Option<String>, String> {
     if signs_with_chatgpt(cfg) {
-        return auth::Store::new().access_token(false).ok();
+        return auth::Store::new()
+            .access_token(false)
+            .map(Some)
+            .map_err(|e| e.to_string());
     }
     let mode = cfg.text_or("auth", "auto");
     if mode == "auto" || mode == "api_key" {
         let kind = ProviderKind::of(cfg).unwrap_or(ProviderKind::Responses);
-        let env = crate::providers::key_env(cfg, kind)?;
-        return auth::request_key(&env).ok().flatten();
+        let Some(env) = crate::providers::key_env(cfg, kind) else {
+            return Ok(None);
+        };
+        return auth::request_key(&env).map_err(|e| e.to_string());
     }
-    None
+    Ok(None)
 }
 
 impl Agent {
@@ -934,10 +939,19 @@ impl Agent {
         if let Ok(entries) = fs::read_dir(&self.out_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                // Output files are named tNNN_cK.txt.
-                if let Some(rest) = name.strip_prefix('t')
-                    && let Some((turn, suffix)) = rest.split_once("_c")
-                    && suffix.ends_with(".txt")
+                // Output files are named tNNN_cK.txt (FreeHand's full-match pattern).
+                let Some(rest) = name.strip_prefix('t') else {
+                    continue;
+                };
+                let Some((turn, suffix)) = rest.split_once("_c") else {
+                    continue;
+                };
+                let Some(calls) = suffix.strip_suffix(".txt") else {
+                    continue;
+                };
+                if !calls.is_empty()
+                    && calls.bytes().all(|b| b.is_ascii_digit())
+                    && !turn.is_empty()
                     && turn.bytes().all(|b| b.is_ascii_digit())
                     && let Ok(n) = turn.parse::<i64>()
                 {
@@ -945,14 +959,15 @@ impl Agent {
                 }
             }
         }
-        if let Ok(raw) = fs::read_to_string(self.log_dir.join("journal.jsonl")) {
-            for line in raw.lines() {
-                if let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(line)
-                    && let Some(n) = rec.get("turn").and_then(number)
-                    && n.fract() == 0.0
-                    && n >= 0.0
+        // Read bytes, not a String: a crash can leave one line cut inside a multi-byte character, and the other
+        // complete records still count (FreeHand catches the decode error per line).
+        if let Ok(raw) = fs::read(self.log_dir.join("journal.jsonl")) {
+            for line in raw.split(|b| *b == b'\n') {
+                if let Ok(Value::Object(rec)) = serde_json::from_slice::<Value>(line)
+                    && let Some(n) = rec.get("turn").and_then(Value::as_i64)
+                    && n >= 0
                 {
-                    last = last.max(n as i64);
+                    last = last.max(n);
                 }
             }
         }
@@ -962,47 +977,58 @@ impl Agent {
     /// Resumes after a restart; returns whether a previous state existed. The transcript is authoritative:
     /// a missing or corrupt meta.json must not throw away a valid conversation.
     pub fn load_state(&mut self) -> bool {
-        let meta = read_json(&self.state_dir.join("meta.json")).filter(truthy);
-        let had_meta = matches!(meta, Some(Value::Object(_)));
-        if let Some(Value::Object(meta)) = meta {
+        self.load_state_inner().unwrap_or(false)
+    }
+
+    fn load_state_inner(&mut self) -> Result<bool, String> {
+        let raw_meta = read_json(&self.state_dir.join("meta.json")).filter(truthy);
+        let had_meta = matches!(raw_meta, Some(Value::Object(_)));
+        let file_meta = match &raw_meta {
+            Some(Value::Object(map)) => map.clone(),
+            _ => Map::new(),
+        };
+        // Check the file's own counters before merging the defaults Agent::open seeded (FreeHand #676): a missing
+        // key is not the default 0.0 / true.
+        let file_turn = file_meta
+            .get("turn")
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 0);
+        let file_has_cost = file_meta.contains_key("cost_usd");
+        if let Some(Value::Object(meta)) = raw_meta {
             for (k, v) in meta {
                 self.meta.insert(k, v);
             }
         }
-        // A crash can leave an output or journal record before the counter was flushed. If there was no usable
-        // meta.json, recover the turn from those witnesses rather than restarting at zero (FreeHand #676).
-        // `Agent::open` seeds a default turn of 0, so the meta file's presence — not the in-memory default — is
-        // what tells us whether the counter survived.
-        let usable_turn = if had_meta {
-            self.meta
-                .get("turn")
-                .and_then(number)
-                .filter(|n| n.fract() == 0.0 && *n >= 0.0)
-        } else {
-            None
-        };
-        if usable_turn.is_none() {
+        // A crash can leave an output or journal record before the counter was flushed. If meta.json had no usable
+        // turn, recover it from those witnesses rather than restarting at zero (FreeHand #676).
+        if file_turn.is_none() {
             let recovered = self.recover_turn();
             self.set_turn(recovered);
         }
         self.wire.turn = self.turn();
         self.edited_pending = self.meta.get("transcript_edit_pending").is_some_and(truthy);
         let p = self.h.join("transcript.json");
-        let mut loaded_items = 0usize;
-        let last_good = || {
-            read_json(&self.state_dir.join("transcript.last_good.json"))
-                .and_then(|g| g["items"].as_array().cloned())
-                .unwrap_or_default()
+        let parse_items = |raw: &[u8]| -> Option<Vec<Value>> {
+            let data: Value = serde_json::from_slice(raw).ok()?;
+            let items = if data.is_object() {
+                data.get("items")?.clone()
+            } else {
+                data
+            };
+            let list = items.as_array()?;
+            list.iter().all(Value::is_object).then(|| list.clone())
         };
+        let last_good = || -> Option<Vec<Value>> {
+            let raw = fs::read(self.state_dir.join("transcript.last_good.json")).ok()?;
+            parse_items(&raw)
+        };
+        let mut loaded_items = 0usize;
         match fs::read(&p) {
-            Ok(raw) => match serde_json::from_slice::<Value>(&raw)
-                .ok()
-                .and_then(|d| d["items"].as_array().cloned())
-            {
+            Ok(raw) => match parse_items(&raw) {
                 // Without metadata, a valid but empty transcript may be what an old bug left behind. The last
                 // good copy is the only other witness; use it rather than treat the conversation as gone.
                 Some(items) if !had_meta && items.is_empty() => {
-                    self.items = last_good();
+                    self.items = last_good().unwrap_or_default();
                     loaded_items = self.items.len();
                     self.transcript_sha = String::new();
                 }
@@ -1011,15 +1037,23 @@ impl Agent {
                     self.items = items;
                     self.transcript_sha = sha256_hex(&raw);
                 }
-                None => {
-                    self.items = last_good();
-                    loaded_items = self.items.len();
-                    self.transcript_sha = String::new();
-                }
+                None => match last_good() {
+                    Some(items) => {
+                        loaded_items = items.len();
+                        self.items = items;
+                        self.transcript_sha = String::new();
+                    }
+                    None => {
+                        return Err(
+                            "transcript.json is not valid and no valid transcript.last_good.json exists"
+                                .to_string(),
+                        );
+                    }
+                },
             },
             // A transcript that disappeared while its metadata did too: the backup is the remaining copy.
             Err(_) if !had_meta => {
-                self.items = last_good();
+                self.items = last_good().unwrap_or_default();
                 loaded_items = self.items.len();
                 self.transcript_sha = String::new();
             }
@@ -1028,7 +1062,7 @@ impl Agent {
         self.saved_len = self.items.len();
         // A resumed history with no cost counter is not free history. Missing spend is unknown, so a budget
         // must not be enforced from zero (FreeHand #676/#675).
-        if !self.items.is_empty() && (!had_meta || self.meta.get("cost_usd").is_none()) {
+        if !self.items.is_empty() && !file_has_cost {
             self.meta.insert("cost_known".into(), json!(false));
         }
         if !had_meta && loaded_items > 0 {
@@ -1036,7 +1070,7 @@ impl Agent {
                 "[harness] .state/meta.json was missing or unreadable; recovered {loaded_items} transcript item(s)."
             ));
         }
-        had_meta || loaded_items > 0
+        Ok(had_meta || loaded_items > 0)
     }
 
     // ---- model ---------------------------------------------------------------------------------------------- //
@@ -1048,7 +1082,7 @@ impl Agent {
 
     /// The token a model list asks with, without a refresh: the ChatGPT sign-in where the plan signs this config,
     /// else its key. Mirror `credentials`, which is what the next request uses.
-    pub fn list_token(&self) -> Option<String> {
+    pub fn list_token(&self) -> Result<Option<String>, String> {
         list_token_for(&self.cfg)
     }
 
@@ -1890,6 +1924,10 @@ impl Agent {
         for (messages, previous, split) in tasks {
             if messages.is_empty() && previous.is_empty() {
                 continue;
+            }
+            // A split summary can have spent the budget on its first part (FreeHand #675).
+            if let Some(stop) = self.max_cost_reached() {
+                return Err(SummaryFailure::Unusable(stop.summary));
             }
             let content = compaction::prompt(&messages, self.provider, &previous, split);
             let items = vec![self.provider.user_text(&content)];
@@ -2735,7 +2773,7 @@ impl Agent {
                 // A session being moved to trash may have released its lock for the rename on Windows. The marker
                 // is written before that window opens, so a turn that starts in the gap still refuses to run here
                 // instead of writing into a directory that is being moved away.
-                if self.h.join(".trashed-at").exists() {
+                if self.h.join(crate::session::TRASHING).exists() {
                     return Err(format!("session {name} is being deleted"));
                 }
                 Ok(lock)
@@ -2800,7 +2838,7 @@ impl Agent {
 
     /// Loads state, config and prompt; returns whether an earlier run of this session was resumed.
     pub fn start(&mut self) -> Result<bool, String> {
-        let resumed = self.load_state();
+        let resumed = self.load_state_inner()?;
         self.state_loaded = true;
         self.load_config()?;
         self.provider = ProviderKind::of(&self.cfg)?;
@@ -3034,8 +3072,13 @@ impl Agent {
     }
 
     fn max_cost_reached(&self) -> Option<Outcome> {
-        let max = self.cfg.number("max_cost_usd")?;
-        let shown = match self.cfg.get("max_cost_usd") {
+        // A zero budget is a real budget (FreeHand #675): Config::number treats 0 as absent, so read the raw value.
+        let raw = self.cfg.get("max_cost_usd");
+        if raw.is_null() {
+            return None;
+        }
+        let max = number(raw)?;
+        let shown = match raw {
             Value::Number(n) if n.is_f64() => pyjson::float_repr(n.as_f64().unwrap_or(0.0)),
             other => pyjson::default(other).trim_matches('"').to_string(),
         };
@@ -3045,7 +3088,7 @@ impl Agent {
             return Some(Outcome::new(
                 "stopped_max_cost",
                 format!(
-                    "cannot enforce max_cost_usd={shown}: past spending is unknown; start a new session with known pricing and a remaining budget"
+                    "cannot enforce max_cost_usd={shown}: past spending is unknown; start a new session with known pricing (pricing_per_token) and a remaining budget. Setting prices now cannot recover past costs."
                 ),
             ));
         }
@@ -3836,6 +3879,142 @@ mod busy_tests {
     }
 
     #[test]
+    fn a_meta_file_without_cost_marks_spending_unknown() {
+        let root = session_dir();
+        fs::write(root.join("transcript.json"), SENTINEL).unwrap();
+        // The meta file carries a turn but no cost counter; the default 0.0 seeded by Agent::open must not hide
+        // the missing counter.
+        fs::write(root.join(".state").join("meta.json"), r#"{"turn": 2}"#).unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        assert!(agent.load_state());
+        assert_eq!(agent.turn(), 2);
+        assert_eq!(agent.meta.get("cost_known"), Some(&json!(false)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_meta_file_without_turn_recovers_the_turn_from_witnesses() {
+        let root = session_dir();
+        fs::create_dir_all(root.join("log").join("outputs")).unwrap();
+        fs::write(root.join("log").join("outputs").join("t009_c1.txt"), b"out").unwrap();
+        fs::write(root.join("transcript.json"), SENTINEL).unwrap();
+        // A cost counter exists (spending is known), but the turn counter does not; the seeded default 0 must not
+        // stop recovery.
+        fs::write(
+            root.join(".state").join("meta.json"),
+            r#"{"cost_usd": 0.5}"#,
+        )
+        .unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        assert!(agent.load_state());
+        assert_eq!(
+            agent.turn(),
+            9,
+            "turn must be recovered from the output witness"
+        );
+        assert_ne!(agent.meta.get("cost_known"), Some(&json!(false)));
+
+        // A non-integer turn in the file is not usable either (FreeHand checks `type(turn) is int`).
+        fs::write(
+            root.join(".state").join("meta.json"),
+            r#"{"cost_usd": 0.5, "turn": "7"}"#,
+        )
+        .unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        assert!(agent.load_state());
+        assert_eq!(agent.turn(), 9);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_zero_budget_stops_before_the_first_request() {
+        let root = session_dir();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        agent.cfg.set("max_cost_usd", json!(0.0));
+        let outcome = agent
+            .run_turn(false)
+            .expect("a stop outcome, not a transport error");
+        assert_eq!(outcome.status, "stopped_max_cost");
+        assert!(outcome.summary.contains("max_cost_usd=0"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_split_summary_checks_the_budget_before_its_next_part() {
+        let root = session_dir();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        agent.cfg.set("max_cost_usd", json!(0.0));
+        let prepared = compaction::Prepared {
+            previous: String::new(),
+            history: vec![
+                json!({"role": "user", "content": [{"type": "input_text", "text": "old"}]}),
+            ],
+            prefix: vec![
+                json!({"role": "user", "content": [{"type": "input_text", "text": "early"}]}),
+            ],
+            kept: Vec::new(),
+        };
+        let cfg = agent.cfg.clone();
+        let err = agent
+            .summarize(&prepared, &cfg, &json!(0), None)
+            .expect_err("the budget must stop the summary before any request");
+        assert!(
+            matches!(err, SummaryFailure::Unusable(message) if message.contains("max_cost_usd=0"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_invalid_transcript_is_never_overwritten() {
+        let root = session_dir();
+        let transcript = root.join("transcript.json");
+        let invalid = "{\"items\":[1]}";
+        fs::write(&transcript, invalid).unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        assert!(
+            agent.start().is_err(),
+            "invalid transcript with no backup must refuse to start"
+        );
+        assert_eq!(fs::read_to_string(&transcript).unwrap(), invalid);
+
+        // With a valid last-good copy the invalid file is ignored and the backup is loaded.
+        let good = json!({"items": [{"role": "user", "content": [{"type": "input_text", "text": "kept"}]}]});
+        fs::write(
+            root.join(".state").join("transcript.last_good.json"),
+            good.to_string(),
+        )
+        .unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        assert!(agent.load_state());
+        assert_eq!(agent.items.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&transcript).unwrap(),
+            invalid,
+            "the file is not rewritten by load_state"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_top_level_transcript_list_is_accepted() {
+        let root = session_dir();
+        let items = json!([{"role": "user", "content": [{"type": "input_text", "text": "kept"}]}]);
+        fs::write(root.join("transcript.json"), items.to_string()).unwrap();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        assert!(agent.load_state());
+        assert_eq!(agent.items.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn unknown_past_spending_stops_instead_of_using_zero() {
         let root = session_dir();
         let mut agent = Agent::open(&root).unwrap();
@@ -3863,7 +4042,7 @@ mod busy_tests {
         fs::write(&transcript, SENTINEL).unwrap();
         // The trash marker is written before the lock is released for the Windows rename. A turn starting in
         // that gap must refuse to run rather than write into a directory being moved away.
-        fs::write(root.join(".trashed-at"), b"").unwrap();
+        fs::write(root.join(crate::session::TRASHING), b"").unwrap();
 
         let mut agent = Agent::open(&root).unwrap();
         agent.log_to_stderr = false;

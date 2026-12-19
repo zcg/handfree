@@ -78,7 +78,7 @@ fn anthropic_models(key: &str, base: &str, timeout: Duration) -> Result<Vec<Valu
         if let Some(id) = &after {
             url.push_str(&format!("?after_id={id}"));
         }
-        let page = auth::http_agent(left)
+        let page = auth::http_agent(&url, left)
             .get(&url)
             .header("Authorization", format!("Bearer {key}"))
             .header("anthropic-version", ANTHROPIC_VERSION)

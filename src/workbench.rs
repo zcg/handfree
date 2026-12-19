@@ -1711,23 +1711,28 @@ impl Workbench {
                             .unwrap_or_default();
                         let official =
                             base.trim_end_matches('/') == provider.api_base().trim_end_matches('/');
-                        let token = if provider == crate::providers::ProviderKind::Responses
+                        let (token, token_error) = if provider
+                            == crate::providers::ProviderKind::Responses
                             && official
                             && matches!(mode, "auto" | "chatgpt")
                             && crate::auth::Store::new().has_login()
                         {
-                            crate::auth::Store::new()
-                                .access_token(false)
-                                .unwrap_or_default()
+                            (
+                                crate::auth::Store::new()
+                                    .access_token(false)
+                                    .unwrap_or_default(),
+                                None,
+                            )
                         } else {
-                            std::env::var(&env)
-                                .ok()
-                                .filter(|v| !v.is_empty())
-                                .or_else(|| crate::auth::api_key(&env))
-                                .unwrap_or_default()
+                            match crate::auth::request_key(&env) {
+                                Ok(key) => (key.unwrap_or_default(), None),
+                                Err(e) => (String::new(), Some(e.to_string())),
+                            }
                         };
-                        let (listed, error) =
-                            crate::models::models_now(&token, &base, provider.name());
+                        let (listed, error) = match token_error {
+                            Some(error) => (Vec::new(), Some(error)),
+                            None => crate::models::models_now(&token, &base, provider.name()),
+                        };
                         for model in listed {
                             let id = model
                                 .get("slug")
@@ -1814,6 +1819,10 @@ impl Workbench {
                 fs::rename(&source, &target).map_err(|e| {
                     WorkbenchError::new(format!("The session could not be restored ({e})."), 409)
                 })?;
+                // A restored session must run again: clear the trash markers (a guard left by an interrupted
+                // restore, and the gc timestamp).
+                let _ = fs::remove_file(target.join(crate::session::TRASHING));
+                let _ = fs::remove_file(target.join(crate::session::TRASHED_AT));
                 return Ok(json!({"id": name}));
             }
             "cleanup" => {
