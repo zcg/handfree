@@ -3,6 +3,56 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.32] - 2026-12-19
+
+Syncs official FreeHand fixes through `5415e45` (#675, #676, #677, #774, #780, #797).
+
+### Added
+
+- The web interface pages long histories a page at a time (FreeHand #780): the journal is indexed incrementally
+  (turn boundaries, a small parsed tail, and 420-line / 512 KiB / 32-turn limits), only the recent page is
+  rendered on open, and earlier pages load on demand while preserving scroll position, a live reply, timeline
+  navigation, search and the input's up-arrow history. Search loads earlier pages before walking the transcript,
+  and Cmd/Ctrl+F opens the page finder while earlier turns are unloaded.
+
+### Changed
+
+- Sign-in, refresh, revocation and model-list requests select their HTTP proxy per URL like the provider
+  transport and Python's urllib: the scheme-specific variable (with `ALL_PROXY` fallback), `NO_PROXY`, and no proxy
+  for loopback. This restores environment proxy support lost in the ureq 3 migration.
+- `sessions rm` prints `No answer; nothing was deleted (use -y).` when stdin ends at the confirmation prompt
+  (FreeHand #797).
+
+### Security
+
+- Selected API keys are trimmed and validated before they reach a request header (FreeHand #677): keys with control
+  or non-ASCII characters are refused with an error naming only the environment variable, never the value; model
+  discovery (CLI `models`/`check`, terminal picker, workbench connection editor and browser picker) uses the same
+  check and reports the error instead of sending or echoing the key.
+- `safepath` opens without truncating and checks the hard-link count before erasing the old contents, so a hard
+  link raced in after the metadata check cannot lose data.
+- A session being moved to trash refuses new turns for the move window; the trash timestamp stays in the trash for
+  `gc`'s retention check and is cleared when a session is restored.
+
+### Fixed
+
+- Budgeted sessions stop when past spending is unknown instead of treating it as zero (FreeHand #675), a zero
+  budget stops before the first request, and each part of a split summary checks the budget before spending more.
+- Resuming recovers turn numbers from existing outputs and journal records when `meta.json` has no usable turn,
+  marks spending unknown when the meta file has no cost counter, validates `transcript.json` (wrapped or top-level
+  list of objects), falls back to a validated `transcript.last_good.json`, and refuses to start rather than
+  overwrite an invalid transcript (FreeHand #676). Journal records cut mid-line or mid-character are tolerated.
+- A compaction the service rejects is rolled back to the pre-compaction history (including queued messages) and the
+  turn stops instead of paying for the same summary again (FreeHand #774); Anthropic thinking is stripped from
+  kept copies only, leaving the archive and rollback transcript intact.
+- Paged history keeps the first turns on a rewind (FreeHand #780), bounds reads to the snapshot length, does not
+  cache half-written records, does not panic when a single record exceeds the tail byte cap, treats a missing
+  journal as an empty page, and loads `transcript.json` only when an old clipped entry needs it. `history=sent`
+  requires a cursor like FreeHand.
+- MCP and SSE readers accept a line whose data fills the byte ceiling and ends with a newline.
+- Every terminal-interface mutex lock goes through one poisoning-safe helper, so one panicked frame no longer
+  makes later frames panic.
+
 ## [0.3.31] - 2026-12-18
 
 ### Changed
