@@ -363,6 +363,20 @@ fn fmt_g(seconds: f64) -> String {
     }
 }
 
+fn ureq_reason(err: &ureq::Error) -> String {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if let Some(code) = io.raw_os_error() {
+                return format!("[Errno {}] {}", code, io_reason(io));
+            }
+            return io_reason(io);
+        }
+        cur = e.source();
+    }
+    err.to_string()
+}
+
 /// A server at a URL: each message is a POST; its answer is one JSON message, or an event stream of them.
 struct Http {
     url: String,
@@ -384,11 +398,15 @@ impl Http {
             .collect();
         // No redirects: a redirect would re-send the configured headers to whatever address it names, and they
         // are for this address only.
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(timeout)
-            .timeout_read(timeout)
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_connect(Some(timeout))
+            .timeout_per_read(Some(timeout))
+            .tls_config(crate::net::ureq_tls())
             .build();
+        let agent = ureq::Agent::new_with_config(config);
         Http {
             url: py_str(&spec["url"]),
             headers,
@@ -403,23 +421,26 @@ impl Http {
         let mut request = self
             .agent
             .post(&self.url)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json, text/event-stream")
-            .set("User-Agent", crate::agent::USER_AGENT);
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("User-Agent", crate::agent::USER_AGENT);
         for (key, value) in &self.headers {
-            request = request.set(key, value);
+            request = request.header(key.as_str(), value.as_str());
         }
         if let Some(session) = &self.session {
-            request = request.set("Mcp-Session-Id", session);
+            request = request.header("Mcp-Session-Id", session.as_str());
         }
         if let Some(version) = &self.version {
-            request = request.set("MCP-Protocol-Version", version);
+            request = request.header("MCP-Protocol-Version", version.as_str());
         }
-        // ureq answers a 3xx as Ok when redirects are off, so the redirect is checked on both arms.
-        let redirected = |code: u16, response: &ureq::Response| -> Option<String> {
+        let redirected = |code: u16,
+                          response: &ureq::http::Response<ureq::Body>|
+         -> Option<String> {
             matches!(code, 301 | 302 | 303 | 307 | 308).then(|| {
                 let where_to = response
-                    .header("Location")
+                    .headers()
+                    .get("Location")
+                    .and_then(|v| v.to_str().ok())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("another address");
                 format!(
@@ -427,47 +448,57 @@ impl Http {
                 )
             })
         };
-        let response = match request.send_string(&unicode(message)) {
-            Ok(response) => {
-                if let Some(message) = redirected(response.status(), &response) {
-                    return fail(message);
-                }
-                response
-            }
-            Err(ureq::Error::Status(code, response)) => {
+        let response = match request.send(unicode(message)) {
+            Ok(mut response) => {
+                let code = response.status().as_u16();
                 if let Some(message) = redirected(code, &response) {
                     return fail(message);
                 }
-                let body = response.into_string().unwrap_or_default();
-                let detail: String = body.chars().take(500).collect();
-                let detail = detail.trim();
+                if code >= 400 {
+                    let mut limited = response.body_mut().with_config().limit(10_000_000).reader();
+                    let mut raw = Vec::new();
+                    let _ = limited.read_to_end(&mut raw);
+                    let body = String::from_utf8_lossy(&raw).into_owned();
+                    let detail: String = body.chars().take(500).collect();
+                    let detail = detail.trim();
+                    return fail(format!(
+                        "the server answered HTTP {code}{}",
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {detail}")
+                        }
+                    ));
+                }
+                response
+            }
+            Err(e) => {
                 return fail(format!(
-                    "the server answered HTTP {code}{}",
-                    if detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {detail}")
-                    }
+                    "could not reach {} ({})",
+                    self.url,
+                    ureq_reason(&e)
                 ));
             }
-            Err(ureq::Error::Transport(t)) => {
-                let os_error = std::error::Error::source(&t)
-                    .and_then(|e| e.downcast_ref::<std::io::Error>())
-                    .and_then(|e| Some(format!("[Errno {}] {}", e.raw_os_error()?, io_reason(e))));
-                let reason = os_error
-                    .or_else(|| t.message().map(str::to_string))
-                    .unwrap_or_else(|| t.to_string());
-                return fail(format!("could not reach {} ({reason})", self.url));
-            }
         };
-        if let Some(session) = response.header("Mcp-Session-Id").filter(|s| !s.is_empty()) {
-            self.session = Some(session.to_string());
+        if let Some(session) = response
+            .headers()
+            .get("Mcp-Session-Id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            self.session = Some(session);
         }
-        let kind = response.content_type().to_string();
+        let kind = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         let url = self.url.clone();
         let unreachable =
             move |e: std::io::Error| McpError(format!("could not reach {url} ({})", io_reason(&e)));
-        let mut reader = BufReader::new(response.into_reader());
+        let mut reader = BufReader::new(response.into_body().into_reader());
         if kind == "text/event-stream" {
             let mut data: Vec<String> = Vec::new();
             let mut raw = Vec::new();

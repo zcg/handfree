@@ -435,8 +435,8 @@ pub fn browser_login(
             .map(|(k, v)| format!("{k}={}", v.replace(' ', "+")))
             .collect();
         let status = match ureq::get(&format!("{redirect}?{}", query.join("&"))).call() {
-            Ok(r) => r.status(),
-            Err(ureq::Error::Status(code, _)) => code,
+            Ok(r) => r.status().as_u16(),
+            Err(ureq::Error::StatusCode(code)) => code,
             Err(e) => panic!("callback failed: {e}"),
         };
         statuses.push(status);

@@ -5,6 +5,7 @@ use crate::config::truthy;
 use crate::providers::ProviderKind;
 use crate::{home, pyjson, settings};
 use serde_json::{Map, Value, json};
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
@@ -79,22 +80,27 @@ fn anthropic_models(key: &str, base: &str, timeout: Duration) -> Result<Vec<Valu
         }
         let page = auth::http_agent(left)
             .get(&url)
-            .set("Authorization", &format!("Bearer {key}"))
-            .set("anthropic-version", ANTHROPIC_VERSION)
+            .header("Authorization", format!("Bearer {key}"))
+            .header("anthropic-version", ANTHROPIC_VERSION)
             .call();
         let page = match page {
-            Ok(r) => serde_json::from_str::<Value>(&r.into_string().map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?,
-            Err(ureq::Error::Status(code, r)) => {
-                return Err(http_text(HttpFail::Status {
-                    code,
-                    reason: r.status_text().to_string(),
-                    body: String::new(),
-                }));
+            Ok(mut r) => {
+                let status = r.status().as_u16();
+                let reason = r.status().canonical_reason().unwrap_or("").to_string();
+                let mut bytes = Vec::new();
+                let mut limited = r.body_mut().with_config().limit(10_000_000).reader();
+                limited.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if status >= 400 {
+                    return Err(http_text(HttpFail::Status {
+                        code: status,
+                        reason,
+                        body: text,
+                    }));
+                }
+                serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?
             }
-            Err(ureq::Error::Transport(t)) => {
-                return Err(http_text(HttpFail::Transport(t.to_string())));
-            }
+            Err(e) => return Err(http_text(HttpFail::Transport(e.to_string()))),
         };
         for m in page["data"].as_array().into_iter().flatten() {
             models.push(json!({"slug": m["id"], "display_name": m["display_name"], "context_window": m["max_input_tokens"], "visibility": "list",

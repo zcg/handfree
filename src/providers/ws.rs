@@ -245,14 +245,14 @@ impl Write for Stream {
 }
 
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, WsError> {
-    // rustls needs one crypto provider chosen process-wide; ring is the one the HTTP client already builds.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
-    // rustls-native-certs 0.7 answers the certificates themselves (0.8 wraps them with the errors).
-    for cert in rustls_native_certs::load_native_certs().unwrap_or_default() {
+    let loaded = rustls_native_certs::load_native_certs();
+    for cert in loaded.certs {
         let _ = roots.add(cert);
     }
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(crate::net::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| WsError::Io(e.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))

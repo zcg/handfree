@@ -32,6 +32,7 @@ mod markdown;
 mod mcp;
 mod meter;
 mod models;
+mod net;
 mod platform;
 mod pricing;
 mod progress;

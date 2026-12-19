@@ -86,33 +86,51 @@ impl std::fmt::Display for HttpFail {
 }
 
 pub fn http_agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    let config = ureq::Agent::config_builder()
         .user_agent(crate::agent::USER_AGENT)
-        .try_proxy_from_env(true)
-        .timeout(timeout)
-        .build()
+        .proxy(None)
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .tls_config(crate::net::ureq_tls())
+        .build();
+    ureq::Agent::new_with_config(config)
 }
 
-fn read_reply(result: Result<ureq::Response, ureq::Error>) -> Result<Value, HttpFail> {
+fn body_text(mut response: ureq::http::Response<ureq::Body>) -> Result<String, HttpFail> {
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(10_000_000)
+        .read_to_vec()
+        .map_err(|e| HttpFail::Transport(e.to_string()))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_reply(
+    result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<Value, HttpFail> {
     match result {
-        Ok(resp) => {
-            let body = resp
-                .into_string()
-                .map_err(|e| HttpFail::Transport(e.to_string()))?;
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let reason = response
+                .status()
+                .canonical_reason()
+                .unwrap_or("")
+                .to_string();
+            let body = body_text(response)?;
+            if status >= 400 {
+                return Err(HttpFail::Status {
+                    code: status,
+                    reason,
+                    body,
+                });
+            }
             if body.trim().is_empty() {
                 return Ok(json!({}));
             }
             serde_json::from_str(&body).map_err(|_| HttpFail::NotJson)
         }
-        Err(ureq::Error::Status(code, resp)) => {
-            let reason = resp.status_text().to_string();
-            Err(HttpFail::Status {
-                code,
-                reason,
-                body: resp.into_string().unwrap_or_default(),
-            })
-        }
-        Err(ureq::Error::Transport(t)) => Err(HttpFail::Transport(t.to_string())),
+        Err(e) => Err(HttpFail::Transport(e.to_string())),
     }
 }
 
@@ -120,17 +138,17 @@ pub fn post_form(url: &str, fields: &[(&str, &str)], timeout: Duration) -> Resul
     read_reply(
         http_agent(timeout)
             .post(url)
-            .set("Accept", "application/json")
-            .send_form(fields),
+            .header("Accept", "application/json")
+            .send_form(fields.iter().copied()),
     )
 }
 
 pub fn get_json(url: &str, token: Option<&str>, timeout: Duration) -> Result<Value, HttpFail> {
     let mut request = http_agent(timeout)
         .get(url)
-        .set("Accept", "application/json");
+        .header("Accept", "application/json");
     if let Some(token) = token {
-        request = request.set("Authorization", &format!("Bearer {token}"));
+        request = request.header("Authorization", format!("Bearer {token}"));
     }
     read_reply(request.call())
 }

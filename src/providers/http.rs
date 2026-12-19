@@ -265,11 +265,11 @@ fn io_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a std::
     None
 }
 
-fn transport_error(t: ureq::Transport) -> SendError {
+fn transport_error(err: ureq::Error) -> SendError {
     if cancel::requested() {
         return SendError::Cancelled;
     }
-    let detail = t.to_string();
+    let detail = err.to_string();
     let lower = detail.to_lowercase();
     if lower.contains("certificate")
         || lower.contains("invalidcertificate")
@@ -277,21 +277,27 @@ fn transport_error(t: ureq::Transport) -> SendError {
     {
         return SendError::Fatal(format!("could not reach the service: {detail}"));
     }
-    let kind = match t.kind() {
-        ureq::ErrorKind::InvalidUrl
-        | ureq::ErrorKind::UnknownScheme
-        | ureq::ErrorKind::InsecureRequestHttpsOnly => return SendError::Fatal(detail),
-        ureq::ErrorKind::Dns => NetKind::Dns,
-        ureq::ErrorKind::BadStatus
-        | ureq::ErrorKind::BadHeader
-        | ureq::ErrorKind::TooManyRedirects => NetKind::Protocol,
-        ureq::ErrorKind::ProxyConnect | ureq::ErrorKind::ProxyUnauthorized => NetKind::Connection,
-        _ => {
-            let source = std::error::Error::source(&t).and_then(io_source);
-            source.map_or(NetKind::Other, classify_io)
-        }
+    let kind = match &err {
+        ureq::Error::BadUri(_) => return SendError::Fatal(detail),
+        ureq::Error::HostNotFound => NetKind::Dns,
+        ureq::Error::Http(_)
+        | ureq::Error::Protocol(_)
+        | ureq::Error::TooManyRedirects
+        | ureq::Error::RedirectFailed => NetKind::Protocol,
+        ureq::Error::Io(io) => classify_io(io),
+        ureq::Error::Timeout(_) => NetKind::Timeout,
+        ureq::Error::ConnectProxyFailed(_)
+        | ureq::Error::InvalidProxyUrl
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::TlsRequired => NetKind::Connection,
+        _ => std::error::Error::source(&err)
+            .and_then(|s| io_source(s))
+            .map_or(NetKind::Other, classify_io),
     };
-    let detail = std::error::Error::source(&t).map_or(detail, |s| s.to_string());
+    let detail = match &err {
+        ureq::Error::Io(io) => io.to_string(),
+        _ => std::error::Error::source(&err).map_or(detail, |s| s.to_string()),
+    };
     SendError::Network(NetError { kind, detail })
 }
 
@@ -396,20 +402,19 @@ fn agent_for(url: &str, timeout: Duration) -> std::sync::Arc<ureq::Agent> {
     if let Some(agent) = cache.get(&key) {
         return Arc::clone(agent);
     }
-    let mut builder = ureq::AgentBuilder::new()
+    let config = ureq::Agent::config_builder()
         .user_agent(crate::agent::USER_AGENT)
         // A connect that has not answered in thirty seconds is a dead address, and this thread is the one a
         // cancelled turn walks away from: bounding it bounds how long an abandoned socket lives.
-        .timeout_connect(timeout.min(Duration::from_secs(30)))
-        .timeout_read(timeout)
-        .timeout_write(timeout)
-        .redirects(0);
-    if let Some(url) = proxy
-        && let Ok(proxy) = ureq::Proxy::new(&url)
-    {
-        builder = builder.proxy(proxy);
-    }
-    let agent = Arc::new(builder.build());
+        .timeout_connect(Some(timeout.min(Duration::from_secs(30))))
+        .timeout_per_read(Some(timeout))
+        .timeout_per_write(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .proxy(proxy.and_then(|url| ureq::Proxy::new(&url).ok()))
+        .tls_config(crate::net::ureq_tls())
+        .build();
+    let agent = Arc::new(ureq::Agent::new_with_config(config));
     cache.insert(key, Arc::clone(&agent));
     agent
 }
@@ -427,14 +432,14 @@ pub fn post(
     let timeout = Duration::from_secs_f64(timeout_s);
     let mut request = agent_for(url, timeout).post(url);
     for (name, value) in headers {
-        request = request.set(name, value);
+        request = request.header(name.as_str(), value.as_str());
     }
     // Waiting for the status line happens on its own thread: ureq resumes a read interrupted by Ctrl-C there, so the
     // wait is watched from here instead. The body is read on this thread, where an interrupted read does return.
     let (tx, rx) = std::sync::mpsc::channel();
     let body = body.to_vec();
     std::thread::spawn(move || {
-        let _ = tx.send(request.send_bytes(&body));
+        let _ = tx.send(request.send(body));
     });
     let sent = loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -451,22 +456,37 @@ pub fn post(
         }
     };
     match sent {
-        Ok(resp) => Ok(Response {
-            content_type: resp.header("content-type").unwrap_or("").to_string(),
-            retry_after: resp.header("retry-after").and_then(parse_retry_after),
-            body: BufReader::new(CancelReader::new(Box::new(resp.into_reader()))),
-        }),
-        Err(ureq::Error::Status(status, resp)) => {
-            let retry_after = resp.header("retry-after").and_then(parse_retry_after);
-            let mut raw = Vec::new();
-            let _ = resp.into_reader().take(10_000_000).read_to_end(&mut raw);
-            Err(SendError::Status {
-                status,
-                body: String::from_utf8_lossy(&raw).into_owned(),
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after);
+            if status >= 400 {
+                let mut raw = Vec::new();
+                let mut limited = resp.body_mut().with_config().limit(10_000_000).reader();
+                let _ = limited.read_to_end(&mut raw);
+                return Err(SendError::Status {
+                    status,
+                    body: String::from_utf8_lossy(&raw).into_owned(),
+                    retry_after,
+                });
+            }
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = resp.into_body().into_reader();
+            Ok(Response {
+                content_type,
                 retry_after,
+                body: BufReader::new(CancelReader::new(Box::new(body))),
             })
         }
-        Err(ureq::Error::Transport(t)) => Err(transport_error(t)),
+        Err(e) => Err(transport_error(e)),
     }
 }
 
