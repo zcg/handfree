@@ -2972,14 +2972,23 @@ impl Agent {
 
     fn max_cost_reached(&self) -> Option<Outcome> {
         let max = self.cfg.number("max_cost_usd")?;
+        let shown = match self.cfg.get("max_cost_usd") {
+            Value::Number(n) if n.is_f64() => pyjson::float_repr(n.as_f64().unwrap_or(0.0)),
+            other => pyjson::default(other).trim_matches('"').to_string(),
+        };
+        // Missing spend is not zero spend. If a resumed history has no cost counter, enforcing the budget from
+        // zero would let it run far past its limit; stop with an explanation instead (FreeHand #675).
+        if !self.meta.get("cost_known").is_none_or(truthy) {
+            return Some(Outcome::new(
+                "stopped_max_cost",
+                format!(
+                    "cannot enforce max_cost_usd={shown}: past spending is unknown; start a new session with known pricing and a remaining budget"
+                ),
+            ));
+        }
         let cost = self.meta.get("cost_usd").and_then(number).unwrap_or(0.0);
-        (cost >= max).then(|| {
-            let shown = match self.cfg.get("max_cost_usd") {
-                Value::Number(n) if n.is_f64() => pyjson::float_repr(n.as_f64().unwrap_or(0.0)),
-                other => pyjson::default(other).trim_matches('"').to_string(),
-            };
-            Outcome::new("stopped_max_cost", format!("max_cost_usd={shown} reached"))
-        })
+        (cost >= max)
+            .then(|| Outcome::new("stopped_max_cost", format!("max_cost_usd={shown} reached")))
     }
 
     /// What to do about a failed call: repair the transcript and go on, or end the turn.
@@ -3657,6 +3666,27 @@ mod busy_tests {
                 .unwrap()
                 .contains("valuable history")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unknown_past_spending_stops_instead_of_using_zero() {
+        let root = session_dir();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        agent.cfg.set("max_cost_usd", json!(1.0));
+        // A resumed history with items but no cost counter: cost is unknown, not zero.
+        agent.meta.insert("cost_known".into(), json!(false));
+        agent.meta.insert("cost_usd".into(), json!(0.0));
+        let stop = agent
+            .max_cost_reached()
+            .expect("must stop when spending is unknown");
+        assert_eq!(stop.status, "stopped_max_cost");
+        assert!(stop.summary.contains("unknown"), "{:?}", stop.summary);
+
+        // With known zero spend under the limit, no stop.
+        agent.meta.insert("cost_known".into(), json!(true));
+        assert!(agent.max_cost_reached().is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
