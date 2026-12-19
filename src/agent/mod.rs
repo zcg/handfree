@@ -923,6 +923,38 @@ impl Agent {
         );
     }
 
+    /// The highest turn reached before a crash that happened after an output or journal write but before the
+    /// counter was flushed. Used only when meta.json has no usable turn of its own.
+    fn recover_turn(&self) -> i64 {
+        let mut last = 0i64;
+        if let Ok(entries) = fs::read_dir(&self.out_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // Output files are named tNNN_cK.txt.
+                if let Some(rest) = name.strip_prefix('t')
+                    && let Some((turn, suffix)) = rest.split_once("_c")
+                    && suffix.ends_with(".txt")
+                    && turn.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(n) = turn.parse::<i64>()
+                {
+                    last = last.max(n);
+                }
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(self.log_dir.join("journal.jsonl")) {
+            for line in raw.lines() {
+                if let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(line)
+                    && let Some(n) = rec.get("turn").and_then(number)
+                    && n.fract() == 0.0
+                    && n >= 0.0
+                {
+                    last = last.max(n as i64);
+                }
+            }
+        }
+        last
+    }
+
     /// Resumes after a restart; returns whether a previous state existed. The transcript is authoritative:
     /// a missing or corrupt meta.json must not throw away a valid conversation.
     pub fn load_state(&mut self) -> bool {
@@ -932,6 +964,22 @@ impl Agent {
             for (k, v) in meta {
                 self.meta.insert(k, v);
             }
+        }
+        // A crash can leave an output or journal record before the counter was flushed. If there was no usable
+        // meta.json, recover the turn from those witnesses rather than restarting at zero (FreeHand #676).
+        // `Agent::open` seeds a default turn of 0, so the meta file's presence — not the in-memory default — is
+        // what tells us whether the counter survived.
+        let usable_turn = if had_meta {
+            self.meta
+                .get("turn")
+                .and_then(number)
+                .filter(|n| n.fract() == 0.0 && *n >= 0.0)
+        } else {
+            None
+        };
+        if usable_turn.is_none() {
+            let recovered = self.recover_turn();
+            self.set_turn(recovered);
         }
         self.wire.turn = self.turn();
         self.edited_pending = self.meta.get("transcript_edit_pending").is_some_and(truthy);
@@ -974,6 +1022,11 @@ impl Agent {
             Err(_) => {}
         }
         self.saved_len = self.items.len();
+        // A resumed history with no cost counter is not free history. Missing spend is unknown, so a budget
+        // must not be enforced from zero (FreeHand #676/#675).
+        if !self.items.is_empty() && (!had_meta || self.meta.get("cost_usd").is_none()) {
+            self.meta.insert("cost_known".into(), json!(false));
+        }
         if !had_meta && loaded_items > 0 {
             self.notes.push(format!(
                 "[harness] .state/meta.json was missing or unreadable; recovered {loaded_items} transcript item(s)."
@@ -3666,6 +3719,33 @@ mod busy_tests {
                 .unwrap()
                 .contains("valuable history")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_turn_counter_recovers_from_outputs_and_journal() {
+        let root = session_dir();
+        // No meta.json at all; an output and a journal record witness turn 7.
+        fs::create_dir_all(root.join("log").join("outputs")).unwrap();
+        fs::write(root.join("log").join("outputs").join("t007_c1.txt"), b"out").unwrap();
+        fs::write(
+            root.join("log").join("journal.jsonl"),
+            "{\"turn\":7,\"kind\":\"user\"}
+",
+        )
+        .unwrap();
+        // A transcript with content but no cost counter.
+        fs::write(root.join("transcript.json"), SENTINEL).unwrap();
+
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        assert!(agent.load_state());
+        assert_eq!(
+            agent.turn(),
+            7,
+            "turn must be recovered from disk witnesses"
+        );
+        assert_eq!(agent.meta.get("cost_known"), Some(&json!(false)));
         let _ = fs::remove_dir_all(&root);
     }
 
