@@ -3009,8 +3009,15 @@ impl HistoryIndex {
             // tail positions are matched against page boundaries.
             let start = offset;
             let mut raw = Vec::new();
-            let n = reader.read_until(b'\n', &mut raw)?;
+            // Read at most up to the snapshot length: a metadata snapshot taken mid-write must never read past
+            // its own bound, or the cached boundary would be a position inside a line (FreeHand's readline bound).
+            let n = reader
+                .by_ref()
+                .take(len - offset)
+                .read_until(b'\n', &mut raw)?;
             if n == 0 {
+                // The file shrank under us (a rewrite race): do not cache this snapshot; rebuild next time.
+                complete = false;
                 break;
             }
             if raw.last() != Some(&b'\n') {
@@ -3057,6 +3064,8 @@ impl HistoryIndex {
     /// Returns (events, older cursor, previews), or None when the cursor no longer exists.
     fn page(&self, dir: &Path, before: &str) -> Option<PageSlice> {
         let mut file = fs::File::open(dir.join("log").join("journal.jsonl")).ok()?;
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Snapshot only once the index lock is held, so the bounds below match the index they are applied to.
         let meta = file.metadata().ok()?;
         let len = meta.len();
         let stamp = (
@@ -3071,7 +3080,6 @@ impl HistoryIndex {
                 .unwrap_or(0),
         );
         let mut reader = BufReader::new(&mut file);
-        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.extend(&mut reader, &mut st, len, stamp).ok()?;
 
         let end_turn = if before.is_empty() {
@@ -3635,6 +3643,25 @@ mod tests {
         let (sent2, _) = idx.page_sent(&root, "").unwrap();
         assert_eq!(sent2, vec!["t1", "t2"], "the completed record is picked up");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_snapshot_taken_mid_line_is_never_cached() {
+        let idx = HistoryIndex::new();
+        let mut st = IndexState::default();
+        let mut full = json!({"kind": "user", "text": "one", "ts": 1, "images": 0}).to_string();
+        full.push('\n');
+        // A metadata snapshot that happened to be taken while only part of the line was on disk.
+        let mut cur = std::io::Cursor::new(full.as_bytes());
+        idx.extend(&mut cur, &mut st, 5, (5, 1)).unwrap();
+        assert!(st.stamp.is_none(), "a mid-line snapshot must not be cached");
+        assert!(st.turns.is_empty(), "a partial line is not a turn");
+        // The next call sees the finished line and indexes it exactly once.
+        let mut cur = std::io::Cursor::new(full.as_bytes());
+        let len = full.len() as u64;
+        idx.extend(&mut cur, &mut st, len, (len, 2)).unwrap();
+        assert_eq!(st.turns.len(), 1);
+        assert_eq!(st.stamp, Some((len, 2)));
     }
 
     #[test]
