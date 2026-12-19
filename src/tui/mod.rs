@@ -710,6 +710,9 @@ pub struct ScreenLog {
     pub query: String,
     /// The match moved to last.
     pub found: Option<Pos>,
+    /// Search marks as (rendered row, start cell, end cell, the match's starting position).
+    search_marks: Vec<(usize, usize, usize, Pos)>,
+    marks_dirty: bool,
     /// The logical source lines your messages start on (not rendered rows).
     pub marks: Vec<usize>,
     pressed: (Instant, Pos),
@@ -731,6 +734,8 @@ impl ScreenLog {
             sel: None,
             query: String::new(),
             found: None,
+            search_marks: Vec::new(),
+            marks_dirty: false,
             marks: Vec::new(),
             pressed: (Instant::now(), (usize::MAX, usize::MAX)),
             copied: None,
@@ -768,6 +773,10 @@ impl ScreenLog {
         self.total = self.total.max(self.count());
         self.sel = old_sel.and_then(|(a, b)| Some((self.rendered_pos(a)?, self.rendered_pos(b)?)));
         self.found = old_found.and_then(|p| self.rendered_pos(p));
+        if !self.query.is_empty() {
+            let query = self.query.clone();
+            self.compute_marks(&query);
+        }
     }
 
     pub fn write(&mut self, text: &str) {
@@ -800,6 +809,9 @@ impl ScreenLog {
             self.offset += parts.len() - 1;
         }
         self.total = self.total.max(self.count());
+        if !self.query.is_empty() {
+            self.marks_dirty = true;
+        }
     }
 
     /// The logical line the next print starts on.
@@ -882,6 +894,8 @@ impl ScreenLog {
     pub fn end_search(&mut self) {
         self.query.clear();
         self.found = None;
+        self.search_marks.clear();
+        self.marks_dirty = false;
     }
 
     fn ordered(&self) -> Option<(Pos, Pos)> {
@@ -904,17 +918,24 @@ impl ScreenLog {
         let sel = self.ordered();
         let query = self.query.to_lowercase();
         let found = self.found;
+        if self.marks_dirty && !self.query.is_empty() {
+            let query = self.query.clone();
+            self.compute_marks(&query);
+        }
         let mut out = Vec::with_capacity(end.saturating_sub(top));
         for (offset, line) in self.lines[top..end].iter().enumerate() {
             let n = top + offset;
             // Borrow the line: a clone here copied every visible row on every frame, scrolls included.
             let mut frags = parse_ansi(line);
             if !query.is_empty() {
-                let text = frags.text().to_lowercase();
-                let mut at = text.find(&query);
-                while let Some(start) = at {
-                    let col = style::width(&text[..start]);
-                    let current = found == Some((n, col));
+                let row_hits: Vec<(usize, usize, Pos)> = self
+                    .search_marks
+                    .iter()
+                    .filter(|(r, _, _, _)| *r == n)
+                    .map(|(_, start, end, origin)| (*start, end.saturating_sub(*start), *origin))
+                    .collect();
+                for (col, width, origin) in row_hits {
+                    let current = found == Some(origin);
                     let mark = if current {
                         Style {
                             fg: Some(p.band.to_string()),
@@ -930,10 +951,7 @@ impl ScreenLog {
                             ..Style::default()
                         }
                     };
-                    frags = frags.highlight(col, col + style::width(&query), &mark);
-                    at = text[start + query.len()..]
-                        .find(&query)
-                        .map(|i| i + start + query.len());
+                    frags = frags.highlight(col, col + width, &mark);
                 }
             }
             if let Some(sel) = sel
@@ -969,43 +987,120 @@ impl ScreenLog {
         out
     }
 
+    /// Every occurrence of `query` in the log as starting positions, with the per-row highlight marks filled in.
+    /// Rows belonging to one logical source line are searched together, so a phrase split by a soft wrap is found;
+    /// the repeated margin on wrapped continuation rows is not part of the searched text.
+    fn compute_marks(&mut self, query: &str) -> Vec<Pos> {
+        let q = query.to_lowercase();
+        self.search_marks.clear();
+        self.marks_dirty = false;
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<Pos> = Vec::new();
+        let mut marks: Vec<(usize, usize, usize, Pos)> = Vec::new();
+        let count = self.count();
+        let mut row = 0usize;
+        while row < count {
+            let source = self.row_source.get(row).copied().unwrap_or(row);
+            let first_row = row;
+            while row < count && self.row_source.get(row).copied().unwrap_or(row) == source {
+                row += 1;
+            }
+            let last_row = row;
+            let margin = if last_row - first_row > 1 {
+                let src = self.sources.get(source).cloned().unwrap_or_default();
+                let line = parse_ansi(&src);
+                let (m, _) = line.split_margin();
+                m.iter().map(|(_, text)| style::width(text)).sum()
+            } else {
+                0
+            };
+            let mut text = String::new();
+            let mut map: Vec<(usize, usize)> = Vec::new();
+            for r in first_row..last_row {
+                let plain = self.plain(r);
+                let mut col = 0usize;
+                for ch in plain.chars() {
+                    let w = style::char_width(ch);
+                    if r > first_row && col < margin {
+                        col += w;
+                        continue;
+                    }
+                    map.push((r, col));
+                    text.push(ch);
+                    col += w;
+                }
+            }
+            let lower = text.to_lowercase();
+            let mut at = lower.find(&q);
+            while let Some(start) = at {
+                let end = start + q.len();
+                let ci_start = lower[..start].chars().count();
+                let ci_end = lower[..end].chars().count();
+                if ci_start < map.len() {
+                    let (sr, sc) = map[ci_start];
+                    let (er, ec) = if ci_end < map.len() {
+                        map[ci_end]
+                    } else if let Some(&(lr, lc)) = map.last() {
+                        let w = text.chars().last().map_or(0, style::char_width);
+                        (lr, lc + w)
+                    } else {
+                        (sr, sc)
+                    };
+                    let start_pos = (sr, sc);
+                    hits.push(start_pos);
+                    for r in sr..=er {
+                        let from = if r == sr {
+                            sc
+                        } else if r == first_row {
+                            0
+                        } else {
+                            margin
+                        };
+                        let to = if r == er {
+                            ec
+                        } else {
+                            style::width(&self.plain(r))
+                        };
+                        if to > from {
+                            marks.push((r, from, to, start_pos));
+                        }
+                    }
+                }
+                at = lower[end..].find(&q).map(|i| i + end);
+            }
+        }
+        marks.sort_unstable_by_key(|m| (m.0, m.1));
+        self.search_marks = marks;
+        hits
+    }
+
     /// Mark `query` everywhere and scroll to a match: the one moved to last while it still matches (as more is
     /// typed), else the nearest above it (`step` -1) or below it (+1). From the newest output at first; at either
     /// end it goes round. Returns (which match, how many).
     pub fn search(&mut self, query: &str, step: i32) -> (usize, usize) {
         self.query = query.to_string();
-        let q = query.to_lowercase();
-        let mut hits: Vec<Pos> = Vec::new();
-        if !q.is_empty() {
-            for n in 0..self.count() {
-                let text = self.plain(n).to_lowercase();
-                let mut at = text.find(&q);
-                while let Some(start) = at {
-                    hits.push((n, style::width(&text[..start])));
-                    at = text[start + q.len()..]
-                        .find(&q)
-                        .map(|i| i + start + q.len());
-                }
-            }
-        }
-        if hits.is_empty() {
+        let positions = self.compute_marks(query);
+        if positions.is_empty() {
             self.found = None;
             return (0, 0);
         }
         let here = self.found.unwrap_or((self.count(), 0));
-        let pick = if step == 0 && hits.contains(&here) {
-            hits.iter().position(|h| *h == here).unwrap_or(0)
+        let pick = if step == 0 && positions.contains(&here) {
+            positions.iter().position(|h| *h == here).unwrap_or(0)
         } else if step <= 0 {
-            hits.iter()
+            positions
+                .iter()
                 .rposition(|h| *h < here)
-                .unwrap_or(hits.len() - 1)
+                .unwrap_or(positions.len() - 1)
         } else {
-            hits.iter().position(|h| *h > here).unwrap_or(0)
+            positions.iter().position(|h| *h > here).unwrap_or(0)
         };
-        self.found = Some(hits[pick]);
+        self.found = Some(positions[pick]);
         let height = if self.height > 0 { self.height } else { 20 };
-        self.show_line(hits[pick].0, (height / 2).saturating_sub(1));
-        (pick + 1, hits.len())
+        self.show_line(positions[pick].0, (height / 2).saturating_sub(1));
+        (pick + 1, positions.len())
     }
 
     /// Scroll to the start of your message before (`step` -1) or after (+1) the one at the top of the pane; past
@@ -5241,6 +5336,29 @@ mod draw_tests {
             draw_guarded(&mut || {}).is_none(),
             "a frame that works says nothing"
         );
+    }
+
+    /// Search walks one logical source line across its wrapped rows: a phrase whose halves land on different
+    /// rows is still found, and both rows carry the mark.
+    #[test]
+    fn search_finds_a_phrase_across_a_soft_wrap() {
+        let p = style::palette("dark");
+        let mut log = ScreenLog::new();
+        log.rewrap(10);
+        log.write("0123456789abcdef");
+        assert_eq!(log.count(), 2, "the line wraps into two rows");
+        let (which, total) = log.search("89ab", 0);
+        assert_eq!((which, total), (1, 1));
+        assert_eq!(log.found, Some((0, 8)));
+        let view = log.view(10, p);
+        let marked = |line: &Line, ch: char| {
+            line.parts.iter().any(|(st, t)| t.contains(ch) && st.bg.is_some())
+        };
+        assert!(marked(&view[0], '8'), "first half is marked: {:?}", view[0].parts);
+        assert!(marked(&view[1], 'a'), "second half is marked: {:?}", view[1].parts);
+        let (which, total) = log.search("2345", 0);
+        assert_eq!((which, total), (1, 1));
+        assert_eq!(log.found, Some((0, 2)));
     }
 
     /// A long log, reshaped at every width: the sources, the marks and the view all have to survive it.
