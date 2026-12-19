@@ -12,9 +12,18 @@ pub enum Clipboard {
 }
 
 /// The clipboard for the paste key: copied files first (a screenshot copied as a file is an attachment, not a
-/// sentence of file names), then its text, then nothing.
+/// sentence of file names), then its text, then nothing. Native Win32 reads answer without a process; PowerShell
+/// is the fallback when the clipboard cannot be opened natively or after the native answer is empty and unreadable.
 #[cfg(windows)]
 pub fn read_clipboard() -> Clipboard {
+    match super::clipboard_win::read() {
+        Ok(answer) => answer,
+        Err(()) => read_clipboard_powershell(),
+    }
+}
+
+#[cfg(windows)]
+fn read_clipboard_powershell() -> Clipboard {
     use std::process::{Command, Stdio};
 
     // One run for both answers. `Get-Clipboard -Raw` on copied files hands back bare names, which would be
@@ -166,6 +175,14 @@ fn parse_clipboard(bytes: Option<Vec<u8>>) -> Clipboard {
 /// The image on the clipboard as PNG bytes, or `None` when there is none or it cannot be read.
 #[cfg(windows)]
 pub fn read_clipboard_image() -> Option<Vec<u8>> {
+    match super::clipboard_win::image() {
+        Ok(answer) => answer,
+        Err(()) => read_clipboard_image_powershell(),
+    }
+}
+
+#[cfg(windows)]
+fn read_clipboard_image_powershell() -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
 
     // `Get-Clipboard -Format Image` hands back a .NET image, which has to be written out to be read as bytes.
@@ -247,9 +264,17 @@ pub fn read_clipboard_image() -> Option<Vec<u8>> {
 /// The clipboard's text, or `None` when there is none or it cannot be read in time.
 ///
 /// A terminal can hand a program its own clipboard protocol packets instead of the text; the caller checks what
-/// comes back for that. PowerShell writes UTF-8 directly so Chinese survives the pipe.
+/// comes back for that. Native UTF-16 is read directly; PowerShell writes UTF-8 as the fallback.
 #[cfg(windows)]
 pub fn read_clipboard_text() -> Option<String> {
+    match super::clipboard_win::text() {
+        Ok(answer) => answer,
+        Err(()) => read_clipboard_text_powershell(),
+    }
+}
+
+#[cfg(windows)]
+fn read_clipboard_text_powershell() -> Option<String> {
     use std::process::{Command, Stdio};
     let script = r#"$ErrorActionPreference='Stop'
 $t = Get-Clipboard -Raw

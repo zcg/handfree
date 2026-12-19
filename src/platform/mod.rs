@@ -25,6 +25,8 @@ use std::time::Duration;
 
 mod clipboard;
 #[cfg(windows)]
+mod clipboard_win;
+#[cfg(windows)]
 mod win;
 pub use clipboard::{Clipboard, read_clipboard, read_clipboard_image};
 #[cfg(all(windows, test))]
