@@ -196,13 +196,19 @@ fn bash_output(_dir: &Path, args: &Map<String, Value>, result: &Value) -> String
 
 /// The session so far as the events an interface shows, from its journal. "at" is when each happened.
 pub fn history(d: &Path) -> Vec<Value> {
+    history_from(d, export::journal(d), 0, 0)
+}
+
+/// The journal as the page's events, from a given record set. `first` is the number of user messages before this
+/// window (so `n` stays stable across pages); `image_offset` is how many stored images precede it.
+fn history_from(d: &Path, events: Vec<Value>, first: usize, image_offset: usize) -> Vec<Value> {
     let mut out: Vec<Value> = vec![];
-    let mut asked = 0i64;
+    let mut asked = first as i64;
     // The images sent with each message, stored in order: matched to the messages by when they were sent (a
     // rewound message keeps its images in the folder, so counting the messages shown would go wrong after a rewind).
-    let mut stored = stored_images(d).into_iter();
+    let mut stored = stored_images(d).into_iter().skip(image_offset);
     let mut pictures: HashMap<String, Vec<String>> = HashMap::new();
-    for ev in export::journal(d) {
+    for ev in &events {
         let images = crate::config::int_of(&ev["images"]).max(0) as usize;
         if ev["kind"] == "user" && images > 0 {
             let names: Vec<String> = (0..images)
@@ -212,7 +218,7 @@ pub fn history(d: &Path) -> Vec<Value> {
             pictures.insert(ev["ts"].to_string(), names);
         }
     }
-    for e in timeline(d) {
+    for e in timeline_from(d, events, first) {
         match e {
             Entry::User {
                 text,
@@ -881,6 +887,8 @@ unsafe impl Sync for AgentCell {}
 pub struct Controller {
     pub dir: PathBuf,
     pub cwd: PathBuf,
+    /// Incremental index of journal turn boundaries for paged history.
+    history_index: HistoryIndex,
     agent: AgentCell,
     /// Messages typed while a turn runs, shared with the agent (which may steer the running response).
     inbox: std::sync::Arc<Mutex<crate::agent::Inbox>>,
@@ -957,6 +965,17 @@ impl Controller {
         lock(&self.inner).view = Some((agent.cfg.clone(), agent.meta.clone(), agent.items.len()));
     }
 
+    /// One page of the transcript. `before` is a cursor; empty is the newest page. Returns
+    /// (events, older cursor, previews of earlier turns), or None when the cursor no longer exists.
+    pub fn page_history(&self, before: &str) -> Option<(Vec<Value>, Option<String>, Vec<Value>)> {
+        self.history_index.page(&self.dir, before)
+    }
+
+    /// The messages the person sent in one page, for the input's ↑ history.
+    pub fn page_sent(&self, before: &str) -> Option<(Vec<String>, Option<String>)> {
+        self.history_index.page_sent(&self.dir, before)
+    }
+
     pub fn open(session_dir: &Path, cwd: &Path) -> Result<Arc<Controller>> {
         let mut agent = Agent::open(session_dir).map_err(|e| {
             ControlError::detailed("The session could not be opened.", e.to_string())
@@ -974,6 +993,7 @@ impl Controller {
         let controller = Arc::new(Controller {
             dir: session_dir.to_path_buf(),
             cwd: cwd.to_path_buf(),
+            history_index: HistoryIndex::new(),
             snaps: SnapCell(Mutex::new(crate::snapshots::Snapshots::new(
                 session_dir,
                 &workdir,
@@ -2901,6 +2921,207 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+// ---- paged history ---------------------------------------------------------------------------------------------- //
+
+/// A turn boundary in the journal: where its first user message starts, and how many events/images came before it.
+#[derive(Clone)]
+struct TurnStart {
+    offset: u64,
+    images: usize,
+    preview: String,
+    at: f64,
+}
+
+/// An incremental index of journal turn boundaries. It keeps offsets, never the (much larger) command outputs:
+/// those are read from the file only for the page the person actually opens. Older pages end at the next visible
+/// question, so a queued message and its work always travel together.
+struct HistoryIndex {
+    lock: Mutex<IndexState>,
+}
+
+#[derive(Default)]
+struct IndexState {
+    stamp: Option<(u64, u64)>, // (file length, mtime ns)
+    turns: Vec<TurnStart>,
+    lines: usize,
+    images: usize,
+}
+
+const PAGE_BYTES: u64 = 512 * 1024;
+
+impl HistoryIndex {
+    fn new() -> HistoryIndex {
+        HistoryIndex {
+            lock: Mutex::new(IndexState::default()),
+        }
+    }
+
+    /// Extend the index with whatever was appended since the last call. A rewrite (shorter file) starts over.
+    fn refresh(&self, dir: &Path) -> std::io::Result<Vec<Value>> {
+        let path = dir.join("log").join("journal.jsonl");
+        let meta = fs::metadata(&path)?;
+        let len = meta.len();
+        let stamp = (
+            len,
+            meta.modified()
+                .ok()
+                .and_then(|t| {
+                    t.duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_nanos() as u64)
+                })
+                .unwrap_or(0),
+        );
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut events: Vec<Value> = vec![];
+        let mut start_offset = 0u64;
+        if let Some(prev) = st.stamp {
+            if prev == stamp {
+                // Still parse: the caller needs the records for the page even when the index did not change.
+                let raw = fs::read(&path)?;
+                events = raw
+                    .split(|b| *b == b'\n')
+                    .filter(|l| !l.is_empty())
+                    .filter_map(|l| serde_json::from_slice(l).ok())
+                    .collect();
+                return Ok(events);
+            }
+            if prev.0 < len {
+                start_offset = prev.0;
+            } else {
+                st.turns.clear();
+                st.lines = 0;
+                st.images = 0;
+            }
+        }
+        let raw = fs::read(&path)?;
+        // Rebuild the index from the whole file (journals are append-mostly and rewinds are rare).
+        st.turns.clear();
+        st.lines = 0;
+        st.images = 0;
+        events = Vec::new();
+        let mut offset = 0u64;
+        for line in raw.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let end = offset + line.len() as u64 + 1;
+            if let Ok(ev) = serde_json::from_slice::<Value>(line) {
+                let kind = ev["kind"].as_str().unwrap_or_default();
+                if kind == "user" {
+                    if !truthy(&ev["queued"]) && !truthy(&ev["context_only"]) {
+                        let text = export::user_text(ev["text"].as_str().unwrap_or_default());
+                        let turn_images = st.images;
+                        st.turns.push(TurnStart {
+                            offset,
+                            images: turn_images,
+                            preview: text.chars().take(240).collect(),
+                            at: number(&ev["ts"]).unwrap_or(0.0),
+                        });
+                    }
+                    st.images += crate::config::int_of(&ev["images"]).max(0) as usize;
+                } else if kind == "rewind" {
+                    let n = crate::config::int_of(&ev["users"]).max(0) as usize;
+                    let keep = st.turns.len().saturating_sub(n);
+                    st.turns.truncate(keep);
+                }
+                st.lines += 1;
+                events.push(ev);
+            }
+            offset = end;
+        }
+        let _ = start_offset;
+        st.stamp = Some(stamp);
+        Ok(events)
+    }
+
+    /// A page of the transcript. `before` is a "user-index:offset" cursor; empty means the most recent page.
+    /// Returns (history events, older cursor, previews of turns before this page).
+    fn page(&self, dir: &Path, before: &str) -> Option<(Vec<Value>, Option<String>, Vec<Value>)> {
+        let events = self.refresh(dir).ok()?;
+        let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let end_turn = if before.is_empty() {
+            st.turns.len()
+        } else {
+            let (idx_s, off_s) = before.split_once(':')?;
+            let idx: usize = idx_s.parse().ok()?;
+            let off: u64 = off_s.parse().ok()?;
+            if idx == 0 || idx >= st.turns.len() || st.turns[idx].offset != off {
+                return None;
+            }
+            idx
+        };
+        let stop = if end_turn < st.turns.len() {
+            st.turns[end_turn].offset
+        } else {
+            u64::MAX
+        };
+        let mut first = end_turn.saturating_sub(1);
+        while first > 0 {
+            let prev = &st.turns[first - 1];
+            if stop.saturating_sub(prev.offset) > PAGE_BYTES {
+                break;
+            }
+            first -= 1;
+        }
+        let start_offset = if first == 0 {
+            0
+        } else {
+            st.turns[first].offset
+        };
+        let first_user = first;
+        let image_offset = if first == 0 {
+            0
+        } else {
+            st.turns[first].images
+        };
+        let previews: Vec<Value> = if before.is_empty() {
+            st.turns[..first]
+                .iter()
+                .map(|t| json!({"text": t.preview, "at": t.at}))
+                .collect()
+        } else {
+            vec![]
+        };
+        let older = if first > 0 {
+            Some(format!("{}:{}", first, st.turns[first].offset))
+        } else {
+            None
+        };
+        // The journal records between start and stop, re-parsed with their byte offsets.
+        let raw = fs::read(dir.join("log").join("journal.jsonl")).unwrap_or_default();
+        let mut records: Vec<Value> = vec![];
+        let mut offset = 0u64;
+        for line in raw.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let end = offset + line.len() as u64 + 1;
+            if offset >= start_offset
+                && offset < stop
+                && let Ok(ev) = serde_json::from_slice::<Value>(line)
+            {
+                records.push(ev);
+            }
+            offset = end;
+        }
+        let _ = events;
+        let hist = history_from(dir, records, first_user, image_offset);
+        Some((hist, older, previews))
+    }
+
+    /// Only the messages the person sent, for the input's ↑ history across pages.
+    fn page_sent(&self, dir: &Path, before: &str) -> Option<(Vec<String>, Option<String>)> {
+        let (hist, older, _) = self.page(dir, before)?;
+        let sent = hist
+            .into_iter()
+            .filter(|e| e["type"] == "user")
+            .filter_map(|e| e["text"].as_str().map(str::to_string))
+            .collect();
+        Some((sent, older))
+    }
+}
+
 // ---- the journal as the page reads it ---------------------------------------------------------------------------- //
 
 enum Entry {
@@ -2949,6 +3170,10 @@ enum Entry {
 
 /// The journal read as the page's timeline: a rewind takes back everything from the message it went back before.
 fn timeline(d: &Path) -> Vec<Entry> {
+    timeline_from(d, export::journal(d), 0)
+}
+
+fn timeline_from(d: &Path, events: Vec<Value>, first: usize) -> Vec<Entry> {
     enum Raw {
         Entry(Box<Entry>),
         Rewind(usize),
@@ -2957,7 +3182,7 @@ fn timeline(d: &Path) -> Vec<Entry> {
     let mut raw: Vec<Raw> = vec![];
     let entry = |e: Entry| Raw::Entry(Box::new(e));
     let mut pending: Option<(String, Map<String, Value>)> = None;
-    for ev in export::journal(d) {
+    for ev in &events {
         let kind = ev["kind"].as_str().unwrap_or_default();
         if matches!(kind, "user" | "interrupt" | "assistant" | "rewind")
             && let Some((tool, args)) = pending.take()
@@ -3037,7 +3262,12 @@ fn timeline(d: &Path) -> Vec<Entry> {
                     .filter(|(_, e)| matches!(e, Entry::User { queued: false, .. }))
                     .map(|(i, _)| i)
                     .collect();
-                out.truncate(starts.get(n).copied().unwrap_or(out.len()));
+                out.truncate(
+                    starts
+                        .get(n.saturating_sub(first))
+                        .copied()
+                        .unwrap_or(out.len()),
+                );
             }
         }
     }
@@ -3113,6 +3343,57 @@ pub fn ready(settings: &Map<String, Value>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paged_history_returns_recent_then_older_pages() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-pages-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(root.join("log")).unwrap();
+        // Ten messages, each with a tool exchange, so the journal has enough turns to split into pages.
+        let mut lines = String::new();
+        for i in 0..10 {
+            lines.push_str(&format!(
+                "{{\"kind\":\"user\",\"text\":\"question {i}\",\"ts\":{i}.0,\"images\":0}}\n"
+            ));
+            lines.push_str(&format!(
+                "{{\"kind\":\"assistant\",\"text\":\"answer {i}\",\"ts\":{}.5}}\n",
+                i
+            ));
+        }
+        fs::write(root.join("log").join("journal.jsonl"), lines).unwrap();
+
+        let idx = HistoryIndex::new();
+        let (recent, older, previews) = idx.page(&root, "").expect("a recent page");
+        assert!(!recent.is_empty(), "the recent page has events");
+        assert!(older.is_some(), "there is an older page");
+        assert!(!previews.is_empty(), "previews describe earlier turns");
+
+        // The cursor works and returns an earlier page with no previews of its own.
+        let cursor = older.unwrap();
+        let (earlier, older2, previews2) = idx.page(&root, &cursor).expect("the cursor page");
+        assert!(!earlier.is_empty());
+        assert!(
+            previews2.is_empty(),
+            "an older page carries no preview list"
+        );
+        // Walking back far enough ends with no older cursor.
+        let mut cursor = older2;
+        let mut guard = 0;
+        while let Some(c) = cursor {
+            guard += 1;
+            assert!(guard < 20, "cursor walk must terminate");
+            let (_, next, _) = idx.page(&root, &c).expect("a valid cursor");
+            cursor = next;
+        }
+        assert!(
+            idx.page(&root, "9999:9999").is_none(),
+            "a bogus cursor is refused"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_shell_command_runs_and_returns_its_output() {

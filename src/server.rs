@@ -2340,12 +2340,66 @@ impl Server {
             }
             ["api", "sessions", sid] => {
                 let c = hub.controller(sid)?;
-                json!({
-                    "state": c.state(),
-                    "history": control::history(&c.dir),
-                    "asset_ticket": hub.issue_ticket(&format!("/api/sessions/{sid}/"), ""),
-                    "asset_ticket_expires_in": TICKET_TTL.as_secs(),
-                })
+                let page_mode = q.get("history").map(String::as_str);
+                let before = q.get("before").map(String::as_str).unwrap_or("");
+                if matches!(page_mode, Some("recent") | Some("sent")) {
+                    // A cursor is "user-index:byte-offset"; validate it before it reaches the index.
+                    let cursor_ok = before.is_empty()
+                        || (before.split_once(':').is_some_and(|(a, b)| {
+                            !a.is_empty()
+                                && a.len() <= 12
+                                && a.bytes().all(|c| c.is_ascii_digit())
+                                && !b.is_empty()
+                                && b.len() <= 20
+                                && b.bytes().all(|c| c.is_ascii_digit())
+                        }));
+                    if !cursor_ok {
+                        return Err(ApiError::new(400, "Invalid history cursor."));
+                    }
+                    let sent_only = page_mode == Some("sent");
+                    if !before.is_empty() || sent_only {
+                        // Older pages and the sent-only list are returned without the session's state/ticket.
+                        if sent_only {
+                            let (sent, older) = c.page_sent(before).ok_or_else(|| {
+                                ApiError::coded(
+                                    409,
+                                    "Conversation changed. Reopen it to see earlier messages.",
+                                    "history_changed",
+                                )
+                            })?;
+                            json!({"sent": sent, "older": older})
+                        } else {
+                            let (history, older, previews) =
+                                c.page_history(before).ok_or_else(|| {
+                                    ApiError::coded(
+                                        409,
+                                        "Conversation changed. Reopen it to see earlier messages.",
+                                        "history_changed",
+                                    )
+                                })?;
+                            json!({"history": history, "older": older, "previews": previews})
+                        }
+                    } else {
+                        let (history, older, previews) = c
+                            .page_history("")
+                            .unwrap_or_else(|| (control::history(&c.dir), None, vec![]));
+                        json!({
+                            "state": c.state(),
+                            "history": history,
+                            "older": older,
+                            "previews": previews,
+                            "asset_ticket": hub.issue_ticket(&format!("/api/sessions/{sid}/"), ""),
+                            "asset_ticket_expires_in": TICKET_TTL.as_secs(),
+                        })
+                    }
+                } else {
+                    json!({
+                        "state": c.state(),
+                        "history": control::history(&c.dir),
+                        "asset_ticket": hub.issue_ticket(&format!("/api/sessions/{sid}/"), ""),
+                        "asset_ticket_expires_in": TICKET_TTL.as_secs(),
+                    })
+                }
             }
             [
                 "api",
