@@ -491,7 +491,7 @@ impl Interactive {
                     live.block = None;
                     events
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .push(("tool".into(), json!({"name": name, "shown": shown})));
                 }
                 "tool_end" => {
@@ -500,7 +500,7 @@ impl Interactive {
                     let result = data["result"].as_str().unwrap_or_default().to_string();
                     events
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .push(("result".into(), json!(result)));
                 }
                 "retry" => {
@@ -521,7 +521,7 @@ impl Interactive {
                 "compaction_start" => live.doing = "Compacting the context".into(),
                 "compaction" => events
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .push(("compaction".into(), data.clone())),
                 "compaction_failed" => events.lock().unwrap_or_else(|e| e.into_inner()).push((
                     "note".into(),
@@ -532,11 +532,11 @@ impl Interactive {
                 )),
                 "transcript_edit" => events
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .push(("transcript_edit".into(), data.clone())),
                 "delivered" => events
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .push(("delivered".into(), data.clone())),
                 "login" => events
                     .lock()
@@ -874,7 +874,7 @@ impl Interactive {
                 if current.load(Ordering::SeqCst) == generation {
                     events
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .push(("note".into(), json!("the session could not be loaded")));
                 }
                 finished.store(false, Ordering::SeqCst);
@@ -956,7 +956,7 @@ impl Interactive {
             if !unsent.is_empty() && current.load(Ordering::SeqCst) == generation {
                 events
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .push(("unsent".into(), json!(unsent)));
             }
         });
@@ -2202,7 +2202,7 @@ impl Interactive {
                 }
                 events
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .push(("login".into(), json!({"text": message, "role": "dim"})));
             };
             let open = |url: &str| open_browser(url);
@@ -2243,7 +2243,7 @@ impl Interactive {
             };
             events
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .push(("login".into(), json!({"text": text, "role": role})));
             running.store(false, Ordering::SeqCst);
         });
@@ -2282,7 +2282,7 @@ impl Interactive {
             };
             events
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .push(("login".into(), json!({"text": text, "role": role})));
         });
     }
@@ -3154,7 +3154,7 @@ impl Host for Interactive {
         let bash = self
             .live
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .tool
             .as_ref()
             .is_some_and(|(name, _)| name == "bash");

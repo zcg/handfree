@@ -5028,7 +5028,7 @@ pub fn wait<T: Send + 'static>(
     let worker = std::thread::spawn(move || {
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work(stop_for_work)));
-        *for_work.lock().unwrap() =
+        *for_work.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(result.map_err(|_| "the work stopped unexpectedly".to_string()));
     });
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5105,7 +5105,8 @@ pub fn wait<T: Send + 'static>(
                 _ => {}
             }
             // the question ends when the work is done, or when Esc stopped the wait
-            finished.lock().unwrap().is_some() || stopped.load(std::sync::atomic::Ordering::SeqCst)
+            finished.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                || stopped.load(std::sync::atomic::Ordering::SeqCst)
         }
     };
     question(log, p, &body, &mut on_key, Duration::from_millis(16));
@@ -5113,7 +5114,7 @@ pub fn wait<T: Send + 'static>(
         return (false, None);
     }
     let _ = worker.join();
-    let result = box_.lock().unwrap().take();
+    let result = box_.lock().unwrap_or_else(|e| e.into_inner()).take();
     match result {
         Some(Ok(value)) => (true, Some(value)),
         Some(Err(problem)) => {
