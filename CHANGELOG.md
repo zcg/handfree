@@ -3,6 +3,20 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.31] - 2026-12-18
+
+### Changed
+
+- Upgraded all direct dependencies to their latest compatible releases, including `jiff 1.1.1`, `image 0.25.10`,
+  `ctrlc 3.5.4`, `portable-pty 0.9.0`, `libc 0.2.191`, `base64 0.23.1`, `sha2 0.11.3`,
+  `regex-lite 0.1.9`, `serde 1.0.230`, `serde_json 1.0.157`, and `windows-sys 0.101.0`.
+- Migrated the HTTP stack from `ureq 2` to `ureq 3.6`, with `rustls 0.23.49` and `rustls-native-certs 0.8.5`;
+  `rustls-pemfile` (unmaintained) is no longer in the dependency graph and `cargo audit` is clean.
+- All TLS clients share one explicit ring crypto provider (`src/net.rs`) and the platform-native root certificates;
+  WebSocket mode and HTTPS agents use the same stack.
+- Updated the auth, provider, MCP, model-discovery and test HTTP clients for the `ureq 3` request/response/error APIs,
+  preserving status-body handling, retry-after headers, redirect rules, timeouts and proxy behavior.
+
 ## [0.3.30] - 2026-12-18
 
 ### Fixed
