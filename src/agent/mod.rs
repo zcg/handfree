@@ -3044,11 +3044,32 @@ impl Agent {
             .then(|| Outcome::new("stopped_max_cost", format!("max_cost_usd={shown} reached")))
     }
 
+    /// Restore the pre-compaction transcript after the service rejected the rewritten one, and return the stop
+    /// outcome. Used instead of retrying so the same summary is not paid for twice (FreeHand #774).
+    fn revert_compaction(&mut self, items: Vec<Value>, edited: bool, error: String) -> Outcome {
+        self.items = items;
+        self.edited_pending = edited;
+        self.context_est = Some(self.context_tokens());
+        self.journal(
+            "transcript_revert",
+            json!({"error": error, "reason": "compaction"}),
+        );
+        self.save_transcript(true);
+        self.save_meta();
+        Outcome::new(
+            "error",
+            format!(
+                "The service rejected the compacted conversation. Restored the original and stopped to avoid repeated summary charges. {error}"
+            ),
+        )
+    }
+
     /// What to do about a failed call: repair the transcript and go on, or end the turn.
     fn recover(
         &mut self,
         err: ModelError,
         overflow_compacted: &mut bool,
+        rollback: &mut Option<(Vec<Value>, bool)>,
     ) -> Result<Option<Outcome>, Stop> {
         let body = err.body.clone();
         let clipped = |n: usize| body.chars().take(n).collect::<String>();
@@ -3059,11 +3080,24 @@ impl Agent {
         // A report of an overflow is compacted even when compaction is off: the fallback at the window's edge is the
         // last thing that can save the turn, and a model that keeps its context short never gets here.
         if compaction::overflow(err.status, err.code.as_deref(), &body) {
+            if let Some((items, edited)) = rollback.take() {
+                // A summary was already paid for this turn and rejected. Do not pay for another one.
+                let detail = clipped(1500);
+                return Ok(Some(self.revert_compaction(items, edited, detail)));
+            }
             if !*overflow_compacted && self.compact_context(true)? {
                 *overflow_compacted = true;
                 return Ok(None);
             }
             return Ok(Some(self.context_full()));
+        }
+        if failures::rejects_transcript_edit(&err)
+            && let Some((items, edited)) = rollback.take()
+        {
+            // The service rejected the compacted conversation. Retrying the restored, over-threshold history
+            // would pay for the same summary again. Restore the pre-compaction transcript and stop instead
+            // (FreeHand #774).
+            return Ok(Some(self.revert_compaction(items, edited, clipped(1500))));
         }
         let last_good = self.state_dir.join("transcript.last_good.json");
         if self.edited_pending && failures::rejects_transcript_edit(&err) && last_good.exists() {
@@ -3146,6 +3180,9 @@ impl Agent {
         let mut progress =
             (self.cfg.get("progress_updates") == &Value::Bool(true)).then(progress::Reminder::new);
         let mut overflow_compacted = false;
+        // Set after a successful compaction so a service that rejects the rewritten history can be rolled back
+        // to the pre-compaction transcript without paying for the summary again (FreeHand #774).
+        let mut rollback: Option<(Vec<Value>, bool)> = None;
         loop {
             let max_turns = self
                 .cfg
@@ -3175,7 +3212,11 @@ impl Agent {
             let turn = self.turn() + 1;
             self.set_turn(turn);
             if !overflow_compacted {
-                self.compact_context(false)?;
+                let before_items = self.items.clone();
+                let before_edited = self.edited_pending;
+                if self.compact_context(false)? {
+                    rollback = Some((before_items, before_edited));
+                }
             }
             if let Some(stop) = self.max_cost_reached() {
                 return Ok(stop);
@@ -3195,10 +3236,12 @@ impl Agent {
                 .then(|| compaction::usage_checkpoint(&self.items, self.request_fingerprint()));
             let resp = match self.call_model() {
                 Ok(resp) => resp,
-                Err(Stop::Model(err)) => match self.recover(err, &mut overflow_compacted)? {
-                    Some(outcome) => return Ok(outcome),
-                    None => continue,
-                },
+                Err(Stop::Model(err)) => {
+                    match self.recover(err, &mut overflow_compacted, &mut rollback)? {
+                        Some(outcome) => return Ok(outcome),
+                        None => continue,
+                    }
+                }
                 Err(Stop::Busy(message)) => return Err(Stop::Busy(message)),
                 Err(Stop::NeedLogin(message)) => return Ok(Outcome::new("error", message)),
                 Err(Stop::Cancelled) => return Err(Stop::Cancelled),
@@ -3217,6 +3260,7 @@ impl Agent {
                 self.steered(&texts);
             }
             overflow_compacted = false;
+            rollback = None;
             if let Some(mut checkpoint) = checkpoint {
                 checkpoint["tokens"] = self
                     .meta
@@ -3719,6 +3763,28 @@ mod busy_tests {
                 .unwrap()
                 .contains("valuable history")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_rejected_compaction_rolls_back_without_retrying() {
+        let root = session_dir();
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        let original: Vec<Value> = serde_json::from_slice::<Value>(SENTINEL).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let mut rollback = Some((original.clone(), false));
+        let mut overflow = false;
+        // A plain 400 rejects the transcript; with a rollback set, recover must restore it and stop.
+        let err = failures::ModelError::new(400, "invalid messages");
+        let outcome = agent.recover(err, &mut overflow, &mut rollback).unwrap();
+        assert!(rollback.is_none(), "the rollback point must be consumed");
+        assert_eq!(agent.items, original);
+        let outcome = outcome.expect("must stop rather than retry the paid summary");
+        assert_eq!(outcome.status, "error");
+        assert!(outcome.summary.contains("avoid repeated summary charges"));
         let _ = fs::remove_dir_all(&root);
     }
 
