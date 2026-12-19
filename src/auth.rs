@@ -221,6 +221,27 @@ pub fn api_key(env_name: &str) -> Option<String> {
     }
 }
 
+/// The key to put in a request header. Transport errors can echo the whole header value, so a key with control
+/// characters or non-ASCII bytes is refused here, before it reaches the client, with an error that names only the
+/// environment variable — never the value itself.
+pub fn request_key(env_name: &str) -> Result<Option<String>, AuthError> {
+    let Some(raw) = api_key(env_name) else {
+        return Ok(None);
+    };
+    let key = raw.trim();
+    if !valid_key_value(key) {
+        return Err(AuthError::NeedLogin(format!(
+            "invalid API key in {env_name}; check its value for unexpected characters"
+        )));
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// Whether a trimmed key is safe to put in a header: no control bytes, no non-ASCII bytes.
+fn valid_key_value(key: &str) -> bool {
+    !key.is_empty() && key.is_ascii() && key.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+}
+
 impl Store {
     pub fn new() -> Store {
         Store::at(home::home())
@@ -932,4 +953,19 @@ pub fn list_models(token: &str, api_base: &str) -> Result<Vec<(String, String)>,
                 .collect()
         })
         .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn valid_key_value_rejects_control_and_non_ascii() {
+        assert!(valid_key_value("sk-valid-key"));
+        assert!(valid_key_value("sk with space"));
+        assert!(!valid_key_value(""));
+        assert!(!valid_key_value("sk-bad\nvalue"));
+        assert!(!valid_key_value("sk-bad\rvalue"));
+        assert!(!valid_key_value("sk-中"));
+    }
 }

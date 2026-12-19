@@ -426,7 +426,7 @@ pub fn list_token_for(cfg: &Config) -> Option<String> {
     if mode == "auto" || mode == "api_key" {
         let kind = ProviderKind::of(cfg).unwrap_or(ProviderKind::Responses);
         let env = crate::providers::key_env(cfg, kind)?;
-        return auth::api_key(&env);
+        return auth::request_key(&env).ok().flatten();
     }
     None
 }
@@ -1009,7 +1009,7 @@ impl Agent {
         #[allow(clippy::collapsible_if)] // a `||` is not allowed in a let chain
         if mode == "auto" || mode == "api_key" {
             if let Some(env) = crate::providers::key_env(&self.cfg, self.provider)
-                && let Some(key) = auth::api_key(&env)
+                && let Some(key) = auth::request_key(&env)?
             {
                 return Ok((Some(key), "api_key"));
             }
