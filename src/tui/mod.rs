@@ -26,6 +26,8 @@ pub mod ansi;
 pub mod host;
 pub mod markdown;
 pub mod theme_probe;
+#[cfg(feature = "syntax")]
+pub mod syntax;
 
 /// Set while the interface owns the terminal, so a panic is reported without tearing the screen down.
 static TUI_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

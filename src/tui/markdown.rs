@@ -398,6 +398,7 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             flush_para(&mut para, &mut rows);
             let fence = &trimmed[..3];
+            let lang = trimmed[3..].trim().to_string();
             i += 1;
             let mut code: Vec<&str> = Vec::new();
             while i < lines.len() && !lines[i].trim().starts_with(fence) {
@@ -407,11 +408,12 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
             if i < lines.len() {
                 i += 1; // the closing fence
             }
-            let code_style = Style::fg(p.code);
-            for row in code {
+            for parts in code_runs(&lang, &code, p) {
                 let mut l = Line::new();
                 l.add(rest, mark.clone());
-                l.add(row, code_style.clone());
+                for (st, part) in parts {
+                    l.add(&part, st);
+                }
                 rows.push(l);
             }
             continue;
@@ -659,6 +661,28 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
         let _ = st;
     }
     rows
+}
+
+/// A fenced code block's rows: highlighted when the optional `syntax` feature is built and the language is known
+/// and within the work bounds, otherwise plain `markdown.code` colour. One row per source line (blank lines stay).
+fn code_runs(lang: &str, code: &[&str], p: &Palette) -> Vec<Vec<(Style, String)>> {
+    #[cfg(feature = "syntax")]
+    if !lang.is_empty()
+        && let Some(rows) = super::syntax::highlight(lang, code, p)
+    {
+        return rows;
+    }
+    let _ = lang;
+    let plain = Style::fg(p.code);
+    code.iter()
+        .map(|line| {
+            if line.is_empty() {
+                Vec::new()
+            } else {
+                vec![(plain.clone(), (*line).to_string())]
+            }
+        })
+        .collect()
 }
 
 /// Model Markdown as safe display text: terminal controls removed, tabs expanded at 4-cell stops, CRLF/CR

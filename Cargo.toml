@@ -10,6 +10,11 @@ description = "Rust port of the FreeHand agent core: one loop, one bash tool"
 name = "handfree"
 path = "src/main.rs"
 
+[features]
+default = []
+# Optional syntect/two-face highlighting of fenced code blocks in the terminal.
+syntax = ["dep:syntect", "dep:two-face"]
+
 [dependencies]
 # `tz-system` finds the machine's zone; `tzdb-bundle-platform` is what turns its name into rules. Without
 # the second, Windows reports "China Standard Time", the lookup finds no IANA copy of it, and every time the
@@ -20,6 +25,8 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 # Terminal control sequences in command output and model text are parsed as data: `vte` is Alacritty's state
 # machine, so private CSI (`ESC[?25l`), OSC/DCS payloads and split sequences never leak characters onto the screen.
 vte = { version = "0.15", default-features = false, features = ["std"] }
+syntect = { version = "5.3", optional = true, default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.5.3", optional = true, default-features = false, features = ["syntect-fancy"] }
 # A picture dropped into the terminal that is larger than the sending budget has to be decoded and re-encoded
 # here, as FreeHand does with Pillow. Pure Rust decoders only, and only the four formats an attachment may be.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
