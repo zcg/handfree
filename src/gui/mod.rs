@@ -114,7 +114,7 @@ impl AppState {
             settings_open: false,
             theme_open: false,
             backdrop_open: false,
-            nav_mode: NavPaneMode::Auto,
+            nav_mode: setting_nav_mode(&crate::settings::load_settings()),
             provider: String::new(),
             _subscriptions: vec![search_subscription],
             busy: false,
@@ -755,6 +755,7 @@ impl Render for AppState {
             .on_click(move |window, cx| {
                 let origin = window.mouse_position();
                 if FluentTheme::set_mode_with_ripple(next_mode, origin, window, cx) {
+                    let _ = crate::settings::save_setting("theme", json!(theme_setting_name(next_mode)));
                     view_theme.update(cx, |_, cx| cx.notify());
                 }
             });
@@ -1155,14 +1156,7 @@ impl AppState {
         let view_compact = cx.entity().clone();
         let view_anim = cx.entity().clone();
 
-        let accents: [(&str, Option<Hsla>); 6] = [
-            ("Fluent Blue", None),
-            ("Teal", Some(rgb_bytes(0x03, 0x83, 0x87))),
-            ("Forest", Some(rgb_bytes(0x10, 0x7C, 0x10))),
-            ("Plum", Some(rgb_bytes(0x88, 0x17, 0x98))),
-            ("Amber", Some(rgb_bytes(0xCA, 0x50, 0x10))),
-            ("Crimson", Some(rgb_bytes(0xC4, 0x2B, 0x1C))),
-        ];
+        let accents = accent_choices();
         let mut accent_row = div().flex().flex_wrap().gap(px(8.0));
         for (idx, (name, color)) in accents.into_iter().enumerate() {
             let view = cx.entity().clone();
@@ -1175,6 +1169,7 @@ impl AppState {
                     })
                     .on_click(move |_, cx| {
                         FluentTheme::set_accent(color, cx);
+                        let _ = crate::settings::save_setting("gui_accent", json!(idx));
                         view.update(cx, |_, cx| cx.notify());
                     }),
             );
@@ -1218,6 +1213,7 @@ impl AppState {
                     };
                     let origin = window.mouse_position();
                     FluentTheme::set_mode_with_ripple(mode, origin, window, cx);
+                    let _ = crate::settings::save_setting("theme", json!(theme_setting_name(mode)));
                     view_mode_sel.update(cx, |app, cx| {
                         app.theme_open = false;
                         cx.notify();
@@ -1263,6 +1259,7 @@ impl AppState {
                 })
                 .on_select(move |index, window, cx| {
                     FluentTheme::set_backdrop(Backdrop::from_index(index), window, cx);
+                    let _ = crate::settings::save_setting("gui_backdrop", json!(index));
                     view_backdrop_sel.update(cx, |app, cx| {
                         app.backdrop_open = false;
                         cx.notify();
@@ -1290,6 +1287,10 @@ impl AppState {
                                     } else {
                                         NavPaneMode::Auto
                                     };
+                                    let _ = crate::settings::save_setting(
+                                        "gui_nav_mode",
+                                        json!(nav_mode_name(app.nav_mode)),
+                                    );
                                     cx.notify();
                                 });
                             }),
@@ -1304,6 +1305,10 @@ impl AppState {
                                     } else {
                                         NavPaneMode::Auto
                                     };
+                                    let _ = crate::settings::save_setting(
+                                        "gui_nav_mode",
+                                        json!(nav_mode_name(app.nav_mode)),
+                                    );
                                     cx.notify();
                                 });
                             }),
@@ -1313,6 +1318,7 @@ impl AppState {
                             .checked(theme.animations_enabled)
                             .on_change(move |value, _, cx| {
                                 FluentTheme::set_animations_enabled(value, cx);
+                                let _ = crate::settings::save_setting("gui_motion", json!(value));
                                 view_anim.update(cx, |_, cx| cx.notify());
                             }),
                     ),
@@ -1493,6 +1499,75 @@ fn render_markdown(source: &str, ink: Hsla, colors: &FluentThemeColors) -> Vec<A
         .collect()
 }
 
+/// The accent choices of the gallery's Settings page (Fluent Blue means the system accent).
+fn accent_choices() -> [(&'static str, Option<Hsla>); 6] {
+    [
+        ("Fluent Blue", None),
+        ("Teal", Some(rgb_bytes(0x03, 0x83, 0x87))),
+        ("Forest", Some(rgb_bytes(0x10, 0x7C, 0x10))),
+        ("Plum", Some(rgb_bytes(0x88, 0x17, 0x98))),
+        ("Amber", Some(rgb_bytes(0xCA, 0x50, 0x10))),
+        ("Crimson", Some(rgb_bytes(0xC4, 0x2B, 0x1C))),
+    ]
+}
+
+fn setting_theme(settings: &Map<String, Value>) -> ThemeMode {
+    match settings.get("theme").and_then(Value::as_str) {
+        Some("light") => ThemeMode::Light,
+        Some("dark") => ThemeMode::Dark,
+        _ => ThemeMode::System,
+    }
+}
+
+fn theme_setting_name(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Light => "light",
+        ThemeMode::Dark => "dark",
+        ThemeMode::System => "auto",
+    }
+}
+
+fn setting_backdrop(settings: &Map<String, Value>) -> Backdrop {
+    let index = settings
+        .get("gui_backdrop")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as usize;
+    Backdrop::from_index(index)
+}
+
+fn setting_accent(settings: &Map<String, Value>) -> Option<Hsla> {
+    let index = settings
+        .get("gui_accent")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    accent_choices()
+        .get(index)
+        .and_then(|(_, colour)| *colour)
+}
+
+fn setting_nav_mode(settings: &Map<String, Value>) -> NavPaneMode {
+    match settings.get("gui_nav_mode").and_then(Value::as_str) {
+        Some("top") => NavPaneMode::Top,
+        Some("compact") => NavPaneMode::Compact,
+        _ => NavPaneMode::Auto,
+    }
+}
+
+fn nav_mode_name(mode: NavPaneMode) -> &'static str {
+    match mode {
+        NavPaneMode::Top => "top",
+        NavPaneMode::Compact => "compact",
+        _ => "auto",
+    }
+}
+
+fn setting_motion(settings: &Map<String, Value>) -> bool {
+    settings
+        .get("gui_motion")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 fn status_severity(status: &str) -> InfoBarSeverity {
     if status.starts_with("Could not") || status.starts_with("Not sent") {
         InfoBarSeverity::Error
@@ -1507,8 +1582,12 @@ fn status_severity(status: &str) -> InfoBarSeverity {
 pub fn run() -> i32 {
     gpui_platform::application().run(|cx: &mut App| {
         fluent_gpui_components::init(cx);
+        let saved = crate::settings::load_settings();
+        FluentTheme::set_mode(setting_theme(&saved), cx);
+        FluentTheme::set_accent(setting_accent(&saved), cx);
+        FluentTheme::set_animations_enabled(setting_motion(&saved), cx);
         let bounds = Bounds::centered(None, size(px(1180.0), px(800.0)), cx);
-        let backdrop = Backdrop::Mica.clamp_supported();
+        let backdrop = setting_backdrop(&saved).clamp_supported();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_background: backdrop.to_gpui(),
@@ -1561,5 +1640,22 @@ mod tests {
         assert!(messages[1].role == Role::Thought && messages[1].text == "thinking");
         assert!(messages[2].role == Role::Assistant && messages[2].text == "hi");
         assert!(messages[3].role == Role::Tool && messages[3].text == "$ ls");
+    }
+
+    #[test]
+    fn appearance_settings_round_trip() {
+        let mut settings = Map::new();
+        settings.insert("theme".into(), json!("light"));
+        settings.insert("gui_backdrop".into(), json!(4));
+        settings.insert("gui_accent".into(), json!(3));
+        settings.insert("gui_motion".into(), json!(false));
+        settings.insert("gui_nav_mode".into(), json!("top"));
+        assert_eq!(setting_theme(&settings), ThemeMode::Light);
+        assert_eq!(setting_backdrop(&settings), Backdrop::AcrylicThin);
+        assert_eq!(setting_accent(&settings), accent_choices()[3].1);
+        assert!(!setting_motion(&settings));
+        assert_eq!(setting_nav_mode(&settings), NavPaneMode::Top);
+        assert_eq!(theme_setting_name(ThemeMode::System), "auto");
+        assert_eq!(nav_mode_name(NavPaneMode::Compact), "compact");
     }
 }
