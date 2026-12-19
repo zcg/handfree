@@ -177,6 +177,28 @@ It prints a URL with a one-time token; the page binds to loopback only and check
 `Origin` on every request. There you get sessions and their event stream, file previews, the workbench (files,
 Git, terminals, settings, connections, skills, limits), and per-turn snapshots with undo, revert and rewind.
 
+### The desktop window (optional)
+
+```bash
+cargo build --release --features gui --bin handfree-gui
+handfree-gui
+```
+
+A native Fluent Design window built with [`fluent-gpui-components`](../../gpui/fluent-gpui-components) on GPUI
+(`gpui-fast`, pinned to the same revision as the component library). It drives the same `control::Controller`
+and session files as the terminal and page: a `NavigationView` sidebar lists sessions in the current folder and
+creates new ones; the conversation fills the pane and streams live from `Controller::listen()`; `Thinking` and
+`Bash` entries collapse into `Expander` cards; the header shows the model/context with an indeterminate progress
+bar while a turn runs; `InfoBar` reports errors and retries; the composer submits on Enter and has `Send`/`Queue`/
+`Stop` buttons. Light/dark theme follows the Fluent toggle (with the theme ripple) and the window uses Mica when
+Windows supports it.
+
+The default build (`cargo build`) still compiles only the terminal + browser + ACP core; GPUI and the component
+library are pulled in only with `--features gui`. The GUI MVP uses the library's single-line `TextBox` for the
+composer; multi-line editing/IME and the file/Git/terminal workbench panels are the next milestones. Building the
+GUI expects the component library at `../../gpui/fluent-gpui-components/src/fluent-gpui-components` (see
+`Cargo.toml`); the default build does not touch it.
+
 ### The headless mode
 
 ```bash
@@ -239,7 +261,8 @@ neither set, both programs use `~/.freehand`.
 | Loop | `src/agent/` | the turn loop, stop conditions, retries and backoff, the HTTP 400 repairs, notes, journal, call trace, session lock |
 | Providers | `src/providers/` | OpenAI Responses (HTTP+SSE and a steerable WebSocket mode), Anthropic Messages, OpenAI-compatible Chat Completions, and the transcript converter between them |
 | Disk | `src/session.rs`, `settings.rs`, `home.rs`, `calltrace.rs` | FreeHand's on-disk format, byte for byte |
-| Terminal | `src/tui/` | the crossterm interface: Markdown, completion, pickers, images, scrollback |
+| Terminal | `src/tui/` | the crossterm interface: Markdown, completion, pickers, images, scrollback; `vte` control filtering, colour-depth negotiation, OSC 11 auto-theme, row diffing, logical-line search |
+| Desktop (optional) | `src/gui/`, `src/gui_bin.rs` | the Fluent/GPUI window behind `--features gui`; drives the same `Controller` and session files |
 | Browser | `src/server.rs`, `control.rs`, `workbench.rs`, `web/` | a hand-written HTTP/1.1 server on loopback, its JSON API, and the page |
 | Editor | `src/acp.rs`, `acp_mcp.rs` | ACP v1 over stdio |
 | Platform | `src/platform/` | files, pipes, process trees, console, clipboard, ACLs, time — `windows-sys` on Windows, `libc` elsewhere |
@@ -252,7 +275,10 @@ which is why the differential harness can compare them request for request.
 
 ```bash
 cargo test                                    # unit, plus fake MCP/auth/model servers and golden output
+cargo test --features syntax                  # the optional syntect highlighting as well
+cargo check --features gui --bin handfree-gui # the optional desktop window (needs the sibling component library)
 cargo zigbuild --target x86_64-unknown-linux-gnu --tests   # type-checks the Unix half from Windows
+python3 scripts/bench.py --bin target/release/handfree.exe --trials 7  # version/new/resume/export median+peak RSS
 python3 tests/differential/diff.py --freehand PATH/TO/FreeHand --python PATH/TO/venv/bin/python \
                                    --handfree target/debug/handfree
 ```
@@ -267,7 +293,9 @@ unit tests for the pieces they share with it.
 ## Not ported
 
 - Model brand icons in the page; `/api/model-icons` answers none.
-- The Electron desktop app (`desktop/`), and FreeHand's `integrations/harbor.py` benchmark adapter.
+- The Electron desktop app (`desktop/`): replaced by the optional native Fluent/GPUI window (`--features gui`),
+  which is a chat-first MVP rather than a full clone of the Electron workbench.
+- FreeHand's `integrations/harbor.py` benchmark adapter; `scripts/bench.py` measures the CLI locally instead.
 - The Copilot provider: it is a vendor bridge around a private SDK, and the three protocols above cover the
   services people actually point this at.
 - File undo and rewind are the page's; in the terminal, `Esc Esc` clears the input, or puts the last message back
