@@ -78,7 +78,9 @@ pub fn for_each(
         if n == 0 {
             break;
         }
-        if raw.len() > SSE_LINE_MAX {
+        // Exactly SSE_LINE_MAX data bytes plus the final newline is valid; only a non-newline byte past the
+        // ceiling means the line really is too large.
+        if raw.len() > SSE_LINE_MAX && raw.last() != Some(&b'\n') {
             return Err(SendError::Interrupted(
                 "an event from the service is too large to read".into(),
             ));

@@ -198,7 +198,9 @@ impl Stdio {
                 if n == 0 {
                     break;
                 }
-                if raw.len() as u64 > LINE_MAX {
+                // A line whose data is exactly LINE_MAX still ends with a newline at LINE_MAX+1 bytes,
+                // which is valid. Only a non-newline byte at that position means the line truly exceeds the ceiling.
+                if raw.len() as u64 > LINE_MAX && raw.last() != Some(&b'\n') {
                     push_error(
                         &stdout_errors,
                         "the server sent a line too large to read".to_string(),
@@ -508,7 +510,7 @@ impl Http {
                 if limited.read_until(b'\n', &mut raw).map_err(&unreachable)? == 0 {
                     break;
                 }
-                if raw.len() as u64 > LINE_MAX {
+                if raw.len() as u64 > LINE_MAX && raw.last() != Some(&b'\n') {
                     return fail("the server sent a line too large to read");
                 }
                 let line = String::from_utf8_lossy(&raw);
