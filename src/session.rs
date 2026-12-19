@@ -698,6 +698,9 @@ pub fn trash(d: &Path) -> Result<PathBuf, String> {
         moved = fs::rename(d, &target);
     }
     moved.map_err(|e| format!("cannot move {} to {}: {e}", d.display(), target.display()))?;
+    // The marker only guards the move window. Once the directory is in trash, clear it so a session moved back
+    // by hand can run again, and so gc's age check (which prefers the marker's mtime) still works via directory mtime.
+    let _ = fs::remove_file(target.join(TRASHED_AT));
     Ok(target)
 }
 

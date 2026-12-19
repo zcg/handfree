@@ -2668,7 +2668,15 @@ impl Agent {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         match FileLock::acquire(&self.state_dir.join("session.lock"), false) {
-            Ok(Some(lock)) => Ok(lock),
+            Ok(Some(lock)) => {
+                // A session being moved to trash may have released its lock for the rename on Windows. The marker
+                // is written before that window opens, so a turn that starts in the gap still refuses to run here
+                // instead of writing into a directory that is being moved away.
+                if self.h.join(".trashed-at").exists() {
+                    return Err(format!("session {name} is being deleted"));
+                }
+                Ok(lock)
+            }
             Ok(None) => Err(format!(
                 "session {name} is already running in another Freehand process"
             )),
@@ -3649,6 +3657,28 @@ mod busy_tests {
                 .unwrap()
                 .contains("valuable history")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_session_being_trashed_refuses_to_run() {
+        let root = session_dir();
+        let transcript = root.join("transcript.json");
+        fs::write(&transcript, SENTINEL).unwrap();
+        // The trash marker is written before the lock is released for the Windows rename. A turn starting in
+        // that gap must refuse to run rather than write into a directory being moved away.
+        fs::write(root.join(".trashed-at"), b"").unwrap();
+
+        let mut agent = Agent::open(&root).unwrap();
+        agent.log_to_stderr = false;
+        let stopped = agent.run().unwrap_err();
+        assert!(
+            matches!(stopped, Stop::Busy(_)),
+            "a session being trashed must be refused as busy: {stopped:?}"
+        );
+        assert_eq!(fs::read(&transcript).unwrap(), SENTINEL);
+        assert!(!root.join(".state").join("last_error.txt").exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 
