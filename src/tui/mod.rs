@@ -32,8 +32,14 @@ static TUI_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static PANIC_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// What the last caught panic said, for the notice; taken once, so the same panic is not reported twice.
+/// Locks a mutex and recovers the guard if a holder panicked: one bad frame must not make every later frame
+/// panic too. Every lock in the terminal interface goes through this.
+pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn last_panic() -> Option<String> {
-    PANIC_TEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
+    lock(&PANIC_TEXT).take()
 }
 
 /// Runs one frame, and a frame that panics is reported instead of ending the session.
@@ -193,7 +199,7 @@ pub(crate) fn install_panic_hook() {
             .map(|s| (*s).to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "(no message)".to_string());
-        *PANIC_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{what}{where_}"));
+        *lock(&PANIC_TEXT) = Some(format!("{what}{where_}"));
         // The interface still owns the terminal: tearing it down here would leave a running session writing
         // into a terminal that is back in cooked mode. `draw_guarded` reports it instead.
         if TUI_LIVE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5028,8 +5034,7 @@ pub fn wait<T: Send + 'static>(
     let worker = std::thread::spawn(move || {
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work(stop_for_work)));
-        *for_work.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(result.map_err(|_| "the work stopped unexpectedly".to_string()));
+        *lock(&for_work) = Some(result.map_err(|_| "the work stopped unexpectedly".to_string()));
     });
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let finished = box_.clone();
@@ -5105,8 +5110,7 @@ pub fn wait<T: Send + 'static>(
                 _ => {}
             }
             // the question ends when the work is done, or when Esc stopped the wait
-            finished.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-                || stopped.load(std::sync::atomic::Ordering::SeqCst)
+            lock(&finished).is_some() || stopped.load(std::sync::atomic::Ordering::SeqCst)
         }
     };
     question(log, p, &body, &mut on_key, Duration::from_millis(16));
@@ -5114,7 +5118,7 @@ pub fn wait<T: Send + 'static>(
         return (false, None);
     }
     let _ = worker.join();
-    let result = box_.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let result = lock(&box_).take();
     match result {
         Some(Ok(value)) => (true, Some(value)),
         Some(Err(problem)) => {
@@ -5250,17 +5254,10 @@ mod draw_tests {
     /// A frame that panics is reported, not fatal: the message is taken once and the session goes on.
     #[test]
     fn a_panicking_frame_is_reported_and_not_fatal() {
-        *PANIC_TEXT.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some("boom at src/tui/mod.rs:1:1".to_string());
+        *lock(&PANIC_TEXT) = Some("boom at src/tui/mod.rs:1:1".to_string());
         let why = draw_guarded(&mut || panic!("boom"));
         assert_eq!(why.as_deref(), Some("boom at src/tui/mod.rs:1:1"));
-        assert!(
-            PANIC_TEXT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none(),
-            "the message is taken once"
-        );
+        assert!(lock(&PANIC_TEXT).is_none(), "the message is taken once");
         assert!(
             draw_guarded(&mut || {}).is_none(),
             "a frame that works says nothing"

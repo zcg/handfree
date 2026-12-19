@@ -5,6 +5,7 @@
 //! reports into the thread in the log, and answers the input area's questions (what the model is doing, what the
 //! footer shows, what a paste stands for).
 
+use super::lock;
 use super::{InputArea, Line, Pick, Read, ScreenLog, Style, duration, style};
 use crate::agent::{Agent, Stop};
 use crate::connections;
@@ -437,7 +438,7 @@ impl Interactive {
             return;
         }
         {
-            let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = lock(live);
             match kind {
                 "model_call" => {
                     live.doing = "Thinking".into();
@@ -456,10 +457,7 @@ impl Interactive {
                             live.block = None;
                         }
                         live.said.push_str(delta);
-                        events
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(("text".into(), json!(delta)));
+                        lock(events).push(("text".into(), json!(delta)));
                     } else if event == "response.reasoning_summary_text.delta" {
                         live.doing = "Thinking".into();
                     }
@@ -489,59 +487,38 @@ impl Interactive {
                     live.tool = Some((name.clone(), shown.clone()));
                     live.writing = false;
                     live.block = None;
-                    events
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(("tool".into(), json!({"name": name, "shown": shown})));
+                    lock(events).push(("tool".into(), json!({"name": name, "shown": shown})));
                 }
                 "tool_end" => {
                     live.tool = None;
                     live.doing = "Thinking".into();
                     let result = data["result"].as_str().unwrap_or_default().to_string();
-                    events
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(("result".into(), json!(result)));
+                    lock(events).push(("result".into(), json!(result)));
                 }
                 "retry" => {
                     live.doing =
                         format!("Retrying: {}", data["reason"].as_str().unwrap_or_default());
-                    events
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(("retry".into(), data.clone()));
+                    lock(events).push(("retry".into(), data.clone()));
                 }
                 "transport_fallback" => {
                     live.doing = "Reconnecting".into();
-                    events.lock().unwrap_or_else(|e| e.into_inner()).push((
+                    lock(events).push((
                         "note".into(),
                         json!("The connection dropped; trying again."),
                     ));
                 }
                 "compaction_start" => live.doing = "Compacting the context".into(),
-                "compaction" => events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(("compaction".into(), data.clone())),
-                "compaction_failed" => events.lock().unwrap_or_else(|e| e.into_inner()).push((
+                "compaction" => lock(events).push(("compaction".into(), data.clone())),
+                "compaction_failed" => lock(events).push((
                     "note".into(),
                     json!(format!(
                         "Compaction failed: {}",
                         data["error"].as_str().unwrap_or_default()
                     )),
                 )),
-                "transcript_edit" => events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(("transcript_edit".into(), data.clone())),
-                "delivered" => events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(("delivered".into(), data.clone())),
-                "login" => events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(("login".into(), data.clone())),
+                "transcript_edit" => lock(events).push(("transcript_edit".into(), data.clone())),
+                "delivered" => lock(events).push(("delivered".into(), data.clone())),
+                "login" => lock(events).push(("login".into(), data.clone())),
                 "log" => {}
                 _ => {}
             }
@@ -551,7 +528,7 @@ impl Interactive {
     /// Print what the working thread queued, in order, into `log` — the one the input area draws, which is not
     /// the session's own. Everything the model does reaches the screen only here.
     fn drain(&mut self, log: &mut ScreenLog) {
-        let queued = std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()));
+        let queued = std::mem::take(&mut *lock(&self.events));
         // The turn's last word is `turn`: if the thread has finished and its closing line is not in this batch, the
         // loop is not draining while the turn runs, and the reply was never shown. That is invisible to a build and
         // to any test that does not run a turn, so make it loud in a debug build.
@@ -834,7 +811,7 @@ impl Interactive {
         self.busy.store(true, Ordering::SeqCst);
         self.deferred_notice = false;
         self.turn_t0 = home::now();
-        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = Live {
+        *lock(&self.live) = Live {
             doing: "Thinking".into(),
             ..Live::default()
         };
@@ -857,7 +834,7 @@ impl Interactive {
                 Ok(agent) => agent,
                 Err(e) => {
                     if current.load(Ordering::SeqCst) == generation {
-                        events.lock().unwrap_or_else(|e| e.into_inner()).push((
+                        lock(&events).push((
                             "note".into(),
                             json!(format!("cannot open the session: {e}")),
                         ));
@@ -872,10 +849,7 @@ impl Interactive {
             agent.steerable = true;
             if agent.start().is_err() {
                 if current.load(Ordering::SeqCst) == generation {
-                    events
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(("note".into(), json!("the session could not be loaded")));
+                    lock(&events).push(("note".into(), json!("the session could not be loaded")));
                 }
                 finished.store(false, Ordering::SeqCst);
                 busy.store(false, Ordering::SeqCst);
@@ -906,7 +880,7 @@ impl Interactive {
             let live_stop = Arc::clone(&live);
             let mut stopped = move |agent: &mut Agent| {
                 let (said, said_at) = {
-                    let live = live_stop.lock().unwrap_or_else(|e| e.into_inner());
+                    let live = lock(&live_stop);
                     (live.said.trim().to_string(), live.said_at)
                 };
                 let cut = if agent.items.len() == said_at {
@@ -950,14 +924,11 @@ impl Interactive {
             // What the model's last step did not take: the turn is over, so it goes back to the input rather than
             // waiting invisibly for the next one.
             let unsent: Vec<String> = {
-                let mut inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inbox = lock(&inbox);
                 inbox.take().into_iter().map(|(text, _)| text).collect()
             };
             if !unsent.is_empty() && current.load(Ordering::SeqCst) == generation {
-                events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(("unsent".into(), json!(unsent)));
+                lock(&events).push(("unsent".into(), json!(unsent)));
             }
         });
     }
@@ -988,10 +959,7 @@ impl Interactive {
         images: Vec<(String, Vec<u8>)>,
         labels: Vec<String>,
     ) {
-        self.inbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(model.clone(), images);
+        lock(&self.inbox).push(model.clone(), images);
         self.sent_as.push(SentAs {
             typed: typed.clone(),
             model,
@@ -1249,7 +1217,7 @@ impl Interactive {
         let chunks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
         let tail_chunks = chunks.clone();
         let tail = Box::new(move || {
-            let chunks = tail_chunks.lock().unwrap_or_else(|e| e.into_inner());
+            let chunks = lock(&tail_chunks);
             inputs::shown_so_far(&chunks, 200_000)
         });
         let shell_cfg = self.agent.cfg.text("shell").map(str::to_string);
@@ -1313,10 +1281,7 @@ impl Interactive {
         );
         if self.busy() {
             // the model sees the output at its next step, but it is not one of the person's queued messages
-            self.inbox
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(shared.clone(), Vec::new());
+            lock(&self.inbox).push(shared.clone(), Vec::new());
         } else {
             self.agent.append_note(&shared);
         }
@@ -2200,10 +2165,7 @@ impl Interactive {
                         message.push_str(&format!("\nThe full link is also in {}", path.display()));
                     }
                 }
-                events
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(("login".into(), json!({"text": message, "role": "dim"})));
+                lock(&events).push(("login".into(), json!({"text": message, "role": "dim"})));
             };
             let open = |url: &str| open_browser(url);
             let options = crate::auth::LoginOptions {
@@ -2241,10 +2203,7 @@ impl Interactive {
                 }
                 Err(e) => ("err", format!("Sign-in failed: {e}")),
             };
-            events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(("login".into(), json!({"text": text, "role": role})));
+            lock(&events).push(("login".into(), json!({"text": text, "role": role})));
             running.store(false, Ordering::SeqCst);
         });
     }
@@ -2280,10 +2239,7 @@ impl Interactive {
                 ),
                 Err(e) => ("err", format!("Sign-out failed: {e}")),
             };
-            events
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(("login".into(), json!({"text": text, "role": role})));
+            lock(&events).push(("login".into(), json!({"text": text, "role": role})));
         });
     }
 
@@ -3066,7 +3022,7 @@ impl Host for Interactive {
     fn activity(&mut self, log: &ScreenLog) -> Vec<Line> {
         let p = self.palette();
         let now = home::now();
-        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let live = lock(&self.live);
         let pulse = 0.5 + 0.5 * (now * 2.0 * std::f64::consts::PI / meter::BREATH).sin();
         let mut line = Line::new();
         line.add(
@@ -3151,10 +3107,7 @@ impl Host for Interactive {
     }
 
     fn activity_rows(&self) -> usize {
-        let bash = self
-            .live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let bash = lock(&self.live)
             .tool
             .as_ref()
             .is_some_and(|(name, _)| name == "bash");
@@ -3190,7 +3143,7 @@ impl Host for Interactive {
         self.in_reply = false;
         // Messages typed during the stopped turn belong to the person, not to the next turn's inbox. What the
         // model had not taken goes back to the input; what it had taken is already in the old turn's transcript.
-        let pending = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let pending = lock(&self.inbox).take();
         let mut back: Vec<String> = Vec::new();
         for (model, _) in pending {
             if let Some(at) = self.sent_as.iter().position(|s| s.model == model) {
@@ -3336,7 +3289,7 @@ impl Host for Interactive {
     fn take_back(&mut self) -> Option<String> {
         let model = self.sent_as.last()?.model.clone();
         {
-            let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inbox = lock(&self.inbox);
             if !inbox.take_back(&model) {
                 return None;
             }
@@ -3793,7 +3746,7 @@ fn report(
     events: &Arc<Mutex<Vec<(String, Value)>>>,
     t0: f64,
 ) {
-    let mut events = events.lock().unwrap_or_else(|e| e.into_inner());
+    let mut events = lock(events);
     match outcome {
         Ok(outcome) => {
             let ok = matches!(outcome.status.as_str(), "replied" | "done");
