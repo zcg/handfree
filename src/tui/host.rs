@@ -178,6 +178,25 @@ pub struct Interactive {
     menu: Vec<(String, String)>,
 }
 
+/// Neighbouring `text` delta events are joined before the Markdown stream sees them: a fast model sends many
+/// pieces per frame, and parsing each piece separately laid out the same unfinished block over and over.
+fn coalesce_events(queued: Vec<(String, serde_json::Value)>) -> Vec<(String, serde_json::Value)> {
+    let mut out: Vec<(String, serde_json::Value)> = Vec::with_capacity(queued.len());
+    for (kind, data) in queued {
+        if kind == "text"
+            && let Some((last_kind, last_data)) = out.last_mut()
+            && last_kind == "text"
+            && let Some(text) = last_data.as_str().map(str::to_string)
+            && let Some(more) = data.as_str()
+        {
+            *last_data = serde_json::Value::String(format!("{text}{more}"));
+            continue;
+        }
+        out.push((kind, data));
+    }
+    out
+}
+
 /// Gives the terminal back however the session ends.
 ///
 /// `draw_guarded` reports a panic inside one frame, and the panic hook deliberately leaves the screen alone while
@@ -539,7 +558,7 @@ impl Interactive {
     /// Print what the working thread queued, in order, into `log` — the one the input area draws, which is not
     /// the session's own. Everything the model does reaches the screen only here.
     fn drain(&mut self, log: &mut ScreenLog) {
-        let queued = std::mem::take(&mut *lock(&self.events));
+        let queued = coalesce_events(std::mem::take(&mut *lock(&self.events)));
         // The turn's last word is `turn`: if the thread has finished and its closing line is not in this batch, the
         // loop is not draining while the turn runs, and the reply was never shown. That is invisible to a build and
         // to any test that does not run a turn, so make it loud in a debug build.
@@ -3928,4 +3947,23 @@ fn a_block_or_a_long_line_is_folded_and_a_short_paste_is_not() {
         pasted_token(3, &"x".repeat(5)),
         "[Pasted text #3 5 characters]"
     );
+}
+
+#[test]
+fn adjacent_text_deltas_are_joined_and_other_events_stay_boundaries() {
+    let events = vec![
+        ("text".to_string(), serde_json::json!("Hel")),
+        ("text".to_string(), serde_json::json!("lo")),
+        ("tool".to_string(), serde_json::json!({"name": "bash"})),
+        ("text".to_string(), serde_json::json!(" world")),
+        ("text".to_string(), serde_json::json!("!")),
+        ("turn".to_string(), serde_json::json!({"ok": true})),
+    ];
+    let joined = coalesce_events(events);
+    assert_eq!(joined.len(), 4);
+    assert_eq!(joined[0].0, "text");
+    assert_eq!(joined[0].1.as_str(), Some("Hello"));
+    assert_eq!(joined[1].0, "tool");
+    assert_eq!(joined[2].1.as_str(), Some(" world!"));
+    assert_eq!(joined[3].0, "turn");
 }
