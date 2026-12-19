@@ -3002,6 +3002,9 @@ impl HistoryIndex {
             if offset >= len {
                 break;
             }
+            // The record's own offset is its START: cursors point at the first byte of a turn's user line, and
+            // tail positions are matched against page boundaries.
+            let start = offset;
             let mut raw = Vec::new();
             let n = reader.read_until(b'\n', &mut raw)?;
             if n == 0 {
@@ -3022,7 +3025,7 @@ impl HistoryIndex {
                     let line = st.lines;
                     let images = st.images;
                     st.turns.push(TurnStart {
-                        offset,
+                        offset: start,
                         line,
                         images,
                         preview: text.chars().take(240).collect(),
@@ -3036,7 +3039,7 @@ impl HistoryIndex {
                 st.turns.truncate(keep);
             }
             st.lines += 1;
-            st.tail.push_back((offset, ev));
+            st.tail.push_back((start, ev));
             while st.tail.len() > PAGE_LINES || offset - st.tail[0].0 > PAGE_BYTES {
                 st.tail.pop_front();
             }
