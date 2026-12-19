@@ -105,10 +105,10 @@ pub fn blocks(source: &str) -> Vec<Block> {
                     out.push(Block::Table(rows));
                 }
             }
-            Event::Start(Tag::TableRow) => {
+            Event::Start(Tag::TableRow | Tag::TableHead) => {
                 row = Some(Vec::new());
             }
-            Event::End(TagEnd::TableRow) => {
+            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
                 if let (Some(rows), Some(line)) = (&mut table, row.take()) {
                     rows.push(line);
                 }
