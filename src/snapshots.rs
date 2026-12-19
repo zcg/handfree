@@ -64,6 +64,15 @@ impl SnapshotError {
     pub fn is_timeout(&self) -> bool {
         self.0.starts_with("snapshot took longer than")
     }
+
+    /// The turn was stopped while its checkpoint was being taken; not a failure of the snapshot store.
+    pub fn is_cancelled(&self) -> bool {
+        self.0 == "cancelled"
+    }
+
+    fn cancelled() -> SnapshotError {
+        SnapshotError("cancelled".into())
+    }
 }
 
 impl std::fmt::Display for SnapshotError {
@@ -269,10 +278,13 @@ impl Snapshots {
     where
         E: From<SnapshotError>,
     {
-        let _thread = process_lock();
+        // Re-entered from inside a closure (diff -> commit, commit -> ...): the process lock is a plain
+        // `std::sync::Mutex`, so taking it again on this thread would deadlock. `held` is only set while the
+        // lock is already held by this call.
         if self.held.get() {
             return f();
         }
+        let _thread = process_lock();
         fs::create_dir_all(&self.git_dir)
             .map_err(|e| SnapshotError(format!("cannot create {}: {e}", self.git_dir.display())))?;
         let lock = FileLock::acquire(&self.git_dir.join("freehand.lock"), true)
@@ -432,7 +444,14 @@ impl Snapshots {
     }
 
     fn commit(&self, message: &str) -> Result<String, SnapshotError> {
+        self.commit_impl(message, true)
+    }
+
+    fn commit_impl(&self, message: &str, cancel_aware: bool) -> Result<String, SnapshotError> {
         self.locked(|| {
+            if cancel_aware && crate::cancel::requested() {
+                return Err(SnapshotError::cancelled());
+            }
             if !self.git_dir.join("HEAD").exists() {
                 self.git_unlocked(&["init", "-q"])?;
                 fs::create_dir_all(self.git_dir.join("info"))
@@ -461,7 +480,13 @@ impl Snapshots {
                 .collect();
             let mut add: Vec<&str> = vec!["add", "-A", "--", "."];
             add.extend(excluded.iter().map(String::as_str));
+            if cancel_aware && crate::cancel::requested() {
+                return Err(SnapshotError::cancelled());
+            }
             self.git_unlocked(&add)?;
+            if cancel_aware && crate::cancel::requested() {
+                return Err(SnapshotError::cancelled());
+            }
             self.git_unlocked(&[
                 "commit",
                 "-q",
@@ -544,8 +569,12 @@ impl Snapshots {
             return None;
         }
         let label = proc::truncate_chars(label, 200);
+        if crate::cancel::requested() {
+            return None;
+        }
         let commit = match self.commit(&format!("before: {label}")) {
             Ok(commit) => commit,
+            Err(e) if e.is_cancelled() => return None,
             Err(e) if e.is_timeout() => {
                 let n = self.consecutive_timeouts.get() + 1;
                 self.consecutive_timeouts.set(n);
@@ -880,7 +909,7 @@ impl Snapshots {
         self.locked(|| {
             let now = match to {
                 Some(to) => to.to_string(),
-                None => self.commit("now")?,
+                None => self.commit_impl("now", false)?,
             };
             let mut args: Vec<&str> =
                 vec!["diff", "--name-status", "--no-renames", "-z", commit, &now];
@@ -1623,6 +1652,32 @@ mod lock_tests {
         let commit = snaps.checkpoint("again");
         assert!(commit.is_some(), "{:?}", snaps.disabled);
         assert!(snaps.disabled.is_none());
+        let _ = fs::remove_dir_all(workdir.parent().unwrap());
+    }
+
+    /// A diff against the working tree as it is now commits it first (`diff -> commit -> locked`), so the lock
+    /// helper is re-entered on the same thread. It used to take the process mutex before checking `held`, which
+    /// deadlocked the thread while it held the snapshot store; the turn after it then blocked forever in its
+    /// checkpoint and Stop could not interrupt it.
+    #[test]
+    fn a_diff_against_the_current_tree_reenters_the_lock_without_deadlock() {
+        let (_scratch, session, workdir) = scratch("reentrant");
+        let mut snaps = Snapshots::new(&session, &workdir);
+        let commit = snaps.checkpoint("before").expect("a checkpoint");
+        fs::write(
+            workdir.join("a.txt"),
+            "two
+",
+        )
+        .expect("edit the watched file");
+        let found = snaps
+            .diff(&commit, None, 0, "", None)
+            .expect("a diff against the tree as it is now");
+        let files = found["files"].as_array().cloned().unwrap_or_default();
+        assert!(
+            files.iter().any(|f| f["path"] == "a.txt"),
+            "the edited file is reported: {files:?}"
+        );
         let _ = fs::remove_dir_all(workdir.parent().unwrap());
     }
 }

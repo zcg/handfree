@@ -774,6 +774,9 @@ impl AppState {
             }
             "turn_end" => {
                 self.busy = false;
+                if self.status.starts_with("Stopping") {
+                    self.status.clear();
+                }
                 self.close_streams();
                 let status = event["status"].as_str().unwrap_or("replied");
                 let summary = event["summary"].as_str().unwrap_or_default();
@@ -790,6 +793,12 @@ impl AppState {
                 }
             }
             "stopping" => self.status = "Stopping…".into(),
+            "idle" => {
+                self.busy = false;
+                if self.status.starts_with("Stopping") {
+                    self.status.clear();
+                }
+            }
             "retry" => {
                 let reason = event["reason"].as_str().unwrap_or("error");
                 self.status = format!("Retrying: {reason}");

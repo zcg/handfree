@@ -1213,13 +1213,14 @@ impl Controller {
 
     pub fn state(&self) -> Value {
         // Why undo is off, as the store has it now: a checkpoint that failed turns it off for the session.
+        // A background diff or the checkpoint of a starting turn can hold the snapshot lock for as long as git
+        // runs; state() must stay instant for listeners and the GUI, so it only reads what is free right now.
         let undo_off = self
             .snaps
             .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .disabled
-            .clone();
+            .try_lock()
+            .ok()
+            .and_then(|snaps| snaps.disabled.clone());
         let (cfg, meta, items) = self.view();
         let info = session::info(&self.dir);
         let state = lock(&self.inner).state.clone();
@@ -1949,6 +1950,35 @@ impl Controller {
         self.emit(idle);
     }
 
+    /// Takes the snapshot before a turn unless the person stopped it: waiting for the store (a background diff
+    /// may still hold it) is checked against the stop flag every 20ms, so Stop does not wait for git.
+    fn checkpoint_unless_stopped(&self, label: &str) -> Option<String> {
+        use std::sync::TryLockError;
+        loop {
+            if crate::cancel::requested() {
+                return None;
+            }
+            match self.snaps.0.try_lock() {
+                Ok(mut snaps) => {
+                    if crate::cancel::requested() {
+                        return None;
+                    }
+                    return snaps.checkpoint(label);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(TryLockError::Poisoned(e)) => {
+                    let mut snaps = e.into_inner();
+                    if crate::cancel::requested() {
+                        return None;
+                    }
+                    return snaps.checkpoint(label);
+                }
+            }
+        }
+    }
+
     /// Runs one turn; returns whether another message may follow it.
     fn turn(self: &Arc<Self>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
         let asked = text.to_string();
@@ -1970,12 +2000,7 @@ impl Controller {
             .chars()
             .take(80)
             .collect();
-        let commit = self
-            .snaps
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .checkpoint(&label);
+        let commit = self.checkpoint_unless_stopped(&label);
         let mut record = self.messages();
         record.push(json!({"items": at, "commit": commit, "text": asked.chars().take(4000).collect::<String>(), "time": sent}));
         self.save_messages(&record);
