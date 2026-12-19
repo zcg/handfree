@@ -19,275 +19,222 @@ struct Run {
     style: Style,
 }
 
-/// `text` as inline runs: `**bold**`, `*italic*`, `` `code` ``, `[text](url)`, and `![alt](url)`.
+/// `text` as inline runs, parsed with pulldown-cmark so entities (`&amp;`), escapes, HTML tags, code spans,
+/// emphasis and links follow CommonMark instead of a hand-written scanner.
 fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
-    let mut out: Vec<Run> = Vec::new();
-    let mut plain = String::new();
-    let mut chars = text.chars().peekable();
-    let flush = |out: &mut Vec<Run>, plain: &mut String| {
-        if !plain.is_empty() {
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+    fn push(out: &mut Vec<Run>, text: &str, style: &Style) {
+        if !text.is_empty() {
             out.push(Run {
-                text: std::mem::take(plain),
-                style: base.clone(),
+                text: text.to_string(),
+                style: style.clone(),
             });
         }
-    };
-    while let Some(c) = chars.next() {
-        match c {
-            // a backtick: code until the next one, as rich draws `markdown.code`
-            '`' => {
-                let mut code = String::new();
-                while let Some(&next) = chars.peek() {
-                    chars.next();
-                    if next == '`' {
-                        break;
-                    }
-                    code.push(next);
-                }
-                if code.is_empty() {
-                    plain.push('`');
-                } else {
-                    flush(&mut out, &mut plain);
-                    out.push(Run {
-                        text: code,
-                        style: Style {
-                            fg: Some(p.code.to_string()),
-                            ..base.clone()
-                        },
-                    });
-                }
+    }
+    let mut out: Vec<Run> = Vec::new();
+    let mut style = base.clone();
+    let mut wrappers: Vec<Style> = Vec::new();
+    let mut link: Option<(String, LinkType, Style)> = None;
+    let mut images: Vec<(String, usize, Style)> = Vec::new();
+    let mut keycaps = 0usize;
+    let parser = Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH);
+    for event in parser {
+        match event {
+            Event::Start(Tag::Strong) => {
+                wrappers.push(style.clone());
+                style.bold = true;
             }
-            // `**bold**` and `__bold__`
-            '*' | '_' if chars.peek() == Some(&c) => {
-                chars.next();
-                let marker: String = [c, c].iter().collect();
-                let mut inner = String::new();
-                let mut closed = false;
-                while let Some(next) = chars.next() {
-                    if next == c && chars.peek() == Some(&c) {
-                        chars.next();
-                        closed = true;
-                        break;
-                    }
-                    inner.push(next);
-                }
-                if closed {
-                    flush(&mut out, &mut plain);
-                    let bold = Style {
-                        bold: true,
-                        ..base.clone()
-                    };
-                    for run in inline(&inner, &bold, p) {
-                        out.push(run);
-                    }
-                } else {
-                    plain.push_str(&marker);
-                    plain.push_str(&inner);
-                }
+            Event::Start(Tag::Emphasis) => {
+                wrappers.push(style.clone());
+                style.italic = true;
             }
-            // `*italic*` and `_italic_`; a lone `*` that never closes stays as it was typed
-            '*' | '_' => {
-                let mut inner = String::new();
-                let mut closed = false;
-                for next in chars.by_ref() {
-                    if next == c {
-                        closed = true;
-                        break;
-                    }
-                    inner.push(next);
-                }
-                if closed && !inner.is_empty() {
-                    flush(&mut out, &mut plain);
-                    let italic = Style {
-                        italic: true,
-                        ..base.clone()
-                    };
-                    for run in inline(&inner, &italic, p) {
-                        out.push(run);
-                    }
-                } else {
-                    plain.push(c);
-                    plain.push_str(&inner);
-                }
+            Event::Start(Tag::Strikethrough) => {
+                // The theme has no strike-through role; the marks are dropped, the words stay.
+                wrappers.push(style.clone());
             }
-            // `[text](url)`: the text underlined in the accent, then the address in dim, as rich shows it without
-            // hyperlinks; `![alt](url)` the same, with the alt text
-            '[' | '!' => {
-                let bang = c == '!';
-                if bang && chars.peek() != Some(&'[') {
-                    plain.push('!');
-                    continue;
-                }
-                if bang {
-                    chars.next();
-                }
-                let mut label = String::new();
-                let mut depth = 0usize;
-                let mut closed = false;
-                for next in chars.by_ref() {
-                    if next == ']' && depth == 0 {
-                        closed = true;
-                        break;
+            Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => {
+                style = wrappers.pop().unwrap_or_else(|| base.clone());
+            }
+            Event::Start(Tag::Link {
+                dest_url,
+                link_type,
+                ..
+            }) => {
+                let prev = style.clone();
+                style.underline = true;
+                style.fg = Some(p.accent.to_string());
+                link = Some((dest_url.to_string(), link_type, prev));
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((url, kind, prev)) = link.take() {
+                    style = prev;
+                    let mut dest = url.clone();
+                    if kind == LinkType::Email && !dest.starts_with("mailto:") {
+                        dest = format!("mailto:{dest}");
                     }
-                    if next == '[' {
-                        depth += 1;
-                    }
-                    if next == ']' {
-                        depth -= 1;
-                    }
-                    label.push(next);
-                }
-                let mut url = String::new();
-                let mut linked = false;
-                if closed && chars.peek() == Some(&'(') {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next == ')' {
-                            linked = true;
-                            break;
-                        }
-                        url.push(next);
-                    }
-                }
-                if linked {
-                    flush(&mut out, &mut plain);
-                    if !label.is_empty() {
-                        let link = Style {
-                            underline: true,
-                            fg: Some(p.accent.to_string()),
-                            ..base.clone()
-                        };
-                        for run in inline(&label, &link, p) {
-                            out.push(run);
-                        }
-                    }
-                    if !url.is_empty() {
-                        let shown = if label.is_empty() {
-                            url.clone()
-                        } else {
-                            format!(" ({url})")
-                        };
-                        out.push(Run {
-                            text: shown,
-                            style: Style {
+                    if !dest.is_empty() {
+                        push(
+                            &mut out,
+                            &format!(" ({dest})"),
+                            &Style {
                                 fg: Some(p.dim.to_string()),
-                                ..base.clone()
+                                ..style.clone()
                             },
-                        });
-                    }
-                } else {
-                    plain.push(c);
-                    plain.push_str(&label);
-                    if closed {
-                        plain.push(']');
+                        );
                     }
                 }
             }
-            // `~~struck~~`: no style for it in the theme, so it is shown without the marks
-            '~' if chars.peek() == Some(&'~') => {
-                chars.next();
-                let mut inner = String::new();
-                let mut closed = false;
-                while let Some(next) = chars.next() {
-                    if next == '~' && chars.peek() == Some(&'~') {
-                        chars.next();
-                        closed = true;
-                        break;
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                images.push((dest_url.to_string(), out.len(), style.clone()));
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((url, start, prev)) = images.pop() {
+                    style = prev;
+                    let dim = Style {
+                        fg: Some(p.dim.to_string()),
+                        ..style.clone()
+                    };
+                    if out.len() == start {
+                        push(&mut out, &url, &dim);
+                    } else if !url.is_empty() {
+                        push(&mut out, &format!(" ({url})"), &dim);
                     }
-                    inner.push(next);
-                }
-                if closed {
-                    flush(&mut out, &mut plain);
-                    out.push(Run {
-                        text: inner,
-                        style: base.clone(),
-                    });
-                } else {
-                    plain.push_str("~~");
-                    plain.push_str(&inner);
                 }
             }
-            // a backslash escapes the next character
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    plain.push(next);
-                } else {
-                    plain.push('\\');
+            Event::Text(text) => {
+                let mut st = style.clone();
+                if keycaps > 0 {
+                    st.bold = true;
+                    st.fg = Some(p.accent.to_string());
+                }
+                push(&mut out, &visible(&text), &st);
+            }
+            Event::Code(text) => {
+                let mut st = style.clone();
+                st.fg = Some(p.code.to_string());
+                if keycaps > 0 {
+                    st.bold = true;
+                    st.fg = Some(p.accent.to_string());
+                }
+                push(&mut out, &visible(&text), &st);
+            }
+            Event::InlineHtml(raw) | Event::Html(raw) => {
+                let tag = raw.trim().to_ascii_lowercase();
+                match tag.as_str() {
+                    "<kbd>" => keycaps += 1,
+                    "</kbd>" => keycaps = keycaps.saturating_sub(1),
+                    "<b>" | "<strong>" => {
+                        wrappers.push(style.clone());
+                        style.bold = true;
+                    }
+                    "<i>" | "<em>" => {
+                        wrappers.push(style.clone());
+                        style.italic = true;
+                    }
+                    "</b>" | "</strong>" | "</i>" | "</em>" => {
+                        style = wrappers.pop().unwrap_or_else(|| base.clone());
+                    }
+                    "<code>" => {
+                        wrappers.push(style.clone());
+                        style.fg = Some(p.code.to_string());
+                    }
+                    "</code>" => {
+                        style = wrappers.pop().unwrap_or_else(|| base.clone());
+                    }
+                    "<br>" | "<br/>" | "<br />" => push(&mut out, "\n", &style),
+                    _ => {}
                 }
             }
-            other => plain.push(other),
+            Event::SoftBreak => push(&mut out, " ", &style),
+            Event::HardBreak => push(&mut out, "\n", &style),
+            _ => {}
         }
     }
-    flush(&mut out, &mut plain);
     out
+}
+
+/// Text from the model may carry controls or non-breaking spaces; neither has a cell of its own.
+fn visible(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .map(|c| if c == '\u{a0}' { ' ' } else { c })
+        .collect()
 }
 
 /// The runs wrapped to `width` cells, each row starting with `indent` (drawn in `mark`). A word wider than the row
 /// is cut where the row ends, and a character wider than the room left for it gets a row of its own.
 fn wrap(runs: &[Run], width: usize, indent: &str, mark: &Style) -> Vec<Line> {
-    let room = width.saturating_sub(style::width(indent)).max(4);
+    let room = width.saturating_sub(style::width(indent)).max(1);
     let mut rows: Vec<Line> = Vec::new();
     let mut row = Line::new();
     let mut used = 0usize;
     let mut started = false;
     for run in runs {
-        for word in run.text.split_inclusive(' ') {
-            let trimmed = word.trim_end_matches(' ');
-            let tail = &word[trimmed.len()..];
-            let mut rest = trimmed;
-            loop {
-                let w = style::width(rest);
-                if used > 0 && used + w > room {
+        let mut segments = run.text.split('\n');
+        let mut first_segment = true;
+        while let Some(segment) = segments.next() {
+            if !first_segment {
+                if !row.parts.is_empty() {
                     rows.push(std::mem::take(&mut row));
-                    used = 0;
-                    started = false;
                 }
-                if !started {
-                    row.add(indent, mark.clone());
-                    started = true;
-                }
-                if w <= room - used {
-                    // the whole of what is left of the word fits on this row
-                    row.add(rest, run.style.clone());
-                    used += w;
-                    rest = "";
-                } else {
-                    // cut the word where the row ends; a wide character that cannot fit whole is left to the next row
-                    let fits = room - used;
-                    let cut = style::cells(rest, 0, fits);
-                    if cut.is_empty() {
-                        // nothing fits: the row is full, so start another with this word
-                        if used > 0 {
-                            rows.push(std::mem::take(&mut row));
-                            used = 0;
-                            started = false;
-                            continue;
-                        }
-                        // a single character wider than the whole room: it takes a row of its own
-                        let one: String = rest.chars().take(1).collect();
-                        row.add(&one, run.style.clone());
-                        used = style::width(&one);
-                        rest = &rest[one.len()..];
+                used = 0;
+                started = false;
+            }
+            first_segment = false;
+            for word in segment.split_inclusive(' ') {
+                let trimmed = word.trim_end_matches(' ');
+                let tail = &word[trimmed.len()..];
+                let mut rest = trimmed;
+                loop {
+                    let w = style::width(rest);
+                    if used > 0 && used + w > room {
+                        rows.push(std::mem::take(&mut row));
+                        used = 0;
+                        started = false;
+                    }
+                    if !started {
+                        row.add(indent, mark.clone());
+                        started = true;
+                    }
+                    if w <= room - used {
+                        row.add(rest, run.style.clone());
+                        used += w;
+                        rest = "";
                     } else {
-                        row.add(&cut, run.style.clone());
-                        used += style::width(&cut);
-                        rest = &rest[cut.len()..];
+                        let fits = room - used;
+                        let cut = style::cells(rest, 0, fits);
+                        if cut.is_empty() {
+                            if used > 0 {
+                                rows.push(std::mem::take(&mut row));
+                                used = 0;
+                                started = false;
+                                continue;
+                            }
+                            let one: String = rest.chars().take(1).collect();
+                            row.add(&one, run.style.clone());
+                            used = style::width(&one);
+                            rest = &rest[one.len()..];
+                        } else {
+                            row.add(&cut, run.style.clone());
+                            used += style::width(&cut);
+                            rest = &rest[cut.len()..];
+                        }
+                    }
+                    if rest.is_empty() {
+                        break;
+                    }
+                    if used >= room {
+                        rows.push(std::mem::take(&mut row));
+                        used = 0;
+                        started = false;
                     }
                 }
-                if rest.is_empty() {
-                    break;
+                // A break space at the end of a row is dropped: adding it made the row wider than `room`, and
+                // the draw then cut the last word in half (context became "cont"/"xt").
+                if !tail.is_empty() && used + style::width(tail) <= room {
+                    row.add(tail, run.style.clone());
+                    used += style::width(tail);
                 }
-                if used >= room {
-                    rows.push(std::mem::take(&mut row));
-                    used = 0;
-                    started = false;
-                }
-            }
-            // A break space at the end of a row is dropped: adding it made the row wider than `room`, and the
-            // draw then cut the last word in half (context became "cont"/"xt").
-            if !tail.is_empty() && used + style::width(tail) <= room {
-                row.add(tail, run.style.clone());
-                used += style::width(tail);
             }
         }
     }
@@ -354,6 +301,7 @@ fn table(header: &[String], body: &[Vec<String>], width: usize, p: &Palette) -> 
                 ..Style::default()
             },
             true,
+            p,
         ));
         rows.push(rule("├", "┼", "┤"));
     }
@@ -361,45 +309,41 @@ fn table(header: &[String], body: &[Vec<String>], width: usize, p: &Palette) -> 
         if n > 0 {
             rows.push(rule("├", "┼", "┤"));
         }
-        rows.extend(table_row(row, &widths, &border, &Style::default(), false));
+        rows.extend(table_row(row, &widths, &border, &Style::default(), false, p));
     }
     rows.push(rule("└", "┴", "┘"));
     rows
 }
 
-/// One table row, each cell wrapped to its column and padded to it.
+/// One table row, each cell parsed as inline Markdown, wrapped to its column and padded to it.
 fn table_row(
     cells: &[String],
     widths: &[usize],
     border: &Style,
     text: &Style,
     centre: bool,
+    p: &Palette,
 ) -> Vec<Line> {
-    let wrapped: Vec<Vec<String>> = widths
+    let wrapped: Vec<Vec<Vec<(Style, String)>>> = widths
         .iter()
         .enumerate()
         .map(|(i, w)| {
             let cell = cells.get(i).cloned().unwrap_or_default();
-            let mut lines: Vec<String> = Vec::new();
-            let mut rest = cell;
-            while style::width(&rest) > *w {
-                let cut = style::offset_at(&rest, *w).max(1);
-                let (head, tail) = rest.split_at(cut.min(rest.len()));
-                lines.push(head.to_string());
-                rest = tail.to_string();
-            }
-            lines.push(rest);
-            lines
+            let runs = inline(&cell, text, p);
+            wrap(&runs, *w, "", &Style::default())
+                .into_iter()
+                .map(|line| line.parts)
+                .collect()
         })
         .collect();
-    let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+    let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
     let mut rows = Vec::new();
     for line in 0..height {
         let mut row = Line::new();
         row.add("│", border.clone());
         for (i, w) in widths.iter().enumerate() {
-            let text_line = wrapped[i].get(line).cloned().unwrap_or_default();
-            let used = style::width(&text_line);
+            let parts = wrapped[i].get(line).cloned().unwrap_or_default();
+            let used: usize = parts.iter().map(|(_, t)| style::width(t)).sum();
             let pad = w.saturating_sub(used);
             let (before, after) = if centre {
                 (pad / 2, pad - pad / 2)
@@ -408,7 +352,9 @@ fn table_row(
             };
             row.add(" ", border.clone());
             row.add(&" ".repeat(before), text.clone());
-            row.add(&text_line, text.clone());
+            for (st, part) in parts {
+                row.add(&part, st);
+            }
             row.add(&" ".repeat(after), text.clone());
             row.add(" ", border.clone());
             row.add("│", border.clone());
@@ -424,7 +370,8 @@ fn table_row(
 pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> Vec<Line> {
     let mark = Style::fg(p.rule);
     let mut rows: Vec<Line> = Vec::new();
-    let lines: Vec<&str> = text.split('\n').collect();
+    let cleaned = clean_source(text);
+    let lines: Vec<&str> = cleaned.split('\n').collect();
     let mut i = 0;
     let mut para: Vec<String> = Vec::new();
     let flush_para = |para: &mut Vec<String>, rows: &mut Vec<Line>| {
@@ -521,103 +468,151 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
             }
             continue;
         }
-        // a block quote: italic dim, with the quote mark kept
+        // a block quote: italic dim, with one "▌ " bar per nesting level; lines at the same depth form one
+        // paragraph, and an empty quoted line separates paragraphs inside the quote.
         if trimmed.starts_with('>') {
             flush_para(&mut para, &mut rows);
-            let mut quoted: Vec<String> = Vec::new();
-            while i < lines.len() && lines[i].trim().starts_with('>') {
-                quoted.push(
-                    lines[i]
-                        .trim()
-                        .trim_start_matches('>')
-                        .trim_start()
-                        .to_string(),
-                );
-                i += 1;
-            }
             let base = Style {
                 italic: true,
                 fg: Some(p.dim.to_string()),
                 ..Style::default()
             };
-            let joined = quoted.join(" ");
-            let runs = inline(&joined, &base, p);
-            for row in wrap(&runs, width, rest, &mark) {
-                // the quote bar after the thread, before the text
-                let mut l = Line::new();
-                l.add(rest, mark.clone());
-                l.add("▌ ", Style::fg(p.rule));
-                for (st, part) in row.parts.into_iter().skip(1) {
-                    l.parts.push((st, part));
+            let mut paragraph: Vec<String> = Vec::new();
+            let mut depth = 0usize;
+            let flush_quote = |paragraph: &mut Vec<String>, depth: usize, rows: &mut Vec<Line>| {
+                if paragraph.is_empty() {
+                    return;
                 }
-                rows.push(l);
+                let joined = paragraph.join(" ");
+                paragraph.clear();
+                let runs = inline(&joined, &base, p);
+                let indent = format!("{rest}{}", "▌ ".repeat(depth));
+                rows.extend(wrap(&runs, width, &indent, &mark));
+            };
+            while i < lines.len() && lines[i].trim_start().starts_with('>') {
+                let mut rest_line = lines[i].trim_start();
+                let mut level = 0usize;
+                loop {
+                    if let Some(after) = rest_line.strip_prefix('>') {
+                        level += 1;
+                        rest_line = after.strip_prefix(' ').unwrap_or(after);
+                    } else {
+                        break;
+                    }
+                }
+                let text = rest_line.trim().to_string();
+                if level != depth || text.is_empty() {
+                    flush_quote(&mut paragraph, depth, &mut rows);
+                    depth = level;
+                    if text.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                }
+                paragraph.push(text);
+                i += 1;
             }
+            flush_quote(&mut paragraph, depth, &mut rows);
             continue;
         }
-        // a list: `- `, `* `, `+ ` bullets and `1.` numbers, with the continuation indented under the marker
+        // a list: bullets and ordered numbers, nested by indentation; ordered lists keep their starting number
+        // and count per nesting level, with continuation lines indented under the item's marker.
         if list_marker(line).is_some() {
             flush_para(&mut para, &mut rows);
+            let mut raw: Vec<(String, usize, Vec<String>)> = Vec::new();
             let mut n = i;
-            let mut items: Vec<(String, String)> = Vec::new();
             while n < lines.len() {
-                // a blank line between the items of a loose list is part of the list
-                if lines[n].trim().is_empty() {
-                    if n + 1 < lines.len() && list_marker(lines[n + 1]).is_some() {
-                        n += 1;
+                let ln = lines[n];
+                if ln.trim().is_empty() {
+                    let mut k = n + 1;
+                    while k < lines.len() && lines[k].trim().is_empty() {
+                        k += 1;
+                    }
+                    if k < lines.len() && list_marker(lines[k]).is_some() {
+                        n = k;
                         continue;
                     }
                     break;
                 }
-                let Some((m, _)) = list_marker(lines[n]) else {
+                let Some((marker, indent)) = list_marker(ln) else {
                     break;
                 };
-                let body = lines[n].trim()[m.len()..].trim_start().to_string();
-                items.push((m, body));
+                let t = ln.trim_start();
+                let body = t[marker.len()..].trim_start().to_string();
+                raw.push((marker, indent, vec![body]));
                 n += 1;
                 while n < lines.len()
-                    && list_marker(lines[n]).is_none()
                     && !lines[n].trim().is_empty()
+                    && list_marker(lines[n]).is_none()
                     && lines[n].starts_with(' ')
                 {
-                    let last = items.last_mut().expect("an item");
-                    last.1.push(' ');
-                    last.1.push_str(lines[n].trim());
+                    if let Some(last) = raw.last_mut() {
+                        last.2.push(lines[n].trim().to_string());
+                    }
                     n += 1;
                 }
             }
-            i = n.max(i + 1); // always past the line looked at, or the loop would spin on it
-            let mut number = 0usize;
-            for (m, body) in items {
-                let marker_text = if m.ends_with('.') {
-                    number += 1;
-                    format!("{number}. ")
+            i = n.max(i + 1);
+            struct Level {
+                indent: usize,
+                ordered: bool,
+                next: u64,
+            }
+            let mut levels: Vec<Level> = Vec::new();
+            for (marker, indent, body_lines) in raw {
+                let ordered = marker.ends_with('.') || marker.ends_with(')');
+                let number: u64 = if ordered {
+                    marker.trim_end_matches(['.', ')']).parse().unwrap_or(1)
+                } else {
+                    0
+                };
+                while levels.last().is_some_and(|l| l.indent > indent) {
+                    levels.pop();
+                }
+                let same_kind =
+                    levels.last().is_some_and(|l| l.indent == indent && l.ordered == ordered);
+                if !same_kind {
+                    if levels.last().is_some_and(|l| l.indent == indent) {
+                        levels.pop();
+                    }
+                    levels.push(Level {
+                        indent,
+                        ordered,
+                        next: number,
+                    });
+                }
+                let level = levels.last_mut().expect("pushed");
+                let marker_text = if ordered {
+                    let shown = level.next;
+                    level.next += 1;
+                    format!("{shown}. ")
                 } else {
                     "- ".to_string()
                 };
-                let hang = " ".repeat(style::width(&marker_text));
-                let base = Style::default();
-                let runs = inline(&body, &base, p);
+                let prefix = format!("{}{}", " ".repeat(indent), marker_text);
+                let hang = " ".repeat(style::width(&prefix));
+                let joined = body_lines.join(" ");
+                let runs = inline(&joined, &Style::default(), p);
                 let room = width
-                    .saturating_sub(style::width(rest) + style::width(&marker_text))
-                    .max(8);
-                // the first row carries the marker, the others the same room without it
-                let mut wrapped: Vec<Line> = Vec::new();
-                let mut first_row = true;
-                for mut row in wrap(&runs, room, "", &Style::default()) {
+                    .saturating_sub(style::width(rest) + style::width(&prefix))
+                    .max(1);
+                let wrapped = wrap(&runs, room, "", &Style::default());
+                let wrapped = if wrapped.is_empty() {
+                    vec![Line::new()]
+                } else {
+                    wrapped
+                };
+                for (row_no, mut row) in wrapped.into_iter().enumerate() {
                     let mut l = Line::new();
                     l.add(rest, mark.clone());
-                    if first_row {
-                        l.add(&marker_text, Style::default());
-                        first_row = false;
+                    if row_no == 0 {
+                        l.add(&prefix, Style::default());
                     } else {
                         l.add(&hang, Style::default());
                     }
-                    for (st, part) in row.parts.drain(..) {
-                        l.parts.push((st, part));
-                    }
-                    wrapped.push(l);
+                    l.parts.append(&mut row.parts);
+                    rows.push(l);
                 }
-                rows.extend(wrapped);
             }
             continue;
         }
@@ -664,6 +659,72 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
         let _ = st;
     }
     rows
+}
+
+/// Model Markdown as safe display text: terminal controls removed, tabs expanded at 4-cell stops, CRLF/CR
+/// normalised, U+00A0 turned into a space, and HTML comments (`<!-- ... -->`) dropped.
+fn clean_source(text: &str) -> String {
+    let stripped = super::ansi::strip_sequences(text);
+    let stripped = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    let mut column = 0usize;
+    while let Some(c) = chars.next() {
+        if c == '<' && chars.peek() == Some(&'!') {
+            let mut look = String::new();
+            let mut probe = chars.clone();
+            for _ in 0..3 {
+                if let Some(ch) = probe.next() {
+                    look.push(ch);
+                }
+            }
+            if look == "--" {
+                // consume "!--", then everything up to "-->"; keep its line breaks so blocks stay apart
+                for _ in 0..3 {
+                    chars.next();
+                }
+                let mut dash = 0usize;
+                for ch in chars.by_ref() {
+                    if ch == '\n' {
+                        out.push('\n');
+                        column = 0;
+                    }
+                    if ch == '-' {
+                        dash += 1;
+                    } else {
+                        if ch == '>' && dash >= 2 {
+                            break;
+                        }
+                        dash = 0;
+                    }
+                }
+                continue;
+            }
+        }
+        match c {
+            '\t' => {
+                let spaces = 4 - column % 4;
+                for _ in 0..spaces {
+                    out.push(' ');
+                }
+                column += spaces;
+            }
+            '\n' => {
+                out.push('\n');
+                column = 0;
+            }
+            '\u{a0}' => {
+                out.push(' ');
+                column += 1;
+            }
+            c if c.is_control() => {}
+            c => {
+                out.push(c);
+                column += style::width(&c.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// `| a | b |` as its cells.
@@ -849,6 +910,196 @@ mod width_tests {
                 rows.iter().any(|r| r.text().contains("context")),
                 "width {width}: the word context was split or lost"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod corpus_tests {
+    use super::*;
+
+    fn rows(text: &str, width: usize) -> Vec<Line> {
+        block(text, width, "  ", "  ", style::palette("dark"))
+    }
+
+    fn plain(text: &str, width: usize) -> String {
+        rows(text, width)
+            .iter()
+            .map(|l| l.text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn style_has(text: &str, width: usize, needle: &str, check: impl Fn(&Style) -> bool) -> bool {
+        rows(text, width).iter().any(|line| {
+            line.parts.iter().any(|(st, part)| {
+                part.contains(needle)
+                    && check(&Style {
+                        fg: st.fg.clone(),
+                        bg: st.bg.clone(),
+                        bold: st.bold,
+                        italic: st.italic,
+                        underline: st.underline,
+                        reverse: st.reverse,
+                    })
+            })
+        })
+    }
+
+    const SAMPLES: &[(&str, &str)] = &[
+        ("headings", "# 제목 One\n\n## Second heading\n\n### Third heading"),
+        ("inline", "Plain **bold** *italic* `inline` and ***both***."),
+        ("lists", "- alpha\n- beta\n  - child\n  - next\n- end"),
+        ("nested-number", "9. nine\n   1. child alpha\n   2. child beta\n10. ten"),
+        ("list-code", "1. first item\n\n   ```py\n   print(\"hello\")\n   ```\n\n2. last item"),
+        ("quote-table", "> | Name | Value |\n> |---|---|\n> | a | b |"),
+        ("quotes", "> first line\n>\n> > nested **quote**\n>\n> last line"),
+        ("links", "Visit [the guide](https://example.org/manual) for details."),
+        ("table", "| Language | Example |\n|---|---|\n| **Rust** | `let` |\n| 한국어 | *테스트* |"),
+        ("checkbox", "- [x] test done **yes**\n- [ ] TODO\n  - [X] sub-item"),
+        ("html-key", "비교 <kbd>Ctrl</kbd> + <b>Enter</b> and A<br>B &amp; 한글 &lt;신호&gt;."),
+        ("space", "left\u{a0}right &nbsp; &copy; `a\u{a0}b`"),
+        ("comment", "before\n\n<!-- hidden\nsecond line\n-->\n\nafter"),
+        ("blank-code", "```text\n\n    block\n\n    next\n\n```"),
+        ("empty-code", "```\n```"),
+        ("mixed-images", "[docs](guide) ![map](x.png) ![](img/y.png) **end**"),
+        ("image-only", "![](logo.png)"),
+        ("email", "<reader@example.org> [local file](<src/my files/file.rs>)"),
+        ("rule", "above\n\n---\n\nbelow"),
+        ("indent", "```python\nif ready:\n\tstart()\n\tif nested:\n\t\tfinish()\n```"),
+        ("patch", "```diff\n--- old.rs\n+++ new.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n```"),
+        ("json", "```json\n{ \"flag\": true, \"data\": [1, 2], \"key\": null }\n```"),
+        ("rust", "```rust\nfn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n```"),
+        ("code", "```ts\nconst retries: number = 42; // checked\n```"),
+        ("korean", "한글과 English가 섞인 문장에서 줄바꿈을 확인합니다. 한글과 English가 섞인 문장에서 줄바꿈을 확인합니다. 마지막입니다。"),
+        ("wide", "한글 😀 cafe\u{301} 🦀 문장 한글 😀 cafe\u{301} 🦀 문장 끝"),
+        ("url", "한글 https://example.org/long-path/long-path/long-path/end"),
+    ];
+
+    #[test]
+    fn headings_and_inline_spans_follow_markdown() {
+        let text = plain("# 제목 One\n\n## Second heading\n\n### Third heading", 80);
+        assert!(text.contains("제목 One") && text.contains("Second heading") && text.contains("Third heading"));
+        assert!(style_has("# 제목 One", 80, "제목", |s| s.bold && s.italic && s.underline));
+        assert!(style_has("### Third", 80, "Third", |s| s.bold && !s.italic));
+        let inline = plain("Plain **bold** *italic* `inline` and ***both***.", 80);
+        assert_eq!(inline.trim(), "Plain bold italic inline and both.");
+        assert!(style_has("Plain **bold**", 80, "bold", |s| s.bold));
+        assert!(style_has("Plain *italic*", 80, "italic", |s| s.italic));
+        assert!(style_has("Plain `inline`", 80, "inline", |s| s.fg.as_deref() == Some(style::DARK.code)));
+        assert!(style_has("and ***both***.", 80, "both", |s| s.bold && s.italic));
+    }
+
+    #[test]
+    fn lists_keep_nesting_and_starting_numbers() {
+        let nested = plain("- alpha\n- beta\n  - child\n  - next\n- end", 80);
+        assert!(nested.contains("- alpha"));
+        assert!(nested.contains("  - child"), "nested bullet keeps its indent: {nested:?}");
+        assert!(nested.contains("  - next"));
+        assert!(nested.lines().any(|l| l.trim() == "- end"));
+        let numbered = plain("9. nine\n   1. child alpha\n   2. child beta\n10. ten", 80);
+        assert!(numbered.contains("9. nine"), "{numbered:?}");
+        assert!(numbered.contains("   1. child alpha"), "{numbered:?}");
+        assert!(numbered.contains("   2. child beta"), "{numbered:?}");
+        assert!(numbered.contains("10. ten"), "{numbered:?}");
+        let code_list = plain("1. first item\n\n   ```py\n   print(\"hello\")\n   ```\n\n2. last item", 80);
+        assert!(code_list.contains("first item"));
+        assert!(code_list.contains("print(\"hello\")"));
+        assert!(code_list.contains("2. last item"));
+    }
+
+    #[test]
+    fn tables_render_inline_cells_and_checkboxes_keep_their_box() {
+        let text = plain("| Language | Example |\n|---|---|\n| **Rust** | `let` |\n| 한국어 | *테스트* |", 80);
+        assert!(text.contains("Language") && text.contains("Example"));
+        assert!(text.contains("Rust") && text.contains("let"));
+        assert!(text.contains("한국어") && text.contains("테스트"));
+        assert!(!text.contains("**") && !text.contains('`'), "{text:?}");
+        assert!(style_has("| **Rust** |", 80, "Rust", |s| s.bold));
+        assert!(style_has("| `let` |", 80, "let", |s| s.fg.as_deref() == Some(style::DARK.code)));
+        assert!(style_has("| *테스트* |", 80, "테스트", |s| s.italic));
+        let boxes = plain("- [x] test done **yes**\n- [ ] TODO\n  - [X] sub-item", 80);
+        assert!(boxes.contains("[x] test done yes"), "{boxes:?}");
+        assert!(boxes.contains("[ ] TODO"));
+        assert!(boxes.contains("  - [X] sub-item"));
+    }
+
+    #[test]
+    fn html_entities_comments_and_escapes_are_plain_text() {
+        let html = plain("비교 <kbd>Ctrl</kbd> + <b>Enter</b> and A<br>B &amp; 한글 &lt;신호&gt;.", 80);
+        let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("비교 Ctrl + Enter and A B & 한글 <신호>."), "{flat:?}");
+        assert!(!html.contains("<kbd>") && !html.contains("&amp;") && !html.contains("<b>"));
+        assert!(style_has("<kbd>Ctrl</kbd>", 80, "Ctrl", |s| s.bold && s.fg.is_some()));
+        assert!(style_has("<b>Enter</b>", 80, "Enter", |s| s.bold));
+        let spaces = plain("left\u{a0}right &nbsp; &copy; `a\u{a0}b`", 80);
+        assert!(spaces.contains("left right"), "{spaces:?}");
+        assert!(spaces.contains("©"), "{spaces:?}");
+        assert!(spaces.contains("a b"), "{spaces:?}");
+        let comment = plain("before\n\n<!-- hidden\nsecond line\n-->\n\nafter", 80);
+        assert!(comment.contains("before") && comment.contains("after"), "{comment:?}");
+        assert!(!comment.contains("hidden") && !comment.contains("second line"));
+    }
+
+    #[test]
+    fn images_links_and_email_keep_destination_addresses() {
+        let images = plain("[docs](guide) ![map](x.png) ![](img/y.png) **end**", 80);
+        assert!(images.contains("docs (guide)"), "{images:?}");
+        assert!(images.contains("map (x.png)"), "{images:?}");
+        assert!(images.contains("img/y.png"), "{images:?}");
+        assert!(images.contains("end"));
+        assert!(!images.contains("!["));
+        let email = plain("<reader@example.org> [local file](<src/my files/file.rs>)", 80);
+        let flat = email.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("reader@example.org (mailto:reader@example.org)"), "{flat:?}");
+        assert!(flat.contains("local file (src/my files/file.rs)"), "{flat:?}");
+        let rule = plain("above\n\n---\n\nbelow", 80);
+        let lines: Vec<&str> = rule.lines().map(str::trim).collect();
+        let at = |needle: &str| lines.iter().position(|l| *l == needle);
+        assert!(at("above") < at("---") && at("---") < at("below"), "{lines:?}");
+    }
+
+    #[test]
+    fn fenced_code_keeps_its_lines_and_expands_tabs() {
+        let indent = plain("```python\nif ready:\n\tstart()\n\tif nested:\n\t\tfinish()\n```", 80);
+        assert!(indent.contains("if ready:"));
+        assert!(indent.contains("    start()"), "{indent:?}");
+        assert!(indent.contains("        finish()"), "{indent:?}");
+        assert!(!indent.contains('\t'));
+        let blank_sample = "```text\n\n    block\n\n    next\n\n```";
+        let blank = plain(blank_sample, 80);
+        assert!(blank.contains("block") && blank.contains("next"), "{blank:?}");
+        let blank_rows = rows(blank_sample, 80);
+        assert!(blank_rows.len() >= 3, "an internal blank line stays a row");
+        assert!(blank_rows[1].text().trim().is_empty());
+        let empty = plain("```\n```", 80);
+        assert!(!empty.contains("```"));
+        let patch = plain("```diff\n--- old.rs\n+++ new.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n```", 80);
+        assert!(patch.contains("-old") && patch.contains("+new") && patch.contains("@@"));
+    }
+
+    #[test]
+    fn quotes_nest_and_separate_paragraphs() {
+        let quote = plain("> first line\n>\n> > nested **quote**\n>\n> last line", 80);
+        assert!(quote.contains("first line") && quote.contains("nested quote") && quote.contains("last line"));
+        assert!(quote.lines().any(|l| l.contains("▌ ▌ nested quote")), "{quote:?}");
+        let styled = quote.lines().map(str::trim).collect::<Vec<_>>();
+        assert!(styled.len() >= 3, "each paragraph is its own row: {quote:?}");
+    }
+
+    #[test]
+    fn every_sample_fits_the_pane_at_common_widths() {
+        for width in [48usize, 80, 120] {
+            for (name, sample) in SAMPLES {
+                for row in rows(sample, width) {
+                    assert!(
+                        style::width(&row.text()) <= width,
+                        "{name} at {width}: {:?} is {} cells",
+                        row.text(),
+                        style::width(&row.text())
+                    );
+                }
+            }
         }
     }
 }
