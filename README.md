@@ -186,18 +186,29 @@ handfree-gui
 
 A native Fluent Design window built with [`fluent-gpui-components`](../../gpui/fluent-gpui-components) on GPUI
 (`gpui-fast`, pinned to the same revision as the component library). It drives the same `control::Controller`
-and session files as the terminal and page: a `NavigationView` sidebar lists sessions in the current folder and
-creates new ones; the conversation fills the pane and streams live from `Controller::listen()`; `Thinking` and
-`Bash` entries collapse into `Expander` cards; the header shows the model/context with an indeterminate progress
-bar while a turn runs; `InfoBar` reports errors and retries; the composer submits on Enter and has `Send`/`Queue`/
-`Stop` buttons. Light/dark theme follows the Fluent toggle (with the theme ripple) and the window uses Mica when
-Windows supports it.
+and session files as the terminal and page:
+
+- `NavigationView` sidebar with `AutoSuggestBox` session search, `New session`, and a `Settings` footer entry;
+  sessions from the chosen working folder are listed and switching opens the same on-disk conversation.
+- Conversation pane renders streamed replies as Markdown blocks (headings, paragraphs, code panels, quotes,
+  lists, tables, rules), `Thinking` and `Bash` entries collapse into `Expander` cards, and assistant replies have
+  a Fluent copy button. New output auto-scrolls to the bottom.
+- Header has model and reasoning-effort `ComboBox` pickers (model lists come from `Controller::model_choices()` on a
+  background thread, cached by the model picker), the context/cost caption, and an indeterminate `ProgressBar`
+  while a turn runs; `InfoBar` reports errors, retries and stops.
+- Composer sends on Enter with `Send`/`Queue`, `Stop`, clipboard-image attach (`Attach`), and `Save` to export the
+  session as Markdown beside the working folder.
+- Settings page mirrors the gallery: app theme (system/light/dark), six accent colours, window backdrop
+  (solid/Mica/Mica Alt/Acrylic/Acrylic Thin), top/compact navigation, Fluent motion toggle, working-folder
+  switcher and an About card. Changes apply live through `FluentTheme`; the title bar has the settings and
+  light/dark ripple toggles.
 
 The default build (`cargo build`) still compiles only the terminal + browser + ACP core; GPUI and the component
-library are pulled in only with `--features gui`. The GUI MVP uses the library's single-line `TextBox` for the
-composer; multi-line editing/IME and the file/Git/terminal workbench panels are the next milestones. Building the
-GUI expects the component library at `../../gpui/fluent-gpui-components/src/fluent-gpui-components` (see
-`Cargo.toml`); the default build does not touch it.
+library are pulled in only with `--features gui`. Known GUI limits: the composer uses the library's single-line
+`TextBox` (multi-line editing/IME is the next milestone), and the file/Git/terminal workbench panels are not
+there yet — those still live in the browser page. Building the GUI expects the component library at
+`../../gpui/fluent-gpui-components/src/fluent-gpui-components` (see `Cargo.toml`); the default build does not
+touch it.
 
 ### The headless mode
 
