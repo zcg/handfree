@@ -3389,6 +3389,16 @@ pub fn ready(settings: &Map<String, Value>) -> bool {
 mod tests {
     use super::*;
 
+    /// A page as the server's `page_history` sees it: raw journal records turned into page events.
+    fn paged(
+        idx: &HistoryIndex,
+        dir: &Path,
+        before: &str,
+    ) -> Option<(Vec<Value>, Option<String>, Vec<Value>)> {
+        let (records, older, previews, first, images) = idx.page(dir, before)?;
+        Some((history_from(dir, records, first, images), older, previews))
+    }
+
     #[test]
     fn paged_history_returns_recent_then_older_pages() {
         let root = std::env::temp_dir().join(format!(
@@ -3413,16 +3423,217 @@ mod tests {
         let idx = HistoryIndex::new();
         // This whole conversation is well under one page; the recent page must contain every turn (no older
         // cursor), not just the last one. This is the boundary that used to be wrong with stop = u64::MAX.
-        let (recent, older, previews, _, _) = idx.page(&root, "").expect("a recent page");
+        let (recent, older, previews) = paged(&idx, &root, "").expect("a recent page");
         assert_eq!(recent.len(), 20, "all ten turns fit on one page");
         assert!(older.is_none(), "no older page when everything fits");
         assert!(previews.is_empty(), "no earlier turns to preview");
 
         // A bogus cursor is refused.
         assert!(
-            idx.page(&root, "9999:9999").is_none(),
+            paged(&idx, &root, "9999:9999").is_none(),
             "a bogus cursor is refused"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_paging_picks_up_appended_turns() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-pages-inc-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(root.join("log")).unwrap();
+        let j = root.join("log").join("journal.jsonl");
+        let mut text = String::new();
+        for i in 0..2 {
+            text.push_str(
+                &json!({"kind": "user", "text": format!("q{i}"), "ts": i, "images": 0}).to_string(),
+            );
+            text.push('\n');
+            text.push_str(
+                &json!({"kind": "assistant", "text": format!("a{i}"), "ts": i}).to_string(),
+            );
+            text.push('\n');
+        }
+        fs::write(&j, &text).unwrap();
+
+        let idx = HistoryIndex::new();
+        let (first, older, _) = paged(&idx, &root, "").unwrap();
+        assert_eq!(first.len(), 4, "two turns, four events");
+        assert!(older.is_none());
+
+        // Append two more turns behind the index backs; the next page extends rather than restarting from zero.
+        for i in 2..4 {
+            text.push_str(
+                &json!({"kind": "user", "text": format!("q{i}"), "ts": i, "images": 0}).to_string(),
+            );
+            text.push('\n');
+            text.push_str(
+                &json!({"kind": "assistant", "text": format!("a{i}"), "ts": i}).to_string(),
+            );
+            text.push('\n');
+        }
+        fs::write(&j, &text).unwrap();
+        let (second, older2, _) = paged(&idx, &root, "").unwrap();
+        assert_eq!(second.len(), 8, "the appended turns join the page");
+        assert!(older2.is_none());
+        let (sent, _) = idx.page_sent(&root, "").unwrap();
+        assert_eq!(sent, vec!["q0", "q1", "q2", "q3"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn paging_respects_the_turn_and_byte_limits_and_covers_everything() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-pages-limits-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(root.join("log")).unwrap();
+        let j = root.join("log").join("journal.jsonl");
+
+        // 50 tiny turns: only the turn cap can bound the page.
+        let mut text = String::new();
+        for i in 0..50 {
+            text.push_str(
+                &json!({"kind": "user", "text": format!("u{i}"), "ts": i, "images": 0}).to_string(),
+            );
+            text.push('\n');
+            text.push_str(
+                &json!({"kind": "assistant", "text": format!("a{i}"), "ts": i}).to_string(),
+            );
+            text.push('\n');
+        }
+        fs::write(&j, &text).unwrap();
+        let idx = HistoryIndex::new();
+        let (recent, older, _) = paged(&idx, &root, "").unwrap();
+        let count_users = |h: &[Value]| h.iter().filter(|e| e["type"] == "user").count();
+        let texts = |h: &[Value]| -> Vec<String> {
+            h.iter()
+                .filter(|e| e["type"] == "user")
+                .filter_map(|e| e["text"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert_eq!(
+            count_users(&recent),
+            PAGE_TURNS,
+            "a page never spans more than PAGE_TURNS turns"
+        );
+        assert!(older.is_some());
+        let mut pages: Vec<Vec<String>> = vec![texts(&recent)];
+        let mut cursor = older;
+        let mut guard = 0;
+        while let Some(c) = cursor {
+            guard += 1;
+            assert!(guard < 10, "cursor walk must terminate");
+            let (h, next, _) = paged(&idx, &root, &c).unwrap();
+            pages.push(texts(&h));
+            cursor = next;
+        }
+        pages.reverse();
+        let got: Vec<String> = pages.into_iter().flatten().collect();
+        let want: Vec<String> = (0..50).map(|i| format!("u{i}")).collect();
+        assert_eq!(got, want, "every turn is on exactly one page, in order");
+
+        // A few huge turns: the byte limit splits them even though the turn count is small.
+        let big = std::env::temp_dir().join(format!(
+            "handfree-pages-bytes-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(big.join("log")).unwrap();
+        let mut text = String::new();
+        for i in 0..6 {
+            text.push_str(
+                &json!({"kind": "user", "text": format!("b{i}"), "ts": i, "images": 0}).to_string(),
+            );
+            text.push('\n');
+            text.push_str(
+                &json!({"kind": "assistant", "text": "x".repeat(200_000), "ts": i}).to_string(),
+            );
+            text.push('\n');
+        }
+        fs::write(big.join("log").join("journal.jsonl"), &text).unwrap();
+        let idx2 = HistoryIndex::new();
+        let (r2, o2, _) = paged(&idx2, &big, "").unwrap();
+        assert!(o2.is_some(), "the byte limit must split this conversation");
+        let mut all: Vec<String> = texts(&r2);
+        let mut cursor = o2;
+        let mut guard = 0;
+        while let Some(c) = cursor {
+            guard += 1;
+            assert!(guard < 10);
+            let (h, next, _) = paged(&idx2, &big, &c).unwrap();
+            let mut t = texts(&h);
+            t.extend(all);
+            all = t;
+            cursor = next;
+        }
+        let want: Vec<String> = (0..6).map(|i| format!("b{i}")).collect();
+        assert_eq!(all, want);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&big);
+    }
+
+    #[test]
+    fn sent_view_keeps_queued_messages_and_follows_rewind() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-pages-sent-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(root.join("log")).unwrap();
+        let lines = [
+            json!({"kind": "user", "text": "a", "ts": 1, "images": 0}),
+            json!({"kind": "user", "text": "q", "ts": 2, "images": 0, "queued": true}),
+            json!({"kind": "user", "text": "b", "ts": 3, "images": 0}),
+            json!({"kind": "assistant", "text": "x", "ts": 3}),
+            json!({"kind": "rewind", "ts": 4, "users": 1}),
+            json!({"kind": "user", "text": "c", "ts": 5, "images": 0}),
+        ];
+        let mut text = String::new();
+        for v in &lines {
+            text.push_str(&v.to_string());
+            text.push('\n');
+        }
+        fs::write(root.join("log").join("journal.jsonl"), &text).unwrap();
+        let idx = HistoryIndex::new();
+        let (sent, older) = idx.page_sent(&root, "").unwrap();
+        assert!(older.is_none());
+        assert_eq!(
+            sent,
+            vec!["a", "q", "c"],
+            "queued message kept; the rewound turn is gone"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_half_written_journal_record_is_not_cached() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-pages-half-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(root.join("log")).unwrap();
+        let j = root.join("log").join("journal.jsonl");
+        // First record complete; the second is still being written (no closing brace, no newline).
+        let first = json!({"kind": "user", "text": "t1", "ts": 1, "images": 0}).to_string();
+        let mut partial = String::from("{");
+        partial.push_str(r#""kind":"user","text":"t2","ts":2,"images":0"#);
+        fs::write(&j, format!("{first}\n{partial}")).unwrap();
+        let idx = HistoryIndex::new();
+        let (sent, _) = idx.page_sent(&root, "").unwrap();
+        assert_eq!(sent, vec!["t1"], "a partial record is not a turn yet");
+
+        // The writer finishes the line; the next page must see the completed turn.
+        let mut text = fs::read_to_string(&j).unwrap();
+        text.push('}');
+        text.push('\n');
+        fs::write(&j, text).unwrap();
+        let (sent2, _) = idx.page_sent(&root, "").unwrap();
+        assert_eq!(sent2, vec!["t1", "t2"], "the completed record is picked up");
         let _ = fs::remove_dir_all(&root);
     }
 
