@@ -213,6 +213,7 @@ section.folded > :not(.side-head, .side-mark) { display: none; }
 #conversation-list .none, #conversation-list .all { padding-left: 24px; }
 #project-list > .none { padding-left: 10px; }
 #sessions .row:hover { background: var(--hover); }
+#sessions .row[aria-busy] { background: var(--hover); cursor: progress; }
 #sessions .row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
                        font-size: 13.5px; color: var(--soft); }
 #sessions .row.current { background: var(--press); }
@@ -282,6 +283,9 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 .head-tools { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: none; }
 #menu { display: none; }
 #log { flex: 1; overflow-y: auto; padding: 20px 32px 32px; min-height: 0; }
+#log > .earlier { display: block; padding: 6px 12px; margin-bottom: 16px; border: 1px solid var(--hair);
+  border-radius: 20px; color: var(--muted); font-size: 13px; background: transparent; }
+#log > .earlier:hover { background: var(--hover); color: var(--ink); }
 #log > * { max-width: 760px; margin-left: auto; margin-right: auto; }
 #latest { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(100% + 10px);
           box-shadow: var(--shadow); z-index: 2; }

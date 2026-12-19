@@ -1,5 +1,5 @@
 /* The rail is outside the transcript: folding work and streaming output must not move its hit targets. */
-function conversationTimeline(log, beforeJump) {
+function conversationTimeline(log, beforeJump, loadThrough) {
   const make = (tag, cls, text = "") => {
     const node = document.createElement(tag);
     node.className = cls;
@@ -15,7 +15,7 @@ function conversationTimeline(log, beforeJump) {
   preview.setAttribute("aria-label", "Conversation preview");
   rail.hidden = preview.hidden = true;
   log.after(rail, preview);
-  let turns = [], active = -1, shape = "", anchor = null, frame = 0, closeTimer = 0, dirty = true;
+  let firstLoaded = 0, turns = [], active = -1, shape = "", anchor = null, frame = 0, closeTimer = 0, dirty = true;
   // Pixel pitch of a dot and of a bar (kept in step with app.css), and the most height the rail may take: a short
   // column reads as one control, where marks spread over the whole window read as scattered noise.
   const DOT = 10, BAR = 16, REACH = 168;
@@ -44,14 +44,17 @@ function conversationTimeline(log, beforeJump) {
     preview.style.top = `${Math.max(bounds.top + 8, Math.min(mark.top - height / 2,
       bounds.bottom - height - 8))}px`;
   }
-  function jump(index) {
+  async function jump(index) {
     const turn = turns[index];
     if (!turn) return;
     hide();
+    if (!turn.node && !await loadThrough(index)) return;
+    const node = turn.node || log.querySelector(`.you[data-n="${index}"]`);
+    if (!node) return;
     beforeJump();
-    turn.node.tabIndex = -1;
-    turn.node.focus({ preventScroll: true });
-    log.scrollTo({ top: log.scrollTop + turn.node.getBoundingClientRect().top
+    node.tabIndex = -1;
+    node.focus({ preventScroll: true });
+    log.scrollTo({ top: log.scrollTop + node.getBoundingClientRect().top
       - log.getBoundingClientRect().top - 16,
       behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
   }
@@ -127,11 +130,15 @@ function conversationTimeline(log, beforeJump) {
     if (dirty) {
       dirty = false;
       const nodes = [...log.querySelectorAll(":scope > .you:not(.queued)")];
-      changed = nodes.length !== turns.length || nodes.some((node, i) => node !== turns[i]?.node);
+      const earlier = log.querySelector(".earlier")?.previews || [];
+      firstLoaded = earlier.length;
+      changed = earlier.length + nodes.length !== turns.length
+        || nodes.some((node, i) => node !== turns[i + earlier.length]?.node);
       if (changed) {
-        turns = nodes.map((node) => ({ node,
+        turns = earlier.map((t) => ({ text: t.text || "Attached image", at: t.at * 1000 }));
+        turns.push(...nodes.map((node) => ({ node,
           text: node.querySelector(".text")?.textContent.trim().replace(/\s+/g, " ").slice(0, 240) || "Attached image",
-          at: Number(node.dataset.at) || 0 }));
+          at: Number(node.dataset.at) || 0 })));
       }
     }
     // One turn is all in sight already: a lone mark beside it would be a stray dot, not navigation.
@@ -141,13 +148,14 @@ function conversationTimeline(log, beforeJump) {
     rail.style.top = `${log.offsetTop + 8}px`;
     rail.style.height = `${Math.max(0, bounds.height - 16)}px`;
     // Binary search avoids measuring every message on each scroll or streamed chunk.
-    let low = 0, high = turns.length;
+    let low = firstLoaded, high = turns.length;
     while (low < high) {
       const mid = (low + high) >>> 1;
       if (turns[mid].node.getBoundingClientRect().top <= bounds.top + 64) low = mid + 1;
       else high = mid;
     }
-    active = log.scrollHeight - log.clientHeight - log.scrollTop < 2 ? turns.length - 1 : Math.max(0, low - 1);
+    active = log.scrollHeight - log.clientHeight - log.scrollTop < 2
+      ? turns.length - 1 : Math.max(firstLoaded, low - 1);
     const plan = layout(turns.length, Math.min(REACH, bounds.height - 24));
     const nextShape = `${turns.length}:${plan.size}:${plan.bars}`;
     // A resize may refold the marks, but not under a pointer or focus that is using them.
