@@ -280,6 +280,9 @@ mod tests {
         let raw = format!("{e}[31mred{e}[0m\r\nsecond\rthird\x08\x07");
         assert_eq!(strip_sequences(&raw), "red\r\nsecond\rthird");
         assert_eq!(strip_sequences("a\tb\n中文🙂"), "a\tb\n中文🙂");
-        assert_eq!(strip_sequences(&format!("{e}]8;;url{e}\\link{e}]8;;{e}\\")), "link");
+        assert_eq!(
+            strip_sequences(&format!("{e}]8;;url{e}\\link{e}]8;;{e}\\")),
+            "link"
+        );
     }
 }

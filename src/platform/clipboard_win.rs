@@ -7,9 +7,7 @@ use std::io::Cursor;
 use std::ptr;
 use std::time::Duration;
 use windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER;
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, OpenClipboard,
-};
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
 const CF_DIB: u32 = 8;
@@ -140,8 +138,7 @@ pub(super) fn text() -> Result<Option<String>, ()> {
 /// when it carries one this decoder does not handle, so the PowerShell fallback can try.
 pub(super) fn image() -> Result<Option<Vec<u8>>, ()> {
     let _open = open().ok_or(())?;
-    let dib = unsafe { clipboard_bytes(CF_DIB) }
-        .or_else(|| unsafe { clipboard_bytes(CF_DIBV5) });
+    let dib = unsafe { clipboard_bytes(CF_DIB) }.or_else(|| unsafe { clipboard_bytes(CF_DIBV5) });
     let Some(dib) = dib else {
         return Ok(None);
     };
@@ -179,7 +176,12 @@ pub(super) fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut header_sz = hdr.biSize as usize;
-    let mut masks = (0x00ff_0000u32, 0x0000_ff00u32, 0x0000_00ffu32, 0xff00_0000u32);
+    let mut masks = (
+        0x00ff_0000u32,
+        0x0000_ff00u32,
+        0x0000_00ffu32,
+        0xff00_0000u32,
+    );
     let bitfields = hdr.biCompression == BI_BITFIELDS || hdr.biCompression == BI_ALPHABITFIELDS;
     if bitfields {
         // In a V4/V5 header the masks live inside the header (RedMask at offset 40); with a 40-byte header they
@@ -244,7 +246,8 @@ pub(super) fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
         }
     }
     let mut png = Vec::new();
-    img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).ok()?;
+    img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .ok()?;
     Some(png)
 }
 

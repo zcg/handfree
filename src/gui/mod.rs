@@ -10,10 +10,10 @@ use crate::control::Controller;
 use crate::session;
 use fluent_gpui_components::{
     ActiveFluentTheme, Backdrop, ButtonStyle, FluentTheme, FluentThemeColors, InfoBarSeverity,
-    NavItem, NavPaneMode, NavigationView, TextInputEvent, TextInputState, ThemeMode, TypeStyle, UI_FONT_FAMILY,
-    auto_suggest_box, button, card, checkbox, combo_box, copy_button, expander, fluent_text,
-    icon_button, info_bar, navigation_view, progress_bar, rgb_bytes, scroll_viewer, text_box,
-    theme_ripple_overlay, title_bar,
+    NavItem, NavPaneMode, NavigationView, TextInputEvent, TextInputState, ThemeMode, TypeStyle,
+    UI_FONT_FAMILY, auto_suggest_box, button, card, checkbox, combo_box, copy_button, expander,
+    fluent_text, icon_button, info_bar, navigation_view, progress_bar, rgb_bytes, scroll_viewer,
+    text_box, theme_ripple_overlay, title_bar,
 };
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, IntoElement,
@@ -147,7 +147,9 @@ impl AppState {
         // arrived, so an idle window costs one timer tick every 60ms.
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(60)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
                 if this
                     .update(cx, |app, cx| {
                         if app.pump() {
@@ -499,7 +501,10 @@ impl AppState {
             "user" => {
                 let text = event["text"].as_str().unwrap_or_default().to_string();
                 if !text.is_empty() {
-                    self.messages.push(ChatMessage { role: Role::User, text });
+                    self.messages.push(ChatMessage {
+                        role: Role::User,
+                        text,
+                    });
                 }
                 self.busy = true;
                 self.close_streams();
@@ -568,7 +573,8 @@ impl AppState {
                 if self.tool_open
                     && let Some(last) = self.messages.last_mut()
                 {
-                    last.text.push_str(if ok { "\n✓ done" } else { "\n✗ failed" });
+                    last.text
+                        .push_str(if ok { "\n✓ done" } else { "\n✗ failed" });
                 }
                 self.tool_open = false;
             }
@@ -648,7 +654,10 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
                 } else {
                     format!("$ {command}")
                 };
-                messages.push(ChatMessage { role: Role::Tool, text });
+                messages.push(ChatMessage {
+                    role: Role::Tool,
+                    text,
+                });
                 continue;
             }
             "finish" => record["summary"].as_str().unwrap_or_default(),
@@ -731,8 +740,16 @@ impl Render for AppState {
                 });
             });
         let view_theme = cx.entity().clone();
-        let next_mode = if theme.is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
-        let theme_icon = if theme.is_dark() { "WeatherSunny" } else { "WeatherMoon" };
+        let next_mode = if theme.is_dark() {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        let theme_icon = if theme.is_dark() {
+            "WeatherSunny"
+        } else {
+            "WeatherMoon"
+        };
         let theme_toggle = icon_button("handfree-theme", theme_icon)
             .style(ButtonStyle::Subtle)
             .on_click(move |window, cx| {
@@ -743,7 +760,11 @@ impl Render for AppState {
             });
         let subtitle = format!(
             "{} · {}",
-            if self.model.is_empty() { "handfree" } else { self.model.as_str() },
+            if self.model.is_empty() {
+                "handfree"
+            } else {
+                self.model.as_str()
+            },
             self.cwd.display()
         );
         let tb = title_bar("handfree-title", "handfree")
@@ -799,10 +820,7 @@ impl Render for AppState {
                 .justify_between()
                 .child(div().text_xs().text_color(text_tertiary).child(label));
             if assistant && !message.text.is_empty() {
-                head = head.child(copy_button(
-                    ("handfree-copy", index),
-                    message.text.clone(),
-                ));
+                head = head.child(copy_button(("handfree-copy", index), message.text.clone()));
             }
             let card = match message.role {
                 Role::Tool | Role::Thought => div().w_full().child(
@@ -1162,7 +1180,11 @@ impl AppState {
             );
         }
         let theme_card = card()
-            .child(fluent_text("App theme").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                fluent_text("App theme")
+                    .style(TypeStyle::BodyStrong)
+                    .size(15.0),
+            )
             .child(
                 fluent_text(format!(
                     "Current resolved appearance: {}",
@@ -1204,14 +1226,28 @@ impl AppState {
             );
 
         let accent_card = card()
-            .child(fluent_text("Accent color").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                fluent_text("Accent color")
+                    .style(TypeStyle::BodyStrong)
+                    .size(15.0),
+            )
             .child(accent_row);
         let backdrop_card = card()
-            .child(fluent_text("Window backdrop material").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                fluent_text("Window backdrop material")
+                    .style(TypeStyle::BodyStrong)
+                    .size(15.0),
+            )
             .child(
                 combo_box(
                     "handfree-backdrop",
-                    ["None (Solid)", "Mica", "Mica Alt", "Acrylic", "Acrylic Thin"],
+                    [
+                        "None (Solid)",
+                        "Mica",
+                        "Mica Alt",
+                        "Acrylic",
+                        "Acrylic Thin",
+                    ],
                 )
                 .width(220.0)
                 .selected(Some(backdrop_index))
@@ -1234,7 +1270,11 @@ impl AppState {
                 }),
             );
         let motion_card = card()
-            .child(fluent_text("Navigation & motion").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                fluent_text("Navigation & motion")
+                    .style(TypeStyle::BodyStrong)
+                    .size(15.0),
+            )
             .child(
                 div()
                     .flex()
@@ -1269,21 +1309,22 @@ impl AppState {
                             }),
                     )
                     .child(
-                        checkbox(
-                            "handfree-motion",
-                            "Enable Fluent motion",
-                        )
-                        .checked(theme.animations_enabled)
-                        .on_change(move |value, _, cx| {
-                            FluentTheme::set_animations_enabled(value, cx);
-                            view_anim.update(cx, |_, cx| cx.notify());
-                        }),
+                        checkbox("handfree-motion", "Enable Fluent motion")
+                            .checked(theme.animations_enabled)
+                            .on_change(move |value, _, cx| {
+                                FluentTheme::set_animations_enabled(value, cx);
+                                view_anim.update(cx, |_, cx| cx.notify());
+                            }),
                     ),
             );
         let folder_view = cx.entity().clone();
         let folder_input_entity = self.folder_input.clone();
         let folder_card = card()
-            .child(fluent_text("Working folder").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                fluent_text("Working folder")
+                    .style(TypeStyle::BodyStrong)
+                    .size(15.0),
+            )
             .child(
                 fluent_text(format!(
                     "Current: {} — sessions below are listed from this folder.",
@@ -1304,13 +1345,15 @@ impl AppState {
                                 .full_width(),
                         ),
                     )
-                    .child(button("handfree-folder-apply", "Open folder").on_click(move |_, cx| {
-                        let path = folder_input_entity.read(cx).text().to_string();
-                        folder_view.update(cx, |app, cx| {
-                            app.set_folder(&path);
-                            cx.notify();
-                        });
-                    })),
+                    .child(button("handfree-folder-apply", "Open folder").on_click(
+                        move |_, cx| {
+                            let path = folder_input_entity.read(cx).text().to_string();
+                            folder_view.update(cx, |app, cx| {
+                                app.set_folder(&path);
+                                cx.notify();
+                            });
+                        },
+                    )),
             );
         let about_card = card()
             .child(fluent_text("About").style(TypeStyle::BodyStrong).size(15.0))
@@ -1435,8 +1478,10 @@ fn render_markdown(source: &str, ink: Hsla, colors: &FluentThemeColors) -> Vec<A
                     rows.iter()
                         .map(|row| row.join("  │  "))
                         .collect::<Vec<_>>()
-                        .join("
-"),
+                        .join(
+                            "
+",
+                        ),
                 ))
                 .into_any_element(),
             md::Block::Rule => div()

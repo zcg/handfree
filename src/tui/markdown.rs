@@ -309,7 +309,14 @@ fn table(header: &[String], body: &[Vec<String>], width: usize, p: &Palette) -> 
         if n > 0 {
             rows.push(rule("├", "┼", "┤"));
         }
-        rows.extend(table_row(row, &widths, &border, &Style::default(), false, p));
+        rows.extend(table_row(
+            row,
+            &widths,
+            &border,
+            &Style::default(),
+            false,
+            p,
+        ));
     }
     rows.push(rule("└", "┴", "┘"));
     rows
@@ -571,8 +578,9 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
                 while levels.last().is_some_and(|l| l.indent > indent) {
                     levels.pop();
                 }
-                let same_kind =
-                    levels.last().is_some_and(|l| l.indent == indent && l.ordered == ordered);
+                let same_kind = levels
+                    .last()
+                    .is_some_and(|l| l.indent == indent && l.ordered == ordered);
                 if !same_kind {
                     if levels.last().is_some_and(|l| l.indent == indent) {
                         levels.pop();
@@ -971,46 +979,112 @@ mod corpus_tests {
     }
 
     const SAMPLES: &[(&str, &str)] = &[
-        ("headings", "# 제목 One\n\n## Second heading\n\n### Third heading"),
+        (
+            "headings",
+            "# 제목 One\n\n## Second heading\n\n### Third heading",
+        ),
         ("inline", "Plain **bold** *italic* `inline` and ***both***."),
         ("lists", "- alpha\n- beta\n  - child\n  - next\n- end"),
-        ("nested-number", "9. nine\n   1. child alpha\n   2. child beta\n10. ten"),
-        ("list-code", "1. first item\n\n   ```py\n   print(\"hello\")\n   ```\n\n2. last item"),
-        ("quote-table", "> | Name | Value |\n> |---|---|\n> | a | b |"),
-        ("quotes", "> first line\n>\n> > nested **quote**\n>\n> last line"),
-        ("links", "Visit [the guide](https://example.org/manual) for details."),
-        ("table", "| Language | Example |\n|---|---|\n| **Rust** | `let` |\n| 한국어 | *테스트* |"),
-        ("checkbox", "- [x] test done **yes**\n- [ ] TODO\n  - [X] sub-item"),
-        ("html-key", "비교 <kbd>Ctrl</kbd> + <b>Enter</b> and A<br>B &amp; 한글 &lt;신호&gt;."),
+        (
+            "nested-number",
+            "9. nine\n   1. child alpha\n   2. child beta\n10. ten",
+        ),
+        (
+            "list-code",
+            "1. first item\n\n   ```py\n   print(\"hello\")\n   ```\n\n2. last item",
+        ),
+        (
+            "quote-table",
+            "> | Name | Value |\n> |---|---|\n> | a | b |",
+        ),
+        (
+            "quotes",
+            "> first line\n>\n> > nested **quote**\n>\n> last line",
+        ),
+        (
+            "links",
+            "Visit [the guide](https://example.org/manual) for details.",
+        ),
+        (
+            "table",
+            "| Language | Example |\n|---|---|\n| **Rust** | `let` |\n| 한국어 | *테스트* |",
+        ),
+        (
+            "checkbox",
+            "- [x] test done **yes**\n- [ ] TODO\n  - [X] sub-item",
+        ),
+        (
+            "html-key",
+            "비교 <kbd>Ctrl</kbd> + <b>Enter</b> and A<br>B &amp; 한글 &lt;신호&gt;.",
+        ),
         ("space", "left\u{a0}right &nbsp; &copy; `a\u{a0}b`"),
-        ("comment", "before\n\n<!-- hidden\nsecond line\n-->\n\nafter"),
+        (
+            "comment",
+            "before\n\n<!-- hidden\nsecond line\n-->\n\nafter",
+        ),
         ("blank-code", "```text\n\n    block\n\n    next\n\n```"),
         ("empty-code", "```\n```"),
-        ("mixed-images", "[docs](guide) ![map](x.png) ![](img/y.png) **end**"),
+        (
+            "mixed-images",
+            "[docs](guide) ![map](x.png) ![](img/y.png) **end**",
+        ),
         ("image-only", "![](logo.png)"),
-        ("email", "<reader@example.org> [local file](<src/my files/file.rs>)"),
+        (
+            "email",
+            "<reader@example.org> [local file](<src/my files/file.rs>)",
+        ),
         ("rule", "above\n\n---\n\nbelow"),
-        ("indent", "```python\nif ready:\n\tstart()\n\tif nested:\n\t\tfinish()\n```"),
-        ("patch", "```diff\n--- old.rs\n+++ new.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n```"),
-        ("json", "```json\n{ \"flag\": true, \"data\": [1, 2], \"key\": null }\n```"),
-        ("rust", "```rust\nfn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n```"),
+        (
+            "indent",
+            "```python\nif ready:\n\tstart()\n\tif nested:\n\t\tfinish()\n```",
+        ),
+        (
+            "patch",
+            "```diff\n--- old.rs\n+++ new.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n```",
+        ),
+        (
+            "json",
+            "```json\n{ \"flag\": true, \"data\": [1, 2], \"key\": null }\n```",
+        ),
+        (
+            "rust",
+            "```rust\nfn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n```",
+        ),
         ("code", "```ts\nconst retries: number = 42; // checked\n```"),
-        ("korean", "한글과 English가 섞인 문장에서 줄바꿈을 확인합니다. 한글과 English가 섞인 문장에서 줄바꿈을 확인합니다. 마지막입니다。"),
-        ("wide", "한글 😀 cafe\u{301} 🦀 문장 한글 😀 cafe\u{301} 🦀 문장 끝"),
-        ("url", "한글 https://example.org/long-path/long-path/long-path/end"),
+        (
+            "korean",
+            "한글과 English가 섞인 문장에서 줄바꿈을 확인합니다. 한글과 English가 섞인 문장에서 줄바꿈을 확인합니다. 마지막입니다。",
+        ),
+        (
+            "wide",
+            "한글 😀 cafe\u{301} 🦀 문장 한글 😀 cafe\u{301} 🦀 문장 끝",
+        ),
+        (
+            "url",
+            "한글 https://example.org/long-path/long-path/long-path/end",
+        ),
     ];
 
     #[test]
     fn headings_and_inline_spans_follow_markdown() {
         let text = plain("# 제목 One\n\n## Second heading\n\n### Third heading", 80);
-        assert!(text.contains("제목 One") && text.contains("Second heading") && text.contains("Third heading"));
-        assert!(style_has("# 제목 One", 80, "제목", |s| s.bold && s.italic && s.underline));
+        assert!(
+            text.contains("제목 One")
+                && text.contains("Second heading")
+                && text.contains("Third heading")
+        );
+        assert!(style_has("# 제목 One", 80, "제목", |s| s.bold
+            && s.italic
+            && s.underline));
         assert!(style_has("### Third", 80, "Third", |s| s.bold && !s.italic));
         let inline = plain("Plain **bold** *italic* `inline` and ***both***.", 80);
         assert_eq!(inline.trim(), "Plain bold italic inline and both.");
         assert!(style_has("Plain **bold**", 80, "bold", |s| s.bold));
         assert!(style_has("Plain *italic*", 80, "italic", |s| s.italic));
-        assert!(style_has("Plain `inline`", 80, "inline", |s| s.fg.as_deref() == Some(style::DARK.code)));
+        assert!(style_has("Plain `inline`", 80, "inline", |s| s
+            .fg
+            .as_deref()
+            == Some(style::DARK.code)));
         assert!(style_has("and ***both***.", 80, "both", |s| s.bold && s.italic));
     }
 
@@ -1018,7 +1092,10 @@ mod corpus_tests {
     fn lists_keep_nesting_and_starting_numbers() {
         let nested = plain("- alpha\n- beta\n  - child\n  - next\n- end", 80);
         assert!(nested.contains("- alpha"));
-        assert!(nested.contains("  - child"), "nested bullet keeps its indent: {nested:?}");
+        assert!(
+            nested.contains("  - child"),
+            "nested bullet keeps its indent: {nested:?}"
+        );
         assert!(nested.contains("  - next"));
         assert!(nested.lines().any(|l| l.trim() == "- end"));
         let numbered = plain("9. nine\n   1. child alpha\n   2. child beta\n10. ten", 80);
@@ -1026,7 +1103,10 @@ mod corpus_tests {
         assert!(numbered.contains("   1. child alpha"), "{numbered:?}");
         assert!(numbered.contains("   2. child beta"), "{numbered:?}");
         assert!(numbered.contains("10. ten"), "{numbered:?}");
-        let code_list = plain("1. first item\n\n   ```py\n   print(\"hello\")\n   ```\n\n2. last item", 80);
+        let code_list = plain(
+            "1. first item\n\n   ```py\n   print(\"hello\")\n   ```\n\n2. last item",
+            80,
+        );
         assert!(code_list.contains("first item"));
         assert!(code_list.contains("print(\"hello\")"));
         assert!(code_list.contains("2. last item"));
@@ -1034,13 +1114,17 @@ mod corpus_tests {
 
     #[test]
     fn tables_render_inline_cells_and_checkboxes_keep_their_box() {
-        let text = plain("| Language | Example |\n|---|---|\n| **Rust** | `let` |\n| 한국어 | *테스트* |", 80);
+        let text = plain(
+            "| Language | Example |\n|---|---|\n| **Rust** | `let` |\n| 한국어 | *테스트* |",
+            80,
+        );
         assert!(text.contains("Language") && text.contains("Example"));
         assert!(text.contains("Rust") && text.contains("let"));
         assert!(text.contains("한국어") && text.contains("테스트"));
         assert!(!text.contains("**") && !text.contains('`'), "{text:?}");
         assert!(style_has("| **Rust** |", 80, "Rust", |s| s.bold));
-        assert!(style_has("| `let` |", 80, "let", |s| s.fg.as_deref() == Some(style::DARK.code)));
+        assert!(style_has("| `let` |", 80, "let", |s| s.fg.as_deref()
+            == Some(style::DARK.code)));
         assert!(style_has("| *테스트* |", 80, "테스트", |s| s.italic));
         let boxes = plain("- [x] test done **yes**\n- [ ] TODO\n  - [X] sub-item", 80);
         assert!(boxes.contains("[x] test done yes"), "{boxes:?}");
@@ -1050,9 +1134,15 @@ mod corpus_tests {
 
     #[test]
     fn html_entities_comments_and_escapes_are_plain_text() {
-        let html = plain("비교 <kbd>Ctrl</kbd> + <b>Enter</b> and A<br>B &amp; 한글 &lt;신호&gt;.", 80);
+        let html = plain(
+            "비교 <kbd>Ctrl</kbd> + <b>Enter</b> and A<br>B &amp; 한글 &lt;신호&gt;.",
+            80,
+        );
         let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("비교 Ctrl + Enter and A B & 한글 <신호>."), "{flat:?}");
+        assert!(
+            flat.contains("비교 Ctrl + Enter and A B & 한글 <신호>."),
+            "{flat:?}"
+        );
         assert!(!html.contains("<kbd>") && !html.contains("&amp;") && !html.contains("<b>"));
         assert!(style_has("<kbd>Ctrl</kbd>", 80, "Ctrl", |s| s.bold && s.fg.is_some()));
         assert!(style_has("<b>Enter</b>", 80, "Enter", |s| s.bold));
@@ -1061,7 +1151,10 @@ mod corpus_tests {
         assert!(spaces.contains("©"), "{spaces:?}");
         assert!(spaces.contains("a b"), "{spaces:?}");
         let comment = plain("before\n\n<!-- hidden\nsecond line\n-->\n\nafter", 80);
-        assert!(comment.contains("before") && comment.contains("after"), "{comment:?}");
+        assert!(
+            comment.contains("before") && comment.contains("after"),
+            "{comment:?}"
+        );
         assert!(!comment.contains("hidden") && !comment.contains("second line"));
     }
 
@@ -1073,42 +1166,73 @@ mod corpus_tests {
         assert!(images.contains("img/y.png"), "{images:?}");
         assert!(images.contains("end"));
         assert!(!images.contains("!["));
-        let email = plain("<reader@example.org> [local file](<src/my files/file.rs>)", 80);
+        let email = plain(
+            "<reader@example.org> [local file](<src/my files/file.rs>)",
+            80,
+        );
         let flat = email.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("reader@example.org (mailto:reader@example.org)"), "{flat:?}");
-        assert!(flat.contains("local file (src/my files/file.rs)"), "{flat:?}");
+        assert!(
+            flat.contains("reader@example.org (mailto:reader@example.org)"),
+            "{flat:?}"
+        );
+        assert!(
+            flat.contains("local file (src/my files/file.rs)"),
+            "{flat:?}"
+        );
         let rule = plain("above\n\n---\n\nbelow", 80);
         let lines: Vec<&str> = rule.lines().map(str::trim).collect();
         let at = |needle: &str| lines.iter().position(|l| *l == needle);
-        assert!(at("above") < at("---") && at("---") < at("below"), "{lines:?}");
+        assert!(
+            at("above") < at("---") && at("---") < at("below"),
+            "{lines:?}"
+        );
     }
 
     #[test]
     fn fenced_code_keeps_its_lines_and_expands_tabs() {
-        let indent = plain("```python\nif ready:\n\tstart()\n\tif nested:\n\t\tfinish()\n```", 80);
+        let indent = plain(
+            "```python\nif ready:\n\tstart()\n\tif nested:\n\t\tfinish()\n```",
+            80,
+        );
         assert!(indent.contains("if ready:"));
         assert!(indent.contains("    start()"), "{indent:?}");
         assert!(indent.contains("        finish()"), "{indent:?}");
         assert!(!indent.contains('\t'));
         let blank_sample = "```text\n\n    block\n\n    next\n\n```";
         let blank = plain(blank_sample, 80);
-        assert!(blank.contains("block") && blank.contains("next"), "{blank:?}");
+        assert!(
+            blank.contains("block") && blank.contains("next"),
+            "{blank:?}"
+        );
         let blank_rows = rows(blank_sample, 80);
         assert!(blank_rows.len() >= 3, "an internal blank line stays a row");
         assert!(blank_rows[1].text().trim().is_empty());
         let empty = plain("```\n```", 80);
         assert!(!empty.contains("```"));
-        let patch = plain("```diff\n--- old.rs\n+++ new.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n```", 80);
+        let patch = plain(
+            "```diff\n--- old.rs\n+++ new.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n```",
+            80,
+        );
         assert!(patch.contains("-old") && patch.contains("+new") && patch.contains("@@"));
     }
 
     #[test]
     fn quotes_nest_and_separate_paragraphs() {
         let quote = plain("> first line\n>\n> > nested **quote**\n>\n> last line", 80);
-        assert!(quote.contains("first line") && quote.contains("nested quote") && quote.contains("last line"));
-        assert!(quote.lines().any(|l| l.contains("▌ ▌ nested quote")), "{quote:?}");
+        assert!(
+            quote.contains("first line")
+                && quote.contains("nested quote")
+                && quote.contains("last line")
+        );
+        assert!(
+            quote.lines().any(|l| l.contains("▌ ▌ nested quote")),
+            "{quote:?}"
+        );
         let styled = quote.lines().map(str::trim).collect::<Vec<_>>();
-        assert!(styled.len() >= 3, "each paragraph is its own row: {quote:?}");
+        assert!(
+            styled.len() >= 3,
+            "each paragraph is its own row: {quote:?}"
+        );
     }
 
     #[test]

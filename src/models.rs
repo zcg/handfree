@@ -722,8 +722,12 @@ mod tests {
         server.join().unwrap();
         let mut saw_fresh = false;
         for _ in 0..200 {
-            let (models, error) =
-                models_for_picker_within("key", &base, "openai-responses", Duration::from_secs(600));
+            let (models, error) = models_for_picker_within(
+                "key",
+                &base,
+                "openai-responses",
+                Duration::from_secs(600),
+            );
             if error.is_none() && models.first().and_then(|m| m["slug"].as_str()) == Some("fresh") {
                 saw_fresh = true;
                 break;

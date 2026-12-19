@@ -185,7 +185,9 @@ mod tests {
 
     #[test]
     fn headings_paragraphs_lists_and_code_blocks_are_separate() {
-        let blocks = blocks("# Title\n\nHello **bold** world.\n\n- one\n- two\n\n```rust\nfn main() {}\n```");
+        let blocks = blocks(
+            "# Title\n\nHello **bold** world.\n\n- one\n- two\n\n```rust\nfn main() {}\n```",
+        );
         assert_eq!(
             blocks,
             vec![

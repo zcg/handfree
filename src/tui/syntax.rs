@@ -136,7 +136,11 @@ pub fn highlight(lang: &str, lines: &[&str], p: &Palette) -> Option<Vec<Vec<(Sty
     };
     Some(
         rows.into_iter()
-            .map(|row| row.into_iter().map(|(role, text)| (paint(role), text)).collect())
+            .map(|row| {
+                row.into_iter()
+                    .map(|(role, text)| (paint(role), text))
+                    .collect()
+            })
             .collect(),
     )
 }
@@ -220,7 +224,10 @@ mod tests {
         let p = &style::DARK;
         let lines = ["fn main() {", "    let x = \"hi\"; // c", "}"];
         let roles = parse("rust", &lines).expect("rust grammar");
-        let joined: Vec<String> = roles.iter().map(|r| r.iter().map(|x| x.1.clone()).collect()).collect();
+        let joined: Vec<String> = roles
+            .iter()
+            .map(|r| r.iter().map(|x| x.1.clone()).collect())
+            .collect();
         assert_eq!(joined, lines);
         let mut flat = Vec::new();
         for row in &roles {
@@ -228,9 +235,21 @@ mod tests {
                 flat.push((*role, text.as_str()));
             }
         }
-        assert!(flat.iter().any(|(r, t)| *r == Role::Key && t.contains("fn")), "{flat:?}");
-        assert!(flat.iter().any(|(r, t)| *r == Role::String && t.contains("\"hi\"")), "{flat:?}");
-        assert!(flat.iter().any(|(r, t)| *r == Role::Comment && t.contains("// c")), "{flat:?}");
+        assert!(
+            flat.iter()
+                .any(|(r, t)| *r == Role::Key && t.contains("fn")),
+            "{flat:?}"
+        );
+        assert!(
+            flat.iter()
+                .any(|(r, t)| *r == Role::String && t.contains("\"hi\"")),
+            "{flat:?}"
+        );
+        assert!(
+            flat.iter()
+                .any(|(r, t)| *r == Role::Comment && t.contains("// c")),
+            "{flat:?}"
+        );
         let styled = highlight("rust", &lines, p).expect("highlighted");
         assert!(role_of(&styled, "fn").is_some());
         // The keyword uses the accent colour, not plain code colour.

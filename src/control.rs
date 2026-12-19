@@ -2755,11 +2755,8 @@ impl Controller {
         for name in crate::connections::saved_models(&cfg.0).unwrap_or_default() {
             push(name);
         }
-        let (models, error) = crate::models::models_for_picker(
-            token.as_deref().unwrap_or(""),
-            &base,
-            &provider,
-        );
+        let (models, error) =
+            crate::models::models_for_picker(token.as_deref().unwrap_or(""), &base, &provider);
         for model in models {
             if let Some(name) = model["slug"]
                 .as_str()

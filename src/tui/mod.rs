@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 pub mod ansi;
 pub mod host;
 pub mod markdown;
-pub mod theme_probe;
 #[cfg(feature = "syntax")]
 pub mod syntax;
+pub mod theme_probe;
 
 /// Set while the interface owns the terminal, so a panic is reported without tearing the screen down.
 static TUI_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2769,7 +2769,11 @@ impl<'a> InputArea<'a> {
             return;
         }
         let mut out = std::io::stdout().lock();
-        if out.write_all(theme_probe::QUERY).and_then(|_| out.flush()).is_err() {
+        if out
+            .write_all(theme_probe::QUERY)
+            .and_then(|_| out.flush())
+            .is_err()
+        {
             return;
         }
         self.probe.arm();
@@ -3084,7 +3088,9 @@ impl<'a> InputArea<'a> {
         } else {
             let Ok(ev) = event::read() else { return false };
             self.probe.feed(ev);
-            let Some(ev) = self.probe.pop_ready() else { return false };
+            let Some(ev) = self.probe.pop_ready() else {
+                return false;
+            };
             ev
         };
         match ev {
@@ -5352,10 +5358,20 @@ mod draw_tests {
         assert_eq!(log.found, Some((0, 8)));
         let view = log.view(10, p);
         let marked = |line: &Line, ch: char| {
-            line.parts.iter().any(|(st, t)| t.contains(ch) && st.bg.is_some())
+            line.parts
+                .iter()
+                .any(|(st, t)| t.contains(ch) && st.bg.is_some())
         };
-        assert!(marked(&view[0], '8'), "first half is marked: {:?}", view[0].parts);
-        assert!(marked(&view[1], 'a'), "second half is marked: {:?}", view[1].parts);
+        assert!(
+            marked(&view[0], '8'),
+            "first half is marked: {:?}",
+            view[0].parts
+        );
+        assert!(
+            marked(&view[1], 'a'),
+            "second half is marked: {:?}",
+            view[1].parts
+        );
         let (which, total) = log.search("2345", 0);
         assert_eq!((which, total), (1, 1));
         assert_eq!(log.found, Some((0, 2)));
@@ -5470,7 +5486,10 @@ mod frame_tests {
             text.starts_with("\x1b[?2026h"),
             "the frame opens a synchronized update: {text:?}"
         );
-        assert!(text.ends_with("\x1b[?2026l"), "and closes it last: {text:?}");
+        assert!(
+            text.ends_with("\x1b[?2026l"),
+            "and closes it last: {text:?}"
+        );
         assert_eq!(
             text.matches("\x1b[?2026h").count(),
             1,
@@ -5508,12 +5527,23 @@ mod frame_tests {
         let first = String::from_utf8(area.frame()).expect("text frame");
         assert!(first.contains("first line of the log"));
         let second = String::from_utf8(area.frame()).expect("text frame");
-        assert!(!second.contains("first line of the log"), "unchanged row skipped");
-        assert!(second.len() * 4 < first.len(), "diff frame is small: {} vs {}", second.len(), first.len());
+        assert!(
+            !second.contains("first line of the log"),
+            "unchanged row skipped"
+        );
+        assert!(
+            second.len() * 4 < first.len(),
+            "diff frame is small: {} vs {}",
+            second.len(),
+            first.len()
+        );
         area.log.write("\nsecond line of the log");
         let third = String::from_utf8(area.frame()).expect("text frame");
         assert!(third.contains("second line of the log"));
-        assert!(!third.contains("first line of the log"), "first row stays skipped");
+        assert!(
+            !third.contains("first line of the log"),
+            "first row stays skipped"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

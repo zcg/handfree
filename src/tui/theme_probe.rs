@@ -97,7 +97,9 @@ impl Probe {
             self.fail();
             return;
         };
-        if (c == '\\' && m.contains(KeyModifiers::ALT)) || (c == 'g' && m.contains(KeyModifiers::CONTROL)) {
+        if (c == '\\' && m.contains(KeyModifiers::ALT))
+            || (c == 'g' && m.contains(KeyModifiers::CONTROL))
+        {
             if let Some(light) = background(&self.reply) {
                 self.detected = Some(light);
                 self.buffered.clear();
@@ -202,13 +204,19 @@ mod tests {
         assert!(matches!(probe.pop_ready(), Some(Event::Key(k)) if k.code == KeyCode::Char('a')));
         // Not a reply: every buffered event comes back in order.
         probe.feed(key(']', KeyModifiers::ALT));
-        for ev in reply("11;rgb:ffff/ffff/ffff", true).into_iter().skip(1).take(3) {
+        for ev in reply("11;rgb:ffff/ffff/ffff", true)
+            .into_iter()
+            .skip(1)
+            .take(3)
+        {
             probe.feed(ev);
         }
         assert!(probe.take_detected().is_none());
         probe.fail();
         let first = probe.pop_ready().expect("the Alt+] key is returned");
-        assert!(matches!(first, Event::Key(k) if k.code == KeyCode::Char(']') && k.modifiers.contains(KeyModifiers::ALT)));
+        assert!(
+            matches!(first, Event::Key(k) if k.code == KeyCode::Char(']') && k.modifiers.contains(KeyModifiers::ALT))
+        );
     }
 
     #[test]

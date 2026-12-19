@@ -388,7 +388,10 @@ pub fn depth_from(get: impl Fn(&str) -> Option<String>) -> ColorDepth {
     }
     let program = var("TERM_PROGRAM").to_ascii_lowercase();
     if !var("WT_SESSION").is_empty()
-        || matches!(program.as_str(), "iterm.app" | "wezterm" | "vscode" | "ghostty" | "kitty" | "alacritty")
+        || matches!(
+            program.as_str(),
+            "iterm.app" | "wezterm" | "vscode" | "ghostty" | "kitty" | "alacritty"
+        )
     {
         return ColorDepth::TrueColor;
     }
@@ -401,7 +404,11 @@ pub fn depth_from(get: impl Fn(&str) -> Option<String>) -> ColorDepth {
         "dumb" | "unknown" => ColorDepth::None,
         "linux" | "eterm-color" | "vt100" | "ansi" | "cons25" => ColorDepth::Standard,
         _ if term.ends_with("-direct") => ColorDepth::TrueColor,
-        _ if term.contains("kitty") || term.contains("alacritty") || term.contains("wezterm") || term.contains("ghostty") => {
+        _ if term.contains("kitty")
+            || term.contains("alacritty")
+            || term.contains("wezterm")
+            || term.contains("ghostty") =>
+        {
             ColorDepth::TrueColor
         }
         _ => ColorDepth::EightBit,
@@ -410,10 +417,22 @@ pub fn depth_from(get: impl Fn(&str) -> Option<String>) -> ColorDepth {
 
 /// The 16 base colours a 16-colour terminal (or the first 16 of the 256-colour palette) names.
 const BASE16: [Rgb; 16] = [
-    [0x00, 0x00, 0x00], [0x80, 0x00, 0x00], [0x00, 0x80, 0x00], [0x80, 0x80, 0x00],
-    [0x00, 0x00, 0x80], [0x80, 0x00, 0x80], [0x00, 0x80, 0x80], [0xc0, 0xc0, 0xc0],
-    [0x80, 0x80, 0x80], [0xff, 0x00, 0x00], [0x00, 0xff, 0x00], [0xff, 0xff, 0x00],
-    [0x00, 0x00, 0xff], [0xff, 0x00, 0xff], [0x00, 0xff, 0xff], [0xff, 0xff, 0xff],
+    [0x00, 0x00, 0x00],
+    [0x80, 0x00, 0x00],
+    [0x00, 0x80, 0x00],
+    [0x80, 0x80, 0x00],
+    [0x00, 0x00, 0x80],
+    [0x80, 0x00, 0x80],
+    [0x00, 0x80, 0x80],
+    [0xc0, 0xc0, 0xc0],
+    [0x80, 0x80, 0x80],
+    [0xff, 0x00, 0x00],
+    [0x00, 0xff, 0x00],
+    [0xff, 0xff, 0x00],
+    [0x00, 0x00, 0xff],
+    [0xff, 0x00, 0xff],
+    [0x00, 0xff, 0xff],
+    [0xff, 0xff, 0xff],
 ];
 
 fn distance(a: Rgb, b: Rgb) -> u32 {
@@ -438,12 +457,17 @@ fn nearest16(rgb: Rgb) -> u8 {
 fn nearest256(rgb: Rgb) -> u8 {
     const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
     let nearest_step = |v: u8| -> usize {
-        STEPS.iter()
+        STEPS
+            .iter()
             .enumerate()
             .min_by_key(|(_, s)| (i32::from(v) - i32::from(**s)).unsigned_abs())
             .map_or(0, |(i, _)| i)
     };
-    let (ri, gi, bi) = (nearest_step(rgb[0]), nearest_step(rgb[1]), nearest_step(rgb[2]));
+    let (ri, gi, bi) = (
+        nearest_step(rgb[0]),
+        nearest_step(rgb[1]),
+        nearest_step(rgb[2]),
+    );
     let cube = [STEPS[ri], STEPS[gi], STEPS[bi]];
     let cube_index = 16 + (36 * ri + 6 * gi + bi) as u8;
     let mean = (u32::from(rgb[0]) + u32::from(rgb[1]) + u32::from(rgb[2])) as i32;
@@ -491,19 +515,48 @@ mod depth_tests {
     use super::*;
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| (*v).to_string())
+        }
     }
 
     #[test]
     fn environment_selects_the_colour_depth() {
-        assert_eq!(depth_from(env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])), ColorDepth::None);
-        assert_eq!(depth_from(env(&[("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_1_BIT"), ("COLORTERM", "truecolor")])), ColorDepth::None);
-        assert_eq!(depth_from(env(&[("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_4_BIT")])), ColorDepth::Standard);
-        assert_eq!(depth_from(env(&[("TERM", "xterm-256color")])), ColorDepth::EightBit);
+        assert_eq!(
+            depth_from(env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])),
+            ColorDepth::None
+        );
+        assert_eq!(
+            depth_from(env(&[
+                ("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_1_BIT"),
+                ("COLORTERM", "truecolor")
+            ])),
+            ColorDepth::None
+        );
+        assert_eq!(
+            depth_from(env(&[("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_4_BIT")])),
+            ColorDepth::Standard
+        );
+        assert_eq!(
+            depth_from(env(&[("TERM", "xterm-256color")])),
+            ColorDepth::EightBit
+        );
         assert_eq!(depth_from(env(&[("TERM", "linux")])), ColorDepth::Standard);
         assert_eq!(depth_from(env(&[("TERM", "dumb")])), ColorDepth::None);
-        assert_eq!(depth_from(env(&[("TERM", "xterm-256color"), ("COLORTERM", "truecolor")])), ColorDepth::TrueColor);
-        assert_eq!(depth_from(env(&[("TERM", "xterm-256color"), ("WT_SESSION", "1")])), ColorDepth::TrueColor);
+        assert_eq!(
+            depth_from(env(&[
+                ("TERM", "xterm-256color"),
+                ("COLORTERM", "truecolor")
+            ])),
+            ColorDepth::TrueColor
+        );
+        assert_eq!(
+            depth_from(env(&[("TERM", "xterm-256color"), ("WT_SESSION", "1")])),
+            ColorDepth::TrueColor
+        );
         assert_eq!(depth_from(env(&[])), ColorDepth::TrueColor);
     }
 
@@ -516,10 +569,22 @@ mod depth_tests {
         assert_eq!(nearest256([8, 8, 8]), 232);
         assert_eq!(nearest16([255, 0, 0]), 9);
         assert_eq!(nearest16([0x80, 0x80, 0x80]), 8);
-        assert_eq!(colour_escape("#ff0000", ColorDepth::TrueColor, false).as_deref(), Some("\x1b[38;2;255;0;0m"));
-        assert_eq!(colour_escape("#ff0000", ColorDepth::EightBit, false).as_deref(), Some("\x1b[38;5;196m"));
-        assert_eq!(colour_escape("#ff0000", ColorDepth::Standard, false).as_deref(), Some("\x1b[91m"));
-        assert_eq!(colour_escape("#ff0000", ColorDepth::Standard, true).as_deref(), Some("\x1b[101m"));
+        assert_eq!(
+            colour_escape("#ff0000", ColorDepth::TrueColor, false).as_deref(),
+            Some("\x1b[38;2;255;0;0m")
+        );
+        assert_eq!(
+            colour_escape("#ff0000", ColorDepth::EightBit, false).as_deref(),
+            Some("\x1b[38;5;196m")
+        );
+        assert_eq!(
+            colour_escape("#ff0000", ColorDepth::Standard, false).as_deref(),
+            Some("\x1b[91m")
+        );
+        assert_eq!(
+            colour_escape("#ff0000", ColorDepth::Standard, true).as_deref(),
+            Some("\x1b[101m")
+        );
         assert_eq!(colour_escape("#ff0000", ColorDepth::None, false), None);
     }
 }

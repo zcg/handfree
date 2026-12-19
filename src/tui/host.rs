@@ -3544,7 +3544,15 @@ const COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Commands that are answered while the model works.
-const BUSY_OK: [&str; 7] = ["/help", "/status", "/usage", "/theme", "/vim", "/mouse", "/prevent-sleep"];
+const BUSY_OK: [&str; 7] = [
+    "/help",
+    "/status",
+    "/usage",
+    "/theme",
+    "/vim",
+    "/mouse",
+    "/prevent-sleep",
+];
 /// The words other coding agents use for these, so that habit does not end in "no command"; not in the menu.
 const ALIASES: &[(&str, &str)] = &[
     ("/exit", "/quit"),
