@@ -20,10 +20,10 @@ use gpui::{
     ParentElement, Render, ScrollHandle, SharedString, Styled, Subscription, TitlebarOptions,
     Window, WindowBounds, WindowOptions, div, px, size,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,6 +67,16 @@ pub struct AppState {
     busy: bool,
     status: String,
     model: String,
+    model_options: Vec<String>,
+    model_open: bool,
+    model_fetching: bool,
+    model_tx: Sender<(Vec<String>, Option<String>)>,
+    model_rx: Receiver<(Vec<String>, Option<String>)>,
+    effort: String,
+    effort_options: Vec<String>,
+    effort_open: bool,
+    pending_images: Vec<(String, Vec<u8>)>,
+    folder_input: Entity<TextInputState>,
     context: String,
     session_title: String,
     assistant_open: bool,
@@ -80,6 +90,8 @@ impl AppState {
         let cwd = std::env::current_dir().unwrap_or_default();
         let composer = cx.new(|cx| TextInputState::new("", cx));
         let search = cx.new(|cx| TextInputState::new("", cx));
+        let folder_input = cx.new(|cx| TextInputState::new(cwd.display().to_string(), cx));
+        let (model_tx, model_rx) = channel();
         let search_subscription = cx.subscribe(&search, |this, _, event: &TextInputEvent, cx| {
             match event {
                 TextInputEvent::Changed(value) | TextInputEvent::Submit(value) => {
@@ -108,6 +120,16 @@ impl AppState {
             busy: false,
             status: String::new(),
             model: String::new(),
+            model_options: Vec::new(),
+            model_open: false,
+            model_fetching: false,
+            model_tx,
+            model_rx,
+            effort: String::new(),
+            effort_options: Vec::new(),
+            effort_open: false,
+            pending_images: Vec::new(),
+            folder_input,
             context: String::new(),
             session_title: "handfree".into(),
             assistant_open: false,
@@ -253,6 +275,26 @@ impl AppState {
             .unwrap_or("no model")
             .to_string();
         self.provider = state["provider"].as_str().unwrap_or_default().to_string();
+        self.effort = state["reasoning_effort"]
+            .as_str()
+            .unwrap_or("none")
+            .to_string();
+        self.effort_options = state["efforts"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.effort_options.is_empty() {
+            self.effort_options.push(self.effort.clone());
+        }
+        if !self.model.is_empty() && !self.model_options.contains(&self.model) {
+            self.model_options.insert(0, self.model.clone());
+        }
         self.context = match state["context_share"].as_f64() {
             Some(share) => format!("{}% context", (share * 100.0).round() as i64),
             None => state["cost"].as_str().unwrap_or_default().to_string(),
@@ -266,15 +308,17 @@ impl AppState {
 
     fn submit(&mut self, text: String) {
         let text = text.trim().to_string();
-        if text.is_empty() {
+        let images = self.pending_images.clone();
+        if text.is_empty() && images.is_empty() {
             return;
         }
         let Some(controller) = self.controller.clone() else {
             return;
         };
         let mode = if controller.busy() { "queue" } else { "steer" };
-        match controller.send(&text, Vec::new(), mode) {
+        match controller.send(&text, images, mode) {
             Ok(_) => {
+                self.pending_images.clear();
                 self.busy = true;
                 self.status.clear();
                 self.refresh_meta();
@@ -306,15 +350,141 @@ impl AppState {
                 events.push(event);
             }
         }
-        if events.is_empty() {
-            return false;
-        }
+        let mut changed = !events.is_empty();
         for event in events {
             self.apply_event(event);
         }
-        self.refresh_meta();
-        self.chat_scroll.scroll_to_bottom();
-        true
+        while let Ok((choices, error)) = self.model_rx.try_recv() {
+            self.model_fetching = false;
+            if !choices.is_empty() {
+                self.model_options = choices;
+            }
+            if let Some(error) = error {
+                self.status = format!("Models: {error}");
+            }
+            changed = true;
+        }
+        if changed {
+            self.refresh_meta();
+            self.chat_scroll.scroll_to_bottom();
+        }
+        changed
+    }
+
+    fn apply_model(&mut self, name: &str) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        match controller.configure("model", &json!(name)) {
+            Ok(()) => {
+                self.model = name;
+                self.status.clear();
+                self.refresh_meta();
+            }
+            Err(error) => {
+                let text = error.to_string();
+                self.status = text.clone();
+                self.messages.push(ChatMessage {
+                    role: Role::System,
+                    text,
+                });
+            }
+        }
+    }
+
+    fn apply_effort(&mut self, level: &str) {
+        let level = level.trim().to_string();
+        if level.is_empty() || level == "none" {
+            return;
+        }
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        match controller.configure("reasoning_effort", &json!(level)) {
+            Ok(()) => {
+                self.effort = level;
+                self.status.clear();
+                self.refresh_meta();
+            }
+            Err(error) => {
+                let text = error.to_string();
+                self.status = text.clone();
+                self.messages.push(ChatMessage {
+                    role: Role::System,
+                    text,
+                });
+            }
+        }
+    }
+
+    fn request_models(&mut self) {
+        if self.model_fetching {
+            return;
+        }
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        self.model_fetching = true;
+        let sender = self.model_tx.clone();
+        std::thread::spawn(move || {
+            let choices = controller.model_choices();
+            let _ = sender.send(choices);
+        });
+    }
+
+    fn attach_clipboard_image(&mut self) {
+        if let Some(bytes) = crate::platform::read_clipboard_image() {
+            let number = self.pending_images.len() + 1;
+            self.pending_images
+                .push((format!("Clipboard {number}.png"), bytes));
+            self.status = format!("{} image(s) attached", self.pending_images.len());
+        } else {
+            self.status = "No image on the clipboard".into();
+        }
+    }
+
+    fn export_markdown(&mut self) {
+        let Some(controller) = &self.controller else {
+            return;
+        };
+        let text = crate::export::export_markdown(&controller.dir);
+        let name = self
+            .current
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "handfree-session".to_string());
+        let path = self.cwd.join(format!("{name}.md"));
+        match std::fs::write(&path, text) {
+            Ok(()) => self.status = format!("Exported to {}", path.display()),
+            Err(error) => self.status = format!("Export failed: {error}"),
+        }
+    }
+
+    fn set_folder(&mut self, raw: &str) {
+        let path = PathBuf::from(raw.trim());
+        if !path.is_dir() {
+            self.status = format!("Not a folder: {}", raw.trim());
+            return;
+        }
+        if let Some(controller) = &self.controller
+            && controller.busy()
+        {
+            controller.interrupt();
+        }
+        self.cwd = path;
+        self.current = None;
+        self.refresh_sessions();
+        if let Some(first) = self.sessions.first().map(|entry| entry.path.clone()) {
+            self.open_session(&first);
+        } else {
+            self.new_session();
+        }
+        self.status = format!("Folder: {}", self.cwd.display());
     }
 
     fn close_streams(&mut self) {
@@ -675,6 +845,89 @@ impl Render for AppState {
         } else {
             format!("{} · {}", self.model, self.context)
         };
+        let model_view = cx.entity().clone();
+        let model_open_view = cx.entity().clone();
+        let model_select_view = cx.entity().clone();
+        let model_items: Vec<SharedString> = if self.model_options.is_empty() {
+            vec![SharedString::from(self.model.clone())]
+        } else {
+            self.model_options
+                .iter()
+                .cloned()
+                .map(SharedString::from)
+                .collect()
+        };
+        let model_index = self
+            .model_options
+            .iter()
+            .position(|name| *name == self.model)
+            .unwrap_or(0);
+        let model_combo = combo_box("handfree-model", model_items)
+            .width(240.0)
+            .placeholder("Model")
+            .selected(Some(model_index))
+            .open(self.model_open)
+            .on_toggle(move |open, _, cx| {
+                if open {
+                    model_view.update(cx, |app, cx| {
+                        app.model_open = true;
+                        app.request_models();
+                        cx.notify();
+                    });
+                } else {
+                    model_open_view.update(cx, |app, cx| {
+                        app.model_open = false;
+                        cx.notify();
+                    });
+                }
+            })
+            .on_select(move |index, _, cx| {
+                model_select_view.update(cx, |app, cx| {
+                    let name = app.model_options.get(index).cloned();
+                    app.model_open = false;
+                    if let Some(name) = name {
+                        app.apply_model(&name);
+                    }
+                    cx.notify();
+                });
+            });
+        let effort_items: Vec<SharedString> = if self.effort_options.is_empty() {
+            vec![SharedString::from(self.effort.clone())]
+        } else {
+            self.effort_options
+                .iter()
+                .cloned()
+                .map(SharedString::from)
+                .collect()
+        };
+        let effort_index = self
+            .effort_options
+            .iter()
+            .position(|level| *level == self.effort)
+            .unwrap_or(0);
+        let effort_open_view = cx.entity().clone();
+        let effort_select_view = cx.entity().clone();
+        let effort_combo = combo_box("handfree-effort", effort_items)
+            .width(120.0)
+            .placeholder("Effort")
+            .selected(Some(effort_index))
+            .open(self.effort_open)
+            .on_toggle(move |open, _, cx| {
+                effort_open_view.update(cx, |app, cx| {
+                    app.effort_open = open;
+                    cx.notify();
+                });
+            })
+            .on_select(move |index, _, cx| {
+                effort_select_view.update(cx, |app, cx| {
+                    let level = app.effort_options.get(index).cloned();
+                    app.effort_open = false;
+                    if let Some(level) = level {
+                        app.apply_effort(&level);
+                    }
+                    cx.notify();
+                });
+            });
         let header = div()
             .flex()
             .items_center()
@@ -702,19 +955,22 @@ impl Render for AppState {
                     ),
             )
             .child({
-                let caption = if self.context.is_empty() {
-                    self.model.clone()
-                } else {
-                    self.context.clone()
-                };
-                let mut right = div().flex().items_center().gap(px(12.0)).child(
-                    div()
-                        .text_xs()
-                        .text_color(text_tertiary)
-                        .child(SharedString::from(caption)),
-                );
+                let mut right = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(model_combo)
+                    .child(effort_combo);
+                if !self.context.is_empty() {
+                    right = right.child(
+                        div()
+                            .text_xs()
+                            .text_color(text_tertiary)
+                            .child(SharedString::from(self.context.clone())),
+                    );
+                }
                 if self.busy {
-                    right = right.child(progress_bar(0.0).indeterminate(true).width(110.0));
+                    right = right.child(progress_bar(0.0).indeterminate(true).width(90.0));
                 }
                 right
             });
@@ -742,7 +998,31 @@ impl Render for AppState {
                     cx.notify();
                 });
             });
-        let mut buttons = div().flex().items_center().gap(px(8.0)).child(send_button);
+        let attach_view = cx.entity().clone();
+        let attach_button = icon_button("handfree-attach", "Attach")
+            .style(ButtonStyle::Subtle)
+            .on_click(move |_, cx| {
+                attach_view.update(cx, |app, cx| {
+                    app.attach_clipboard_image();
+                    cx.notify();
+                });
+            });
+        let export_view = cx.entity().clone();
+        let export_button = icon_button("handfree-export", "Save")
+            .style(ButtonStyle::Subtle)
+            .on_click(move |_, cx| {
+                export_view.update(cx, |app, cx| {
+                    app.export_markdown();
+                    cx.notify();
+                });
+            });
+        let mut buttons = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(attach_button)
+            .child(export_button)
+            .child(send_button);
         if self.busy {
             let stop_state = cx.entity().clone();
             let stop_button = button("handfree-stop", "Stop")
@@ -755,7 +1035,7 @@ impl Render for AppState {
                 });
             buttons = buttons.child(stop_button);
         }
-        let composer_row = div()
+        let mut composer_row = div()
             .flex()
             .items_end()
             .gap(px(10.0))
@@ -764,6 +1044,19 @@ impl Render for AppState {
             .border_color(divider)
             .child(div().flex_1().min_w_0().child(composer_box))
             .child(buttons);
+        if !self.pending_images.is_empty() {
+            let names: Vec<String> = self
+                .pending_images
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect();
+            composer_row = composer_row.child(
+                div()
+                    .text_xs()
+                    .text_color(text_tertiary)
+                    .child(SharedString::from(names.join(", "))),
+            );
+        }
         let mut body = div()
             .flex()
             .flex_col()
@@ -987,6 +1280,38 @@ impl AppState {
                         }),
                     ),
             );
+        let folder_view = cx.entity().clone();
+        let folder_input_entity = self.folder_input.clone();
+        let folder_card = card()
+            .child(fluent_text("Working folder").style(TypeStyle::BodyStrong).size(15.0))
+            .child(
+                fluent_text(format!(
+                    "Current: {} — sessions below are listed from this folder.",
+                    self.cwd.display()
+                ))
+                .size(13.0)
+                .secondary(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(8.0))
+                    .child(
+                        div().w(px(360.0)).child(
+                            text_box("handfree-folder", self.folder_input.clone())
+                                .placeholder("Project folder path")
+                                .full_width(),
+                        ),
+                    )
+                    .child(button("handfree-folder-apply", "Open folder").on_click(move |_, cx| {
+                        let path = folder_input_entity.read(cx).text().to_string();
+                        folder_view.update(cx, |app, cx| {
+                            app.set_folder(&path);
+                            cx.notify();
+                        });
+                    })),
+            );
         let about_card = card()
             .child(fluent_text("About").style(TypeStyle::BodyStrong).size(15.0))
             .child(
@@ -1021,6 +1346,7 @@ impl AppState {
             .child(accent_card)
             .child(backdrop_card)
             .child(motion_card)
+            .child(folder_card)
             .child(about_card);
         div()
             .flex()
@@ -1168,4 +1494,27 @@ pub fn run() -> i32 {
         cx.activate(true);
     });
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn history_records_become_chat_messages() {
+        let records = vec![
+            json!({"type": "user", "text": "hello"}),
+            json!({"type": "thought", "text": "thinking"}),
+            json!({"type": "assistant", "text": "hi"}),
+            json!({"type": "tool", "name": "bash", "args": {"command": "ls"}}),
+            json!({"type": "turn_end", "status": "replied", "summary": ""}),
+        ];
+        let messages = history_messages(records);
+        assert_eq!(messages.len(), 4);
+        assert!(messages[0].role == Role::User && messages[0].text == "hello");
+        assert!(messages[1].role == Role::Thought && messages[1].text == "thinking");
+        assert!(messages[2].role == Role::Assistant && messages[2].text == "hi");
+        assert!(messages[3].role == Role::Tool && messages[3].text == "$ ls");
+    }
 }

@@ -2733,6 +2733,45 @@ impl Controller {
 
     /// The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
     /// works, it is set when the turn is over: a turn does not change model halfway.
+    /// Model ids the desktop picker can offer: the session's current model, the connection's saved list, then
+    /// the provider's cached/listed models. A cold connection is fetched once (bounded by `PICKER_TIMEOUT`); a
+    /// warm cache answers immediately, which is why the GUI calls this on a locked request rather than per frame.
+    pub fn model_choices(&self) -> (Vec<String>, Option<String>) {
+        let (cfg, token) = {
+            let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            (agent.cfg.clone(), agent.list_token().ok().flatten())
+        };
+        let provider = cfg.text_or("provider", "openai-responses");
+        let kind = crate::providers::ProviderKind::parse(Some(&provider))
+            .unwrap_or(crate::providers::ProviderKind::Responses);
+        let base = cfg.text_or("api_base", kind.api_base());
+        let mut names: Vec<String> = Vec::new();
+        let mut push = |name: String| {
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        };
+        push(cfg.model());
+        for name in crate::connections::saved_models(&cfg.0).unwrap_or_default() {
+            push(name);
+        }
+        let (models, error) = crate::models::models_for_picker(
+            token.as_deref().unwrap_or(""),
+            &base,
+            &provider,
+        );
+        for model in models {
+            if let Some(name) = model["slug"]
+                .as_str()
+                .or_else(|| model["id"].as_str())
+                .or_else(|| model["name"].as_str())
+            {
+                push(name.to_string());
+            }
+        }
+        (names, error)
+    }
+
     pub fn configure(&self, key: &str, value: &Value) -> Result<()> {
         let value = value.clone();
         if key == "reasoning_effort" {
