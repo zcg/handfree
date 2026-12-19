@@ -941,29 +941,30 @@ impl Render for AppState {
             .collect();
         self.visible_sessions = visible.clone();
 
+        // NavigationView reports `NavItem.id` to `on_select` and matches `selected` against it, so every
+        // id below is the value compared in the handler (not the Vec index).
+        const NAV_NEW: usize = 0;
+        const NAV_SESSION_BASE: usize = 100;
+        const NAV_FILES: usize = 5001;
+        const NAV_CHANGES: usize = 5002;
+        const NAV_TERMINAL: usize = 5003;
+        const NAV_SETTINGS: usize = 6000;
         let mut nav_items = vec![
-            NavItem::item(0, Some("Add"), "New conversation"),
+            NavItem::item(NAV_NEW, Some("Add"), "New conversation"),
             NavItem::header(1, "Conversations"),
         ];
-        let session_base = nav_items.len();
         for (index, entry) in visible.iter().enumerate().take(200) {
             nav_items.push(NavItem::item(
-                100 + index,
+                NAV_SESSION_BASE + index,
                 Some("Message"),
                 truncate_title(&entry.title, 34),
             ));
         }
-        let workspace_header = nav_items.len();
         nav_items.push(NavItem::header(5000, "Workspace"));
-        let files_idx = nav_items.len();
-        nav_items.push(NavItem::item(5001, Some("Folder"), "Files"));
-        let changes_idx = nav_items.len();
-        nav_items.push(NavItem::item(5002, Some("Edit"), "Changes"));
-        let terminal_idx = nav_items.len();
-        nav_items.push(NavItem::item(5003, Some("Play"), "Terminal"));
-        let settings_idx = nav_items.len();
-        nav_items.push(NavItem::footer(6000, Some("Settings"), "Settings"));
-        let _ = workspace_header;
+        nav_items.push(NavItem::item(NAV_FILES, Some("Folder"), "Files"));
+        nav_items.push(NavItem::item(NAV_CHANGES, Some("Edit"), "Changes"));
+        nav_items.push(NavItem::item(NAV_TERMINAL, Some("Play"), "Terminal"));
+        nav_items.push(NavItem::footer(NAV_SETTINGS, Some("Settings"), "Settings"));
 
         let session_paths: Vec<PathBuf> = visible.iter().map(|entry| entry.path.clone()).collect();
         let selected_idx = match self.view {
@@ -974,13 +975,13 @@ impl Render for AppState {
                     session_paths
                         .iter()
                         .position(|path| path == current)
-                        .map(|index| session_base + index)
+                        .map(|index| NAV_SESSION_BASE + index)
                 })
-                .unwrap_or(0),
-            View::Files => files_idx,
-            View::Changes => changes_idx,
-            View::Terminal => terminal_idx,
-            View::Settings => settings_idx,
+                .unwrap_or(NAV_NEW),
+            View::Files => NAV_FILES,
+            View::Changes => NAV_CHANGES,
+            View::Terminal => NAV_TERMINAL,
+            View::Settings => NAV_SETTINGS,
         };
 
         let suggestions: Vec<SharedString> = visible
@@ -1495,11 +1496,6 @@ impl Render for AppState {
 
         let nav_view = cx.entity().clone();
         let session_paths_select = session_paths.clone();
-        let session_base_select = session_base;
-        let files_select = files_idx;
-        let changes_select = changes_idx;
-        let terminal_select = terminal_idx;
-        let settings_select = settings_idx;
         let shell = navigation_view("handfree-nav", nav_items, selected_idx)
             .mode(NavPaneMode::Auto)
             .pane_width(280.0)
@@ -1509,26 +1505,26 @@ impl Render for AppState {
             .content(content)
             .on_select(move |idx, _, cx| {
                 nav_view.update(cx, |app, cx| {
-                    if idx == 0 {
+                    if idx == NAV_NEW {
                         app.view = View::Chat;
                         app.new_session();
-                    } else if idx >= session_base_select
-                        && idx < session_base_select + session_paths_select.len()
+                    } else if idx >= NAV_SESSION_BASE
+                        && idx < NAV_SESSION_BASE + session_paths_select.len()
                     {
-                        let path = session_paths_select[idx - session_base_select].clone();
+                        let path = session_paths_select[idx - NAV_SESSION_BASE].clone();
                         app.view = View::Chat;
                         app.open_session(&path);
-                    } else if idx == files_select {
+                    } else if idx == NAV_FILES {
                         app.view = View::Files;
                         app.load_files();
-                    } else if idx == changes_select {
+                    } else if idx == NAV_CHANGES {
                         app.view = View::Changes;
                         app.load_changes();
-                    } else if idx == terminal_select {
+                    } else if idx == NAV_TERMINAL {
                         app.view = View::Terminal;
                         app.ensure_terminal();
                         app.poll_terminal();
-                    } else if idx == settings_select {
+                    } else if idx == NAV_SETTINGS {
                         app.view = View::Settings;
                     }
                     cx.notify();
