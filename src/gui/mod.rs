@@ -1432,17 +1432,21 @@ impl Render for AppState {
                     .secondary(),
             );
         }
-        let lowered = self.status.to_lowercase();
-        if lowered.contains("could not")
-            || lowered.contains("failed")
-            || lowered.contains("error")
-            || lowered.contains("not sent")
-        {
-            composer_children = composer_children.child(
-                fluent_text(self.status.clone())
-                    .size(12.0)
-                    .color(colors.info_error.icon_fg),
-            );
+        if !self.status.is_empty() {
+            let lowered = self.status.to_lowercase();
+            let is_error = lowered.contains("could not")
+                || lowered.contains("failed")
+                || lowered.contains("error")
+                || lowered.contains("not sent")
+                || lowered.contains("no image");
+            composer_children =
+                composer_children.child(fluent_text(self.status.clone()).size(12.0).color(
+                    if is_error {
+                        colors.info_error.icon_fg
+                    } else {
+                        text_secondary
+                    },
+                ));
         }
         let composer_dock = div()
             .w_full()
