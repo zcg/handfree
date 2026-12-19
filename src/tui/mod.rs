@@ -72,7 +72,7 @@ pub fn tui_live(live: bool) {
 /// (`KEYBOARD_RESET`), so a previous program that died after enabling the protocol cannot leave every Ctrl-C as
 /// the literal characters `[99;5u`.
 fn enter_terminal(out: &mut impl Write) -> std::io::Result<()> {
-    out.write_all(b"[?5522l")?;
+    out.write_all(b"\x1b[?5522l")?;
     #[cfg(windows)]
     out.write_all(KEYBOARD_RESET)?;
     // Enter the alternate screen first: the Kitty keyboard protocol keeps one flag stack per screen, and
@@ -154,10 +154,10 @@ fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
     // ?5522l first: never leave paste events enabled for the next program. Then the keyboard protocol, the mouse,
     // cursor::Show, LeaveAlternateScreen. They are written directly so this can be checked without a console; the
     // order is the part that matters.
-    out.write_all(b"[?5522l[?2004l")?;
+    out.write_all(b"\x1b[?5522l\x1b[?2004l")?;
     write_keyboard_protocol_pop(out)?;
     out.write_all(MOUSE_OFF)?;
-    out.write_all(b"[?25h[?1049l")?;
+    out.write_all(b"\x1b[?25h\x1b[?1049l")?;
     out.flush()
 }
 
@@ -166,16 +166,16 @@ fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
 /// moves with no button held, `MouseEventKind::Moved` is ignored, and a terminal that reports every movement floods
 /// the loop with events that each cost a whole frame. `pi` — the harness this one is measured against — writes
 /// these same three and says why: a multiplexer forwards all-motion reports slowly enough to be felt.
-const MOUSE_ON: &[u8] = b"[?1000h[?1002h[?1006h";
+const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 /// The inverse, in the reverse order. It names every mode the old `event::EnableMouseCapture` could have left
 /// behind, `?1003` and `?1015` included, so a session that started before this changed still ends clean.
-const MOUSE_OFF: &[u8] = b"[?1006l[?1015l[?1003l[?1002l[?1000l";
+const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 
 /// Windows: clear a keyboard protocol a previous program may have left behind. `CSI < 1 u` pops one Kitty level,
 /// `CSI = 0 u` clears the flags, and `CSI > 4 ; 0 m` turns xterm's modifyOtherKeys off. Crossterm's Windows console
 /// backend reads legacy key records, so a terminal left in either mode would hand it CSI-u text instead.
 #[cfg(windows)]
-const KEYBOARD_RESET: &[u8] = b"[<1u[=0u[>4;0m";
+const KEYBOARD_RESET: &[u8] = b"\x1b[<1u\x1b[=0u\x1b[>4;0m";
 
 /// The normal way out; a panic hook skips its message when this has been set.
 static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -316,8 +316,15 @@ impl Style {
         }
     }
 
-    /// The SGR sequence that turns this style on.
+    /// The SGR sequence that turns this style on, at the terminal's colour depth.
     pub fn ansi(&self) -> String {
+        self.ansi_with(style::color_depth())
+    }
+
+    /// The SGR sequence for an explicit colour depth: 24-bit RGB, 256-colour, 16-colour or no colour at all.
+    /// Attributes (bold, italic, underline, reverse) stay on every depth except where the terminal cannot show
+    /// colour; a palette colour is only quantised, never dropped from the layout.
+    pub fn ansi_with(&self, depth: style::ColorDepth) -> String {
         let mut out = String::new();
         if self.bold {
             out.push_str("\x1b[1m");
@@ -331,21 +338,15 @@ impl Style {
         if self.reverse {
             out.push_str("\x1b[7m");
         }
-        if let Some(fg) = &self.fg {
-            out.push_str(&format!(
-                "\x1b[38;2;{};{};{}m",
-                style::parse(fg)[0],
-                style::parse(fg)[1],
-                style::parse(fg)[2]
-            ));
+        if let Some(fg) = &self.fg
+            && let Some(code) = style::colour_escape(fg, depth, false)
+        {
+            out.push_str(&code);
         }
-        if let Some(bg) = &self.bg {
-            out.push_str(&format!(
-                "\x1b[48;2;{};{};{}m",
-                style::parse(bg)[0],
-                style::parse(bg)[1],
-                style::parse(bg)[2]
-            ));
+        if let Some(bg) = &self.bg
+            && let Some(code) = style::colour_escape(bg, depth, true)
+        {
+            out.push_str(&code);
         }
         out
     }
@@ -386,7 +387,7 @@ impl Line {
         for (st, text) in &self.parts {
             out.push_str(&st.ansi());
             out.push_str(text);
-            out.push_str("[0m");
+            out.push_str("\x1b[0m");
         }
         out
     }
@@ -5230,12 +5231,12 @@ mod frame_tests {
         let frame = area.frame();
         let text = String::from_utf8(frame.clone()).expect("a frame is text");
         assert!(
-            text.starts_with("[?2026h"),
+            text.starts_with("\x1b[?2026h"),
             "the frame opens a synchronized update: {text:?}"
         );
-        assert!(text.ends_with("[?2026l"), "and closes it last: {text:?}");
+        assert!(text.ends_with("\x1b[?2026l"), "and closes it last: {text:?}");
         assert_eq!(
-            text.matches("[?2026h").count(),
+            text.matches("\x1b[?2026h").count(),
             1,
             "one update, not several: {text:?}"
         );

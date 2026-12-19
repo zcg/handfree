@@ -346,3 +346,180 @@ pub fn mark(p: &Palette) -> Vec<crate::tui::Line> {
         })
         .collect()
 }
+
+// ---- colour depth and quantisation ---------------------------------------------------------------------------- //
+
+/// How many colours the terminal can show. The palette is authored in 24-bit RGB; `Style::ansi` maps each colour
+/// at the moment it is written, so choosing a narrower depth never changes a layout or a cached rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorDepth {
+    None,
+    Standard,
+    EightBit,
+    TrueColor,
+}
+
+static DEPTH: std::sync::OnceLock<ColorDepth> = std::sync::OnceLock::new();
+
+/// The colour depth for this process, read once from the environment (prompt_toolkit's variables included).
+pub fn color_depth() -> ColorDepth {
+    *DEPTH.get_or_init(|| depth_from(|k| std::env::var(k).ok()))
+}
+
+/// prompt_toolkit's rules, with enough of the modern terminals recognised to stay in 24-bit where it is certain:
+/// `PROMPT_TOOLKIT_COLOR_DEPTH` wins, then `NO_COLOR`, then `COLORTERM` / known true-colour terminals / `TERM`.
+pub fn depth_from(get: impl Fn(&str) -> Option<String>) -> ColorDepth {
+    let var = |k: &str| get(k).unwrap_or_default();
+    if let Some(depth) = match var("PROMPT_TOOLKIT_COLOR_DEPTH").as_str() {
+        "DEPTH_1_BIT" => Some(ColorDepth::None),
+        "DEPTH_4_BIT" => Some(ColorDepth::Standard),
+        "DEPTH_8_BIT" => Some(ColorDepth::EightBit),
+        "DEPTH_24_BIT" => Some(ColorDepth::TrueColor),
+        _ => None,
+    } {
+        return depth;
+    }
+    if !var("NO_COLOR").is_empty() {
+        return ColorDepth::None;
+    }
+    let colourterm = var("COLORTERM").to_ascii_lowercase();
+    if colourterm.contains("truecolor") || colourterm.contains("24bit") {
+        return ColorDepth::TrueColor;
+    }
+    let program = var("TERM_PROGRAM").to_ascii_lowercase();
+    if !var("WT_SESSION").is_empty()
+        || matches!(program.as_str(), "iterm.app" | "wezterm" | "vscode" | "ghostty" | "kitty" | "alacritty")
+    {
+        return ColorDepth::TrueColor;
+    }
+    let term = var("TERM").to_ascii_lowercase();
+    if term.is_empty() {
+        // Windows consoles often leave TERM unset; keep the previous 24-bit behaviour there.
+        return ColorDepth::TrueColor;
+    }
+    match term.as_str() {
+        "dumb" | "unknown" => ColorDepth::None,
+        "linux" | "eterm-color" | "vt100" | "ansi" | "cons25" => ColorDepth::Standard,
+        _ if term.ends_with("-direct") => ColorDepth::TrueColor,
+        _ if term.contains("kitty") || term.contains("alacritty") || term.contains("wezterm") || term.contains("ghostty") => {
+            ColorDepth::TrueColor
+        }
+        _ => ColorDepth::EightBit,
+    }
+}
+
+/// The 16 base colours a 16-colour terminal (or the first 16 of the 256-colour palette) names.
+const BASE16: [Rgb; 16] = [
+    [0x00, 0x00, 0x00], [0x80, 0x00, 0x00], [0x00, 0x80, 0x00], [0x80, 0x80, 0x00],
+    [0x00, 0x00, 0x80], [0x80, 0x00, 0x80], [0x00, 0x80, 0x80], [0xc0, 0xc0, 0xc0],
+    [0x80, 0x80, 0x80], [0xff, 0x00, 0x00], [0x00, 0xff, 0x00], [0xff, 0xff, 0x00],
+    [0x00, 0x00, 0xff], [0xff, 0x00, 0xff], [0x00, 0xff, 0xff], [0xff, 0xff, 0xff],
+];
+
+fn distance(a: Rgb, b: Rgb) -> u32 {
+    let d = |x: u8, y: u8| {
+        let v = i32::from(x) - i32::from(y);
+        (v * v) as u32
+    };
+    d(a[0], b[0]) + d(a[1], b[1]) + d(a[2], b[2])
+}
+
+/// The nearest of the 16 base colours (0..15).
+fn nearest16(rgb: Rgb) -> u8 {
+    BASE16
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, colour)| distance(rgb, **colour))
+        .map_or(0, |(i, _)| i as u8)
+}
+
+/// The nearest 256-colour index. The first 16 are skipped (users configure them), so the 6×6×6 cube (16..231)
+/// and the 24 greys (232..255) are all that is considered.
+fn nearest256(rgb: Rgb) -> u8 {
+    const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let nearest_step = |v: u8| -> usize {
+        STEPS.iter()
+            .enumerate()
+            .min_by_key(|(_, s)| (i32::from(v) - i32::from(**s)).unsigned_abs())
+            .map_or(0, |(i, _)| i)
+    };
+    let (ri, gi, bi) = (nearest_step(rgb[0]), nearest_step(rgb[1]), nearest_step(rgb[2]));
+    let cube = [STEPS[ri], STEPS[gi], STEPS[bi]];
+    let cube_index = 16 + (36 * ri + 6 * gi + bi) as u8;
+    let mean = (u32::from(rgb[0]) + u32::from(rgb[1]) + u32::from(rgb[2])) as i32;
+    let gray = (((mean * 10 - 240 + 150) / 300).clamp(0, 23)) as u8;
+    let grey_value = 8 + 10 * gray;
+    let gray_rgb = [grey_value, grey_value, grey_value];
+    if distance(rgb, gray_rgb) < distance(rgb, cube) {
+        232 + gray
+    } else {
+        cube_index
+    }
+}
+
+/// The SGR sequence that selects `hex` at `depth`, or `None` when colour is off.
+pub fn colour_escape(hex: &str, depth: ColorDepth, background: bool) -> Option<String> {
+    let rgb = parse(hex);
+    match depth {
+        ColorDepth::None => None,
+        ColorDepth::TrueColor => Some(format!(
+            "\x1b[{};2;{};{};{}m",
+            if background { 48 } else { 38 },
+            rgb[0],
+            rgb[1],
+            rgb[2]
+        )),
+        ColorDepth::EightBit => Some(format!(
+            "\x1b[{};5;{}m",
+            if background { 48 } else { 38 },
+            nearest256(rgb)
+        )),
+        ColorDepth::Standard => {
+            let index = nearest16(rgb);
+            let code = if index < 8 {
+                index + if background { 40 } else { 30 }
+            } else {
+                index - 8 + if background { 100 } else { 90 }
+            };
+            Some(format!("\x1b[{code}m"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())
+    }
+
+    #[test]
+    fn environment_selects_the_colour_depth() {
+        assert_eq!(depth_from(env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])), ColorDepth::None);
+        assert_eq!(depth_from(env(&[("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_1_BIT"), ("COLORTERM", "truecolor")])), ColorDepth::None);
+        assert_eq!(depth_from(env(&[("PROMPT_TOOLKIT_COLOR_DEPTH", "DEPTH_4_BIT")])), ColorDepth::Standard);
+        assert_eq!(depth_from(env(&[("TERM", "xterm-256color")])), ColorDepth::EightBit);
+        assert_eq!(depth_from(env(&[("TERM", "linux")])), ColorDepth::Standard);
+        assert_eq!(depth_from(env(&[("TERM", "dumb")])), ColorDepth::None);
+        assert_eq!(depth_from(env(&[("TERM", "xterm-256color"), ("COLORTERM", "truecolor")])), ColorDepth::TrueColor);
+        assert_eq!(depth_from(env(&[("TERM", "xterm-256color"), ("WT_SESSION", "1")])), ColorDepth::TrueColor);
+        assert_eq!(depth_from(env(&[])), ColorDepth::TrueColor);
+    }
+
+    #[test]
+    fn rgb_quantises_to_nearest_256_and_16_codes() {
+        assert_eq!(nearest256([255, 0, 0]), 196);
+        assert_eq!(nearest256([0, 255, 0]), 46);
+        assert_eq!(nearest256([0, 0, 0]), 16);
+        assert_eq!(nearest256([255, 255, 255]), 231);
+        assert_eq!(nearest256([8, 8, 8]), 232);
+        assert_eq!(nearest16([255, 0, 0]), 9);
+        assert_eq!(nearest16([0x80, 0x80, 0x80]), 8);
+        assert_eq!(colour_escape("#ff0000", ColorDepth::TrueColor, false).as_deref(), Some("\x1b[38;2;255;0;0m"));
+        assert_eq!(colour_escape("#ff0000", ColorDepth::EightBit, false).as_deref(), Some("\x1b[38;5;196m"));
+        assert_eq!(colour_escape("#ff0000", ColorDepth::Standard, false).as_deref(), Some("\x1b[91m"));
+        assert_eq!(colour_escape("#ff0000", ColorDepth::Standard, true).as_deref(), Some("\x1b[101m"));
+        assert_eq!(colour_escape("#ff0000", ColorDepth::None, false), None);
+    }
+}
