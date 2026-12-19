@@ -9,11 +9,12 @@ mod md;
 use crate::control::Controller;
 use crate::session;
 use fluent_gpui_components::{
-    ActiveFluentTheme, Backdrop, ButtonStyle, FluentTheme, FluentThemeColors, InfoBarSeverity,
-    NavItem, NavPaneMode, NavigationView, TextInputEvent, TextInputState, ThemeMode, TypeStyle,
-    UI_FONT_FAMILY, auto_suggest_box, button, card, checkbox, combo_box, copy_button, expander,
-    fluent_text, icon_button, info_bar, navigation_view, progress_bar, rgb_bytes, scroll_viewer,
-    text_box, theme_ripple_overlay, title_bar,
+    ActiveFluentTheme, Backdrop, ButtonStyle, DialogButton, DialogResult, FluentTheme,
+    FluentThemeColors, InfoBarSeverity, NavItem, NavPaneMode, NavigationView, TextInputEvent,
+    TextInputState, ThemeMode, TypeStyle, UI_FONT_FAMILY, auto_suggest_box, button, card, checkbox,
+    combo_box, content_dialog, copy_button, expander, fluent_text, icon_button, info_bar,
+    navigation_view, progress_bar, rgb_bytes, scroll_viewer, text_box, theme_ripple_overlay,
+    title_bar,
 };
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, IntoElement,
@@ -77,6 +78,8 @@ pub struct AppState {
     effort_open: bool,
     pending_images: Vec<(String, Vec<u8>)>,
     folder_input: Entity<TextInputState>,
+    rename_input: Entity<TextInputState>,
+    delete_confirm: bool,
     context: String,
     session_title: String,
     assistant_open: bool,
@@ -91,6 +94,7 @@ impl AppState {
         let composer = cx.new(|cx| TextInputState::new("", cx));
         let search = cx.new(|cx| TextInputState::new("", cx));
         let folder_input = cx.new(|cx| TextInputState::new(cwd.display().to_string(), cx));
+        let rename_input = cx.new(|cx| TextInputState::new("", cx));
         let (model_tx, model_rx) = channel();
         let search_subscription = cx.subscribe(&search, |this, _, event: &TextInputEvent, cx| {
             match event {
@@ -100,6 +104,16 @@ impl AppState {
             }
             cx.notify();
         });
+        let composer_subscription =
+            cx.subscribe(&composer, |_, _, _event: &TextInputEvent, cx| cx.notify());
+        let folder_subscription = cx
+            .subscribe(&folder_input, |_, _, _event: &TextInputEvent, cx| {
+                cx.notify()
+            });
+        let rename_subscription = cx
+            .subscribe(&rename_input, |_, _, _event: &TextInputEvent, cx| {
+                cx.notify()
+            });
         let mut app = Self {
             cwd: cwd.clone(),
             sessions: Vec::new(),
@@ -116,7 +130,12 @@ impl AppState {
             backdrop_open: false,
             nav_mode: setting_nav_mode(&crate::settings::load_settings()),
             provider: String::new(),
-            _subscriptions: vec![search_subscription],
+            _subscriptions: vec![
+                search_subscription,
+                composer_subscription,
+                folder_subscription,
+                rename_subscription,
+            ],
             busy: false,
             status: String::new(),
             model: String::new(),
@@ -130,6 +149,8 @@ impl AppState {
             effort_open: false,
             pending_images: Vec::new(),
             folder_input,
+            rename_input,
+            delete_confirm: false,
             context: String::new(),
             session_title: "handfree".into(),
             assistant_open: false,
@@ -467,6 +488,94 @@ impl AppState {
         }
     }
 
+    fn rename_session(&mut self, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        let Some(controller) = &self.controller else {
+            return;
+        };
+        match session::set_title(&controller.dir, title) {
+            Ok(()) => {
+                self.session_title = title.to_string();
+                self.refresh_sessions();
+                self.status = format!("Renamed to {title}");
+            }
+            Err(error) => self.status = format!("Rename failed: {error}"),
+        }
+    }
+
+    fn fork_session(&mut self) {
+        let Some(controller) = &self.controller else {
+            return;
+        };
+        match session::fork(&controller.dir) {
+            Ok(path) => {
+                self.open_session(&path);
+                self.status = "Forked into a new session".into();
+            }
+            Err(error) => self.status = format!("Fork failed: {error}"),
+        }
+    }
+
+    fn undo_files(&mut self) {
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
+        match controller.undo() {
+            Ok(value) => {
+                let summary = value["summary"]
+                    .as_str()
+                    .or_else(|| value.as_str())
+                    .unwrap_or("File changes undone.");
+                self.status = summary.to_string();
+                self.messages.push(ChatMessage {
+                    role: Role::System,
+                    text: summary.to_string(),
+                });
+                self.refresh_meta();
+            }
+            Err(error) => {
+                let text = error.to_string();
+                self.status = text.clone();
+                self.messages.push(ChatMessage {
+                    role: Role::System,
+                    text,
+                });
+            }
+        }
+    }
+
+    fn delete_session(&mut self) {
+        if let Some(controller) = &self.controller {
+            match session::trash(&controller.dir) {
+                Ok(_) => {
+                    self.controller = None;
+                    self.events = None;
+                    self.current = None;
+                    self.messages.clear();
+                    self.refresh_sessions();
+                    if let Some(first) = self.sessions.first().map(|entry| entry.path.clone()) {
+                        self.open_session(&first);
+                    } else {
+                        self.new_session();
+                    }
+                    self.status = "Session moved to Trash".into();
+                }
+                Err(error) => {
+                    let text = format!("Delete failed: {error}");
+                    self.status = text.clone();
+                    self.messages.push(ChatMessage {
+                        role: Role::System,
+                        text,
+                    });
+                }
+            }
+        }
+        self.delete_confirm = false;
+    }
+
     fn set_folder(&mut self, raw: &str) {
         let path = PathBuf::from(raw.trim());
         if !path.is_dir() {
@@ -755,7 +864,10 @@ impl Render for AppState {
             .on_click(move |window, cx| {
                 let origin = window.mouse_position();
                 if FluentTheme::set_mode_with_ripple(next_mode, origin, window, cx) {
-                    let _ = crate::settings::save_setting("theme", json!(theme_setting_name(next_mode)));
+                    let _ = crate::settings::save_setting(
+                        "theme",
+                        json!(theme_setting_name(next_mode)),
+                    );
                     view_theme.update(cx, |_, cx| cx.notify());
                 }
             });
@@ -996,7 +1108,8 @@ impl Render for AppState {
         let send_state = cx.entity().clone();
         let send_input = self.composer.clone();
         let composer_box = text_box("handfree-composer", self.composer.clone())
-            .placeholder("Ask anything…")
+            .placeholder("Ask anything…  (Enter sends · Shift+Enter for a new line)")
+            .multiline(true)
             .full_width()
             .on_submit(move |text, _, cx| {
                 send_state.update(cx, |app, cx| {
@@ -1120,6 +1233,30 @@ impl Render for AppState {
                     cx.notify();
                 });
             });
+        let delete_dialog_state = cx.entity().clone();
+        let delete_dialog = content_dialog("handfree-delete-dialog", "Delete session?")
+            .open(self.delete_confirm)
+            .primary_text("Delete")
+            .close_text("Cancel")
+            .default_button(DialogButton::Close)
+            .width(440.0)
+            .content_height(96.0)
+            .body(
+                fluent_text(
+                    "The session is moved to Trash and can be restored from the browser workbench or the CLI.",
+                )
+                .size(14.0),
+            )
+            .on_result(move |result, _, cx| {
+                delete_dialog_state.update(cx, |app, cx| {
+                    if let DialogResult::Primary = result {
+                        app.delete_session();
+                    } else {
+                        app.delete_confirm = false;
+                    }
+                    cx.notify();
+                });
+            });
         div()
             .relative()
             .size_full()
@@ -1130,6 +1267,7 @@ impl Render for AppState {
             .flex_col()
             .child(tb)
             .child(div().flex_1().w_full().overflow_hidden().child(shell))
+            .child(delete_dialog)
             .child(theme_ripple_overlay())
     }
 }
@@ -1323,6 +1461,75 @@ impl AppState {
                             }),
                     ),
             );
+        let rename_apply_view = cx.entity().clone();
+        let rename_input_entity = self.rename_input.clone();
+        let rename_apply = button("handfree-rename-apply", "Rename").on_click(move |_, cx| {
+            let title = rename_input_entity.read(cx).text().to_string();
+            rename_apply_view.update(cx, |app, cx| {
+                app.rename_session(&title);
+                app.rename_input.update(cx, |input, cx| input.clear(cx));
+                cx.notify();
+            });
+        });
+        let fork_view = cx.entity().clone();
+        let fork_button = button("handfree-fork", "Fork session").on_click(move |_, cx| {
+            fork_view.update(cx, |app, cx| {
+                app.fork_session();
+                cx.notify();
+            });
+        });
+        let undo_view = cx.entity().clone();
+        let undo_button =
+            button("handfree-undo-files", "Undo file changes").on_click(move |_, cx| {
+                undo_view.update(cx, |app, cx| {
+                    app.undo_files();
+                    cx.notify();
+                });
+            });
+        let delete_view = cx.entity().clone();
+        let delete_button =
+            button("handfree-delete-session", "Delete session").on_click(move |_, cx| {
+                delete_view.update(cx, |app, cx| {
+                    app.delete_confirm = true;
+                    cx.notify();
+                });
+            });
+        let session_actions_card = card()
+            .child(
+                fluent_text("Session")
+                    .style(TypeStyle::BodyStrong)
+                    .size(15.0),
+            )
+            .child(
+                fluent_text(format!(
+                    "{} — files are shared with the terminal and browser page.",
+                    if self.session_title.trim().is_empty() {
+                        "Current session"
+                    } else {
+                        self.session_title.as_str()
+                    }
+                ))
+                .size(13.0)
+                .secondary(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div().w(px(280.0)).child(
+                            text_box("handfree-rename", self.rename_input.clone())
+                                .placeholder("New session title")
+                                .full_width(),
+                        ),
+                    )
+                    .child(rename_apply)
+                    .child(fork_button)
+                    .child(undo_button)
+                    .child(delete_button),
+            );
         let folder_view = cx.entity().clone();
         let folder_input_entity = self.folder_input.clone();
         let folder_card = card()
@@ -1395,6 +1602,7 @@ impl AppState {
             .child(accent_card)
             .child(backdrop_card)
             .child(motion_card)
+            .child(session_actions_card)
             .child(folder_card)
             .child(about_card);
         div()
@@ -1540,9 +1748,7 @@ fn setting_accent(settings: &Map<String, Value>) -> Option<Hsla> {
         .get("gui_accent")
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize;
-    accent_choices()
-        .get(index)
-        .and_then(|(_, colour)| *colour)
+    accent_choices().get(index).and_then(|(_, colour)| *colour)
 }
 
 fn setting_nav_mode(settings: &Map<String, Value>) -> NavPaneMode {
