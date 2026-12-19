@@ -5,27 +5,36 @@
 //! conversation log (streamed from `Controller::listen()`), and a composer box. It is compiled only with
 //! `--features gui`; the default single binary does not link GPUI or the component library.
 mod md;
+mod workbench;
 
 use crate::control::Controller;
 use crate::session;
 use fluent_gpui_components::{
     ActiveFluentTheme, Backdrop, ButtonStyle, DialogButton, DialogResult, FluentTheme,
-    FluentThemeColors, InfoBarSeverity, NavItem, NavPaneMode, NavigationView, TextInputEvent,
-    TextInputState, ThemeMode, TypeStyle, UI_FONT_FAMILY, auto_suggest_box, button, card, checkbox,
-    combo_box, content_dialog, copy_button, expander, fluent_text, icon_button, info_bar,
-    navigation_view, progress_bar, rgb_bytes, scroll_viewer, text_box, theme_ripple_overlay,
-    title_bar,
+    FluentThemeColors, NavItem, NavPaneMode, NavigationView, TextInputEvent, TextInputState,
+    ThemeMode, TypeStyle, UI_FONT_FAMILY, auto_suggest_box, button, card, checkbox, combo_box,
+    content_dialog, fluent_text, font_icon, icon_button, navigation_view, progress_bar, rgb_bytes,
+    scroll_viewer, text_box, theme_ripple_overlay, title_bar,
 };
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, Styled, Subscription, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Chat,
+    Files,
+    Changes,
+    Terminal,
+    Settings,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -59,10 +68,27 @@ pub struct AppState {
     search: Entity<TextInputState>,
     search_text: String,
     visible_sessions: Vec<SessionEntry>,
-    settings_open: bool,
+    view: View,
+    files: Vec<String>,
+    files_query: String,
+    files_search: Entity<TextInputState>,
+    selected_file: Option<String>,
+    file_preview: String,
+    file_preview_name: String,
+    changes_files: Vec<String>,
+    changes_patch: String,
+    changes_label: String,
+    changes_off: Option<String>,
+    changes_error: String,
+    terminal: Option<Arc<crate::terminals::Terminal>>,
+    terminal_output: String,
+    terminal_cursor: usize,
+    terminal_exit: Option<i32>,
+    terminal_starting: bool,
+    terminal_input: Entity<TextInputState>,
+    expanded: std::collections::HashSet<usize>,
     theme_open: bool,
     backdrop_open: bool,
-    nav_mode: NavPaneMode,
     provider: String,
     _subscriptions: Vec<Subscription>,
     busy: bool,
@@ -73,6 +99,11 @@ pub struct AppState {
     model_fetching: bool,
     model_tx: Sender<(Vec<String>, Option<String>)>,
     model_rx: Receiver<(Vec<String>, Option<String>)>,
+    meta_fetching: bool,
+    meta_tx: Sender<Value>,
+    meta_rx: Receiver<Value>,
+    bg_tx: Sender<workbench::Bg>,
+    bg_rx: Receiver<workbench::Bg>,
     effort: String,
     effort_options: Vec<String>,
     effort_open: bool,
@@ -86,6 +117,7 @@ pub struct AppState {
     thought_open: bool,
     tool_open: bool,
     chat_scroll: ScrollHandle,
+    terminal_scroll: ScrollHandle,
 }
 
 impl AppState {
@@ -95,7 +127,11 @@ impl AppState {
         let search = cx.new(|cx| TextInputState::new("", cx));
         let folder_input = cx.new(|cx| TextInputState::new(cwd.display().to_string(), cx));
         let rename_input = cx.new(|cx| TextInputState::new("", cx));
+        let files_search = cx.new(|cx| TextInputState::new("", cx));
+        let terminal_input = cx.new(|cx| TextInputState::new("", cx));
         let (model_tx, model_rx) = channel();
+        let (meta_tx, meta_rx) = channel();
+        let (bg_tx, bg_rx) = channel();
         let search_subscription = cx.subscribe(&search, |this, _, event: &TextInputEvent, cx| {
             match event {
                 TextInputEvent::Changed(value) | TextInputEvent::Submit(value) => {
@@ -114,6 +150,16 @@ impl AppState {
             .subscribe(&rename_input, |_, _, _event: &TextInputEvent, cx| {
                 cx.notify()
             });
+        let files_search_subscription =
+            cx.subscribe(&files_search, |this, _, event: &TextInputEvent, cx| {
+                let (TextInputEvent::Changed(value) | TextInputEvent::Submit(value)) = event;
+                this.files_query = value.clone();
+                cx.notify();
+            });
+        let terminal_subscription = cx
+            .subscribe(&terminal_input, |_, _, _event: &TextInputEvent, cx| {
+                cx.notify()
+            });
         let mut app = Self {
             cwd: cwd.clone(),
             sessions: Vec::new(),
@@ -125,16 +171,35 @@ impl AppState {
             composer,
             search,
             search_text: String::new(),
-            settings_open: false,
+            view: View::Chat,
+            files: Vec::new(),
+            files_query: String::new(),
+            files_search,
+            selected_file: None,
+            file_preview: String::new(),
+            file_preview_name: String::new(),
+            changes_files: Vec::new(),
+            changes_patch: String::new(),
+            changes_label: String::new(),
+            changes_off: None,
+            changes_error: String::new(),
+            terminal: None,
+            terminal_output: String::new(),
+            terminal_cursor: 0,
+            terminal_exit: None,
+            terminal_starting: false,
+            terminal_input,
+            expanded: std::collections::HashSet::new(),
             theme_open: false,
             backdrop_open: false,
-            nav_mode: setting_nav_mode(&crate::settings::load_settings()),
             provider: String::new(),
             _subscriptions: vec![
                 search_subscription,
                 composer_subscription,
                 folder_subscription,
                 rename_subscription,
+                files_search_subscription,
+                terminal_subscription,
             ],
             busy: false,
             status: String::new(),
@@ -144,6 +209,11 @@ impl AppState {
             model_fetching: false,
             model_tx,
             model_rx,
+            meta_fetching: false,
+            meta_tx,
+            meta_rx,
+            bg_tx,
+            bg_rx,
             effort: String::new(),
             effort_options: Vec::new(),
             effort_open: false,
@@ -157,6 +227,7 @@ impl AppState {
             thought_open: false,
             tool_open: false,
             chat_scroll: ScrollHandle::new(),
+            terminal_scroll: ScrollHandle::new(),
         };
         app.refresh_sessions();
         if let Some(path) = app.sessions.first().map(|entry| entry.path.clone()) {
@@ -232,6 +303,7 @@ impl AppState {
         match session::create(&self.cwd, true, &Map::new(), self.trusted()) {
             Ok(path) => {
                 self.current = Some(path.clone());
+                self.expanded.clear();
                 self.open_session(&path);
             }
             Err(error) => {
@@ -244,54 +316,60 @@ impl AppState {
         }
     }
 
+    /// Opens a session: the controller starts the agent (transcript, config, provider) and is built on a
+    /// background thread; the history and metadata arrive through `bg_rx` / `meta_rx`.
     fn open_session(&mut self, path: &Path) {
         if let Some(controller) = &self.controller
             && controller.busy()
         {
             controller.interrupt();
         }
-        match Controller::open(path, &self.cwd) {
+        self.current = Some(path.to_path_buf());
+        self.messages.clear();
+        self.events = None;
+        self.controller = None;
+        self.busy = false;
+        self.status.clear();
+        self.expanded.clear();
+        self.assistant_open = false;
+        self.thought_open = false;
+        self.tool_open = false;
+        let path = path.to_path_buf();
+        let cwd = self.cwd.clone();
+        self.spawn_bg(move || match Controller::open(&path, &cwd) {
             Ok(controller) => {
                 let (receiver, _) = controller.listen();
                 let history = controller
                     .page_history("")
                     .map(|(records, _, _)| records)
                     .unwrap_or_default();
-                self.current = Some(path.to_path_buf());
-                self.messages = history_messages(history);
-                self.events = Some(receiver);
-                self.busy = controller.busy();
-                self.status.clear();
-                self.assistant_open = false;
-                self.thought_open = false;
-                self.tool_open = false;
-                self.controller = Some(controller);
-                self.refresh_meta();
-                self.refresh_sessions();
-                self.chat_scroll.scroll_to_bottom();
+                workbench::Bg::Opened {
+                    controller,
+                    receiver,
+                    history,
+                }
             }
-            Err(error) => {
-                self.status = format!("Could not open session: {error}");
-                self.messages.push(ChatMessage {
-                    role: Role::System,
-                    text: self.status.clone(),
-                });
-            }
-        }
+            Err(error) => workbench::Bg::OpenFailed(error.to_string()),
+        });
     }
 
-    fn select_visible(&mut self, index: usize) {
-        if let Some(entry) = self.visible_sessions.get(index).cloned() {
-            self.open_session(&entry.path);
+    /// Requests controller state on a background thread. `Controller::state()` takes the agent lock, which a
+    /// running turn holds until it ends; calling it on the UI thread freezes the window for the whole turn.
+    fn request_meta(&mut self) {
+        if self.meta_fetching {
+            return;
         }
-    }
-
-    fn refresh_meta(&mut self) {
-        let Some(controller) = &self.controller else {
+        let Some(controller) = self.controller.clone() else {
             return;
         };
-        let state = controller.state();
-        self.busy = controller.busy() || state["busy"].as_bool().unwrap_or(false);
+        self.meta_fetching = true;
+        let sender = self.meta_tx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(controller.state());
+        });
+    }
+
+    fn apply_state(&mut self, state: &Value) {
         self.model = state["model"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -344,7 +422,7 @@ impl AppState {
                 self.pending_images.clear();
                 self.busy = true;
                 self.status.clear();
-                self.refresh_meta();
+                self.request_meta();
                 self.chat_scroll.scroll_to_bottom();
             }
             Err(error) => {
@@ -373,7 +451,8 @@ impl AppState {
                 events.push(event);
             }
         }
-        let mut changed = !events.is_empty();
+        let had_events = !events.is_empty();
+        let mut changed = had_events;
         for event in events {
             self.apply_event(event);
         }
@@ -387,8 +466,23 @@ impl AppState {
             }
             changed = true;
         }
+        while let Ok(state) = self.meta_rx.try_recv() {
+            self.meta_fetching = false;
+            self.apply_state(&state);
+            changed = true;
+        }
+        if had_events {
+            self.request_meta();
+        }
+        while let Ok(item) = self.bg_rx.try_recv() {
+            if self.apply_bg(item) {
+                changed = true;
+            }
+        }
+        if self.poll_terminal() {
+            changed = true;
+        }
         if changed {
-            self.refresh_meta();
             self.chat_scroll.scroll_to_bottom();
         }
         changed
@@ -406,7 +500,7 @@ impl AppState {
             Ok(()) => {
                 self.model = name;
                 self.status.clear();
-                self.refresh_meta();
+                self.request_meta();
             }
             Err(error) => {
                 let text = error.to_string();
@@ -431,7 +525,7 @@ impl AppState {
             Ok(()) => {
                 self.effort = level;
                 self.status.clear();
-                self.refresh_meta();
+                self.request_meta();
             }
             Err(error) => {
                 let text = error.to_string();
@@ -523,28 +617,9 @@ impl AppState {
         let Some(controller) = self.controller.clone() else {
             return;
         };
-        match controller.undo() {
-            Ok(value) => {
-                let summary = value["summary"]
-                    .as_str()
-                    .or_else(|| value.as_str())
-                    .unwrap_or("File changes undone.");
-                self.status = summary.to_string();
-                self.messages.push(ChatMessage {
-                    role: Role::System,
-                    text: summary.to_string(),
-                });
-                self.refresh_meta();
-            }
-            Err(error) => {
-                let text = error.to_string();
-                self.status = text.clone();
-                self.messages.push(ChatMessage {
-                    role: Role::System,
-                    text,
-                });
-            }
-        }
+        self.spawn_bg(move || {
+            workbench::Bg::Undo(controller.undo().map_err(|error| error.to_string()))
+        });
     }
 
     fn delete_session(&mut self) {
@@ -589,11 +664,21 @@ impl AppState {
         }
         self.cwd = path;
         self.current = None;
+        self.reset_workbench();
         self.refresh_sessions();
         if let Some(first) = self.sessions.first().map(|entry| entry.path.clone()) {
             self.open_session(&first);
         } else {
             self.new_session();
+        }
+        match self.view {
+            View::Files => self.load_files(),
+            View::Changes => self.load_changes(),
+            View::Terminal => {
+                self.ensure_terminal();
+                self.poll_terminal();
+            }
+            _ => {}
         }
         self.status = format!("Folder: {}", self.cwd.display());
     }
@@ -795,60 +880,19 @@ impl Render for AppState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         FluentTheme::sync_window_appearance(window, cx);
         let theme = cx.fluent_theme().clone();
-        let bg = theme.window_bg();
         let colors = &theme.colors;
         let text_primary = colors.text_primary;
         let text_secondary = colors.text_secondary;
         let text_tertiary = colors.text_tertiary;
         let divider = colors.divider_stroke_default;
-        let card_bg = colors.subtle_fill_secondary;
-
-        let needle = self.search_text.trim().to_lowercase();
-        let visible: Vec<SessionEntry> = self
-            .sessions
-            .iter()
-            .filter(|entry| needle.is_empty() || entry.title.to_lowercase().contains(&needle))
-            .cloned()
-            .collect();
-        self.visible_sessions = visible.clone();
-        let mut nav_items = vec![NavItem::item(0, Some("Add"), "New session")];
-        for (index, entry) in visible.iter().enumerate() {
-            nav_items.push(NavItem::item(index + 1, Some("Chat"), entry.title.clone()));
-        }
-        nav_items.push(NavItem::footer(999, Some("Setting"), "Settings"));
-        let selected = if self.settings_open {
-            999
+        let accent = colors.accent_default;
+        let surface = theme.surface_transparent;
+        let card_bg = if surface {
+            colors.solid_background.opacity(0.86)
         } else {
-            self.current
-                .as_ref()
-                .and_then(|current| visible.iter().position(|entry| entry.path == *current))
-                .map_or(0, |index| index + 1)
+            colors.solid_background
         };
-        let nav_view = cx.entity().clone();
-        let search_entity = cx.entity().clone();
-        let search_box = auto_suggest_box("handfree-search", self.search.clone())
-            .placeholder("Search sessions")
-            .suggestions(visible.iter().map(|entry| entry.title.clone()))
-            .on_pick(move |picked, _, cx| {
-                search_entity.update(cx, |app, cx| {
-                    if let Some(entry) = app.sessions.iter().find(|e| e.title == picked.as_ref()) {
-                        let path = entry.path.clone();
-                        app.open_session(&path);
-                    }
-                    app.search.update(cx, |input, cx| input.clear(cx));
-                    cx.notify();
-                });
-            });
-        let settings_view = cx.entity().clone();
-        let settings_toggle = icon_button("handfree-settings", "Setting")
-            .style(ButtonStyle::Subtle)
-            .on_click(move |_, cx| {
-                settings_view.update(cx, |app, cx| {
-                    app.settings_open = true;
-                    cx.notify();
-                });
-            });
-        let view_theme = cx.entity().clone();
+
         let next_mode = if theme.is_dark() {
             ThemeMode::Light
         } else {
@@ -859,8 +903,10 @@ impl Render for AppState {
         } else {
             "WeatherMoon"
         };
+        let view_theme = cx.entity().clone();
         let theme_toggle = icon_button("handfree-theme", theme_icon)
             .style(ButtonStyle::Subtle)
+            .dim_when_window_inactive(true)
             .on_click(move |window, cx| {
                 let origin = window.mouse_position();
                 if FluentTheme::set_mode_with_ripple(next_mode, origin, window, cx) {
@@ -871,111 +917,115 @@ impl Render for AppState {
                     view_theme.update(cx, |_, cx| cx.notify());
                 }
             });
-        let subtitle = format!(
-            "{} · {}",
-            if self.model.is_empty() {
-                "handfree"
-            } else {
-                self.model.as_str()
-            },
-            self.cwd.display()
-        );
-        let tb = title_bar("handfree-title", "handfree")
+        let subtitle = if self.session_title.trim().is_empty() {
+            self.cwd
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.cwd.display().to_string())
+        } else {
+            truncate_title(&self.session_title, 56)
+        };
+        let tb = title_bar("handfree-titlebar", "handfree")
             .subtitle(subtitle)
             .tall(true)
-            .show_pane_toggle(true)
-            .trailing(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(settings_toggle)
-                    .child(theme_toggle),
-            )
-            .on_pane_toggle(|window, cx| NavigationView::toggle_pane("handfree-nav", window, cx));
+            .trailing(theme_toggle)
+            .on_pane_toggle(|window, cx| NavigationView::toggle_pane("handfree-nav", window, cx))
+            .show_pane_toggle(true);
 
-        let mut list = div().flex().flex_col().gap(px(14.0)).p(px(24.0)).w_full();
-        if self.messages.is_empty() {
-            list = list.child(
-                div()
-                    .text_color(text_tertiary)
-                    .child("Start a conversation; the model works with one bash tool."),
-            );
+        let needle = self.search_text.trim().to_lowercase();
+        let visible: Vec<SessionEntry> = self
+            .sessions
+            .iter()
+            .filter(|entry| needle.is_empty() || entry.title.to_lowercase().contains(&needle))
+            .cloned()
+            .collect();
+        self.visible_sessions = visible.clone();
+
+        let mut nav_items = vec![
+            NavItem::item(0, Some("Add"), "New conversation"),
+            NavItem::header(1, "Conversations"),
+        ];
+        let session_base = nav_items.len();
+        for (index, entry) in visible.iter().enumerate().take(200) {
+            nav_items.push(NavItem::item(
+                100 + index,
+                Some("Message"),
+                truncate_title(&entry.title, 34),
+            ));
         }
-        for (index, message) in self.messages.iter().enumerate() {
-            let (label, ink) = match message.role {
-                Role::User => ("You", text_primary),
-                Role::Assistant => ("Model", text_primary),
-                Role::Thought => ("Thinking", text_tertiary),
-                Role::Tool => ("Bash", text_secondary),
-                Role::System => ("Session", text_tertiary),
-            };
-            let assistant = message.role == Role::Assistant;
-            let body = if assistant {
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .children(render_markdown(&message.text, ink, colors))
-            } else {
-                div()
-                    .w_full()
-                    .whitespace_normal()
-                    .text_size(px(14.0))
-                    .text_color(ink)
-                    .child(SharedString::from(message.text.clone()))
-            };
-            let mut head = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(div().text_xs().text_color(text_tertiary).child(label));
-            if assistant && !message.text.is_empty() {
-                head = head.child(copy_button(("handfree-copy", index), message.text.clone()));
-            }
-            let card = match message.role {
-                Role::Tool | Role::Thought => div().w_full().child(
-                    expander(("handfree-msg", index), label)
-                        .expanded(message.role == Role::Tool)
-                        .child(body),
-                ),
-                Role::User => div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .bg(card_bg)
-                    .rounded(px(8.0))
-                    .p(px(12.0))
-                    .child(head)
-                    .child(body),
-                _ => div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(head)
-                    .child(body),
-            };
-            list = list.child(card);
-        }
-        let chat = div().flex_1().min_h_0().overflow_hidden().child(
-            scroll_viewer("handfree-chat")
-                .flex_1()
-                .scroll_handle(self.chat_scroll.clone())
-                .child(list),
-        );
-        let status = if !self.status.is_empty() {
-            self.status.clone()
-        } else if self.busy {
-            "Working…".to_string()
-        } else if self.context.is_empty() {
-            self.model.clone()
-        } else {
-            format!("{} · {}", self.model, self.context)
+        let workspace_header = nav_items.len();
+        nav_items.push(NavItem::header(5000, "Workspace"));
+        let files_idx = nav_items.len();
+        nav_items.push(NavItem::item(5001, Some("Folder"), "Files"));
+        let changes_idx = nav_items.len();
+        nav_items.push(NavItem::item(5002, Some("Edit"), "Changes"));
+        let terminal_idx = nav_items.len();
+        nav_items.push(NavItem::item(5003, Some("Play"), "Terminal"));
+        let settings_idx = nav_items.len();
+        nav_items.push(NavItem::footer(6000, Some("Settings"), "Settings"));
+        let _ = workspace_header;
+
+        let session_paths: Vec<PathBuf> = visible.iter().map(|entry| entry.path.clone()).collect();
+        let selected_idx = match self.view {
+            View::Chat => self
+                .current
+                .as_ref()
+                .and_then(|current| {
+                    session_paths
+                        .iter()
+                        .position(|path| path == current)
+                        .map(|index| session_base + index)
+                })
+                .unwrap_or(0),
+            View::Files => files_idx,
+            View::Changes => changes_idx,
+            View::Terminal => terminal_idx,
+            View::Settings => settings_idx,
         };
+
+        let suggestions: Vec<SharedString> = visible
+            .iter()
+            .take(120)
+            .map(|entry| SharedString::from(truncate_title(&entry.title, 40)))
+            .collect();
+        let pick_view = cx.entity().clone();
+        let pick_paths = session_paths.clone();
+        let pick_titles: Vec<String> = visible.iter().map(|entry| entry.title.clone()).collect();
+        let search = auto_suggest_box("handfree-search", self.search.clone())
+            .placeholder("Search conversations")
+            .suggestions(suggestions)
+            .on_pick(move |picked, _, cx| {
+                if let Some(index) = pick_titles
+                    .iter()
+                    .position(|title| title == picked.as_ref())
+                {
+                    if let Some(path) = pick_paths.get(index).cloned() {
+                        pick_view.update(cx, |app, cx| {
+                            app.view = View::Chat;
+                            app.open_session(&path);
+                            cx.notify();
+                        });
+                    }
+                }
+            });
+        let pane_header = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .child(
+                fluent_text("handfree")
+                    .style(TypeStyle::BodyStrong)
+                    .size(15.0)
+                    .color(text_primary),
+            )
+            .child(
+                fluent_text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .size(11.0)
+                    .secondary(),
+            );
+
         let model_view = cx.entity().clone();
         let model_open_view = cx.entity().clone();
         let model_select_view = cx.entity().clone();
@@ -994,25 +1044,21 @@ impl Render for AppState {
             .position(|name| *name == self.model)
             .unwrap_or(0);
         let model_combo = combo_box("handfree-model", model_items)
-            .width(240.0)
+            .width(220.0)
             .placeholder("Model")
             .selected(Some(model_index))
             .open(self.model_open)
             .on_toggle(move |open, _, cx| {
-                if open {
-                    model_view.update(cx, |app, cx| {
-                        app.model_open = true;
+                model_view.update(cx, |app, cx| {
+                    app.model_open = open;
+                    if open {
                         app.request_models();
-                        cx.notify();
-                    });
-                } else {
-                    model_open_view.update(cx, |app, cx| {
-                        app.model_open = false;
-                        cx.notify();
-                    });
-                }
+                    }
+                    cx.notify();
+                });
             })
             .on_select(move |index, _, cx| {
+                let _ = model_open_view;
                 model_select_view.update(cx, |app, cx| {
                     let name = app.model_options.get(index).cloned();
                     app.model_open = false;
@@ -1059,56 +1105,243 @@ impl Render for AppState {
                     cx.notify();
                 });
             });
-        let header = div()
+
+        let title = if self.session_title.trim().is_empty() {
+            "New conversation".to_string()
+        } else {
+            truncate_title(&self.session_title, 80)
+        };
+        let mut header_info = div()
             .flex()
-            .items_center()
+            .flex_col()
+            .gap(px(4.0))
+            .min_w(px(0.0))
+            .flex_1()
+            .child(
+                fluent_text(title)
+                    .style(TypeStyle::Title)
+                    .size(28.0)
+                    .color(text_primary),
+            )
+            .child(
+                fluent_text(self.cwd.display().to_string())
+                    .size(13.0)
+                    .secondary(),
+            );
+        if self.busy {
+            header_info = header_info.child(progress_bar(0.0).indeterminate(true).width(220.0));
+        }
+        let mut context_chip = div().flex().items_center().gap(px(12.0));
+        if !self.context.is_empty() {
+            context_chip =
+                context_chip.child(fluent_text(self.context.clone()).size(12.0).secondary());
+        }
+        let page_header = div()
+            .flex()
+            .items_start()
             .justify_between()
-            .px(px(24.0))
-            .py(px(12.0))
-            .border_b_1()
-            .border_color(divider)
+            .gap(px(16.0))
+            .px(px(36.0))
+            .pt(px(28.0))
+            .pb(px(14.0))
+            .child(header_info)
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(18.0))
-                            .text_color(text_primary)
-                            .child(SharedString::from(self.session_title.clone())),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(text_secondary)
-                            .child(SharedString::from(status)),
-                    ),
-            )
-            .child({
-                let mut right = div()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(model_combo)
-                    .child(effort_combo);
-                if !self.context.is_empty() {
-                    right = right.child(
-                        div()
-                            .text_xs()
-                            .text_color(text_tertiary)
-                            .child(SharedString::from(self.context.clone())),
+                    .child(effort_combo)
+                    .child(context_chip),
+            );
+
+        let mut list = div().w_full().flex().flex_col().gap(px(20.0)).pb(px(8.0));
+        if self.messages.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .py(px(100.0))
+                    .child(
+                        fluent_text("What should we work on?")
+                            .style(TypeStyle::Subtitle)
+                            .size(22.0)
+                            .color(text_primary),
+                    )
+                    .child(
+                        fluent_text("Ask a question, describe a task, or paste a screenshot.")
+                            .size(13.0)
+                            .secondary(),
+                    ),
+            );
+        }
+        for (index, message) in self.messages.iter().enumerate() {
+            match message.role {
+                Role::User => {
+                    list = list.child(
+                        div().w_full().flex().justify_end().child(
+                            div()
+                                .max_w(px(680.0))
+                                .bg(colors.ctrl_fill_secondary)
+                                .rounded(px(12.0))
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .whitespace_normal()
+                                .text_size(px(14.0))
+                                .text_color(text_primary)
+                                .child(SharedString::from(message.text.clone())),
+                        ),
                     );
                 }
-                if self.busy {
-                    right = right.child(progress_bar(0.0).indeterminate(true).width(90.0));
+                Role::Assistant => {
+                    let copy_text = message.text.clone();
+                    let copy = icon_button(("handfree-copy", index), "Copy")
+                        .style(ButtonStyle::Subtle)
+                        .width(28.0)
+                        .height(28.0)
+                        .on_click(move |_, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_text.clone(),
+                            ));
+                        });
+                    let mut body = div().w_full().flex().flex_col().gap(px(8.0)).child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(render_markdown(&message.text, text_primary, colors)),
+                    );
+                    if !message.text.is_empty() {
+                        body = body.child(div().flex().child(copy));
+                    }
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(font_icon("Message").size(14.0).color(accent))
+                                    .child(
+                                        fluent_text("handfree").size(12.0).color(text_secondary),
+                                    ),
+                            )
+                            .child(body),
+                    );
                 }
-                right
-            });
+                Role::Thought | Role::Tool => {
+                    let expanded = self.expanded.contains(&index);
+                    let fold_view = cx.entity().clone();
+                    let label = if message.role == Role::Thought {
+                        "Thinking"
+                    } else {
+                        "Tool"
+                    };
+                    let summary =
+                        truncate_title(message.text.lines().next().unwrap_or_default(), 80);
+                    let icon = if message.role == Role::Thought {
+                        "Edit"
+                    } else {
+                        "Play"
+                    };
+                    let mut fold = div()
+                        .w_full()
+                        .rounded(px(8.0))
+                        .bg(colors.ctrl_fill_secondary)
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(("handfree-fold", index))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(13.0))
+                                .text_color(text_secondary)
+                                .child(font_icon(icon).size(13.0).color(text_tertiary))
+                                .child(fluent_text(label).size(13.0).color(text_secondary))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .child(fluent_text(summary).size(12.0).secondary()),
+                                )
+                                .child(
+                                    font_icon(if expanded { "ChevronUp" } else { "ChevronDown" })
+                                        .size(12.0)
+                                        .color(text_tertiary),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    fold_view.update(cx, |app, cx| {
+                                        if !app.expanded.remove(&index) {
+                                            app.expanded.insert(index);
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    if expanded {
+                        let body = if message.role == Role::Thought {
+                            div()
+                                .w_full()
+                                .whitespace_normal()
+                                .text_size(px(13.0))
+                                .text_color(text_secondary)
+                                .child(SharedString::from(message.text.clone()))
+                        } else {
+                            div()
+                                .w_full()
+                                .whitespace_normal()
+                                .font_family("Consolas")
+                                .text_size(px(12.0))
+                                .text_color(text_primary)
+                                .bg(card_bg)
+                                .rounded(px(6.0))
+                                .p(px(10.0))
+                                .child(SharedString::from(message.text.clone()))
+                        };
+                        fold = fold.child(body);
+                    }
+                    list = list.child(fold);
+                }
+                Role::System => {
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .whitespace_normal()
+                            .child(fluent_text(message.text.clone()).size(12.0).secondary()),
+                    );
+                }
+            }
+        }
+        let chat = scroll_viewer("handfree-chat")
+            .flex_1()
+            .px(36.0)
+            .scroll_handle(self.chat_scroll.clone())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(div().w_full().max_w(px(920.0)).py(px(8.0)).child(list)),
+            );
         let send_state = cx.entity().clone();
         let send_input = self.composer.clone();
         let composer_box = text_box("handfree-composer", self.composer.clone())
-            .placeholder("Ask anything…  (Enter sends · Shift+Enter for a new line)")
+            .placeholder("Message handfree  ·  Shift+Enter for a new line")
             .multiline(true)
             .full_width()
             .on_submit(move |text, _, cx| {
@@ -1121,6 +1354,7 @@ impl Render for AppState {
         let click_state = cx.entity().clone();
         let click_input = self.composer.clone();
         let send_button = button("handfree-send", if self.busy { "Queue" } else { "Send" })
+            .icon("Send")
             .accent()
             .on_click(move |_, cx| {
                 let text = click_state.read(cx).composer.read(cx).text().to_string();
@@ -1131,7 +1365,8 @@ impl Render for AppState {
                 });
             });
         let attach_view = cx.entity().clone();
-        let attach_button = icon_button("handfree-attach", "Attach")
+        let attach_button = button("handfree-attach", "Attach image")
+            .icon("Attach")
             .style(ButtonStyle::Subtle)
             .on_click(move |_, cx| {
                 attach_view.update(cx, |app, cx| {
@@ -1139,25 +1374,11 @@ impl Render for AppState {
                     cx.notify();
                 });
             });
-        let export_view = cx.entity().clone();
-        let export_button = icon_button("handfree-export", "Save")
-            .style(ButtonStyle::Subtle)
-            .on_click(move |_, cx| {
-                export_view.update(cx, |app, cx| {
-                    app.export_markdown();
-                    cx.notify();
-                });
-            });
-        let mut buttons = div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(attach_button)
-            .child(export_button)
-            .child(send_button);
+        let mut actions = div().flex().items_center().gap(px(8.0));
         if self.busy {
             let stop_state = cx.entity().clone();
             let stop_button = button("handfree-stop", "Stop")
+                .icon("Stop")
                 .style(ButtonStyle::Subtle)
                 .on_click(move |_, cx| {
                     stop_state.update(cx, |app, cx| {
@@ -1165,74 +1386,151 @@ impl Render for AppState {
                         cx.notify();
                     });
                 });
-            buttons = buttons.child(stop_button);
+            actions = actions.child(stop_button);
         }
-        let mut composer_row = div()
-            .flex()
-            .items_end()
-            .gap(px(10.0))
-            .p(px(20.0))
-            .border_t_1()
+        actions = actions.child(send_button);
+        let composer_card = div()
+            .w_full()
+            .bg(card_bg)
+            .border_1()
             .border_color(divider)
-            .child(div().flex_1().min_w_0().child(composer_box))
-            .child(buttons);
+            .rounded(px(12.0))
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(composer_box)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(attach_button)
+                    .child(
+                        fluent_text("Enter to send  ·  Shift+Enter for a new line")
+                            .size(11.0)
+                            .secondary(),
+                    )
+                    .child(div().flex_1())
+                    .child(actions),
+            );
+        let mut composer_children = div()
+            .w_full()
+            .max_w(px(920.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
         if !self.pending_images.is_empty() {
             let names: Vec<String> = self
                 .pending_images
                 .iter()
                 .map(|(name, _)| name.clone())
                 .collect();
-            composer_row = composer_row.child(
-                div()
-                    .text_xs()
-                    .text_color(text_tertiary)
-                    .child(SharedString::from(names.join(", "))),
+            composer_children = composer_children.child(
+                fluent_text(format!("Attached: {}", names.join(", ")))
+                    .size(12.0)
+                    .secondary(),
             );
         }
-        let mut body = div()
+        let lowered = self.status.to_lowercase();
+        if lowered.contains("could not")
+            || lowered.contains("failed")
+            || lowered.contains("error")
+            || lowered.contains("not sent")
+        {
+            composer_children = composer_children.child(
+                fluent_text(self.status.clone())
+                    .size(12.0)
+                    .color(colors.info_error.icon_fg),
+            );
+        }
+        let composer_dock = div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px(px(36.0))
+            .pb(px(24.0))
+            .child(composer_children.child(composer_card));
+        let chat_page = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .h_full()
-            .min_h_0()
-            .child(header);
-        if !self.status.is_empty() {
-            body = body.child(
-                info_bar("handfree-status", "Status")
-                    .message(self.status.clone())
-                    .severity(status_severity(&self.status))
-                    .open(true)
-                    .closable(false),
-            );
-        }
-        body = body.child(chat).child(composer_row);
-        let body = if self.settings_open {
-            self.render_settings(window, cx)
-        } else {
-            body.into_any_element()
+            .size_full()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(div().flex_shrink_0().child(page_header))
+            .child(chat)
+            .child(div().flex_shrink_0().child(composer_dock));
+        let content: AnyElement = match self.view {
+            View::Chat => chat_page.into_any_element(),
+            View::Settings => self.render_settings(window, cx),
+            View::Files => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .p(px(24.0))
+                .child(self.render_files(cx))
+                .into_any_element(),
+            View::Changes => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .p(px(24.0))
+                .child(self.render_changes(cx))
+                .into_any_element(),
+            View::Terminal => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .p(px(24.0))
+                .child(self.render_terminal(cx))
+                .into_any_element(),
         };
-        let shell = navigation_view("handfree-nav", nav_items, selected)
-            .mode(self.nav_mode)
+
+        let nav_view = cx.entity().clone();
+        let session_paths_select = session_paths.clone();
+        let session_base_select = session_base;
+        let files_select = files_idx;
+        let changes_select = changes_idx;
+        let terminal_select = terminal_idx;
+        let settings_select = settings_idx;
+        let shell = navigation_view("handfree-nav", nav_items, selected_idx)
+            .mode(NavPaneMode::Auto)
             .pane_width(280.0)
             .window_title_bar(true)
-            .search(search_box)
-            .content(body)
+            .pane_header(pane_header)
+            .search(search)
+            .content(content)
             .on_select(move |idx, _, cx| {
                 nav_view.update(cx, |app, cx| {
-                    match idx {
-                        999 => app.settings_open = true,
-                        0 => {
-                            app.settings_open = false;
-                            app.new_session();
-                        }
-                        _ => {
-                            app.settings_open = false;
-                            app.select_visible(idx - 1);
-                        }
+                    if idx == 0 {
+                        app.view = View::Chat;
+                        app.new_session();
+                    } else if idx >= session_base_select
+                        && idx < session_base_select + session_paths_select.len()
+                    {
+                        let path = session_paths_select[idx - session_base_select].clone();
+                        app.view = View::Chat;
+                        app.open_session(&path);
+                    } else if idx == files_select {
+                        app.view = View::Files;
+                        app.load_files();
+                    } else if idx == changes_select {
+                        app.view = View::Changes;
+                        app.load_changes();
+                    } else if idx == terminal_select {
+                        app.view = View::Terminal;
+                        app.ensure_terminal();
+                        app.poll_terminal();
+                    } else if idx == settings_select {
+                        app.view = View::Settings;
                     }
                     cx.notify();
                 });
             });
+
         let delete_dialog_state = cx.entity().clone();
         let delete_dialog = content_dialog("handfree-delete-dialog", "Delete session?")
             .open(self.delete_confirm)
@@ -1257,10 +1555,11 @@ impl Render for AppState {
                     cx.notify();
                 });
             });
+
         div()
             .relative()
             .size_full()
-            .bg(bg)
+            .bg(theme.window_bg())
             .font_family(UI_FONT_FAMILY)
             .text_color(text_primary)
             .flex()
@@ -1270,6 +1569,18 @@ impl Render for AppState {
             .child(delete_dialog)
             .child(theme_ripple_overlay())
     }
+}
+
+/// Single-line display title, shortened with an ellipsis so rows never wrap or blow out the sidebar.
+fn truncate_title(text: &str, max_chars: usize) -> String {
+    let clean = text.replace(['\n', '\r'], " ");
+    let clean = clean.trim();
+    if clean.chars().count() <= max_chars {
+        return clean.to_string();
+    }
+    let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 impl AppState {
@@ -1283,15 +1594,11 @@ impl AppState {
             ThemeMode::Dark => 2,
         };
         let backdrop_index = theme.backdrop.index();
-        let top_nav = self.nav_mode == NavPaneMode::Top;
-        let compact_nav = self.nav_mode == NavPaneMode::Compact;
 
         let view_mode = cx.entity().clone();
         let view_mode_sel = cx.entity().clone();
         let view_backdrop = cx.entity().clone();
         let view_backdrop_sel = cx.entity().clone();
-        let view_top = cx.entity().clone();
-        let view_compact = cx.entity().clone();
         let view_anim = cx.entity().clone();
 
         let accents = accent_choices();
@@ -1406,60 +1713,20 @@ impl AppState {
             );
         let motion_card = card()
             .child(
-                fluent_text("Navigation & motion")
+                fluent_text("Appearance & motion")
                     .style(TypeStyle::BodyStrong)
                     .size(15.0),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(20.0))
-                    .child(
-                        checkbox("handfree-top-nav", "Top navigation")
-                            .checked(top_nav)
-                            .on_change(move |value, _, cx| {
-                                view_top.update(cx, |app, cx| {
-                                    app.nav_mode = if value {
-                                        NavPaneMode::Top
-                                    } else {
-                                        NavPaneMode::Auto
-                                    };
-                                    let _ = crate::settings::save_setting(
-                                        "gui_nav_mode",
-                                        json!(nav_mode_name(app.nav_mode)),
-                                    );
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        checkbox("handfree-compact-nav", "Compact left pane")
-                            .checked(compact_nav)
-                            .on_change(move |value, _, cx| {
-                                view_compact.update(cx, |app, cx| {
-                                    app.nav_mode = if value {
-                                        NavPaneMode::Compact
-                                    } else {
-                                        NavPaneMode::Auto
-                                    };
-                                    let _ = crate::settings::save_setting(
-                                        "gui_nav_mode",
-                                        json!(nav_mode_name(app.nav_mode)),
-                                    );
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        checkbox("handfree-motion", "Enable Fluent motion")
-                            .checked(theme.animations_enabled)
-                            .on_change(move |value, _, cx| {
-                                FluentTheme::set_animations_enabled(value, cx);
-                                let _ = crate::settings::save_setting("gui_motion", json!(value));
-                                view_anim.update(cx, |_, cx| cx.notify());
-                            }),
-                    ),
+                div().flex().flex_wrap().gap(px(20.0)).child(
+                    checkbox("handfree-motion", "Enable Fluent motion")
+                        .checked(theme.animations_enabled)
+                        .on_change(move |value, _, cx| {
+                            FluentTheme::set_animations_enabled(value, cx);
+                            let _ = crate::settings::save_setting("gui_motion", json!(value));
+                            view_anim.update(cx, |_, cx| cx.notify());
+                        }),
+                ),
             );
         let rename_apply_view = cx.entity().clone();
         let rename_input_entity = self.rename_input.clone();
@@ -1483,6 +1750,14 @@ impl AppState {
             button("handfree-undo-files", "Undo file changes").on_click(move |_, cx| {
                 undo_view.update(cx, |app, cx| {
                     app.undo_files();
+                    cx.notify();
+                });
+            });
+        let export_view = cx.entity().clone();
+        let export_button =
+            button("handfree-export-markdown", "Export Markdown").on_click(move |_, cx| {
+                export_view.update(cx, |app, cx| {
+                    app.export_markdown();
                     cx.notify();
                 });
             });
@@ -1528,6 +1803,7 @@ impl AppState {
                     .child(rename_apply)
                     .child(fork_button)
                     .child(undo_button)
+                    .child(export_button)
                     .child(delete_button),
             );
         let folder_view = cx.entity().clone();
@@ -1751,37 +2027,11 @@ fn setting_accent(settings: &Map<String, Value>) -> Option<Hsla> {
     accent_choices().get(index).and_then(|(_, colour)| *colour)
 }
 
-fn setting_nav_mode(settings: &Map<String, Value>) -> NavPaneMode {
-    match settings.get("gui_nav_mode").and_then(Value::as_str) {
-        Some("top") => NavPaneMode::Top,
-        Some("compact") => NavPaneMode::Compact,
-        _ => NavPaneMode::Auto,
-    }
-}
-
-fn nav_mode_name(mode: NavPaneMode) -> &'static str {
-    match mode {
-        NavPaneMode::Top => "top",
-        NavPaneMode::Compact => "compact",
-        _ => "auto",
-    }
-}
-
 fn setting_motion(settings: &Map<String, Value>) -> bool {
     settings
         .get("gui_motion")
         .and_then(Value::as_bool)
         .unwrap_or(true)
-}
-
-fn status_severity(status: &str) -> InfoBarSeverity {
-    if status.starts_with("Could not") || status.starts_with("Not sent") {
-        InfoBarSeverity::Error
-    } else if status.starts_with("Retrying") || status.starts_with("Stopping") {
-        InfoBarSeverity::Warning
-    } else {
-        InfoBarSeverity::Informational
-    }
 }
 
 /// Opens the desktop window. The CLI's `handfree-gui` binary calls this; it returns 0 when the event loop ends.
@@ -1855,13 +2105,10 @@ mod tests {
         settings.insert("gui_backdrop".into(), json!(4));
         settings.insert("gui_accent".into(), json!(3));
         settings.insert("gui_motion".into(), json!(false));
-        settings.insert("gui_nav_mode".into(), json!("top"));
         assert_eq!(setting_theme(&settings), ThemeMode::Light);
         assert_eq!(setting_backdrop(&settings), Backdrop::AcrylicThin);
         assert_eq!(setting_accent(&settings), accent_choices()[3].1);
         assert!(!setting_motion(&settings));
-        assert_eq!(setting_nav_mode(&settings), NavPaneMode::Top);
         assert_eq!(theme_setting_name(ThemeMode::System), "auto");
-        assert_eq!(nav_mode_name(NavPaneMode::Compact), "compact");
     }
 }
