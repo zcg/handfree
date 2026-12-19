@@ -341,7 +341,7 @@ pub fn history(dir: &Path) -> Vec<HistoryEvent> {
                 if !matches!(name.as_str(), "bash" | "apply_patch" | "view_image") {
                     continue;
                 }
-                let mut args = export::call_args(ev["args"].as_str().unwrap_or(""), &known);
+                let mut args = export::call_args(ev["args"].as_str().unwrap_or(""), Some(&known));
                 if let Some(Value::String(raw)) = args.get("_truncated").cloned() {
                     // An old journal kept only the head of the arguments: the command is all there is to show.
                     args = Map::from_iter([("command".to_string(), json!(raw))]);

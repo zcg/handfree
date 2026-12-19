@@ -3044,13 +3044,16 @@ impl HistoryIndex {
                 }
                 st.images += crate::config::int_of(&ev["images"]).max(0) as usize;
             } else if kind == "rewind" {
+                // `users` is how many visible turns remain (the rewind goes back to before user message n).
                 let n = crate::config::int_of(&ev["users"]).max(0) as usize;
-                let keep = st.turns.len().saturating_sub(n);
-                st.turns.truncate(keep);
+                st.turns.truncate(n);
             }
             st.lines += 1;
             st.tail.push_back((start, ev));
-            while st.tail.len() > PAGE_LINES || offset - st.tail[0].0 > PAGE_BYTES {
+            // A single record can be larger than PAGE_BYTES; never index an emptied deque (official checks `self.tail and`).
+            while !st.tail.is_empty()
+                && (st.tail.len() > PAGE_LINES || offset - st.tail[0].0 > PAGE_BYTES)
+            {
                 st.tail.pop_front();
             }
         }
@@ -3063,7 +3066,14 @@ impl HistoryIndex {
     /// One page of the transcript. `before` is a "user-index:offset" cursor; empty is the newest page.
     /// Returns (events, older cursor, previews), or None when the cursor no longer exists.
     fn page(&self, dir: &Path, before: &str) -> Option<PageSlice> {
-        let mut file = fs::File::open(dir.join("log").join("journal.jsonl")).ok()?;
+        let mut file = match fs::File::open(dir.join("log").join("journal.jsonl")) {
+            Ok(file) => file,
+            // Official #780 treats a missing journal as an empty newest page; only a cursor asks for a change error.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && before.is_empty() => {
+                return Some((vec![], None, vec![], 0, 0));
+            }
+            Err(_) => return None,
+        };
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         // Snapshot only once the index lock is held, so the bounds below match the index they are applied to.
         let meta = file.metadata().ok()?;
@@ -3231,7 +3241,8 @@ fn timeline_from(d: &Path, events: Vec<Value>, first: usize) -> Vec<Entry> {
         Entry(Box<Entry>),
         Rewind(usize),
     }
-    let known = known_calls(d);
+    // Only old, clipped entries need the (potentially large) transcript to recover missing text (FreeHand #780).
+    let mut known: Option<HashMap<String, Value>> = None;
     let mut raw: Vec<Raw> = vec![];
     let entry = |e: Entry| Raw::Entry(Box::new(e));
     let mut pending: Option<(String, Map<String, Value>)> = None;
@@ -3258,7 +3269,15 @@ fn timeline_from(d: &Path, events: Vec<Value>, first: usize) -> Vec<Entry> {
             }
             "assistant" => {
                 let text = export::pystr(&ev["text"]);
-                let whole = (text.chars().count() == 4000).then(|| known.get(&format!("text:{text}")).and_then(Value::as_str).map(str::to_string)).flatten();
+                let whole = if text.chars().count() == 4000 {
+                    known
+                        .get_or_insert_with(|| known_calls(d))
+                        .get(&format!("text:{text}"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                } else {
+                    None
+                };
                 raw.push(entry(Entry::Assistant { text: whole.unwrap_or(text), at: ev["ts"].clone() }));
             }
             "reasoning" => raw.push(entry(Entry::Reasoning { text: export::pystr(&ev["text"]), at: ev["ts"].clone() })),
@@ -3266,7 +3285,12 @@ fn timeline_from(d: &Path, events: Vec<Value>, first: usize) -> Vec<Entry> {
                 if let Some((tool, args)) = pending.take() {
                     raw.push(entry(Entry::Tool { kind: tool, args, result: None, stopped: false }));
                 }
-                let args = export::call_args(ev["args"].as_str().unwrap_or_default(), &known);
+                let raw_args = ev["args"].as_str().unwrap_or_default();
+                let args = if raw_args.chars().count() == 3000 {
+                    export::call_args(raw_args, Some(known.get_or_insert_with(|| known_calls(d))))
+                } else {
+                    export::call_args(raw_args, None)
+                };
                 if ev["tool"] == "finish" {
                     raw.push(entry(Entry::Finish { summary: args.get("summary").map(export::pystr).unwrap_or_default(), at: ev["ts"].clone() }));
                 } else {
@@ -3662,6 +3686,179 @@ mod tests {
         idx.extend(&mut cur, &mut st, len, (len, 2)).unwrap();
         assert_eq!(st.turns.len(), 1);
         assert_eq!(st.stamp, Some((len, 2)));
+    }
+
+    /// A session with many turns, a rewind that keeps the first 74, and stored images must page exactly like the
+    /// full replay: the index's turn boundaries and image offsets have to survive the rewind (FreeHand #780).
+    #[test]
+    fn paged_history_after_rewind_matches_full_history_and_images() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-pages-rewind-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(root.join("log")).unwrap();
+        fs::create_dir_all(root.join("images")).unwrap();
+        for i in 1..=83 {
+            fs::write(root.join("images").join(format!("{i:04}.png")), b"").unwrap();
+        }
+        let mut lines = String::new();
+        for i in 0..80 {
+            lines.push_str(
+                &json!({"kind": "user", "ts": i, "text": format!("Question {i}"), "images": 1})
+                    .to_string(),
+            );
+            lines.push('\n');
+            lines.push_str(
+                &json!({"kind": "user", "ts": i as f64 + 0.1, "text": "Also this", "queued": true})
+                    .to_string(),
+            );
+            lines.push('\n');
+            lines.push_str(&json!({"kind": "assistant", "text": "Answer"}).to_string());
+            lines.push('\n');
+        }
+        lines.push_str(&json!({"kind": "rewind", "users": 74}).to_string());
+        lines.push('\n');
+        lines.push_str(
+            &json!({"kind": "user", "ts": 81, "text": "Replacement", "images": 1}).to_string(),
+        );
+        lines.push('\n');
+        fs::write(root.join("log").join("journal.jsonl"), &lines).unwrap();
+
+        let idx = HistoryIndex::new();
+        let expected = history(&root);
+        let (recent, mut older, previews) = paged(&idx, &root, "").expect("a recent page");
+        assert!(
+            !recent.is_empty() && recent.len() < expected.len(),
+            "80 turns must split into pages"
+        );
+        assert_eq!(recent.last().unwrap()["pictures"], json!(["0081.png"]));
+        assert_eq!(recent.last().unwrap()["n"], json!(74));
+        assert_eq!(previews.len(), recent[0]["n"].as_u64().unwrap() as usize);
+        assert_eq!(previews[0]["text"], json!("Question 0"));
+        let stale = older.clone().expect("80 turns need older pages");
+        let mut combined = recent;
+        while let Some(cursor) = older {
+            let (page_history, next, _) = paged(&idx, &root, &cursor).unwrap();
+            assert_eq!(page_history[0]["type"], "user");
+            assert!(page_history[0].get("n").is_some());
+            let sent: Vec<String> = page_history
+                .iter()
+                .filter(|e| e["type"] == "user")
+                .filter_map(|e| e["text"].as_str().map(str::to_string))
+                .collect();
+            let (sent_view, _) = idx.page_sent(&root, &cursor).unwrap();
+            assert_eq!(sent_view, sent);
+            combined = [page_history, combined].concat();
+            older = next;
+        }
+        assert_eq!(combined, expected, "pages together equal the full replay");
+
+        let mut more = lines.clone();
+        more.push_str(&json!({"kind": "rewind", "users": 1}).to_string());
+        more.push('\n');
+        fs::write(root.join("log").join("journal.jsonl"), more).unwrap();
+        assert!(
+            paged(&idx, &root, &stale).is_none(),
+            "a rewound-away cursor is stale"
+        );
+        assert!(
+            paged(&idx, &root, "").is_some(),
+            "the recent page rebuilds after the rewrite"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// FreeHand #780: an oversized turn stays whole, and a partially written tool result is picked up on the next
+    /// read once its newline arrives.
+    #[test]
+    fn an_oversized_turn_stays_whole_and_an_incomplete_result_is_retried() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-pages-partial-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(root.join("log")).unwrap();
+        let journal = root.join("log").join("journal.jsonl");
+        let mut text = String::new();
+        for v in [
+            json!({"kind": "user", "text": "Earlier"}),
+            json!({"kind": "assistant", "text": "First answer"}),
+            json!({"kind": "user", "text": "Long task"}),
+            json!({"kind": "assistant", "text": "x".repeat(PAGE_BYTES as usize)}),
+            json!({"kind": "tool_call", "tool": "bash", "args": "{}"}),
+        ] {
+            text.push_str(&v.to_string());
+            text.push('\n');
+        }
+        fs::write(&journal, &text).unwrap();
+        let result = json!({"kind": "tool_result", "tool": "bash", "exit_code": 0}).to_string();
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().append(true).open(&journal).unwrap();
+        file.write_all(&result.as_bytes()[..12]).unwrap();
+        drop(file);
+
+        let idx = HistoryIndex::new();
+        let (recent, older, _) = paged(&idx, &root, "").expect("a page");
+        assert!(older.is_some());
+        assert_eq!(recent[0]["n"], json!(1), "the page starts at the long turn");
+        assert_eq!(recent.last().unwrap()["done"], json!(false));
+        let mut file = fs::OpenOptions::new().append(true).open(&journal).unwrap();
+        file.write_all(&result.as_bytes()[12..]).unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+        let (recent2, older2, _) = paged(&idx, &root, "").expect("a page after completion");
+        assert_eq!(recent2.last().unwrap()["done"], json!(true));
+        let (older_page, _, _) = paged(&idx, &root, older2.as_deref().unwrap_or("")).unwrap();
+        assert_eq!(
+            [older_page, recent2].concat(),
+            history(&root),
+            "the complete journal replays whole"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A single journal record larger than PAGE_BYTES must not panic while pruning the tail cache.
+    #[test]
+    fn an_oversized_single_record_pages_without_panicking() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-pages-huge-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(root.join("log")).unwrap();
+        let mut text = String::new();
+        text.push_str(&json!({"kind": "user", "text": "big", "ts": 1, "images": 0}).to_string());
+        text.push('\n');
+        text.push_str(
+            &json!({"kind": "assistant", "text": "x".repeat(PAGE_BYTES as usize + 4096), "ts": 2})
+                .to_string(),
+        );
+        text.push('\n');
+        fs::write(root.join("log").join("journal.jsonl"), &text).unwrap();
+        let idx = HistoryIndex::new();
+        let (recent, older, _) = paged(&idx, &root, "").expect("a page");
+        assert!(older.is_none());
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0]["text"], json!("big"));
+        assert_eq!(recent[1]["type"], "assistant");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A missing journal is an empty newest page; only a cursor asks for the conversation-changed error.
+    #[test]
+    fn a_missing_journal_is_an_empty_page_without_a_cursor() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-pages-missing-{}-{}",
+            std::process::id(),
+            crate::home::uuid4_hex()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let idx = HistoryIndex::new();
+        let (recent, older, previews) = paged(&idx, &root, "").expect("an empty page");
+        assert!(recent.is_empty() && older.is_none() && previews.is_empty());
+        assert!(paged(&idx, &root, "1:0").is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -6563,9 +6563,17 @@ document.addEventListener("keydown", (event) => {
 // The desktop app has no find of its own; the browser's does not open folded work. Matches are marked with the CSS
 // highlight API, so the page itself is not changed, and a match in folded work opens its fold.
 const finder = { ranges: [], at: -1 };
-function findMatches() {
+async function findMatches() {
   const q = $("findtext").value.toLowerCase();
   finder.ranges = [];
+  if (q && log.querySelector(".earlier")) {
+    $("findcount").textContent = "Loading…";
+    const wanted = () => !$("findbar").hidden && $("findtext").value.toLowerCase() === q;
+    if (!await loadThrough(0, wanted)) {
+      if (wanted()) $("findcount").textContent = "";
+      return;
+    }
+  }
   if (q) {
     const walk = document.createTreeWalker(log, NodeFilter.SHOW_TEXT);
     for (let node = walk.nextNode(); node; node = walk.nextNode()) {
@@ -6641,7 +6649,11 @@ document.addEventListener("keydown", (event) => {
   const mod = event.metaKey || event.ctrlKey;
   if (!mod || event.altKey) return;
   const key = event.key.toLowerCase();
-  if (key === "f" && !event.shiftKey && desktop) { event.preventDefault(); openFind(); }   // a browser has its own
+  // Native browser search cannot see unloaded turns: open the page's own finder when there are earlier pages.
+  if (key === "f" && !event.shiftKey && (desktop || !$("findbar").hidden || log.querySelector(".earlier"))) {
+    event.preventDefault();
+    openFind();
+  }
   else if (key === "g" && !$("findbar").hidden) { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); }
 });
 

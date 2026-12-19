@@ -71,12 +71,12 @@ fn char_prefix(text: &str, n: usize) -> &str {
 /// A tool call's arguments from the journal. Before 0.1 the journal kept only the first 3000 characters of their JSON;
 /// such a call is found whole in transcript.json when it is still there (`known`), otherwise its first string value is
 /// read as far as it goes (`_partial`).
-pub fn call_args(raw: &str, known: &HashMap<String, Value>) -> Map<String, Value> {
+pub fn call_args(raw: &str, known: Option<&HashMap<String, Value>>) -> Map<String, Value> {
     let source = if raw.is_empty() { "{}" } else { raw };
     if let Ok(parsed) = serde_json::from_str::<Value>(source) {
         return parsed.as_object().cloned().unwrap_or_default();
     }
-    if let Some(args) = known.get(raw) {
+    if let Some(args) = known.and_then(|known| known.get(raw)) {
         return args.as_object().cloned().unwrap_or_default();
     }
     if let Some(rest) = raw.strip_prefix("{\"") {
@@ -215,7 +215,7 @@ pub fn timeline(dir: &Path) -> Vec<Entry> {
         Entry(Entry),
         Rewind(usize),
     }
-    let known = known_calls(dir);
+    let mut known: Option<HashMap<String, Value>> = None;
     let mut raw: Vec<Raw> = vec![];
     let mut pending: Option<ToolEntry> = None;
     let flush = |pending: &mut Option<ToolEntry>, raw: &mut Vec<Raw>| {
@@ -240,12 +240,25 @@ pub fn timeline(dir: &Path) -> Vec<Entry> {
             }
             "assistant" => {
                 let text = if ev["text"].is_null() { String::new() } else { pystr(&ev["text"]) };
-                let whole = (text.chars().count() == OLD_TEXT_CUT).then(|| known.get(&format!("text:{text}")).and_then(Value::as_str).map(str::to_string)).flatten();
+                let whole = if text.chars().count() == OLD_TEXT_CUT {
+                    known
+                        .get_or_insert_with(|| known_calls(dir))
+                        .get(&format!("text:{text}"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                } else {
+                    None
+                };
                 raw.push(Raw::Entry(Entry::Assistant { text: whole.unwrap_or(text) }));
             }
             "tool_call" => {
                 flush(&mut pending, &mut raw);
-                let args = call_args(ev["args"].as_str().unwrap_or(""), &known);
+                let raw_args = ev["args"].as_str().unwrap_or("");
+                let args = if raw_args.chars().count() == 3000 {
+                    call_args(raw_args, Some(known.get_or_insert_with(|| known_calls(dir))))
+                } else {
+                    call_args(raw_args, None)
+                };
                 if ev["tool"] == "finish" {
                     let summary = args.get("summary").map(pystr).unwrap_or_default();
                     raw.push(Raw::Entry(Entry::Finish { summary, partial: args.get("_partial").is_some_and(truthy) }));
@@ -802,7 +815,7 @@ pub fn export_markdown(dir: &Path) -> String {
                 String::new(),
             ]),
             "tool_call" => {
-                let args = call_args(ev["args"].as_str().unwrap_or(""), &known);
+                let args = call_args(ev["args"].as_str().unwrap_or(""), Some(&known));
                 let arg = |k: &str, default: &str| args.get(k).map_or(default.to_string(), pystr);
                 match ev["tool"].as_str() {
                     Some("bash") => out.extend([
