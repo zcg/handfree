@@ -1993,15 +1993,15 @@ impl Interactive {
         }
     }
 
-    /// The list a picker offers now: fetched from the connection when the picker opens (no timer, no freshness
-    /// window), or the cached list with the error when the service cannot be listed at that moment.
+    /// The list a picker offers: a fresh in-memory cache first, a stale answer at once while a background
+    /// refresh runs, the saved/cached list otherwise, and only a cold connection waits for the network.
     fn picker_models(
         &self,
         token: Option<&str>,
         base: &str,
         provider: &str,
     ) -> (Vec<Value>, Option<String>) {
-        crate::models::models_now(token.unwrap_or(""), base, provider)
+        crate::models::models_for_picker(token.unwrap_or(""), base, provider)
     }
 
     fn model_picker(&mut self, area: &mut InputArea, _typed: &str) {

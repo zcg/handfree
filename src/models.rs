@@ -5,7 +5,9 @@ use crate::config::truthy;
 use crate::providers::ProviderKind;
 use crate::{home, pyjson, settings};
 use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
@@ -127,6 +129,117 @@ pub fn list_key(api_base: &str, provider_name: &str) -> String {
 /// How long `/model` waits for a connection's current list before showing the cached one. The list is fetched when
 /// the picker is opened, not on a timer, so a model added to or changed on the gateway shows up on the next open.
 pub const PICKER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long `/model` trusts an in-memory list before refreshing it in the background.
+pub const PICKER_FRESH: Duration = Duration::from_secs(600);
+
+struct PickerEntry {
+    at: Instant,
+    models: Vec<Value>,
+}
+
+static PICKER_CACHE: OnceLock<Mutex<HashMap<String, PickerEntry>>> = OnceLock::new();
+static PICKER_LOADING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn picker_cache() -> &'static Mutex<HashMap<String, PickerEntry>> {
+    PICKER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn picker_loading() -> &'static Mutex<HashSet<String>> {
+    PICKER_LOADING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn picker_key(api_base: &str, provider_name: &str) -> String {
+    format!(
+        "{}|{}",
+        home::home().display(),
+        list_key(api_base, provider_name)
+    )
+}
+
+fn remember_picker_models(api_base: &str, provider_name: &str, models: &[Value]) {
+    let key = picker_key(api_base, provider_name);
+    let mut cache = picker_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(
+        key,
+        PickerEntry {
+            at: Instant::now(),
+            models: models.to_vec(),
+        },
+    );
+}
+
+/// Refreshes one connection in the background; at most one request per connection runs at a time.
+fn spawn_picker_refresh(token: String, api_base: String, provider_name: String) {
+    let key = picker_key(&api_base, &provider_name);
+    {
+        let mut loading = picker_loading().lock().unwrap_or_else(|e| e.into_inner());
+        if !loading.insert(key.clone()) {
+            return;
+        }
+    }
+    std::thread::spawn(move || {
+        let _ = refresh_models(&token, &api_base, &provider_name);
+        let mut loading = picker_loading().lock().unwrap_or_else(|e| e.into_inner());
+        loading.remove(&key);
+    });
+}
+
+/// The list `/model` shows: a fresh in-memory answer without touching the network; a stale answer shown at once
+/// while a background refresh updates the cache; the connection's cached list when only that is known; and a
+/// synchronous fetch only when there is nothing to show at all.
+pub fn models_for_picker(
+    token: &str,
+    api_base: &str,
+    provider_name: &str,
+) -> (Vec<Value>, Option<String>) {
+    models_for_picker_within(token, api_base, provider_name, PICKER_FRESH)
+}
+
+fn models_for_picker_within(
+    token: &str,
+    api_base: &str,
+    provider_name: &str,
+    fresh: Duration,
+) -> (Vec<Value>, Option<String>) {
+    let key = picker_key(api_base, provider_name);
+    let memory = {
+        let cache = picker_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(&key)
+            .map(|entry| (entry.models.clone(), entry.at.elapsed() < fresh))
+    };
+    if let Some((models, is_fresh)) = memory {
+        if is_fresh {
+            return (models, None);
+        }
+        if !models.is_empty() {
+            spawn_picker_refresh(
+                token.to_string(),
+                api_base.to_string(),
+                provider_name.to_string(),
+            );
+            return (models, None);
+        }
+    }
+    let disk = cached_models(api_base, provider_name);
+    if !disk.is_empty() {
+        remember_picker_models(api_base, provider_name, &disk);
+        spawn_picker_refresh(
+            token.to_string(),
+            api_base.to_string(),
+            provider_name.to_string(),
+        );
+        return (disk, None);
+    }
+    match refresh_models_within(token, api_base, provider_name, PICKER_TIMEOUT) {
+        Ok(models) => {
+            remember_picker_models(api_base, provider_name, &models);
+            (models, None)
+        }
+        Err(error) => (cached_models(api_base, provider_name), Some(error)),
+    }
+}
 
 /// The model list this connection last published, from `models.json`, without touching the network. The catalog's
 /// five thousand entries are metadata for models no provider listed; they are never this connection's list.
@@ -281,6 +394,7 @@ fn refresh_models_within(
         }
         write_cache(&cache)?;
     }
+    remember_picker_models(api_base, provider_name, &models);
     Ok(models)
 }
 
@@ -537,5 +651,86 @@ mod tests {
         assert_eq!(listed[0]["slug"], "beta");
         assert_eq!(listed[0]["context_window"], 2000);
         assert_eq!(listed[1]["display_name"], "Alpha");
+    }
+
+    #[test]
+    fn picker_uses_a_fresh_cache_without_another_request() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let _scratch = scratch_home("picker-fresh");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = json!({"data": [{"id": "first"}]}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let (first, first_error) =
+            models_for_picker_within("key", &base, "openai-responses", Duration::from_secs(60));
+        assert!(first_error.is_none(), "{first_error:?}");
+        assert_eq!(first[0]["slug"], "first");
+        let (second, second_error) =
+            models_for_picker_within("key", &base, "openai-responses", Duration::from_secs(60));
+        assert!(second_error.is_none(), "{second_error:?}");
+        assert_eq!(second[0]["slug"], "first");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn picker_shows_the_cached_list_and_refreshes_in_the_background() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let scratch = scratch_home("picker-stale");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let key = list_key(&base, "openai-responses");
+        let mut lists = Map::new();
+        lists.insert(key, json!(["cached"]));
+        let data = json!({
+            "models": {"cached": {"display_name": "Cached"}},
+            "provider_lists": lists
+        });
+        std::fs::write(scratch.dir.join("home/models.json"), data.to_string()).unwrap();
+        let (served_tx, served_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = json!({"data": [{"id": "fresh"}]}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = served_tx.send(());
+        });
+        let (first, error) =
+            models_for_picker_within("key", &base, "openai-responses", Duration::from_secs(600));
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(first[0]["slug"], "cached");
+        served_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the background refresh reaches the service");
+        server.join().unwrap();
+        let mut saw_fresh = false;
+        for _ in 0..200 {
+            let (models, error) =
+                models_for_picker_within("key", &base, "openai-responses", Duration::from_secs(600));
+            if error.is_none() && models.first().and_then(|m| m["slug"].as_str()) == Some("fresh") {
+                saw_fresh = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_fresh, "the background refresh lands in the cache");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
