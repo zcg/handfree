@@ -14,6 +14,17 @@ path = "src/main.rs"
 default = []
 # Optional syntect/two-face highlighting of fenced code blocks in the terminal.
 syntax = ["dep:syntect", "dep:two-face"]
+# Optional desktop window (WinUI 3 / Fluent components on GPUI). The default build stays terminal + web only.
+gui = [
+    "dep:gpui",
+    "dep:gpui_platform",
+    "dep:fluent-gpui-components",
+]
+
+[[bin]]
+name = "handfree-gui"
+path = "src/gui_bin.rs"
+required-features = ["gui"]
 
 [dependencies]
 # `tz-system` finds the machine's zone; `tzdb-bundle-platform` is what turns its name into rules. Without
@@ -25,6 +36,11 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 # Terminal control sequences in command output and model text are parsed as data: `vte` is Alacritty's state
 # machine, so private CSI (`ESC[?25l`), OSC/DCS payloads and split sequences never leak characters onto the screen.
 vte = { version = "0.15", default-features = false, features = ["std"] }
+# The desktop window. Pinned to the same gpui-fast revision fluent-gpui-components uses, so the component crate
+# and the application share one `gpui` type identity.
+gpui = { git = "https://github.com/zcg/gpui-fast", rev = "d7d365a0a462d87b97f87cd0cd855c4e9d3ccd03", optional = true }
+gpui_platform = { git = "https://github.com/zcg/gpui-fast", rev = "d7d365a0a462d87b97f87cd0cd855c4e9d3ccd03", optional = true }
+fluent-gpui-components = { path = "../../gpui/fluent-gpui-components/src/fluent-gpui-components", optional = true }
 syntect = { version = "5.3", optional = true, default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.5.3", optional = true, default-features = false, features = ["syntect-fancy"] }
 # A picture dropped into the terminal that is larger than the sending budget has to be decoded and re-encoded

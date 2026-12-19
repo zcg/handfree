@@ -29,6 +29,7 @@ impl PreventSleep {
         }
     }
 
+    #[allow(dead_code)]
     pub fn mode(&self) -> &'static str {
         self.mode
     }

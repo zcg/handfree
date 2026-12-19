@@ -22,6 +22,8 @@ mod connections;
 mod daemon;
 mod export;
 mod gitflow;
+#[cfg(feature = "gui")]
+pub mod gui;
 mod home;
 mod hooks;
 mod limits;
