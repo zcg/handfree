@@ -308,7 +308,7 @@ impl AppState {
             events: None,
             messages: Vec::new(),
             md_cache: std::collections::HashMap::new(),
-            message_limit: 80,
+            message_limit: 60,
             composer,
             search,
             search_text: String::new(),
@@ -1193,13 +1193,13 @@ impl AppState {
         }
         if self
             .last_sessions_scan
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
         {
             self.request_sessions();
         }
         if self
             .history_refresh_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(700))
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(800))
         {
             self.request_history_check();
         }
@@ -1219,7 +1219,7 @@ impl AppState {
         let Some(dir) = self.current.clone() else {
             return;
         };
-        if self.busy {
+        if self.busy || self.view != View::Chat {
             return;
         }
         let stamp = |path: PathBuf| -> Option<(u64, usize)> {
@@ -1733,7 +1733,8 @@ impl AppState {
                         if !last.text.ends_with('\n') {
                             last.text.push('\n');
                         }
-                        last.text.push_str(output.trim_end());
+                        last.text
+                            .push_str(truncate_body(output.trim_end(), 2000).as_str());
                     }
                     if !last.text.ends_with('\n') {
                         last.text.push('\n');
@@ -2460,9 +2461,9 @@ impl Render for AppState {
                     earlier_view.update(cx, |app, cx| {
                         let total = app.messages.len();
                         app.message_limit = if app.message_limit >= total {
-                            total + 80
+                            total + 60
                         } else {
-                            app.message_limit + 80
+                            app.message_limit + 60
                         };
                         cx.notify();
                     });
@@ -3097,6 +3098,7 @@ impl Render for AppState {
                 nav_view.update(cx, |app, cx| {
                     if idx == NAV_NEW {
                         app.view = View::Chat;
+                        app.history_refresh_at = None;
                         app.new_session();
                     } else if idx == NAV_ACTIVITY {
                         app.view = View::Activity;
@@ -3107,6 +3109,7 @@ impl Render for AppState {
                         let path = session_paths_select[at].clone();
                         let project = session_projects_select[at].clone();
                         app.view = View::Chat;
+                        app.history_refresh_at = None;
                         app.open_session_in(&path, project.as_deref());
                     } else if idx >= NAV_MORE_BASE && idx < NAV_MORE_BASE + more_keys_select.len() {
                         let key = more_keys_select[idx - NAV_MORE_BASE].clone();

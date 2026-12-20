@@ -174,15 +174,42 @@ fn edit_event(data: &Value, you: bool) -> Value {
            "tokens_before": data["tokens_before"], "tokens_after": data["tokens_after_est"]})
 }
 
+/// The text of a command output file, head and tail only when the file is large (see `bash_output`).
+fn read_output_file(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const HEAD: u64 = 64 * 1024;
+    const TAIL: u64 = 64 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= HEAD + TAIL {
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut bytes).ok()?;
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    let mut head = vec![0u8; HEAD as usize];
+    file.read_exact(&mut head).ok()?;
+    file.seek(SeekFrom::End(-(TAIL as i64))).ok()?;
+    let mut tail = vec![0u8; TAIL as usize];
+    file.read_exact(&mut tail).ok()?;
+    let mut text = String::from_utf8_lossy(&head).into_owned();
+    text.push_str(
+        "
+…
+",
+    );
+    text.push_str(&String::from_utf8_lossy(&tail));
+    Some(text)
+}
+
 /// The full output of a bash tool entry, from its output file (without the `$ command` line).
 fn bash_output(_dir: &Path, args: &Map<String, Value>, result: &Value) -> String {
     let path = result.get("output").map(export::pystr).unwrap_or_default();
     if path.is_empty() {
         return String::new();
     }
-    let text = fs::read(Path::new(&path))
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
+    // Large outputs are clipped to OUTPUT_MAX by the caller anyway; read only the head and tail of a big file
+    // instead of pulling the whole log into memory on every history rebuild.
+    let text = read_output_file(Path::new(&path)).unwrap_or_default();
     match args
         .get("command")
         .and_then(Value::as_str)
@@ -1138,6 +1165,7 @@ impl Controller {
 
     /// Registers a listener for the events emitted from now on; returns its channel and the current sequence.
     /// Lets the watcher report another process's turn with state only (no full history payload).
+    #[cfg(feature = "gui")]
     pub fn skip_watch_history(&self) {
         self.watch_history
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2776,6 +2804,7 @@ impl Controller {
     /// Model ids the desktop picker can offer: the session's current model, the connection's saved list, then
     /// the provider's cached/listed models. A cold connection is fetched once (bounded by `PICKER_TIMEOUT`); a
     /// warm cache answers immediately, which is why the GUI calls this on a locked request rather than per frame.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn model_choices(&self) -> (Vec<String>, Option<String>) {
         let (cfg, token) = {
             let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());

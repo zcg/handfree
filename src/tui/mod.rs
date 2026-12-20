@@ -1876,6 +1876,7 @@ impl InputBuffer {
     ///
     /// A wheel notch is a glance back, and a command name is not what a glance is looking for — the wheel used to
     /// stop on `/model`, `/help` and the rest, which is what made scrolling the input look broken.
+    #[cfg(test)]
     pub fn history_wheel(&mut self, older: isize) {
         self.history_step(older, &keep_message);
         self.goal = None;
@@ -1931,6 +1932,7 @@ fn keep_all(_: &str) -> bool {
 }
 
 /// The entries the wheel walks: what the person wrote, never a `/command` or a blank line.
+#[cfg(test)]
 fn keep_message(entry: &str) -> bool {
     let trimmed = entry.trim_start();
     !trimmed.is_empty() && !trimmed.starts_with('/')
@@ -2715,22 +2717,6 @@ impl<'a> InputArea<'a> {
     }
 
     /// Put `text` in the input, before whatever is being typed there.
-    pub fn give_back(&mut self, text: &str) {
-        klog(&format!(
-            "GIVE_BACK bytes={} text={}",
-            text.len(),
-            preview(text)
-        ));
-        let typed = self.buffer.text.clone();
-        let joined = if typed.trim().is_empty() {
-            text.to_string()
-        } else {
-            format!("{text}\n\n{typed}")
-        };
-        self.buffer.restore(&joined, text.len());
-        self.text_changed();
-    }
-
     fn start_find(&mut self) {
         self.finding = Some("typing");
         self.find.clear();
@@ -2829,7 +2815,18 @@ impl<'a> InputArea<'a> {
             // A queued message the model's last step never took goes back into the input, where it can be seen.
             let mut returned = false;
             if let Some(text) = self.host.take_unsent() {
-                self.give_back(&text);
+                if self.done.is_none() {
+                    let draft = self.buffer.text.clone();
+                    if !draft.trim().is_empty() {
+                        self.host.set_prefill(draft);
+                    }
+                    klog(&format!(
+                        "FOLLOWUP bytes={} text={}",
+                        text.len(),
+                        preview(&text)
+                    ));
+                    self.done = Some(Read::Text(text));
+                }
                 returned = true;
             }
             if let Some((before, after, note, by_model)) = self.host.take_slam() {
@@ -3000,24 +2997,10 @@ impl<'a> InputArea<'a> {
     /// menu instead, which is the other list the input shows.
     /// One wheel notch at screen row `row`: the log when the pointer is over it, the input's history when it is
     /// over the input block. The two never move each other.
-    pub fn wheel_at(&mut self, row: usize, _col: usize, up: bool) {
-        if row < self.input_top() {
-            self.log.scroll(if up { 3 } else { -3 });
-        } else {
-            self.wheel_history(if up { 1 } else { -1 });
-        }
-    }
-
-    fn wheel_history(&mut self, older: isize) {
-        if self.menu_visible() {
-            let len = self.menu.len();
-            if len > 0 {
-                self.menu_at = (self.menu_at as isize + older).rem_euclid(len as isize) as usize;
-            }
-            return;
-        }
-        self.buffer.history_wheel(older);
-        self.text_changed();
+    /// The wheel scrolls the conversation wherever the pointer is. It used to walk the input history over the
+    /// input block, which quietly put a just-sent message back into the box when the pointer rested below the log.
+    pub fn wheel_at(&mut self, _row: usize, _col: usize, up: bool) {
+        self.log.scroll(if up { 3 } else { -3 });
     }
 
     /// One mouse event: the wheel, the scrollbar, and a selection in the log or in the box.

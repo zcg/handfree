@@ -62,10 +62,12 @@ pub trait Host {
     fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String>;
     fn expand_last(&mut self);
     fn take_back(&mut self) -> Option<String>;
-    /// A queued message the model's last step never took: it goes back in the input, taken once.
+    /// A queued message the model's last step never took: it starts the next turn, taken once.
     fn take_unsent(&mut self) -> Option<String> {
         None
     }
+    /// Text to put in the input before the next read (a draft kept across an automatic follow-up turn).
+    fn set_prefill(&mut self, _text: String) {}
     /// A context edit big enough to see: (before, after, note, the model did it), for the input's stage.
     fn take_slam(&mut self) -> Option<(f64, f64, String, bool)> {
         None
@@ -166,7 +168,7 @@ pub struct Interactive {
     /// What a stopped turn left for the next read.
     prefill: String,
     /// A queued message the model's last step did not take, to put back in the input.
-    unsent: Option<String>,
+    unsent: std::collections::VecDeque<String>,
     /// A context edit's stage (before, after, note, the model did it), for the input area to play.
     slam_request: Option<(f64, f64, String, bool)>,
     /// Whether this turn has already said that a command waits for the model.
@@ -281,7 +283,7 @@ impl Interactive {
             bar_kind,
             vim: settings.get("editor_mode").and_then(Value::as_str) == Some("vim"),
             prefill: String::new(),
-            unsent: None,
+            unsent: std::collections::VecDeque::new(),
             slam_request: None,
             deferred_notice: false,
             logging_in: Arc::new(AtomicBool::new(false)),
@@ -688,24 +690,19 @@ impl Interactive {
                         restored.push(typed);
                     }
                     if !restored.is_empty() {
-                        let firsts: Vec<String> = restored
-                            .iter()
-                            .map(|t| {
-                                t.lines()
-                                    .next()
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .take(60)
-                                    .collect()
-                            })
-                            .collect();
+                        // Queued messages the last step did not consume start the next turn by themselves.
+                        let count = restored.len();
+                        self.unsent.extend(restored);
                         Self::say(
                             log,
                             p,
-                            &format!("Not sent: {} · back in the input", firsts.join(" / ")),
+                            &format!(
+                                "Queued {} message{}: starting the next turn",
+                                count,
+                                if count == 1 { "" } else { "s" }
+                            ),
                             "dim",
                         );
-                        self.unsent = Some(restored.join("\n\n"));
                     }
                 }
                 "turn" => {
@@ -3357,7 +3354,11 @@ impl Host for Interactive {
     }
 
     fn take_unsent(&mut self) -> Option<String> {
-        self.unsent.take()
+        self.unsent.pop_front()
+    }
+
+    fn set_prefill(&mut self, text: String) {
+        self.prefill = text;
     }
 
     fn take_slam(&mut self) -> Option<(f64, f64, String, bool)> {
