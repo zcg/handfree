@@ -15,7 +15,7 @@ use fluent_gpui_components::{
     FluentThemeColors, NavItem, NavPaneMode, NavigationView, TextInputEvent, TextInputState,
     ThemeMode, TypeStyle, UI_FONT_FAMILY, auto_suggest_box, button, card, combo_box,
     content_dialog, fluent_text, font_icon, icon_button, navigation_view, progress_bar, rgb_bytes,
-    scroll_viewer, text_box, theme_ripple_overlay, title_bar,
+    scroll_viewer, text_box, theme_ripple_overlay, title_bar, with_tooltip,
 };
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, InteractiveElement,
@@ -187,6 +187,9 @@ pub struct AppState {
     sessions_fetching: bool,
     last_sessions_scan: Option<std::time::Instant>,
     expanded_groups: std::collections::HashSet<String>,
+    /// Groups whose "Show more" was clicked: shows every session of the group in half-open mode.
+    /// Kept apart from `expanded_groups`, which says whether a group is open at all.
+    expanded_more: std::collections::HashSet<String>,
     groups_mode: u8,
     waiting: Vec<(String, String)>,
     current: Option<PathBuf>,
@@ -318,6 +321,7 @@ impl AppState {
             sessions_fetching: false,
             last_sessions_scan: None,
             expanded_groups: std::collections::HashSet::new(),
+            expanded_more: std::collections::HashSet::new(),
             groups_mode: 0,
             waiting: Vec::new(),
             current: None,
@@ -766,6 +770,9 @@ impl AppState {
     }
 
     /// Built-in slash commands handled by the window itself, with the one-line help shown under "/".
+    /// Lines the composer shows before it needs the expand control.
+    const COMPOSER_COLLAPSED_LINES: usize = 6;
+
     pub(super) const GUI_COMMANDS: [(&'static str, &'static str); 19] = [
         ("new", "start a new conversation in this folder"),
         ("model", "switch the model"),
@@ -2306,18 +2313,18 @@ impl Render for AppState {
                 } else if row.busy || row.status == "running" {
                     // Running: a green activity glyph with a hint, not a check mark (which reads as "done").
                     item.icon = Some(SharedString::from("Sync"));
-                    item.icon_color = Some(colors.info_success.icon_fg);
+                    item.icon_color = Some(colors.info_success.icon_bg);
                     item.tooltip = Some(self.tr(
                         "Running now · a turn is in progress",
                         "正在运行 · 有回合正在进行",
                     ));
                 } else if row.status == "error" {
                     item.icon = Some(SharedString::from("Warning"));
-                    item.icon_color = Some(colors.info_error.icon_fg);
+                    item.icon_color = Some(colors.info_error.icon_bg);
                     item.tooltip = Some(self.tr("Last turn failed", "上一回合失败"));
                 } else if !row.status.is_empty() {
                     item.icon = Some(SharedString::from("Warning"));
-                    item.icon_color = Some(colors.info_warning.icon_fg);
+                    item.icon_color = Some(colors.info_warning.icon_bg);
                     item.tooltip = Some(self.tr("Last turn was interrupted", "上一回合被中断"));
                 } else if row.pinned {
                     item.icon = Some(SharedString::from("Pin"));
@@ -2359,7 +2366,7 @@ impl Render for AppState {
             if !loose.is_empty() || groups.is_empty() {
                 nav_items.push(NavItem::header(header_id, self.tr("Conversations", "会话")));
                 header_id += 1;
-                let expanded = mode == 2 || (mode == 1 && self.expanded_groups.contains("loose"));
+                let expanded = mode == 2 || self.expanded_more.contains("loose");
                 let shown = if expanded {
                     loose.len()
                 } else {
@@ -2407,7 +2414,7 @@ impl Render for AppState {
                     group.expanded = expanded;
                     nav_items.push(group);
                     if expanded {
-                        let shown = if mode == 2 {
+                        let shown = if mode == 2 || self.expanded_more.contains(&key) {
                             rows.len()
                         } else {
                             rows.len().min(5)
@@ -2427,18 +2434,18 @@ impl Render for AppState {
                                 child.icon = Some(SharedString::from("archive"));
                             } else if row.busy || row.status == "running" {
                                 child.icon = Some(SharedString::from("Sync"));
-                                child.icon_color = Some(colors.info_success.icon_fg);
+                                child.icon_color = Some(colors.info_success.icon_bg);
                                 child.tooltip = Some(self.tr(
                                     "Running now · a turn is in progress",
                                     "正在运行 · 有回合正在进行",
                                 ));
                             } else if row.status == "error" {
                                 child.icon = Some(SharedString::from("Warning"));
-                                child.icon_color = Some(colors.info_error.icon_fg);
+                                child.icon_color = Some(colors.info_error.icon_bg);
                                 child.tooltip = Some(self.tr("Last turn failed", "上一回合失败"));
                             } else if !row.status.is_empty() {
                                 child.icon = Some(SharedString::from("Warning"));
-                                child.icon_color = Some(colors.info_warning.icon_fg);
+                                child.icon_color = Some(colors.info_warning.icon_bg);
                                 child.tooltip =
                                     Some(self.tr("Last turn was interrupted", "上一回合被中断"));
                             }
@@ -3336,6 +3343,15 @@ impl Render for AppState {
                     cx.notify();
                 });
             });
+        // The composer only grows past its collapsed height (6 lines) when the text needs more, so
+        // the expand control is shown only then; otherwise it did nothing visible.
+        let show_expand = {
+            let text = self.composer.read(cx).text();
+            let width =
+                (f32::from(window.viewport_size().width) - 280.0 - 72.0).clamp(200.0, 920.0);
+            fluent_gpui_components::multiline_row_count(window, text, width)
+                > Self::COMPOSER_COLLAPSED_LINES
+        };
         let expand_view = cx.entity().clone();
         let expand_button = icon_button(
             "handfree-expand",
@@ -3352,6 +3368,27 @@ impl Render for AppState {
                 cx.notify();
             });
         });
+        let expand_button = if show_expand {
+            with_tooltip(
+                "handfree-expand-tip",
+                expand_button,
+                self.tr(
+                    if self.composer_expanded {
+                        "Show fewer lines"
+                    } else {
+                        "Show more lines"
+                    },
+                    if self.composer_expanded {
+                        "收起输入框"
+                    } else {
+                        "展开输入框"
+                    },
+                ),
+            )
+            .into_any_element()
+        } else {
+            div().into_any_element()
+        };
         let mut actions = div().flex().items_center().gap(px(8.0));
         if self.busy {
             let stop_state = cx.entity().clone();
@@ -3632,7 +3669,7 @@ impl Render for AppState {
             composer_children =
                 composer_children.child(fluent_text(self.status.clone()).size(12.0).color(
                     if is_error {
-                        colors.info_error.icon_fg
+                        colors.info_error.icon_bg
                     } else {
                         text_secondary
                     },
@@ -3714,23 +3751,33 @@ impl Render for AppState {
                         app.history_refresh_at = None;
                         app.open_session_in(&path, project.as_deref());
                     } else if idx >= NAV_MORE_BASE && idx < NAV_MORE_BASE + more_keys_select.len() {
+                        // Shows the rest of the group; it must not touch `expanded_groups`, which is
+                        // what keeps the group itself open.
                         let key = more_keys_select[idx - NAV_MORE_BASE].clone();
-                        if !app.expanded_groups.remove(&key) {
-                            app.expanded_groups.insert(key);
-                        }
+                        app.expanded_more.insert(key);
                     } else if idx == 5008 {
                         app.show_archived = !app.show_archived;
                     } else if idx == NAV_OPEN_FOLDER {
                         app.choose_folder(cx);
                     } else if idx == NAV_GROUPS_CYCLE {
                         app.groups_mode = (app.groups_mode + 1) % 3;
+                        app.expanded_more.clear();
+                        if app.groups_mode != 1 {
+                            app.expanded_groups.clear();
+                        }
                     } else if idx >= NAV_GROUP_BASE
                         && idx < NAV_GROUP_BASE + project_keys_select.len()
                     {
                         let key = project_keys_select[idx - NAV_GROUP_BASE].clone();
                         if app.groups_mode == 2 {
+                            // From all-expanded, closing one group keeps the others open.
                             app.groups_mode = 1;
                             app.expanded_groups.clear();
+                            for other in &project_keys_select {
+                                if other != &key {
+                                    app.expanded_groups.insert(other.clone());
+                                }
+                            }
                         } else if app.groups_mode == 0 {
                             app.groups_mode = 1;
                             app.expanded_groups.clear();
