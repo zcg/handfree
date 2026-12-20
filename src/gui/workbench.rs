@@ -120,6 +120,7 @@ pub(super) enum Bg {
         records: Vec<Value>,
     },
     Sessions(Vec<SessionRow>),
+    Commands(Vec<(String, String, bool)>),
     Files(Vec<String>),
     Preview {
         name: String,
@@ -259,6 +260,12 @@ impl AppState {
                     self.chat_scroll.scroll_to_bottom();
                 }
                 true
+            }
+            Bg::Commands(items) => {
+                self.commands_fetching = false;
+                let changed = self.commands != items;
+                self.commands = items;
+                changed
             }
             Bg::Sessions(mut rows) => {
                 self.sessions_fetching = false;
@@ -550,9 +557,12 @@ impl AppState {
                     .rounded(px(8.0))
                     .bg(colors.ctrl_fill_secondary)
                     .child(
-                        fluent_text("Nothing is running or failed right now.")
-                            .size(13.0)
-                            .secondary(),
+                        fluent_text(self.tr(
+                            "Nothing is running or failed right now.",
+                            "当前没有正在运行或失败的会话。",
+                        ))
+                        .size(13.0)
+                        .secondary(),
                     ),
             );
         }
@@ -561,11 +571,17 @@ impl AppState {
             let path = row.path.clone();
             let project = row.project.clone();
             let (label, color) = if row.busy || row.status == "running" {
-                ("Running".to_string(), colors.info_success.icon_fg)
+                (
+                    self.tr("Running", "运行中").to_string(),
+                    colors.info_success.icon_fg,
+                )
             } else if row.status == "error" {
-                ("Failed".to_string(), colors.info_error.icon_fg)
+                (
+                    self.tr("Failed", "失败").to_string(),
+                    colors.info_error.icon_fg,
+                )
             } else if row.status.is_empty() {
-                ("Recent".to_string(), text_tertiary)
+                (self.tr("Recent", "最近").to_string(), text_tertiary)
             } else {
                 (row.status.replace('_', " "), colors.info_warning.icon_fg)
             };
@@ -573,7 +589,7 @@ impl AppState {
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "No project".to_string());
+                .unwrap_or_else(|| self.tr("No project", "无项目").to_string());
             list = list.child(
                 div()
                     .id(gpui::ElementId::Name(

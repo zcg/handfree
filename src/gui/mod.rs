@@ -188,7 +188,7 @@ pub struct AppState {
     controller: Option<Arc<Controller>>,
     events: Option<Receiver<Value>>,
     messages: Vec<ChatMessage>,
-    md_cache: std::collections::HashMap<usize, (String, Vec<md::Block>)>,
+    md_cache: std::collections::HashMap<usize, Vec<md::Block>>,
     show_all_messages: bool,
     composer: Entity<TextInputState>,
     search: Entity<TextInputState>,
@@ -238,6 +238,10 @@ pub struct AppState {
     pending_images: Vec<(String, Vec<u8>)>,
     pending_files: Vec<PendingFile>,
     attachment_preview: Option<(String, String)>,
+    commands: Vec<(String, String, bool)>,
+    commands_fetching: bool,
+    meta_last: Option<std::time::Instant>,
+    meta_again: bool,
     slash_open: bool,
     slash_index: usize,
     file_suggest_open: bool,
@@ -356,6 +360,10 @@ impl AppState {
             pending_images: Vec::new(),
             pending_files: Vec::new(),
             attachment_preview: None,
+            commands: Vec::new(),
+            commands_fetching: false,
+            meta_last: None,
+            meta_again: false,
             slash_open: false,
             slash_index: 0,
             file_suggest_open: false,
@@ -371,6 +379,7 @@ impl AppState {
             terminal_scroll: ScrollHandle::new(),
         };
         app.sync_hub();
+        app.request_commands();
         app.request_sessions();
         if let Some(info) = session::for_cwd(&cwd, false).into_iter().next() {
             app.open_session(&info.path);
@@ -407,6 +416,30 @@ impl AppState {
 
     fn trusted(&self) -> bool {
         crate::settings::trust(&self.cwd) == Some(true)
+    }
+
+    /// Builds the slash command list off the UI thread (it scans skills and command folders), so typing "/"
+    /// filters an in-memory list instead of reading disk on every keystroke.
+    fn request_commands(&mut self) {
+        if self.commands_fetching {
+            return;
+        }
+        self.commands_fetching = true;
+        let cwd = self.cwd.clone();
+        let trusted = self.trusted();
+        let sender = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let mut items: Vec<(String, String, bool)> = AppState::GUI_COMMANDS
+                .iter()
+                .map(|(name, about)| (name.to_string(), about.to_string(), false))
+                .collect();
+            for command in
+                crate::usercommands::available(&cwd, trusted, &AppState::GUI_COMMAND_NAMES)
+            {
+                items.push((command.name, command.description, true));
+            }
+            let _ = sender.send(workbench::Bg::Commands(items));
+        });
     }
 
     fn request_sessions(&mut self) {
@@ -477,6 +510,7 @@ impl AppState {
         self.current = None;
         self.reset_workbench();
         self.sync_hub();
+        self.request_commands();
         self.request_sessions();
         self.view = View::Chat;
         if let Some(info) = session::for_cwd(&self.cwd, false).into_iter().next() {
@@ -560,10 +594,18 @@ impl AppState {
         if self.meta_fetching {
             return;
         }
+        if self
+            .meta_last
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(400))
+        {
+            self.meta_again = true;
+            return;
+        }
         let Some(controller) = self.controller.clone() else {
             return;
         };
         self.meta_fetching = true;
+        self.meta_last = Some(std::time::Instant::now());
         let sender = self.meta_tx.clone();
         std::thread::spawn(move || {
             let _ = sender.send(controller.state());
@@ -699,16 +741,13 @@ impl AppState {
     /// Every slash command the composer offers: the window's own first, then the message commands (built-in
     /// /init and /review, the person's command files and the folder's skills).
     pub(super) fn slash_command_items(&self) -> Vec<(String, String, bool)> {
-        let mut items: Vec<(String, String, bool)> = Self::GUI_COMMANDS
-            .iter()
-            .map(|(name, about)| (name.to_string(), about.to_string(), false))
-            .collect();
-        for command in
-            crate::usercommands::available(&self.cwd, self.trusted(), &Self::GUI_COMMAND_NAMES)
-        {
-            items.push((command.name, command.description, true));
+        if self.commands.is_empty() {
+            return Self::GUI_COMMANDS
+                .iter()
+                .map(|(name, about)| (name.to_string(), about.to_string(), false))
+                .collect();
         }
-        items
+        self.commands.clone()
     }
 
     /// Runs a slash command typed into the composer. Returns true when the window handled it (the text is not
@@ -1101,7 +1140,8 @@ impl AppState {
             self.apply_state(&state);
             changed = true;
         }
-        if had_events {
+        if had_events || self.meta_again {
+            self.meta_again = false;
             self.request_meta();
         }
         while let Ok(item) = self.bg_rx.try_recv() {
@@ -1118,13 +1158,13 @@ impl AppState {
         }
         if self
             .last_sessions_scan
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
         {
             self.request_sessions();
         }
         if self
             .history_refresh_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(700))
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(350))
         {
             self.request_history_check();
         }
@@ -1306,10 +1346,6 @@ impl AppState {
             return;
         }
         self.pending_images.push((name.clone(), bytes));
-        self.status = format!(
-            "{} attachment(s)",
-            self.pending_images.len() + self.pending_files.len()
-        );
     }
 
     fn attach_pasted_text(&mut self, text: String) {
@@ -1585,6 +1621,9 @@ impl AppState {
                     && let Some(last) = self.messages.last_mut()
                 {
                     last.text.push_str(delta);
+                    if let Some(index) = self.messages.len().checked_sub(1) {
+                        self.md_cache.remove(&index);
+                    }
                     return;
                 }
                 self.close_streams();
@@ -1693,6 +1732,25 @@ impl AppState {
                 let reason = event["reason"].as_str().unwrap_or("error");
                 self.status = format!("Retrying: {reason}");
             }
+            "external" => {
+                if let Some(items) = event["history"].as_array() {
+                    let rebuilt = history_messages(items.clone());
+                    if rebuilt != self.messages {
+                        self.messages = rebuilt;
+                        self.md_cache.clear();
+                        self.chat_scroll.scroll_to_bottom();
+                    }
+                }
+                let done = event["done"].as_bool().unwrap_or(true);
+                if done {
+                    if self.status.starts_with("Working in another") {
+                        self.status.clear();
+                    }
+                } else {
+                    self.status = "Working in another window…".into();
+                }
+                self.request_sessions();
+            }
             "compaction" => {
                 if let Some(note) = event["note"].as_str() {
                     self.messages.push(ChatMessage {
@@ -1733,7 +1791,7 @@ impl AppState {
 
 /// The journal's web/control records as the chat's messages (the same shapes `/api/sessions/:id/history` returns).
 fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
-    let mut messages = Vec::new();
+    let mut messages: Vec<ChatMessage> = Vec::new();
     for record in records {
         let kind = record["type"].as_str().unwrap_or_default();
         let text = match kind {
@@ -1742,11 +1800,20 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
             "tool" => {
                 let name = record["name"].as_str().unwrap_or("tool");
                 let command = record["args"]["command"].as_str().unwrap_or("");
-                let text = if command.is_empty() {
+                let mut text = if command.is_empty() {
                     format!("{name}")
                 } else {
                     format!("$ {command}")
                 };
+                if let Some(output) = record["output"].as_str().filter(|o| !o.trim().is_empty()) {
+                    text.push('\n');
+                    text.push_str(output.trim_end());
+                }
+                if record["done"].as_bool() == Some(true) {
+                    let ok = record["ok"].as_bool().unwrap_or(true);
+                    text.push('\n');
+                    text.push_str(if ok { "✓ done" } else { "✗ failed" });
+                }
                 messages.push(ChatMessage {
                     role: Role::Tool,
                     text,
@@ -1767,6 +1834,15 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
             "thought" => Role::Thought,
             _ => Role::System,
         };
+        // A turn written in steps (assistant text, reasoning, assistant again) reads as one message of its kind.
+        if matches!(role, Role::Assistant | Role::Thought)
+            && let Some(last) = messages.last_mut()
+            && last.role == role
+        {
+            last.text.push('\n');
+            last.text.push_str(text);
+            continue;
+        }
         messages.push(ChatMessage {
             role,
             text: text.to_string(),
@@ -2306,19 +2382,17 @@ impl Render for AppState {
                     ),
             );
         }
-        // Markdown is parsed once per message text; streaming only reparses the one message that changed.
+        // Markdown is parsed once per finished assistant message; the message still streaming is drawn as plain
+        // text until the next event closes it, so a token never reparses the whole reply.
         let message_total = self.messages.len();
         self.md_cache.retain(|index, _| *index < message_total);
         for (index, message) in self.messages.iter().enumerate() {
-            if message.role == Role::Assistant {
-                let stale = self
-                    .md_cache
-                    .get(&index)
-                    .is_none_or(|(cached, _)| cached != &message.text);
-                if stale {
-                    self.md_cache
-                        .insert(index, (message.text.clone(), md::blocks(&message.text)));
-                }
+            if message.role != Role::Assistant || self.md_cache.contains_key(&index) {
+                continue;
+            }
+            let streaming = self.assistant_open && index + 1 == message_total;
+            if !streaming && !message.text.is_empty() {
+                self.md_cache.insert(index, md::blocks(&message.text));
             }
         }
         const MESSAGE_WINDOW: usize = 120;
@@ -2373,21 +2447,25 @@ impl Render for AppState {
                                 copy_text.clone(),
                             ));
                         });
-                    let mut body = div().w_full().flex().flex_col().gap(px(8.0)).child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .children(render_blocks(
-                                self.md_cache
-                                    .get(&index)
-                                    .map(|(_, blocks)| blocks.as_slice())
-                                    .unwrap_or(&[]),
-                                text_primary,
-                                colors,
-                            )),
-                    );
+                    let mut body = if let Some(blocks) = self.md_cache.get(&index) {
+                        div().w_full().flex().flex_col().gap(px(8.0)).child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .children(render_blocks(blocks, text_primary, colors)),
+                        )
+                    } else {
+                        div().w_full().flex().flex_col().gap(px(8.0)).child(
+                            div()
+                                .w_full()
+                                .whitespace_normal()
+                                .text_size(px(14.0))
+                                .text_color(text_primary)
+                                .child(SharedString::from(message.text.clone())),
+                        )
+                    };
                     if !message.text.is_empty() {
                         body = body.child(div().flex().child(copy));
                     }
@@ -3136,7 +3214,6 @@ fn truncate_body(text: &str, limit: usize) -> String {
 fn render_blocks(blocks: &[md::Block], ink: Hsla, colors: &FluentThemeColors) -> Vec<AnyElement> {
     blocks
         .iter()
-        .cloned()
         .map(|block| match block {
             md::Block::Heading(level, text) => div()
                 .w_full()
@@ -3147,14 +3224,14 @@ fn render_blocks(blocks: &[md::Block], ink: Hsla, colors: &FluentThemeColors) ->
                     2 => 17.0,
                     _ => 15.0,
                 }))
-                .child(SharedString::from(text))
+                .child(text.clone())
                 .into_any_element(),
             md::Block::Paragraph(text) => div()
                 .w_full()
                 .whitespace_normal()
                 .text_color(ink)
                 .text_size(px(14.0))
-                .child(SharedString::from(text))
+                .child(text.clone())
                 .into_any_element(),
             md::Block::Code(code) => div()
                 .w_full()
@@ -3165,7 +3242,7 @@ fn render_blocks(blocks: &[md::Block], ink: Hsla, colors: &FluentThemeColors) ->
                 .bg(colors.ctrl_fill_tertiary)
                 .rounded(px(6.0))
                 .p(px(10.0))
-                .child(SharedString::from(code))
+                .child(code.clone())
                 .into_any_element(),
             md::Block::Quote(text) => div()
                 .w_full()
@@ -3175,14 +3252,14 @@ fn render_blocks(blocks: &[md::Block], ink: Hsla, colors: &FluentThemeColors) ->
                 .pl(px(10.0))
                 .border_l_1()
                 .border_color(colors.accent_default)
-                .child(SharedString::from(text))
+                .child(text.clone())
                 .into_any_element(),
             md::Block::List(items) => div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .children(items.into_iter().map(|item| {
+                .children(items.iter().map(|item| {
                     div()
                         .w_full()
                         .whitespace_normal()
@@ -3201,7 +3278,12 @@ fn render_blocks(blocks: &[md::Block], ink: Hsla, colors: &FluentThemeColors) ->
                 .p(px(8.0))
                 .child(SharedString::from(
                     rows.iter()
-                        .map(|row| row.join("  │  "))
+                        .map(|row| {
+                            row.iter()
+                                .map(|cell| cell.as_ref())
+                                .collect::<Vec<_>>()
+                                .join("  │  ")
+                        })
                         .collect::<Vec<_>>()
                         .join(
                             "
@@ -3561,6 +3643,36 @@ b", 10
     fn civil_dates_match_unix_days() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+    }
+
+    #[test]
+    fn history_coalesces_steps_and_shows_tool_output() {
+        let records = vec![
+            json!({"type": "user", "text": "go"}),
+            json!({"type": "assistant", "text": "first"}),
+            json!({"type": "assistant", "text": "second"}),
+            json!({"type": "thought", "text": "why"}),
+            json!({"type": "thought", "text": "more"}),
+            json!({"type": "tool", "name": "bash", "args": {"command": "ls"}, "done": true, "ok": true, "output": "a
+b"}),
+        ];
+        let messages = history_messages(records);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(
+            messages[1].text,
+            "first
+second"
+        );
+        assert_eq!(
+            messages[2].text,
+            "why
+more"
+        );
+        assert!(messages[3].text.contains(
+            "a
+b"
+        ));
+        assert!(messages[3].text.contains("✓ done"));
     }
 
     #[test]

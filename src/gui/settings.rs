@@ -878,6 +878,7 @@ impl AppState {
                     Ok(_) => {
                         self.settings.skills_loaded = false;
                         self.settings.load_skills(self.cwd.clone(), self.trusted());
+                        self.request_commands();
                         self.settings.skill_notice = if tag == "skill-removed" {
                             "Skill removed.".into()
                         } else {
@@ -1232,9 +1233,9 @@ impl AppState {
         let theme_combo = combo_box(
             "settings-mode",
             vec![
-                SharedString::from("System"),
-                SharedString::from("Light"),
-                SharedString::from("Dark"),
+                self.tr("System", "跟随系统"),
+                self.tr("Light", "浅色"),
+                self.tr("Dark", "深色"),
             ],
         )
         .width(170.0)
@@ -1288,7 +1289,7 @@ impl AppState {
         let backdrop_combo = combo_box(
             "settings-backdrop",
             vec![
-                SharedString::from("None (Solid)"),
+                self.tr("None (Solid)", "无（纯色）"),
                 SharedString::from("Mica"),
                 SharedString::from("Mica Alt"),
                 SharedString::from("Acrylic"),
@@ -1400,21 +1401,79 @@ impl AppState {
     }
 
     fn settings_shortcuts(&mut self, colors: &FluentThemeColors) -> AnyElement {
+        let zh = self.lang.is_zh();
         let rows: [(&str, &str); 9] = [
-            ("Ctrl+N", "New conversation"),
-            ("Ctrl+K", "Search conversations, projects and pages"),
-            ("Ctrl+B", "Show or hide the sidebar"),
+            (
+                "Ctrl+N",
+                if zh {
+                    "新建会话"
+                } else {
+                    "New conversation"
+                },
+            ),
+            (
+                "Ctrl+K",
+                if zh {
+                    "搜索会话、项目和页面"
+                } else {
+                    "Search conversations, projects and pages"
+                },
+            ),
+            (
+                "Ctrl+B",
+                if zh {
+                    "显示或隐藏侧栏"
+                } else {
+                    "Show or hide the sidebar"
+                },
+            ),
             (
                 "Enter",
-                "Send the message; while busy it queues for the next turn",
+                if zh {
+                    "发送消息；忙碌时排队到下一轮"
+                } else {
+                    "Send the message; while busy it queues for the next turn"
+                },
             ),
-            ("Ctrl+Enter", "Queue the message for the next turn"),
-            ("Shift+Enter", "A new line in the composer"),
-            ("Esc", "Stop the running turn"),
-            ("/", "Open the slash command list in the composer"),
+            (
+                "Ctrl+Enter",
+                if zh {
+                    "排队到下一轮发送"
+                } else {
+                    "Queue the message for the next turn"
+                },
+            ),
+            (
+                "Shift+Enter",
+                if zh {
+                    "输入框内换行"
+                } else {
+                    "A new line in the composer"
+                },
+            ),
+            (
+                "Esc",
+                if zh {
+                    "停止正在运行的一轮"
+                } else {
+                    "Stop the running turn"
+                },
+            ),
+            (
+                "/",
+                if zh {
+                    "打开斜杠命令列表"
+                } else {
+                    "Open the slash command list in the composer"
+                },
+            ),
             (
                 "Ctrl+V",
-                "Paste text, or attach an image/text from the clipboard",
+                if zh {
+                    "粘贴文本，或附加剪贴板中的图片/文本"
+                } else {
+                    "Paste text, or attach an image/text from the clipboard"
+                },
             ),
         ];
         let mut list = div().flex().flex_col().gap(px(8.0));
@@ -1486,12 +1545,22 @@ impl AppState {
         let is_new = self.connection_existing_id().is_none();
         if is_new {
             let key_text = self.settings.conn_key.read(cx).text().trim().to_string();
-            let auth = if key_text.is_empty() {
-                "none"
-            } else {
+            let provider = config
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("openai-responses")
+                .to_string();
+            let auth = if provider == "anthropic" || !key_text.is_empty() {
                 "api_key"
+            } else if provider == "openai-responses" {
+                "auto"
+            } else {
+                "none"
             };
-            if config.get("auth").and_then(Value::as_str) == Some("auto") {
+            if !matches!(
+                config.get("auth").and_then(Value::as_str),
+                Some("chatgpt" | "google")
+            ) {
                 config.insert("auth".into(), json!(auth));
             }
         }
@@ -1564,7 +1633,11 @@ impl AppState {
     ) -> AnyElement {
         if !self.settings.connections_loaded {
             return div()
-                .child(fluent_text("Loading connections…").size(13.0).secondary())
+                .child(
+                    fluent_text(self.tr("Loading connections…", "正在加载连接…"))
+                        .size(13.0)
+                        .secondary(),
+                )
                 .into_any_element();
         }
         let active_id = self.settings.connections["active"]
@@ -1587,9 +1660,9 @@ impl AppState {
                     .filter(|m| !m.is_empty())
                     .map(str::to_string)
                     .or_else(|| item["default_model"].as_str().map(str::to_string))
-                    .unwrap_or_else(|| "No model chosen".to_string())
+                    .unwrap_or_else(|| self.tr("No model chosen", "未选择模型").to_string())
             })
-            .unwrap_or_else(|| "Not connected".to_string());
+            .unwrap_or_else(|| self.tr("Not connected", "未连接").to_string());
         let connection_name = active_item
             .as_ref()
             .and_then(|item| item["name"].as_str())
@@ -1620,11 +1693,19 @@ impl AppState {
         for (index, preset) in presets.iter().enumerate() {
             let view = cx.entity().clone();
             let preset_clone = preset.clone();
-            let name = preset["name"].as_str().unwrap_or("Service").to_string();
+            let name = {
+                let raw = preset["name"].as_str().unwrap_or("Service");
+                if preset["id"] == "custom" {
+                    self.tr("Custom compatible service", "自定义兼容服务")
+                        .to_string()
+                } else {
+                    raw.to_string()
+                }
+            };
             let address = preset["address"]
                 .as_str()
                 .filter(|a| !a.is_empty())
-                .unwrap_or("Local / provider default")
+                .unwrap_or("provider default")
                 .to_string();
             let initial = name.chars().next().unwrap_or('?').to_string();
             new_col = new_col.child(
@@ -1709,7 +1790,11 @@ impl AppState {
                             .gap(px(2.0))
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(fluent_text("New conversations use").size(12.0).secondary())
+                            .child(
+                                fluent_text(self.tr("New conversations use", "新会话将使用"))
+                                    .size(12.0)
+                                    .secondary(),
+                            )
                             .child(
                                 fluent_text(model_name)
                                     .style(TypeStyle::BodyStrong)
@@ -1741,14 +1826,107 @@ impl AppState {
                     ),
             ),
         );
-        col = col.child(section_title("Add a connection", colors));
+        // Configured connections first, each opening its editor; the provider grid below is only templates.
+        col = col.child(section_title(
+            self.tr("Configured connections", "已配置的连接").as_ref(),
+            colors,
+        ));
+        if items.is_empty() {
+            col = col.child(
+                card().child(
+                    fluent_text(self.tr(
+                        "No saved connections yet. Pick a template below to add one.",
+                        "还没有已配置的连接，从下方选择一个模板开始添加。",
+                    ))
+                    .size(13.0)
+                    .secondary(),
+                ),
+            );
+        }
+        for (index, item) in items.iter().enumerate() {
+            let view = cx.entity().clone();
+            let id = item["id"].as_str().unwrap_or("").to_string();
+            let name = item["name"].as_str().unwrap_or("Connection").to_string();
+            let model = item["config"]["model"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .unwrap_or("no model");
+            let source = item["credential"]["source"].as_str().unwrap_or("");
+            let is_active = id == active_id;
+            let click_id = id.clone();
+            let mut row = div()
+                .id(("models-connection", index))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(14.0))
+                .py(px(9.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(if is_active {
+                    colors.accent_default
+                } else {
+                    colors.divider_stroke_default
+                })
+                .bg(if is_active {
+                    colors.ctrl_fill_secondary
+                } else {
+                    gpui::transparent_black()
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            fluent_text(name)
+                                .style(TypeStyle::BodyStrong)
+                                .size(13.0)
+                                .color(colors.text_primary),
+                        )
+                        .child(
+                            fluent_text(format!("{model} · {source}"))
+                                .size(11.0)
+                                .color(colors.text_secondary),
+                        ),
+                );
+            if is_active {
+                row = row.child(
+                    fluent_text(self.tr("Default", "默认"))
+                        .size(11.0)
+                        .color(colors.info_success.icon_fg),
+                );
+            }
+            col = col.child(row.on_click(move |_, _, cx| {
+                view.update(cx, |app, cx| {
+                    app.fill_connection_form(cx, Some(&click_id), None);
+                    app.settings.tab = SettingsTab::Connections;
+                    app.load_settings_tab();
+                    cx.notify();
+                });
+            }));
+        }
+        col = col.child(section_title(
+            self.tr("Add a connection", "添加连接").as_ref(),
+            colors,
+        ));
         col = col.child(
-            fluent_text("Choose a service you have an account for.")
-                .size(12.0)
-                .secondary(),
+            fluent_text(self.tr(
+                "Templates — choose a service you have an account for; the form opens next.",
+                "模板 —— 选择你有账户的服务，下一步进入连接配置表单。",
+            ))
+            .size(12.0)
+            .secondary(),
         );
         col = col
-            .child(new_col)
+            .child(
+                scroll_viewer("settings-connection-presets")
+                    .max_h(360.0)
+                    .child(new_col),
+            )
             .child(notice_line(&self.settings.conn_notice, colors));
         col.into_any_element()
     }
@@ -1762,7 +1940,11 @@ impl AppState {
     ) -> AnyElement {
         if !self.settings.connections_loaded {
             return div()
-                .child(fluent_text("Loading connections…").size(13.0).secondary())
+                .child(
+                    fluent_text(self.tr("Loading connections…", "正在加载连接…"))
+                        .size(13.0)
+                        .secondary(),
+                )
                 .into_any_element();
         }
         let active = self.settings.connections["active"]
@@ -1774,7 +1956,10 @@ impl AppState {
             .cloned()
             .unwrap_or_default();
         let mut col = div().flex().flex_col().gap(px(10.0));
-        col = col.child(section_title("Saved connections", colors));
+        col = col.child(section_title(
+            self.tr("Saved connections", "已保存的连接").as_ref(),
+            colors,
+        ));
         for (index, item) in items.iter().enumerate() {
             let view = cx.entity().clone();
             let id = item["id"].as_str().unwrap_or("").to_string();
@@ -1856,7 +2041,7 @@ impl AppState {
                 );
             if is_active {
                 row = row.child(
-                    fluent_text("Default")
+                    fluent_text(self.tr("Default", "默认"))
                         .size(11.0)
                         .color(colors.info_success.icon_fg),
                 );
@@ -1872,7 +2057,7 @@ impl AppState {
             col = col.child(
                 card().child(
                     fluent_text(
-                        "No saved connections yet. Pick a service on the Models page, or add one below.",
+                        self.tr("No saved connections yet. Pick a service on the Models page, or add one below.", "还没有已保存的连接。在“模型”页选择服务，或在下方添加。").as_ref(),
                     )
                     .size(13.0)
                     .secondary(),
@@ -1882,11 +2067,19 @@ impl AppState {
         let existing = self.connection_existing_id();
         let editing_new = existing.is_none();
         col = col.child(section_title(
-            if editing_new {
-                "Add a connection"
-            } else {
-                "Edit connection"
-            },
+            self.tr(
+                if editing_new {
+                    "Add a connection"
+                } else {
+                    "Edit connection"
+                },
+                if editing_new {
+                    "添加连接"
+                } else {
+                    "编辑连接"
+                },
+            )
+            .as_ref(),
             colors,
         ));
         let mut form = div().flex().flex_col().gap(px(10.0)).w_full();
@@ -1948,12 +2141,16 @@ impl AppState {
                     cx.notify();
                 });
             });
-            form = form.child(form_field("API format", provider_combo, colors));
+            form = form.child(form_field(
+                self.tr("API format", "接口类型").as_ref(),
+                provider_combo,
+                colors,
+            ));
         }
         form = form.child(form_field(
-            "Name",
+            &self.tr("Name", "名称"),
             text_box("settings-conn-name", self.settings.conn_name.clone())
-                .placeholder("Connection name")
+                .placeholder(self.tr("Connection name", "连接名称"))
                 .full_width(),
             colors,
         ));
@@ -1964,16 +2161,22 @@ impl AppState {
                 .gap(px(10.0))
                 .w_full()
                 .child(form_field(
-                    "Model",
+                    &self.tr("Model", "模型"),
                     text_box("settings-conn-model", self.settings.conn_model.clone())
-                        .placeholder("Model ID, e.g. auto/deepseek-v4.1-flash")
+                        .placeholder(self.tr(
+                            "Model ID, e.g. auto/deepseek-v4.1-flash",
+                            "模型 ID，例如 auto/deepseek-v4.1-flash",
+                        ))
                         .full_width(),
                     colors,
                 ))
                 .child(form_field(
-                    "API base",
+                    &self.tr("API base", "API 地址"),
                     text_box("settings-conn-base", self.settings.conn_base.clone())
-                        .placeholder("Leave empty for the provider default")
+                        .placeholder(self.tr(
+                            "Leave empty for the provider default",
+                            "留空使用服务默认地址",
+                        ))
                         .full_width(),
                     colors,
                 )),
@@ -1985,26 +2188,26 @@ impl AppState {
                 .gap(px(10.0))
                 .w_full()
                 .child(form_field(
-                    "Reasoning effort",
+                    &self.tr("Reasoning effort", "推理强度"),
                     text_box("settings-conn-effort", self.settings.conn_effort.clone())
-                        .placeholder("low, medium or high")
+                        .placeholder(self.tr("low, medium or high", "例如 low、medium 或 high"))
                         .full_width(),
                     colors,
                 ))
                 .child(form_field(
-                    "Context window (tokens)",
+                    &self.tr("Context window (tokens)", "上下文窗口（tokens）"),
                     text_box("settings-conn-context", self.settings.conn_context.clone())
-                        .placeholder("Optional")
+                        .placeholder(self.tr("Optional", "可选"))
                         .full_width(),
                     colors,
                 ))
                 .child(form_field(
-                    "Output token limit",
+                    &self.tr("Output token limit", "输出 Token 上限"),
                     text_box(
                         "settings-conn-output",
                         self.settings.conn_max_output.clone(),
                     )
-                    .placeholder("Optional")
+                    .placeholder(self.tr("Optional", "可选"))
                     .full_width(),
                     colors,
                 )),
@@ -2016,7 +2219,7 @@ impl AppState {
                 "API key (leave empty to keep the saved key)"
             },
             text_box("settings-conn-key", self.settings.conn_key.clone())
-                .placeholder("Stored on this computer only")
+                .placeholder(self.tr("Stored on this computer only", "只保存在本机"))
                 .full_width(),
             colors,
         ));
@@ -2044,30 +2247,37 @@ impl AppState {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(label_text("Available models (click to use)", colors))
+                    .child(label_text(
+                        self.tr("Available models (click to use)", "可用模型（点击选用）")
+                            .as_ref(),
+                        colors,
+                    ))
                     .child(models),
             );
         }
         col = col.child(card().child(form));
         let view = cx.entity().clone();
-        let check_button = button("settings-conn-check", "Check / load models")
-            .subtle()
-            .on_click(move |_, cx| {
-                view.update(cx, |app, cx| {
-                    match app.connection_existing_id() {
-                        Some(id) => app.settings.check_connection_models(json!({ "id": id })),
-                        None => match app.connection_draft(cx) {
-                            Ok(config) => app.settings.check_connection_models(
-                                json!({ "config": Value::Object(config) }),
-                            ),
-                            Err(error) => app.settings.conn_notice = error,
-                        },
-                    }
-                    cx.notify();
-                });
+        let check_button = button(
+            "settings-conn-check",
+            self.tr("Check / load models", "检查 / 加载模型"),
+        )
+        .subtle()
+        .on_click(move |_, cx| {
+            view.update(cx, |app, cx| {
+                match app.connection_existing_id() {
+                    Some(id) => app.settings.check_connection_models(json!({ "id": id })),
+                    None => match app.connection_draft(cx) {
+                        Ok(config) => app
+                            .settings
+                            .check_connection_models(json!({ "config": Value::Object(config) })),
+                        Err(error) => app.settings.conn_notice = error,
+                    },
+                }
+                cx.notify();
             });
+        });
         let view = cx.entity().clone();
-        let save_button = button("settings-conn-save", "Save connection")
+        let save_button = button("settings-conn-save", self.tr("Save connection", "保存连接"))
             .accent()
             .on_click(move |_, cx| {
                 view.update(cx, |app, cx| {
@@ -2120,26 +2330,30 @@ impl AppState {
                 let view = cx.entity().clone();
                 let activate_id = id.clone();
                 actions = actions.child(
-                    button("settings-conn-activate", "Use as default")
-                        .subtle()
-                        .on_click(move |_, cx| {
-                            let id = activate_id.clone();
-                            view.update(cx, |app, cx| {
-                                app.settings.post_action(
-                                    "connections-changed",
-                                    "connection",
-                                    json!({ "operation": "activate", "id": id }),
-                                );
-                                cx.notify();
-                            });
-                        }),
+                    button(
+                        "settings-conn-activate",
+                        self.tr("Use as default", "设为默认"),
+                    )
+                    .subtle()
+                    .on_click(move |_, cx| {
+                        let id = activate_id.clone();
+                        view.update(cx, |app, cx| {
+                            app.settings.post_action(
+                                "connections-changed",
+                                "connection",
+                                json!({ "operation": "activate", "id": id }),
+                            );
+                            cx.notify();
+                        });
+                    }),
                 );
                 if *id != active {
                     let view = cx.entity().clone();
                     let delete_id = id.clone();
-                    actions =
-                        actions.child(button("settings-conn-delete", "Delete").subtle().on_click(
-                            move |_, cx| {
+                    actions = actions.child(
+                        button("settings-conn-delete", self.tr("Delete", "删除"))
+                            .subtle()
+                            .on_click(move |_, cx| {
                                 let id = delete_id.clone();
                                 view.update(cx, |app, cx| {
                                     app.settings.post_action(
@@ -2149,8 +2363,8 @@ impl AppState {
                                     );
                                     cx.notify();
                                 });
-                            },
-                        ));
+                            }),
+                    );
                 }
             }
         }
@@ -2235,12 +2449,15 @@ impl AppState {
             .flex_col()
             .gap(px(10.0))
             .child(row_card(
-                "Automatic compaction",
-                "Off: the model manages context itself. On: earlier messages are summarised when the window fills.",
+                &self.tr("Automatic compaction", "自动压缩"),
+                &self.tr(
+                    "Off: the model manages context itself. On: earlier messages are summarised when the window fills.",
+                    "关闭：模型自主管理上下文。开启：上下文将满时总结较早消息并归档原文。",
+                ),
                 toggle,
                 colors,
             ))
-            .child(section_title("When to compact", colors))
+            .child(section_title(self.tr("When to compact", "何时压缩").as_ref(), colors))
             .child(
                 card().child(
                     div()
@@ -2248,9 +2465,18 @@ impl AppState {
                         .flex_wrap()
                         .gap(px(10.0))
                         .w_full()
-                        .child(row("Trigger threshold", self.settings.compact_threshold.clone()))
-                        .child(row("Reserve tokens", self.settings.compact_reserve.clone()))
-                        .child(row("Keep recent tokens", self.settings.compact_recent.clone())),
+                        .child(row(
+                            self.tr("Trigger threshold", "触发阈值").as_ref(),
+                            self.settings.compact_threshold.clone(),
+                        ))
+                        .child(row(
+                            self.tr("Reserve tokens", "预留空间").as_ref(),
+                            self.settings.compact_reserve.clone(),
+                        ))
+                        .child(row(
+                            self.tr("Keep recent tokens", "保留最近").as_ref(),
+                            self.settings.compact_recent.clone(),
+                        )),
                 ),
             )
             .child(div().w_full().flex().justify_end().child(save))
@@ -2263,31 +2489,32 @@ impl AppState {
         let home = health["home"].as_str().unwrap_or("").to_string();
         let rows: Vec<(String, String)> = vec![
             (
-                "Version".into(),
+                self.tr("Version", "版本").to_string(),
                 format!(
-                    "Freehand {} (desktop window)",
+                    "Freehand {} ({})",
                     health["version"]
                         .as_str()
-                        .unwrap_or(env!("CARGO_PKG_VERSION"))
+                        .unwrap_or(env!("CARGO_PKG_VERSION")),
+                    self.tr("desktop window", "桌面窗口")
                 ),
             ),
-            ("Home".into(), home.clone()),
+            (self.tr("Home", "主目录").to_string(), home.clone()),
             (
-                "Settings file".into(),
+                self.tr("Settings file", "配置文件").to_string(),
                 crate::settings::settings_path().display().to_string(),
             ),
             (
-                "Conversations".into(),
+                self.tr("Conversations", "会话目录").to_string(),
                 crate::home::sessions_dir().display().to_string(),
             ),
             (
-                "Build".into(),
+                self.tr("Build", "构建").to_string(),
                 health["build"].as_str().unwrap_or("").to_string(),
             ),
             (
-                "Configuration".into(),
+                self.tr("Configuration", "配置").to_string(),
                 if health["config_ok"].as_bool().unwrap_or(true) {
-                    "valid".into()
+                    self.tr("valid", "有效").to_string()
                 } else {
                     health["config_error"]
                         .as_str()
@@ -2323,13 +2550,13 @@ impl AppState {
             .flex_col()
             .gap(px(10.0))
             .child(
-                fluent_text("One loop, one bash tool, and a transcript the model edits itself.")
+                fluent_text(self.tr("One loop, one bash tool, and a transcript the model edits itself.", "一个循环、一个 bash 工具，以及一份模型可自行编辑的记录。"))
                     .size(13.0)
                     .secondary(),
             )
             .child(list)
             .child(
-                fluent_text("The terminal has the same conversations: handfree -c continues the latest one here, handfree --resume picks one.")
+                fluent_text(self.tr("The terminal has the same conversations: handfree -c continues the latest one here, handfree --resume picks one.", "终端里也有同样的会话：handfree -c 继续最近一个，handfree --resume 选择会话。"))
                     .size(12.0)
                     .secondary(),
             )
@@ -2341,17 +2568,22 @@ impl AppState {
     fn settings_mcp(&mut self, colors: &FluentThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let servers = crate::mcp::servers(&self.settings.values);
         let mut col = div().flex().flex_col().gap(px(8.0));
-        col = col.child(section_title("Servers", colors));
+        col = col.child(section_title(self.tr("Servers", "服务器").as_ref(), colors));
         if servers.is_empty() {
-            col =
-                col.child(card().child(fluent_text("No MCP servers yet.").size(13.0).secondary()));
+            col = col.child(
+                card().child(
+                    fluent_text(self.tr("No MCP servers yet.", "还没有 MCP 服务。"))
+                        .size(13.0)
+                        .secondary(),
+                ),
+            );
         }
         for (index, (name, spec)) in servers.iter().enumerate() {
             let target = crate::mcp::describe(spec);
             let view = cx.entity().clone();
             let check_name = name.clone();
             let check_spec = spec.clone();
-            let check = button(("settings-mcp-check", index), "Check")
+            let check = button(("settings-mcp-check", index), self.tr("Check", "检查"))
                 .subtle()
                 .on_click(move |_, cx| {
                     let name = check_name.clone();
@@ -2363,7 +2595,7 @@ impl AppState {
                 });
             let view = cx.entity().clone();
             let remove_name = name.clone();
-            let remove = button(("settings-mcp-remove", index), "Remove")
+            let remove = button(("settings-mcp-remove", index), self.tr("Remove", "移除"))
                 .subtle()
                 .on_click(move |_, cx| {
                     view.update(cx, |app, cx| {
@@ -2421,9 +2653,12 @@ impl AppState {
                 ),
             );
         }
-        col = col.child(section_title("Add a server", colors));
+        col = col.child(section_title(
+            self.tr("Add a server", "添加服务").as_ref(),
+            colors,
+        ));
         let view = cx.entity().clone();
-        let add = button("settings-mcp-add", "Add server")
+        let add = button("settings-mcp-add", self.tr("Add server", "添加服务器"))
             .accent()
             .on_click(move |_, cx| {
                 view.update(cx, |app, cx| {
@@ -2492,87 +2727,96 @@ impl AppState {
     ) -> AnyElement {
         if !self.settings.skills_loaded {
             return div()
-                .child(fluent_text("Loading skills…").size(13.0).secondary())
+                .child(
+                    fluent_text(self.tr("Loading skills…", "正在加载技能…"))
+                        .size(13.0)
+                        .secondary(),
+                )
                 .into_any_element();
         }
         let mut col = div().flex().flex_col().gap(px(8.0));
         let view = cx.entity().clone();
-        let new_button =
-            button("settings-skill-new", "New skill")
-                .subtle()
-                .on_click(move |_, cx| {
-                    view.update(cx, |app, cx| {
-                        app.settings.editing_skill.clear();
-                        set_input(&app.settings.skill_name, "", cx);
-                        let template = "---\nname: new-skill\ndescription: \n---\n\n";
-                        let text = template.to_string();
-                        app.settings
-                            .skill_text
-                            .update(cx, |state, cx| state.set_text(text, cx));
-                        cx.notify();
-                    });
-                });
-        let view_import = cx.entity().clone();
-        let import_button = button("settings-skill-import", "Import SKILL.md…")
+        let new_button = button("settings-skill-new", self.tr("New skill", "新建技能"))
             .subtle()
             .on_click(move |_, cx| {
-                let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: Some(SharedString::from("Import SKILL.md")),
+                view.update(cx, |app, cx| {
+                    app.settings.editing_skill.clear();
+                    set_input(&app.settings.skill_name, "", cx);
+                    let template = "---\nname: new-skill\ndescription: \n---\n\n";
+                    let text = template.to_string();
+                    app.settings
+                        .skill_text
+                        .update(cx, |state, cx| state.set_text(text, cx));
+                    cx.notify();
                 });
-                let view = view_import.clone();
-                cx.spawn(async move |cx| {
-                    if let Ok(Ok(Some(paths))) = receiver.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
-                        match std::fs::read_to_string(&path) {
-                            Ok(text) => {
-                                view.update(cx, |app, cx| {
-                                    let folder = path
-                                        .parent()
-                                        .and_then(|parent| parent.file_name())
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                        .unwrap_or_default();
-                                    let lower = text.to_ascii_lowercase();
-                                    let skill_name = if lower.contains("name:") {
-                                        crate::skills::front_matter(&text)
-                                            .get("name")
-                                            .cloned()
-                                            .unwrap_or(folder)
-                                    } else {
-                                        folder
-                                    };
-                                    app.settings.editing_skill = skill_name.clone();
-                                    set_input(&app.settings.skill_name, &skill_name, cx);
-                                    app.settings
-                                        .skill_text
-                                        .update(cx, |state, cx| state.set_text(text, cx));
-                                    app.settings.skill_notice =
-                                        "Loaded. Review the contents and press Save skill.".into();
-                                    cx.notify();
-                                });
-                            }
-                            Err(error) => {
-                                view.update(cx, |app, cx| {
-                                    app.settings.skill_notice =
-                                        format!("Could not read the file: {error}");
-                                    cx.notify();
-                                });
-                            }
+            });
+        let view_import = cx.entity().clone();
+        let import_button = button(
+            "settings-skill-import",
+            self.tr("Import SKILL.md…", "导入 SKILL.md…"),
+        )
+        .subtle()
+        .on_click(move |_, cx| {
+            let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(SharedString::from("Import SKILL.md")),
+            });
+            let view = view_import.clone();
+            cx.spawn(async move |cx| {
+                if let Ok(Ok(Some(paths))) = receiver.await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => {
+                            view.update(cx, |app, cx| {
+                                let folder = path
+                                    .parent()
+                                    .and_then(|parent| parent.file_name())
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let lower = text.to_ascii_lowercase();
+                                let skill_name = if lower.contains("name:") {
+                                    crate::skills::front_matter(&text)
+                                        .get("name")
+                                        .cloned()
+                                        .unwrap_or(folder)
+                                } else {
+                                    folder
+                                };
+                                app.settings.editing_skill = skill_name.clone();
+                                set_input(&app.settings.skill_name, &skill_name, cx);
+                                app.settings
+                                    .skill_text
+                                    .update(cx, |state, cx| state.set_text(text, cx));
+                                app.settings.skill_notice =
+                                    "Loaded. Review the contents and press Save skill.".into();
+                                cx.notify();
+                            });
+                        }
+                        Err(error) => {
+                            view.update(cx, |app, cx| {
+                                app.settings.skill_notice =
+                                    format!("Could not read the file: {error}");
+                                cx.notify();
+                            });
                         }
                     }
-                })
-                .detach();
-            });
+                }
+            })
+            .detach();
+        });
         col = col.child(
             div()
                 .w_full()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(section_title("Your skills", colors))
+                .child(section_title(
+                    self.tr("Your skills", "你的技能").as_ref(),
+                    colors,
+                ))
                 .child(
                     div()
                         .flex()
@@ -2586,7 +2830,7 @@ impl AppState {
             col = col.child(
                 card().child(
                     fluent_text(
-                        "No skills yet. Create one, or place a SKILL.md under ~/.freehand/skills.",
+                        self.tr("No skills yet. Create one, or place a SKILL.md under ~/.freehand/skills.", "还没有技能。新建一个，或把 SKILL.md 放到技能目录。").as_ref(),
                     )
                     .size(13.0)
                     .secondary(),
@@ -2646,7 +2890,10 @@ impl AppState {
             );
         }
         if !self.settings.project_skills.is_empty() {
-            col = col.child(section_title("From this project", colors));
+            col = col.child(section_title(
+                self.tr("From this project", "来自此项目").as_ref(),
+                colors,
+            ));
             for (index, skill) in self.settings.project_skills.iter().enumerate() {
                 let name = skill["name"].as_str().unwrap_or("skill").to_string();
                 let description = skill["description"].as_str().unwrap_or("").to_string();
@@ -2675,9 +2922,12 @@ impl AppState {
                 );
             }
         }
-        col = col.child(section_title("Edit a skill", colors));
+        col = col.child(section_title(
+            self.tr("Edit a skill", "编辑技能").as_ref(),
+            colors,
+        ));
         let view = cx.entity().clone();
-        let save = button("settings-skill-save", "Save skill")
+        let save = button("settings-skill-save", self.tr("Save skill", "保存技能"))
             .accent()
             .on_click(move |_, cx| {
                 view.update(cx, |app, cx| {
@@ -2698,7 +2948,7 @@ impl AppState {
                 });
             });
         let view = cx.entity().clone();
-        let remove = button("settings-skill-remove", "Remove")
+        let remove = button("settings-skill-remove", self.tr("Remove", "移除"))
             .subtle()
             .on_click(move |_, cx| {
                 view.update(cx, |app, cx| {
@@ -2724,14 +2974,14 @@ impl AppState {
                         .gap(px(8.0))
                         .w_full()
                         .child(form_field(
-                            "Skill name",
+                            &self.tr("Skill name", "技能名称"),
                             text_box("settings-skill-name", self.settings.skill_name.clone())
                                 .placeholder("e.g. release-notes")
                                 .full_width(),
                             colors,
                         ))
                         .child(form_field(
-                            "SKILL.md content",
+                            &self.tr("SKILL.md content", "SKILL.md 内容"),
                             text_box("settings-skill-text", self.settings.skill_text.clone())
                                 .placeholder("SKILL.md content: front matter (name, description) and instructions")
                                 .multiline(true)
@@ -2826,7 +3076,11 @@ impl AppState {
         };
 
         let mut period = div().flex().items_center().gap(px(4.0));
-        for (days, label) in [(7u32, "7 days"), (30, "30 days"), (365, "This year")] {
+        for (days, label) in [
+            (7u32, self.tr("7 days", "7 天")),
+            (30, self.tr("30 days", "本月")),
+            (365, self.tr("This year", "本年")),
+        ] {
             let view = cx.entity().clone();
             let active = self.settings.usage_days == days;
             period = period.child(
@@ -2876,7 +3130,9 @@ impl AppState {
                         )
                         .child(
                             fluent_text(format!(
-                                "{sessions} conversation(s) · average ${average:.2} each"
+                                "{} · ${average:.2} {}",
+                                self.tr("Conversations", "会话"),
+                                self.tr("average each", "平均每次")
                             ))
                             .size(12.0)
                             .secondary(),
@@ -2989,29 +3245,46 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let view = cx.entity().clone();
-        let choose = button("settings-choose-folder", "Choose folder…")
-            .accent()
-            .on_click(move |_, cx| {
-                view.update(cx, |app, cx| {
-                    app.choose_folder(cx);
-                    cx.notify();
-                });
+        let choose = button(
+            "settings-choose-folder",
+            self.tr("Choose folder…", "选择文件夹…"),
+        )
+        .accent()
+        .on_click(move |_, cx| {
+            view.update(cx, |app, cx| {
+                app.choose_folder(cx);
+                cx.notify();
             });
+        });
         let mut col = div().flex().flex_col().gap(px(10.0));
-        col = col.child(section_title("Working folder", colors));
+        col = col.child(section_title(
+            self.tr("Working folder", "当前工作文件夹").as_ref(),
+            colors,
+        ));
         col = col.child(row_card(
             &self.cwd.display().to_string(),
-            "New conversations, Files, Changes and Terminal use this folder.",
+            self.tr(
+                "New conversations, Files, Changes and Terminal use this folder.",
+                "新会话、文件、改动与终端都使用这个文件夹。",
+            )
+            .as_ref(),
             choose,
             colors,
         ));
-        col = col.child(section_title("Managed workspaces", colors));
+        col = col.child(section_title(
+            self.tr("Managed workspaces", "托管的工作空间").as_ref(),
+            colors,
+        ));
         if !self.settings.workspaces_loaded {
-            col = col.child(fluent_text("Loading workspaces…").size(13.0).secondary());
+            col = col.child(
+                fluent_text(self.tr("Loading workspaces…", "正在加载工作空间…"))
+                    .size(13.0)
+                    .secondary(),
+            );
         } else if self.settings.workspaces.is_empty() {
             col = col.child(
                 card().child(
-                    fluent_text("No managed workspaces yet.")
+                    fluent_text(self.tr("No managed workspaces yet.", "暂无托管的工作空间。"))
                         .size(13.0)
                         .secondary(),
                 ),
@@ -3059,7 +3332,7 @@ impl AppState {
                     let view = cx.entity().clone();
                     let clean_id = id.clone();
                     row = row.child(
-                        button(("workspace-clean", index), "Clean up")
+                        button(("workspace-clean", index), self.tr("Clean up", "清理"))
                             .subtle()
                             .on_click(move |_, cx| {
                                 let id = clean_id.clone();
@@ -3075,9 +3348,12 @@ impl AppState {
                     );
                 } else {
                     row = row.child(
-                        fluent_text(format!("{owners} conversation(s)"))
-                            .size(11.0)
-                            .secondary(),
+                        fluent_text(format!(
+                            "{} {owners}",
+                            self.tr("conversations:", "会话数：")
+                        ))
+                        .size(11.0)
+                        .secondary(),
                     );
                 }
                 col = col.child(row);
@@ -3090,12 +3366,22 @@ impl AppState {
     fn settings_trash(&mut self, colors: &FluentThemeColors, cx: &mut Context<Self>) -> AnyElement {
         if !self.settings.trash_loaded {
             return div()
-                .child(fluent_text("Loading Trash…").size(13.0).secondary())
+                .child(
+                    fluent_text(self.tr("Loading Trash…", "正在加载废纸篓…"))
+                        .size(13.0)
+                        .secondary(),
+                )
                 .into_any_element();
         }
         let mut col = div().flex().flex_col().gap(px(8.0));
         if self.settings.trash.is_empty() {
-            col = col.child(card().child(fluent_text("Trash is empty.").size(13.0).secondary()));
+            col = col.child(
+                card().child(
+                    fluent_text(self.tr("Trash is empty.", "废纸篓为空。"))
+                        .size(13.0)
+                        .secondary(),
+                ),
+            );
         }
         for (index, item) in self.settings.trash.iter().enumerate() {
             let id = item["id"].as_str().unwrap_or("").to_string();
@@ -3107,7 +3393,7 @@ impl AppState {
             let cwd = item["cwd"].as_str().unwrap_or("").to_string();
             let view = cx.entity().clone();
             let restore_id = id.clone();
-            let restore = button(("trash-restore", index), "Restore")
+            let restore = button(("trash-restore", index), self.tr("Restore", "恢复"))
                 .subtle()
                 .on_click(move |_, cx| {
                     let id = restore_id.clone();

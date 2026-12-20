@@ -1,16 +1,18 @@
 //! Small Markdown block parser for the desktop window: pulldown-cmark events become display blocks (headings,
 //! paragraphs, code, quotes, lists, tables, rules) that GPUI renders as Fluent cards. Inline marks are already
 //! resolved to text; a later milestone can keep spans for coloured inline code/bold.
+use gpui::SharedString;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+/// A display block. Text is a `SharedString` so the cached blocks clone cheaply on every paint.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
-    Heading(u8, String),
-    Paragraph(String),
-    Code(String),
-    Quote(String),
-    List(Vec<String>),
-    Table(Vec<Vec<String>>),
+    Heading(u8, SharedString),
+    Paragraph(SharedString),
+    Code(SharedString),
+    Quote(SharedString),
+    List(Vec<SharedString>),
+    Table(Vec<Vec<SharedString>>),
     Rule,
 }
 
@@ -19,12 +21,12 @@ pub fn blocks(source: &str) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     let mut text = String::new();
     let mut heading: Option<u8> = None;
-    let mut list: Option<Vec<String>> = None;
+    let mut list: Option<Vec<SharedString>> = None;
     let mut item: Option<String> = None;
     let mut code: Option<String> = None;
     let mut quote = 0usize;
-    let mut table: Option<Vec<Vec<String>>> = None;
-    let mut row: Option<Vec<String>> = None;
+    let mut table: Option<Vec<Vec<SharedString>>> = None;
+    let mut row: Option<Vec<SharedString>> = None;
     let mut cell = String::new();
     let mut keycap = 0usize;
     for event in Parser::new_ext(source, options) {
@@ -44,7 +46,7 @@ pub fn blocks(source: &str) -> Vec<Block> {
                 let title = text.trim().to_string();
                 text.clear();
                 if !title.is_empty() {
-                    out.push(Block::Heading(heading.take().unwrap_or(1), title));
+                    out.push(Block::Heading(heading.take().unwrap_or(1), title.into()));
                 }
                 heading = None;
             }
@@ -59,9 +61,9 @@ pub fn blocks(source: &str) -> Vec<Block> {
                     continue;
                 }
                 if quote > 0 {
-                    out.push(Block::Quote(body));
+                    out.push(Block::Quote(body.into()));
                 } else {
-                    out.push(Block::Paragraph(body));
+                    out.push(Block::Paragraph(body.into()));
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {
@@ -76,7 +78,7 @@ pub fn blocks(source: &str) -> Vec<Block> {
             }
             Event::End(TagEnd::CodeBlock) => {
                 let body = code.take().unwrap_or_default();
-                out.push(Block::Code(body.trim_end_matches('\n').to_string()));
+                out.push(Block::Code(body.trim_end_matches('\n').to_string().into()));
             }
             Event::Start(Tag::List(_)) => {
                 list = Some(Vec::new());
@@ -93,7 +95,7 @@ pub fn blocks(source: &str) -> Vec<Block> {
                 if let (Some(items), Some(body)) = (&mut list, item.take()) {
                     let body = body.trim().to_string();
                     if !body.is_empty() {
-                        items.push(body);
+                        items.push(body.into());
                     }
                 }
             }
@@ -116,7 +118,7 @@ pub fn blocks(source: &str) -> Vec<Block> {
             Event::Start(Tag::TableCell) => cell.clear(),
             Event::End(TagEnd::TableCell) => {
                 if let Some(line) = &mut row {
-                    line.push(cell.trim().to_string());
+                    line.push(cell.trim().to_string().into());
                 }
                 cell.clear();
             }
