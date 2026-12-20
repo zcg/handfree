@@ -82,7 +82,8 @@ jobs:
           Compress-Archive -Path handfree.exe, LICENSE, LICENSE-FreeHand, NOTICE -DestinationPath $core -Force
           Compress-Archive -Path handfree-gui.exe, LICENSE, LICENSE-FreeHand, NOTICE -DestinationPath $gui -Force
           Remove-Item handfree.exe, handfree-gui.exe
-          "ASSETS=$core $gui" >> $env:GITHUB_ENV
+          # A newline-separated value: `path` in upload-artifact takes one path per line, not a space list.
+          "ASSETS=$core`n$gui" >> $env:GITHUB_ENV
 
       - name: Package (macOS and Linux)
         if: runner.os != 'Windows'
@@ -98,7 +99,13 @@ jobs:
           tar czf "$core" handfree LICENSE LICENSE-FreeHand NOTICE
           tar czf "$gui" handfree-gui LICENSE LICENSE-FreeHand NOTICE
           rm handfree handfree-gui
-          echo "ASSETS=$core $gui" >> "$GITHUB_ENV"
+          # A newline-separated value: `path` in upload-artifact takes one path per line, not a space list.
+          {
+            echo "ASSETS<<__ASSETS__"
+            echo "$core"
+            echo "$gui"
+            echo "__ASSETS__"
+          } >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
