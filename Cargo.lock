@@ -2018,6 +2018,7 @@ dependencies = [
  "base64",
  "crossterm",
  "ctrlc",
+ "embed-resource",
  "fluent-gpui-components",
  "gpui",
  "gpui_platform",

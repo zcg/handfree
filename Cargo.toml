@@ -123,3 +123,6 @@ panic = "unwind"
 # the same mistake panics where it is made (`attempt to subtract with overflow`, with file and line). A terminal
 # that draws a few thousand cells a frame pays nothing for it.
 overflow-checks = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"
