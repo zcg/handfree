@@ -115,6 +115,10 @@ pub(super) enum Bg {
         history: Vec<Value>,
     },
     OpenFailed(String),
+    History {
+        path: PathBuf,
+        records: Vec<Value>,
+    },
     Sessions(Vec<SessionRow>),
     Files(Vec<String>),
     Preview {
@@ -157,6 +161,10 @@ impl AppState {
     }
 
     pub(super) fn load_files(&mut self) {
+        if self.files_loading {
+            return;
+        }
+        self.files_loading = true;
         let cwd = self.cwd.clone();
         self.spawn_bg(move || Bg::Files(project_files(&cwd)));
     }
@@ -216,17 +224,40 @@ impl AppState {
                 self.events = Some(receiver);
                 self.busy = controller.busy();
                 self.controller = Some(controller);
+                self.loading_history = false;
+                self.open_session_path = None;
+                self.sync_hub();
                 self.request_meta();
                 self.request_sessions();
                 self.chat_scroll.scroll_to_bottom();
                 true
             }
             Bg::OpenFailed(error) => {
+                self.loading_history = false;
+                self.open_session_path = None;
                 self.status = format!("Could not open session: {error}");
                 self.messages.push(ChatMessage {
                     role: Role::System,
                     text: self.status.clone(),
                 });
+                true
+            }
+            Bg::History { path, records } => {
+                if self.current.as_deref() != Some(path.as_path()) {
+                    return false;
+                }
+                let rebuilt = history_messages(records);
+                let was_loading = self.loading_history;
+                if !was_loading && self.messages == rebuilt {
+                    return false;
+                }
+                self.messages = rebuilt;
+                self.md_cache.clear();
+                self.loading_history = false;
+                self.open_session_path = None;
+                if !was_loading {
+                    self.chat_scroll.scroll_to_bottom();
+                }
                 true
             }
             Bg::Sessions(mut rows) => {
@@ -248,10 +279,12 @@ impl AppState {
                         status: String::new(),
                     });
                 }
+                let changed = self.sessions != rows;
                 self.sessions = rows;
-                true
+                changed
             }
             Bg::Files(files) => {
+                self.files_loading = false;
                 self.files = files;
                 if self
                     .selected_file

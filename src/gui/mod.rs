@@ -5,6 +5,7 @@
 //! conversation log (streamed from `Controller::listen()`), and a composer box. It is compiled only with
 //! `--features gui`; the default single binary does not link GPUI or the component library.
 mod md;
+mod settings;
 mod workbench;
 
 use crate::control::Controller;
@@ -12,7 +13,7 @@ use crate::session;
 use fluent_gpui_components::{
     ActiveFluentTheme, Backdrop, ButtonStyle, DialogButton, DialogResult, FluentTheme,
     FluentThemeColors, NavItem, NavPaneMode, NavigationView, TextInputEvent, TextInputState,
-    ThemeMode, TypeStyle, UI_FONT_FAMILY, auto_suggest_box, button, card, checkbox, combo_box,
+    ThemeMode, TypeStyle, UI_FONT_FAMILY, auto_suggest_box, button, card, combo_box,
     content_dialog, fluent_text, font_icon, icon_button, navigation_view, progress_bar, rgb_bytes,
     scroll_viewer, text_box, theme_ripple_overlay, title_bar,
 };
@@ -47,14 +48,23 @@ enum Role {
     System,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct ChatMessage {
     role: Role,
     text: String,
 }
 
-/// One row of the sidebar, built off the UI thread from the sessions on disk.
+/// A file attached to the next message: its text goes into the message fenced under its name, a binary or large
+/// file is only referenced by its path, and a large pasted text is kept here instead of flooding the input.
 #[derive(Clone)]
+struct PendingFile {
+    name: String,
+    path: Option<PathBuf>,
+    text: Option<String>,
+}
+
+/// One row of the sidebar, built off the UI thread from the sessions on disk.
+#[derive(Clone, PartialEq)]
 pub(super) struct SessionRow {
     pub path: PathBuf,
     pub title: String,
@@ -171,14 +181,22 @@ pub struct AppState {
     expanded_groups: std::collections::HashSet<String>,
     waiting: Vec<(String, String)>,
     current: Option<PathBuf>,
+    open_session_path: Option<PathBuf>,
+    loading_history: bool,
+    history_refresh_at: Option<std::time::Instant>,
+    history_hashes: std::collections::HashMap<PathBuf, (u64, u64)>,
     controller: Option<Arc<Controller>>,
     events: Option<Receiver<Value>>,
     messages: Vec<ChatMessage>,
+    md_cache: std::collections::HashMap<usize, (String, Vec<md::Block>)>,
+    show_all_messages: bool,
     composer: Entity<TextInputState>,
     search: Entity<TextInputState>,
     search_text: String,
     view: View,
+    settings: settings::SettingsState,
     files: Vec<String>,
+    files_loading: bool,
     files_query: String,
     files_search: Entity<TextInputState>,
     selected_file: Option<String>,
@@ -217,8 +235,12 @@ pub struct AppState {
     effort_options: Vec<String>,
     effort_open: bool,
     pending_images: Vec<(String, Vec<u8>)>,
-    folder_input: Entity<TextInputState>,
-    rename_input: Entity<TextInputState>,
+    pending_files: Vec<PendingFile>,
+    attachment_preview: Option<(String, String)>,
+    slash_open: bool,
+    slash_index: usize,
+    file_suggest_open: bool,
+    file_suggest_index: usize,
     delete_confirm: bool,
     context: String,
     session_title: String,
@@ -234,8 +256,6 @@ impl AppState {
         let cwd = std::env::current_dir().unwrap_or_default();
         let composer = cx.new(|cx| TextInputState::new("", cx));
         let search = cx.new(|cx| TextInputState::new("", cx));
-        let folder_input = cx.new(|cx| TextInputState::new(cwd.display().to_string(), cx));
-        let rename_input = cx.new(|cx| TextInputState::new("", cx));
         let files_search = cx.new(|cx| TextInputState::new("", cx));
         let terminal_input = cx.new(|cx| TextInputState::new("", cx));
         let (model_tx, model_rx) = channel();
@@ -250,14 +270,9 @@ impl AppState {
             cx.notify();
         });
         let composer_subscription =
-            cx.subscribe(&composer, |_, _, _event: &TextInputEvent, cx| cx.notify());
-        let folder_subscription = cx
-            .subscribe(&folder_input, |_, _, _event: &TextInputEvent, cx| {
-                cx.notify()
-            });
-        let rename_subscription = cx
-            .subscribe(&rename_input, |_, _, _event: &TextInputEvent, cx| {
-                cx.notify()
+            cx.subscribe(&composer, |this, _, _event: &TextInputEvent, cx| {
+                this.update_composer_suggestions(cx);
+                cx.notify();
             });
         let files_search_subscription =
             cx.subscribe(&files_search, |this, _, event: &TextInputEvent, cx| {
@@ -277,14 +292,22 @@ impl AppState {
             expanded_groups: std::collections::HashSet::new(),
             waiting: Vec::new(),
             current: None,
+            open_session_path: None,
+            loading_history: false,
+            history_refresh_at: None,
+            history_hashes: std::collections::HashMap::new(),
             controller: None,
             events: None,
             messages: Vec::new(),
+            md_cache: std::collections::HashMap::new(),
+            show_all_messages: false,
             composer,
             search,
             search_text: String::new(),
             view: View::Chat,
+            settings: settings::SettingsState::new(cx),
             files: Vec::new(),
+            files_loading: false,
             files_query: String::new(),
             files_search,
             selected_file: None,
@@ -308,8 +331,6 @@ impl AppState {
             _subscriptions: vec![
                 search_subscription,
                 composer_subscription,
-                folder_subscription,
-                rename_subscription,
                 files_search_subscription,
                 terminal_subscription,
             ],
@@ -330,8 +351,12 @@ impl AppState {
             effort_options: Vec::new(),
             effort_open: false,
             pending_images: Vec::new(),
-            folder_input,
-            rename_input,
+            pending_files: Vec::new(),
+            attachment_preview: None,
+            slash_open: false,
+            slash_index: 0,
+            file_suggest_open: false,
+            file_suggest_index: 0,
             delete_confirm: false,
             context: String::new(),
             session_title: "handfree".into(),
@@ -341,6 +366,7 @@ impl AppState {
             chat_scroll: ScrollHandle::new(),
             terminal_scroll: ScrollHandle::new(),
         };
+        app.sync_hub();
         app.request_sessions();
         if let Some(info) = session::for_cwd(&cwd, false).into_iter().next() {
             app.open_session(&info.path);
@@ -356,7 +382,7 @@ impl AppState {
                     .await;
                 if this
                     .update(cx, |app, cx| {
-                        if app.pump() {
+                        if app.pump(cx) {
                             cx.notify();
                         }
                     })
@@ -405,6 +431,63 @@ impl AppState {
         }
     }
 
+    /// Opens the native folder picker and switches the window to the chosen folder.
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("Use this folder")),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = receiver.await;
+            if let Ok(Ok(Some(paths))) = picked
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.use_folder(path);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Switches to `path`: the newest conversation there opens, or a new one starts in that folder.
+    fn use_folder(&mut self, path: PathBuf) {
+        if !path.is_dir() {
+            self.status = format!("Not a folder: {}", path.display());
+            return;
+        }
+        if let Some(controller) = &self.controller
+            && controller.busy()
+        {
+            controller.interrupt();
+        }
+        self.cwd = path;
+        self.current = None;
+        self.reset_workbench();
+        self.sync_hub();
+        self.request_sessions();
+        self.view = View::Chat;
+        if let Some(info) = session::for_cwd(&self.cwd, false).into_iter().next() {
+            self.open_session(&info.path);
+        } else {
+            self.new_session();
+        }
+        self.status = format!("Folder: {}", self.cwd.display());
+    }
+
+    /// Keeps the embedded workbench hub pointing at this window's folder and open conversation.
+    fn sync_hub(&mut self) {
+        if let Ok(mut cwd) = self.settings.hub.cwd.lock() {
+            *cwd = self.cwd.clone();
+        }
+        if let Ok(mut current) = self.settings.hub.current.lock() {
+            *current = self.controller.clone();
+        }
+    }
+
     /// Opens a session in its own project folder, so Files/Changes/Terminal and new turns use that folder.
     fn open_session_in(&mut self, path: &Path, project: Option<&Path>) {
         if let Some(project) = project.filter(|folder| folder.is_dir())
@@ -413,19 +496,28 @@ impl AppState {
             self.cwd = project.to_path_buf();
             self.reset_workbench();
         }
+        self.sync_hub();
         self.open_session(path);
     }
 
     /// Opens a session: the controller starts the agent (transcript, config, provider) and is built on a
     /// background thread; the history and metadata arrive through `bg_rx` / `meta_rx`.
     fn open_session(&mut self, path: &Path) {
+        // Asking for the session already open is not a reason to restart its controller.
+        if self.current.as_deref() == Some(path) && self.controller.is_some() {
+            return;
+        }
         if let Some(controller) = &self.controller
             && controller.busy()
         {
             controller.interrupt();
         }
         self.current = Some(path.to_path_buf());
+        self.controller = None;
+        self.sync_hub();
         self.messages.clear();
+        self.md_cache.clear();
+        self.show_all_messages = false;
         self.events = None;
         self.controller = None;
         self.busy = false;
@@ -520,19 +612,40 @@ impl AppState {
             .unwrap_or_default();
     }
 
-    fn submit(&mut self, text: String) {
-        let text = text.trim().to_string();
+    fn push_system(&mut self, text: impl Into<String>) {
+        self.messages.push(ChatMessage {
+            role: Role::System,
+            text: text.into(),
+        });
+    }
+
+    fn submit(&mut self, text: String, cx: &mut Context<Self>) {
+        let raw = text.trim().to_string();
         let images = self.pending_images.clone();
-        if text.is_empty() && images.is_empty() {
+        let files = self.pending_files.clone();
+        if raw.is_empty() && images.is_empty() && files.is_empty() {
             return;
         }
+        let mut outgoing = raw.clone();
+        if outgoing.starts_with('/') && !outgoing.starts_with("//") {
+            let rest = &outgoing[1..];
+            let mut split = rest.splitn(2, char::is_whitespace);
+            let name = split.next().unwrap_or("").to_ascii_lowercase();
+            let args = split.next().unwrap_or("").trim().to_string();
+            if self.run_slash_command(&name, &args, cx, &mut outgoing) {
+                return;
+            }
+        }
         let Some(controller) = self.controller.clone() else {
+            self.status = "No session is open.".into();
             return;
         };
+        let composed = self.compose_with_files(&outgoing);
         let mode = if controller.busy() { "queue" } else { "steer" };
-        match controller.send(&text, images, mode) {
+        match controller.send(&composed, images, mode) {
             Ok(_) => {
                 self.pending_images.clear();
+                self.pending_files.clear();
                 self.busy = true;
                 self.status.clear();
                 self.request_meta();
@@ -541,12 +654,407 @@ impl AppState {
             Err(error) => {
                 let text = error.to_string();
                 self.status = text.clone();
-                self.messages.push(ChatMessage {
-                    role: Role::System,
-                    text,
-                });
+                self.push_system(text);
             }
         }
+    }
+
+    /// Built-in slash commands handled by the window itself, with the one-line help shown under "/".
+    pub(super) const GUI_COMMANDS: [(&'static str, &'static str); 17] = [
+        ("new", "start a new conversation in this folder"),
+        ("model", "switch the model"),
+        ("effort", "reasoning effort among those the model takes"),
+        ("status", "what this conversation is doing right now"),
+        ("context", "how much of the model's context is used"),
+        ("rename", "give this session a title"),
+        ("fork", "branch this conversation into a new session"),
+        ("export", "save this conversation as Markdown"),
+        (
+            "undo",
+            "put files back as they were before your last message",
+        ),
+        ("copy", "copy the model's last reply"),
+        ("stop", "stop the running turn"),
+        ("theme", "dark, light or auto"),
+        ("folder", "choose another working folder"),
+        ("mcp", "list MCP servers"),
+        ("skills", "list the skills this folder has"),
+        ("settings", "open these settings"),
+        ("help", "keys and commands"),
+    ];
+    const GUI_COMMAND_NAMES: [&'static str; 17] = [
+        "new", "model", "effort", "status", "context", "rename", "fork", "export", "undo", "copy",
+        "stop", "theme", "folder", "mcp", "skills", "settings", "help",
+    ];
+
+    /// Every slash command the composer offers: the window's own first, then the message commands (built-in
+    /// /init and /review, the person's command files and the folder's skills).
+    pub(super) fn slash_command_items(&self) -> Vec<(String, String, bool)> {
+        let mut items: Vec<(String, String, bool)> = Self::GUI_COMMANDS
+            .iter()
+            .map(|(name, about)| (name.to_string(), about.to_string(), false))
+            .collect();
+        for command in
+            crate::usercommands::available(&self.cwd, self.trusted(), &Self::GUI_COMMAND_NAMES)
+        {
+            items.push((command.name, command.description, true));
+        }
+        items
+    }
+
+    /// Runs a slash command typed into the composer. Returns true when the window handled it (the text is not
+    /// sent); false when `outgoing` holds the prompt to send (a message command such as /review or /init).
+    fn run_slash_command(
+        &mut self,
+        name: &str,
+        args: &str,
+        cx: &mut Context<Self>,
+        outgoing: &mut String,
+    ) -> bool {
+        let reply = |this: &mut Self, text: String| {
+            this.status = String::new();
+            this.push_system(text);
+        };
+        match name {
+            "help" => {
+                let mut lines = vec!["Keys and commands:".to_string()];
+                for (command, about) in Self::GUI_COMMANDS {
+                    lines.push(format!("/{command} — {about}"));
+                }
+                for (command, about, _) in self
+                    .slash_command_items()
+                    .into_iter()
+                    .skip(Self::GUI_COMMANDS.len())
+                {
+                    lines.push(format!("/{command} — {about} (sent to the model)"));
+                }
+                reply(self, lines.join("\n"));
+                true
+            }
+            "new" => {
+                self.new_session();
+                true
+            }
+            "model" => {
+                if args.is_empty() {
+                    reply(
+                        self,
+                        format!(
+                            "Model: {} ({}). Usage: /model <name>",
+                            self.model, self.provider
+                        ),
+                    );
+                } else {
+                    self.apply_model(args);
+                }
+                true
+            }
+            "effort" => {
+                if args.is_empty() {
+                    reply(
+                        self,
+                        format!(
+                            "Reasoning effort: {}. Available: {}",
+                            self.effort,
+                            self.effort_options.join(", ")
+                        ),
+                    );
+                } else {
+                    self.apply_effort(args);
+                }
+                true
+            }
+            "theme" => {
+                let mode = match args.to_ascii_lowercase().as_str() {
+                    "dark" => Some(ThemeMode::Dark),
+                    "light" => Some(ThemeMode::Light),
+                    "auto" | "system" => Some(ThemeMode::System),
+                    _ => None,
+                };
+                match mode {
+                    Some(mode) => {
+                        FluentTheme::set_mode(mode, cx);
+                        let _ =
+                            crate::settings::save_setting("theme", json!(theme_setting_name(mode)));
+                        self.status = format!("Theme: {}", theme_setting_name(mode));
+                    }
+                    None => reply(self, "Usage: /theme dark | light | auto".into()),
+                }
+                true
+            }
+            "status" => {
+                let busy = if self.busy { "working" } else { "idle" };
+                let waiting = if self.waiting.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\nQueued: {}",
+                        self.waiting
+                            .iter()
+                            .map(|(_, text)| truncate_title(text, 40))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    )
+                };
+                reply(
+                    self,
+                    format!(
+                        "{busy} · {}\nModel: {} ({})\nEffort: {}\nContext: {}\nFolder: {}{waiting}",
+                        self.session_title,
+                        self.model,
+                        self.provider,
+                        self.effort,
+                        if self.context.is_empty() {
+                            "-"
+                        } else {
+                            &self.context
+                        },
+                        self.cwd.display()
+                    ),
+                );
+                true
+            }
+            "context" => {
+                reply(
+                    self,
+                    format!(
+                        "Context: {}\nModel: {} · effort {}\nContext window and compaction live under Settings → Context.",
+                        if self.context.is_empty() {
+                            "unknown"
+                        } else {
+                            &self.context
+                        },
+                        self.model,
+                        self.effort
+                    ),
+                );
+                true
+            }
+            "rename" => {
+                if args.is_empty() {
+                    reply(self, "Usage: /rename <title>".into());
+                } else {
+                    self.rename_session(args);
+                }
+                true
+            }
+            "fork" => {
+                self.fork_session();
+                true
+            }
+            "export" => {
+                self.export_markdown();
+                true
+            }
+            "undo" => {
+                self.undo_files();
+                true
+            }
+            "copy" => {
+                if let Some(last) = self
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::Assistant && !message.text.is_empty())
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(last.text.clone()));
+                    self.status = "Copied the last reply.".into();
+                } else {
+                    reply(self, "Nothing to copy yet.".into());
+                }
+                true
+            }
+            "stop" => {
+                self.stop();
+                true
+            }
+            "folder" => {
+                self.choose_folder(cx);
+                true
+            }
+            "mcp" => {
+                let servers = crate::mcp::servers(&self.settings.values);
+                let text = if servers.is_empty() {
+                    "No MCP servers configured. Add one under Settings → MCP servers.".to_string()
+                } else {
+                    servers
+                        .iter()
+                        .map(|(name, spec)| format!("/{name} — {}", crate::mcp::describe(spec)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                reply(self, text);
+                true
+            }
+            "skills" => {
+                let list = crate::skills::skills(&self.cwd, self.trusted());
+                let text = if list.is_empty() {
+                    "No skills found for this folder.".to_string()
+                } else {
+                    list.iter()
+                        .map(|skill| format!("{} — {}", skill.name, skill.description))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                reply(self, text);
+                true
+            }
+            "settings" => {
+                self.open_settings(None, cx);
+                true
+            }
+            _ => {
+                let full = if args.is_empty() {
+                    format!("/{name}")
+                } else {
+                    format!("/{name} {args}")
+                };
+                if let Some(expanded) = crate::usercommands::expand(
+                    &self.cwd,
+                    &full,
+                    self.trusted(),
+                    &Self::GUI_COMMAND_NAMES,
+                ) {
+                    *outgoing = expanded;
+                    return false;
+                }
+                if name.is_empty() || name.contains('/') {
+                    return false;
+                }
+                let message = format!(
+                    "/{name} is not a command here. Type / to see them, or start with a space to send it to the model as it is."
+                );
+                self.status = message.clone();
+                reply(self, message);
+                true
+            }
+        }
+    }
+
+    /// What the composer offers while typing: "/" lists slash commands, "@" lists project files.
+    pub(super) fn update_composer_suggestions(&mut self, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).text().to_string();
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('/')
+            && !trimmed.contains(char::is_whitespace)
+            && !trimmed.contains('\n')
+        {
+            let word = trimmed[1..].to_ascii_lowercase();
+            self.slash_open = true;
+            self.file_suggest_open = false;
+            self.slash_index = self
+                .slash_index
+                .min(self.slash_matches(&word).len().saturating_sub(1));
+        } else if let Some((start, query)) = mention_query(&text) {
+            let _ = start;
+            self.slash_open = false;
+            self.file_suggest_open = true;
+            if self.files.is_empty() && !self.files_loading {
+                self.load_files();
+            }
+            self.file_suggest_index = self
+                .file_suggest_index
+                .min(self.file_matches(&query).len().saturating_sub(1));
+        } else {
+            self.slash_open = false;
+            self.file_suggest_open = false;
+            self.slash_index = 0;
+            self.file_suggest_index = 0;
+        }
+    }
+
+    pub(super) fn slash_matches(&self, word: &str) -> Vec<(String, String, bool)> {
+        self.slash_command_items()
+            .into_iter()
+            .filter(|(name, _, _)| name.to_ascii_lowercase().starts_with(word))
+            .collect()
+    }
+
+    pub(super) fn file_matches(&self, query: &str) -> Vec<String> {
+        let needle = query.to_ascii_lowercase();
+        let mut found: Vec<String> = self
+            .files
+            .iter()
+            .filter(|name| needle.is_empty() || name.to_ascii_lowercase().contains(&needle))
+            .take(40)
+            .cloned()
+            .collect();
+        if found.is_empty() {
+            found = self.files.iter().take(40).cloned().collect();
+        }
+        found
+    }
+
+    /// Accepts the highlighted suggestion: replaces the "/word" or "@query" with the chosen command or path.
+    pub(super) fn accept_suggestion(
+        &mut self,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.slash_open {
+            let word = self
+                .composer
+                .read(cx)
+                .text()
+                .trim_start()
+                .trim_start_matches('/')
+                .to_ascii_lowercase();
+            let matches = self.slash_matches(&word);
+            let Some((name, _, is_message)) =
+                matches.get(index.unwrap_or(self.slash_index)).cloned()
+            else {
+                return false;
+            };
+            let replacement = if is_message {
+                format!("/{name} ")
+            } else {
+                format!("/{name} ")
+            };
+            let _ = replacement;
+            if is_message {
+                self.composer
+                    .update(cx, |state, cx| state.set_text(format!("/{name} "), cx));
+                self.slash_open = false;
+                return true;
+            }
+            self.composer.update(cx, |state, cx| state.clear(cx));
+            self.slash_open = false;
+            self.slash_index = 0;
+            if let Some((command, about)) = Self::GUI_COMMANDS
+                .iter()
+                .find(|(command, _)| *command == name.as_str())
+            {
+                let _ = about;
+                self.run_slash_command(command, "", cx, &mut String::new());
+            } else {
+                self.run_slash_command(&name, "", cx, &mut String::new());
+            }
+            return true;
+        }
+        if self.file_suggest_open {
+            let text = self.composer.read(cx).text().to_string();
+            let Some((start, _)) = mention_query(&text) else {
+                return false;
+            };
+            let matches =
+                self.file_matches(&mention_query(&text).map(|(_, q)| q).unwrap_or_default());
+            let Some(path) = matches
+                .get(index.unwrap_or(self.file_suggest_index))
+                .cloned()
+            else {
+                return false;
+            };
+            let before = &text[..start];
+            let after = &text[start..];
+            let end = after.find(char::is_whitespace).unwrap_or(after.len());
+            let rest = &after[end..];
+            let next = format!("{before}@{path} {rest}");
+            self.composer
+                .update(cx, |state, cx| state.set_text(next, cx));
+            self.file_suggest_open = false;
+            return true;
+        }
+        false
     }
 
     fn stop(&mut self) {
@@ -557,7 +1065,7 @@ impl AppState {
     }
 
     /// Drains controller events into the message list; true when anything changed.
-    fn pump(&mut self) -> bool {
+    fn pump(&mut self, cx: &mut Context<Self>) -> bool {
         let mut events = Vec::new();
         if let Some(receiver) = &self.events {
             while let Ok(event) = receiver.try_recv() {
@@ -592,6 +1100,10 @@ impl AppState {
                 changed = true;
             }
         }
+        while let Ok(message) = self.settings.rx.try_recv() {
+            self.apply_settings_msg(message, cx);
+            changed = true;
+        }
         if self.poll_terminal() {
             changed = true;
         }
@@ -601,10 +1113,71 @@ impl AppState {
         {
             self.request_sessions();
         }
+        if self
+            .history_refresh_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(700))
+        {
+            self.request_history_check();
+        }
         if changed {
             self.chat_scroll.scroll_to_bottom();
         }
         changed
+    }
+
+    /// Another interface (the terminal, the browser) may write to the open conversation: when the journal or the
+    /// transcript changed since the last look, the history is read again off the UI thread and replaces the list.
+    fn request_history_check(&mut self) {
+        self.history_refresh_at = Some(std::time::Instant::now());
+        if self.loading_history {
+            return;
+        }
+        let Some(dir) = self.current.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let stamp = |path: PathBuf| -> Option<(u64, usize)> {
+            let meta = std::fs::metadata(path).ok()?;
+            let modified = meta
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos() as u64;
+            Some((modified, meta.len() as usize))
+        };
+        let current = (
+            stamp(dir.join("log").join("journal.jsonl")),
+            stamp(dir.join("transcript.json")),
+            stamp(dir.join(".state").join("meta.json")),
+        );
+        let known = self.history_hashes.get(&dir).copied();
+        let encoded = (
+            current
+                .0
+                .map(|(m, l)| m ^ (l as u64).rotate_left(17))
+                .unwrap_or(0),
+            current
+                .1
+                .map(|(m, l)| m ^ (l as u64).rotate_left(17))
+                .unwrap_or(0)
+                ^ current
+                    .2
+                    .map(|(m, l)| m ^ (l as u64).rotate_left(17))
+                    .unwrap_or(0),
+        );
+        if known == Some(encoded) {
+            return;
+        }
+        self.history_hashes.insert(dir.clone(), encoded);
+        let path = dir.clone();
+        let sender = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let records = crate::control::history(&dir);
+            let _ = sender.send(workbench::Bg::History { path, records });
+        });
     }
 
     fn apply_model(&mut self, name: &str) {
@@ -672,15 +1245,218 @@ impl AppState {
         });
     }
 
-    fn attach_clipboard_image(&mut self) {
+    /// Opens the native file picker and attaches the chosen files (images, text contents, or path references).
+    fn attach_files(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(SharedString::from("Attach")),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = receiver.await;
+            if let Ok(Ok(Some(paths))) = picked {
+                let _ = this.update(cx, |app, cx| {
+                    for path in paths {
+                        app.add_attachment(path);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Ctrl+V in the composer: an image on the clipboard becomes an attachment, a very large text becomes a
+    /// clickable placeholder instead of flooding the input, anything else is left to the normal paste.
+    fn paste_into_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let composer_focus = self.composer.read(cx).focus_handle(cx);
+        if !composer_focus.is_focused(window) {
+            return false;
+        }
         if let Some(bytes) = crate::platform::read_clipboard_image() {
             let number = self.pending_images.len() + 1;
-            self.pending_images
-                .push((format!("Clipboard {number}.png"), bytes));
-            self.status = format!("{} image(s) attached", self.pending_images.len());
-        } else {
-            self.status = "No image on the clipboard".into();
+            self.attach_image_bytes(format!("Clipboard {number}.png"), bytes);
+            cx.notify();
+            return true;
         }
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+            && text.chars().count() > 2000
+        {
+            self.attach_pasted_text(text);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn attach_image_bytes(&mut self, name: String, bytes: Vec<u8>) {
+        if bytes.len() > 20_000_000 {
+            self.status = format!("{name} is larger than 20 MB and was not attached.");
+            return;
+        }
+        self.pending_images.push((name.clone(), bytes));
+        self.status = format!(
+            "{} attachment(s)",
+            self.pending_images.len() + self.pending_files.len()
+        );
+    }
+
+    fn attach_pasted_text(&mut self, text: String) {
+        let chars = text.chars().count();
+        let name = format!("Pasted text · {chars} chars");
+        self.pending_files.push(PendingFile {
+            name,
+            path: None,
+            text: Some(text),
+        });
+        self.status = format!("Pasted {chars} characters as an attachment; click it to view.");
+    }
+
+    fn add_attachment(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+            match std::fs::read(&path) {
+                Ok(bytes) => self.attach_image_bytes(name, bytes),
+                Err(error) => self.status = format!("Could not read {name}: {error}"),
+            }
+            return;
+        }
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let textish = matches!(
+            ext.as_str(),
+            "txt"
+                | "md"
+                | "markdown"
+                | "rst"
+                | "log"
+                | "csv"
+                | "tsv"
+                | "json"
+                | "jsonl"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "xml"
+                | "html"
+                | "htm"
+                | "css"
+                | "js"
+                | "mjs"
+                | "cjs"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "py"
+                | "rb"
+                | "go"
+                | "rs"
+                | "java"
+                | "kt"
+                | "swift"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "cs"
+                | "php"
+                | "lua"
+                | "r"
+                | "sql"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "ps1"
+                | "bat"
+                | "vue"
+                | "svelte"
+                | "tex"
+                | "diff"
+                | "patch"
+                | "proto"
+                | "gradle"
+                | "cmake"
+        );
+        if textish && size <= 200_000 {
+            if let Ok(bytes) = std::fs::read(&path)
+                && !bytes.contains(&0)
+            {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                self.pending_files.push(PendingFile {
+                    name,
+                    path: Some(path),
+                    text: Some(text),
+                });
+                self.status = format!(
+                    "{} attachment(s)",
+                    self.pending_images.len() + self.pending_files.len()
+                );
+                return;
+            }
+        }
+        self.pending_files.push(PendingFile {
+            name,
+            path: Some(path),
+            text: None,
+        });
+        self.status = format!(
+            "{} attachment(s)",
+            self.pending_images.len() + self.pending_files.len()
+        );
+    }
+
+    /// The text sent to the model: attached text files fenced under their names, other files by their path.
+    fn compose_with_files(&self, text: &str) -> String {
+        let mut blocks: Vec<String> = Vec::new();
+        for file in &self.pending_files {
+            if let Some(content) = &file.text {
+                let longest = content
+                    .match_indices('`')
+                    .map(|(at, _)| content[at..].chars().take_while(|c| *c == '`').count())
+                    .max()
+                    .unwrap_or(0)
+                    .max(2);
+                let fence = "`".repeat(longest + 1);
+                let ext = file
+                    .name
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext.to_ascii_lowercase())
+                    .unwrap_or_default();
+                blocks.push(format!(
+                    "{}:\n{fence}{}\n{}\n{fence}",
+                    file.name,
+                    ext,
+                    content.trim_end_matches('\n')
+                ));
+            } else if let Some(path) = &file.path {
+                let shown = path.display().to_string();
+                if shown.chars().any(char::is_whitespace) {
+                    blocks.push(json!(shown).to_string());
+                } else {
+                    blocks.push(shown);
+                }
+            }
+        }
+        let mut parts: Vec<String> = vec![text.trim().to_string()];
+        parts.extend(blocks);
+        parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     fn export_markdown(&mut self) {
@@ -748,6 +1524,7 @@ impl AppState {
                     self.controller = None;
                     self.events = None;
                     self.current = None;
+                    self.sync_hub();
                     self.messages.clear();
                     self.request_sessions();
                     if let Some(info) = session::for_cwd(&self.cwd, false).into_iter().next() {
@@ -768,38 +1545,6 @@ impl AppState {
             }
         }
         self.delete_confirm = false;
-    }
-
-    fn set_folder(&mut self, raw: &str) {
-        let path = PathBuf::from(raw.trim());
-        if !path.is_dir() {
-            self.status = format!("Not a folder: {}", raw.trim());
-            return;
-        }
-        if let Some(controller) = &self.controller
-            && controller.busy()
-        {
-            controller.interrupt();
-        }
-        self.cwd = path;
-        self.current = None;
-        self.reset_workbench();
-        self.request_sessions();
-        if let Some(info) = session::for_cwd(&self.cwd, false).into_iter().next() {
-            self.open_session(&info.path);
-        } else {
-            self.new_session();
-        }
-        match self.view {
-            View::Files => self.load_files(),
-            View::Changes => self.load_changes(),
-            View::Terminal => {
-                self.ensure_terminal();
-                self.poll_terminal();
-            }
-            _ => {}
-        }
-        self.status = format!("Folder: {}", self.cwd.display());
     }
 
     fn close_streams(&mut self) {
@@ -883,11 +1628,26 @@ impl AppState {
             }
             "tool_end" => {
                 let ok = event["ok"].as_bool().unwrap_or(true);
-                if self.tool_open
-                    && let Some(last) = self.messages.last_mut()
+                let output = event["output"].as_str().unwrap_or_default();
+                if let Some(last) = self
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|message| message.role == Role::Tool)
                 {
-                    last.text
-                        .push_str(if ok { "\n✓ done" } else { "\n✗ failed" });
+                    let first_line = output.lines().next().unwrap_or("");
+                    if !output.trim().is_empty()
+                        && (first_line.is_empty() || !last.text.contains(first_line))
+                    {
+                        if !last.text.ends_with('\n') {
+                            last.text.push('\n');
+                        }
+                        last.text.push_str(output.trim_end());
+                    }
+                    if !last.text.ends_with('\n') {
+                        last.text.push('\n');
+                    }
+                    last.text.push_str(if ok { "✓ done" } else { "✗ failed" });
                 }
                 self.tool_open = false;
             }
@@ -1102,6 +1862,7 @@ impl Render for AppState {
         const NAV_CHANGES: usize = 5002;
         const NAV_TERMINAL: usize = 5003;
         const NAV_SETTINGS: usize = 6000;
+        const NAV_OPEN_FOLDER: usize = 5006;
         const NAV_MORE_BASE: usize = 8000;
 
         let mut nav_items: Vec<NavItem> = Vec::new();
@@ -1234,6 +1995,11 @@ impl Render for AppState {
                 }
             }
         }
+        nav_items.push(NavItem::item(
+            NAV_OPEN_FOLDER,
+            Some("NewFolder"),
+            "Open folder…",
+        ));
         nav_items.push(NavItem::header(5000, "Workspace"));
         nav_items.push(NavItem::item(NAV_FILES, Some("Folder"), "Files"));
         nav_items.push(NavItem::item(NAV_CHANGES, Some("Edit"), "Changes"));
@@ -1438,6 +2204,7 @@ impl Render for AppState {
             .child(context_chip);
 
         let show_welcome = self.messages.is_empty() && self.waiting.is_empty();
+        let pick_folder_view = cx.entity().clone();
         let hero_logo = div()
             .w(px(64.0))
             .h(px(64.0))
@@ -1479,13 +2246,71 @@ impl Render for AppState {
                             .color(accent),
                     )
                     .child(
-                        fluent_text(format!("Working in  {}", self.cwd.display()))
-                            .size(12.0)
-                            .secondary(),
+                        div()
+                            .id("handfree-welcome-folder")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(divider)
+                            .child(font_icon("Folder").size(13.0).color(text_secondary))
+                            .child(
+                                fluent_text(format!("Working in  {}", self.cwd.display()))
+                                    .size(12.0)
+                                    .color(text_secondary),
+                            )
+                            .child(font_icon("ChevronDown").size(11.0).color(text_tertiary))
+                            .on_click(move |_, _, cx| {
+                                pick_folder_view.update(cx, |app, cx| {
+                                    app.choose_folder(cx);
+                                    cx.notify();
+                                });
+                            }),
                     ),
             );
         }
+        // Markdown is parsed once per message text; streaming only reparses the one message that changed.
+        let message_total = self.messages.len();
+        self.md_cache.retain(|index, _| *index < message_total);
         for (index, message) in self.messages.iter().enumerate() {
+            if message.role == Role::Assistant {
+                let stale = self
+                    .md_cache
+                    .get(&index)
+                    .is_none_or(|(cached, _)| cached != &message.text);
+                if stale {
+                    self.md_cache
+                        .insert(index, (message.text.clone(), md::blocks(&message.text)));
+                }
+            }
+        }
+        const MESSAGE_WINDOW: usize = 120;
+        let start_index = if self.show_all_messages {
+            0
+        } else {
+            message_total.saturating_sub(MESSAGE_WINDOW)
+        };
+        if start_index > 0 {
+            let earlier_view = cx.entity().clone();
+            list = list.child(
+                button(
+                    "handfree-show-earlier",
+                    format!("Show {start_index} earlier messages"),
+                )
+                .subtle()
+                .on_click(move |_, cx| {
+                    earlier_view.update(cx, |app, cx| {
+                        app.show_all_messages = true;
+                        cx.notify();
+                    });
+                }),
+            );
+        }
+        for (offset, message) in self.messages[start_index..].iter().enumerate() {
+            let index = start_index + offset;
             match message.role {
                 Role::User => {
                     list = list.child(
@@ -1520,7 +2345,14 @@ impl Render for AppState {
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
-                            .children(render_markdown(&message.text, text_primary, colors)),
+                            .children(render_blocks(
+                                self.md_cache
+                                    .get(&index)
+                                    .map(|(_, blocks)| blocks.as_slice())
+                                    .unwrap_or(&[]),
+                                text_primary,
+                                colors,
+                            )),
                     );
                     if !message.text.is_empty() {
                         body = body.child(div().flex().child(copy));
@@ -1685,8 +2517,14 @@ impl Render for AppState {
             .full_width()
             .on_submit(move |text, _, cx| {
                 send_state.update(cx, |app, cx| {
-                    app.submit(text);
-                    send_input.update(cx, |input, cx| input.clear(cx));
+                    if app.slash_open && !text.contains(char::is_whitespace) {
+                        app.accept_suggestion(None, cx);
+                    } else if app.file_suggest_open {
+                        app.accept_suggestion(None, cx);
+                    } else {
+                        app.submit(text, cx);
+                        send_input.update(cx, |input, cx| input.clear(cx));
+                    }
                     cx.notify();
                 });
             });
@@ -1698,8 +2536,14 @@ impl Render for AppState {
             .on_click(move |_, cx| {
                 let text = click_state.read(cx).composer.read(cx).text().to_string();
                 click_state.update(cx, |app, cx| {
-                    app.submit(text);
-                    click_input.update(cx, |input, cx| input.clear(cx));
+                    if app.slash_open && !text.contains(char::is_whitespace) {
+                        app.accept_suggestion(None, cx);
+                    } else if app.file_suggest_open {
+                        app.accept_suggestion(None, cx);
+                    } else {
+                        app.submit(text, cx);
+                        click_input.update(cx, |input, cx| input.clear(cx));
+                    }
                     cx.notify();
                 });
             });
@@ -1708,7 +2552,7 @@ impl Render for AppState {
             .style(ButtonStyle::Subtle)
             .on_click(move |_, cx| {
                 attach_view.update(cx, |app, cx| {
-                    app.attach_clipboard_image();
+                    app.attach_files(cx);
                     cx.notify();
                 });
             });
@@ -1727,6 +2571,230 @@ impl Render for AppState {
             actions = actions.child(stop_button);
         }
         actions = actions.child(send_button);
+        // ---- attachments: image thumbnails, text/large-paste chips that open a preview, file path chips ----
+        let mut attachment_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0));
+        for (index, (name, _bytes)) in self.pending_images.iter().enumerate() {
+            let view_remove = cx.entity().clone();
+            attachment_row = attachment_row.child(
+                div()
+                    .id(("attach-image", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(divider)
+                    .bg(colors.ctrl_fill_secondary)
+                    .child(font_icon("Attach").size(12.0).color(text_secondary))
+                    .child(
+                        fluent_text(truncate_title(name, 30))
+                            .size(12.0)
+                            .color(text_primary),
+                    )
+                    .child(
+                        div()
+                            .id(("attach-image-remove", index))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(4.0))
+                            .child(font_icon("Cancel").size(10.0).color(text_tertiary))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                view_remove.update(cx, |app, cx| {
+                                    if index < app.pending_images.len() {
+                                        app.pending_images.remove(index);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            );
+        }
+        for (index, file) in self.pending_files.iter().enumerate() {
+            let view_remove = cx.entity().clone();
+            let view_preview = cx.entity().clone();
+            let label = truncate_title(&file.name, 38);
+            let has_text = file.text.is_some();
+            let preview_name = file.name.clone();
+            let preview_body = file
+                .text
+                .clone()
+                .or_else(|| file.path.as_ref().map(|path| path.display().to_string()))
+                .unwrap_or_default();
+            attachment_row = attachment_row.child(
+                div()
+                    .id(("attach-file", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(divider)
+                    .bg(colors.ctrl_fill_secondary)
+                    .child(font_icon("OpenFile").size(12.0).color(text_secondary))
+                    .child(fluent_text(label).size(12.0).color(text_primary))
+                    .child(
+                        fluent_text(if has_text { "contents" } else { "path" })
+                            .size(10.0)
+                            .secondary(),
+                    )
+                    .child(
+                        div()
+                            .id(("attach-file-remove", index))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(4.0))
+                            .child(font_icon("Cancel").size(10.0).color(text_tertiary))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                view_remove.update(cx, |app, cx| {
+                                    if index < app.pending_files.len() {
+                                        app.pending_files.remove(index);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .on_click(move |_, _, cx| {
+                        view_preview.update(cx, |app, cx| {
+                            app.attachment_preview =
+                                Some((preview_name.clone(), preview_body.clone()));
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        let attachment_row = if self.pending_images.is_empty() && self.pending_files.is_empty() {
+            div()
+        } else {
+            attachment_row
+        };
+
+        // ---- suggestions above the composer: slash commands and @project files ----
+        let mut suggestion_list = div()
+            .w_full()
+            .max_w(px(920.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(divider)
+            .bg(card_bg)
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        let mut show_suggestions = false;
+        if self.slash_open {
+            let word = self
+                .composer
+                .read(cx)
+                .text()
+                .trim_start()
+                .trim_start_matches('/')
+                .to_ascii_lowercase();
+            let matches = self.slash_matches(&word);
+            for (index, (name, about, is_message)) in matches.iter().take(8).enumerate() {
+                let view = cx.entity().clone();
+                let active = index == self.slash_index;
+                suggestion_list = suggestion_list.child(
+                    div()
+                        .id(("slash-suggest", index))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            colors.ctrl_fill_secondary
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .child(
+                            div()
+                                .w(px(140.0))
+                                .flex_shrink_0()
+                                .text_size(px(13.0))
+                                .font_family("Consolas")
+                                .text_color(text_primary)
+                                .child(SharedString::from(format!("/{name}"))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .text_color(text_secondary)
+                                .child(SharedString::from(truncate_title(about, 80))),
+                        )
+                        .child(
+                            fluent_text(if *is_message { "message" } else { "command" })
+                                .size(10.0)
+                                .color(text_tertiary),
+                        )
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |app, cx| {
+                                app.accept_suggestion(Some(index), cx);
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            show_suggestions = !matches.is_empty();
+        } else if self.file_suggest_open {
+            let text = self.composer.read(cx).text().to_string();
+            let query = mention_query(&text).map(|(_, q)| q).unwrap_or_default();
+            let matches = self.file_matches(&query);
+            for (index, path) in matches.iter().take(8).enumerate() {
+                let view = cx.entity().clone();
+                let active = index == self.file_suggest_index;
+                suggestion_list = suggestion_list.child(
+                    div()
+                        .id(("file-suggest", index))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            colors.ctrl_fill_secondary
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .child(font_icon("OpenFile").size(12.0).color(text_tertiary))
+                        .child(
+                            fluent_text(truncate_title(path, 90))
+                                .size(12.0)
+                                .color(text_primary),
+                        )
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |app, cx| {
+                                app.accept_suggestion(Some(index), cx);
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            show_suggestions = !matches.is_empty();
+        }
+
         let composer_card = div()
             .w_full()
             .bg(card_bg)
@@ -1757,18 +2825,6 @@ impl Render for AppState {
             .flex()
             .flex_col()
             .gap(px(8.0));
-        if !self.pending_images.is_empty() {
-            let names: Vec<String> = self
-                .pending_images
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect();
-            composer_children = composer_children.child(
-                fluent_text(format!("Attached: {}", names.join(", ")))
-                    .size(12.0)
-                    .secondary(),
-            );
-        }
         if !self.status.is_empty() {
             let lowered = self.status.to_lowercase();
             let is_error = lowered.contains("could not")
@@ -1785,11 +2841,17 @@ impl Render for AppState {
                     },
                 ));
         }
-        let composer_children = composer_children.child(composer_card).child(
-            fluent_text("Enter to send  ·  Ctrl+Enter to queue  ·  Shift+Enter for a new line")
-                .size(11.0)
-                .secondary(),
-        );
+        if show_suggestions {
+            composer_children = composer_children.child(suggestion_list);
+        }
+        let composer_children = composer_children
+            .child(attachment_row)
+            .child(composer_card)
+            .child(
+                fluent_text("Enter to send  ·  Ctrl+Enter to queue  ·  Shift+Enter for a new line")
+                    .size(11.0)
+                    .secondary(),
+            );
         let composer_dock = div()
             .w_full()
             .flex()
@@ -1870,6 +2932,8 @@ impl Render for AppState {
                         if !app.expanded_groups.remove(&key) {
                             app.expanded_groups.insert(key);
                         }
+                    } else if idx == NAV_OPEN_FOLDER {
+                        app.choose_folder(cx);
                     } else if idx == NAV_FILES {
                         app.view = View::Files;
                         app.load_files();
@@ -1881,11 +2945,79 @@ impl Render for AppState {
                         app.ensure_terminal();
                         app.poll_terminal();
                     } else if idx == NAV_SETTINGS {
-                        app.view = View::Settings;
+                        app.open_settings(None, cx);
                     }
                     cx.notify();
                 });
             });
+
+        let preview_overlay: AnyElement = if let Some((name, body)) = &self.attachment_preview {
+            let view = cx.entity().clone();
+            let shown = truncate_body(body, 60_000);
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(760.0))
+                        .max_h(px(620.0))
+                        .rounded(px(12.0))
+                        .border_1()
+                        .border_color(divider)
+                        .bg(card_bg)
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .px(px(16.0))
+                                .py(px(10.0))
+                                .border_b_1()
+                                .border_color(divider)
+                                .child(
+                                    fluent_text(truncate_title(name, 70))
+                                        .style(TypeStyle::BodyStrong)
+                                        .size(14.0)
+                                        .color(text_primary),
+                                )
+                                .child(
+                                    button("attachment-preview-close", "Close")
+                                        .subtle()
+                                        .on_click(move |_, cx| {
+                                            view.update(cx, |app, cx| {
+                                                app.attachment_preview = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            scroll_viewer("attachment-preview-scroll").flex_1().child(
+                                div()
+                                    .w_full()
+                                    .p(px(16.0))
+                                    .font_family("Consolas")
+                                    .text_size(px(12.0))
+                                    .text_color(text_primary)
+                                    .whitespace_normal()
+                                    .child(SharedString::from(shown)),
+                            ),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
         let delete_dialog_state = cx.entity().clone();
         let delete_dialog = content_dialog("handfree-delete-dialog", "Delete session?")
@@ -1922,6 +3054,7 @@ impl Render for AppState {
             .flex_col()
             .child(tb)
             .child(div().flex_1().w_full().overflow_hidden().child(shell))
+            .child(preview_overlay)
             .child(delete_dialog)
             .child(theme_ripple_overlay())
     }
@@ -1939,325 +3072,24 @@ fn truncate_title(text: &str, max_chars: usize) -> String {
     out
 }
 
-impl AppState {
-    /// The Fluent Settings page, following the gallery's Settings page: app theme, accent colour, backdrop
-    /// material, navigation mode, Fluent motion and an About card. Changes apply live through `FluentTheme`.
-    fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.fluent_theme().clone();
-        let mode_index = match theme.mode {
-            ThemeMode::System => 0,
-            ThemeMode::Light => 1,
-            ThemeMode::Dark => 2,
-        };
-        let backdrop_index = theme.backdrop.index();
-
-        let view_mode = cx.entity().clone();
-        let view_mode_sel = cx.entity().clone();
-        let view_backdrop = cx.entity().clone();
-        let view_backdrop_sel = cx.entity().clone();
-        let view_anim = cx.entity().clone();
-
-        let accents = accent_choices();
-        let mut accent_row = div().flex().flex_wrap().gap(px(8.0));
-        for (idx, (name, color)) in accents.into_iter().enumerate() {
-            let view = cx.entity().clone();
-            accent_row = accent_row.child(
-                button(format!("handfree-accent-{idx}"), name)
-                    .style(if theme.custom_accent == color {
-                        ButtonStyle::Accent
-                    } else {
-                        ButtonStyle::Default
-                    })
-                    .on_click(move |_, cx| {
-                        FluentTheme::set_accent(color, cx);
-                        let _ = crate::settings::save_setting("gui_accent", json!(idx));
-                        view.update(cx, |_, cx| cx.notify());
-                    }),
-            );
-        }
-        let theme_card = card()
-            .child(
-                fluent_text("App theme")
-                    .style(TypeStyle::BodyStrong)
-                    .size(15.0),
-            )
-            .child(
-                fluent_text(format!(
-                    "Current resolved appearance: {}",
-                    if theme.is_dark() { "Dark" } else { "Light" }
-                ))
-                .size(13.0)
-                .secondary(),
-            )
-            .child(
-                combo_box(
-                    "handfree-theme-mode",
-                    ["Use system setting", "Light", "Dark"],
-                )
-                .width(220.0)
-                .selected(Some(mode_index))
-                .open(self.theme_open)
-                .on_toggle(move |open, _, cx| {
-                    view_mode.update(cx, |app, cx| {
-                        app.theme_open = open;
-                        if open {
-                            app.backdrop_open = false;
-                        }
-                        cx.notify();
-                    });
-                })
-                .on_select(move |index, window, cx| {
-                    let mode = match index {
-                        1 => ThemeMode::Light,
-                        2 => ThemeMode::Dark,
-                        _ => ThemeMode::System,
-                    };
-                    let origin = window.mouse_position();
-                    FluentTheme::set_mode_with_ripple(mode, origin, window, cx);
-                    let _ = crate::settings::save_setting("theme", json!(theme_setting_name(mode)));
-                    view_mode_sel.update(cx, |app, cx| {
-                        app.theme_open = false;
-                        cx.notify();
-                    });
-                }),
-            );
-
-        let accent_card = card()
-            .child(
-                fluent_text("Accent color")
-                    .style(TypeStyle::BodyStrong)
-                    .size(15.0),
-            )
-            .child(accent_row);
-        let backdrop_card = card()
-            .child(
-                fluent_text("Window backdrop material")
-                    .style(TypeStyle::BodyStrong)
-                    .size(15.0),
-            )
-            .child(
-                combo_box(
-                    "handfree-backdrop",
-                    [
-                        "None (Solid)",
-                        "Mica",
-                        "Mica Alt",
-                        "Acrylic",
-                        "Acrylic Thin",
-                    ],
-                )
-                .width(220.0)
-                .selected(Some(backdrop_index))
-                .open(self.backdrop_open)
-                .on_toggle(move |open, _, cx| {
-                    view_backdrop.update(cx, |app, cx| {
-                        app.backdrop_open = open;
-                        if open {
-                            app.theme_open = false;
-                        }
-                        cx.notify();
-                    });
-                })
-                .on_select(move |index, window, cx| {
-                    FluentTheme::set_backdrop(Backdrop::from_index(index), window, cx);
-                    let _ = crate::settings::save_setting("gui_backdrop", json!(index));
-                    view_backdrop_sel.update(cx, |app, cx| {
-                        app.backdrop_open = false;
-                        cx.notify();
-                    });
-                }),
-            );
-        let motion_card = card()
-            .child(
-                fluent_text("Appearance & motion")
-                    .style(TypeStyle::BodyStrong)
-                    .size(15.0),
-            )
-            .child(
-                div().flex().flex_wrap().gap(px(20.0)).child(
-                    checkbox("handfree-motion", "Enable Fluent motion")
-                        .checked(theme.animations_enabled)
-                        .on_change(move |value, _, cx| {
-                            FluentTheme::set_animations_enabled(value, cx);
-                            let _ = crate::settings::save_setting("gui_motion", json!(value));
-                            view_anim.update(cx, |_, cx| cx.notify());
-                        }),
-                ),
-            );
-        let rename_apply_view = cx.entity().clone();
-        let rename_input_entity = self.rename_input.clone();
-        let rename_apply = button("handfree-rename-apply", "Rename").on_click(move |_, cx| {
-            let title = rename_input_entity.read(cx).text().to_string();
-            rename_apply_view.update(cx, |app, cx| {
-                app.rename_session(&title);
-                app.rename_input.update(cx, |input, cx| input.clear(cx));
-                cx.notify();
-            });
-        });
-        let fork_view = cx.entity().clone();
-        let fork_button = button("handfree-fork", "Fork session").on_click(move |_, cx| {
-            fork_view.update(cx, |app, cx| {
-                app.fork_session();
-                cx.notify();
-            });
-        });
-        let undo_view = cx.entity().clone();
-        let undo_button =
-            button("handfree-undo-files", "Undo file changes").on_click(move |_, cx| {
-                undo_view.update(cx, |app, cx| {
-                    app.undo_files();
-                    cx.notify();
-                });
-            });
-        let export_view = cx.entity().clone();
-        let export_button =
-            button("handfree-export-markdown", "Export Markdown").on_click(move |_, cx| {
-                export_view.update(cx, |app, cx| {
-                    app.export_markdown();
-                    cx.notify();
-                });
-            });
-        let delete_view = cx.entity().clone();
-        let delete_button =
-            button("handfree-delete-session", "Delete session").on_click(move |_, cx| {
-                delete_view.update(cx, |app, cx| {
-                    app.delete_confirm = true;
-                    cx.notify();
-                });
-            });
-        let session_actions_card = card()
-            .child(
-                fluent_text("Session")
-                    .style(TypeStyle::BodyStrong)
-                    .size(15.0),
-            )
-            .child(
-                fluent_text(format!(
-                    "{} — files are shared with the terminal and browser page.",
-                    if self.session_title.trim().is_empty() {
-                        "Current session"
-                    } else {
-                        self.session_title.as_str()
-                    }
-                ))
-                .size(13.0)
-                .secondary(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div().w(px(280.0)).child(
-                            text_box("handfree-rename", self.rename_input.clone())
-                                .placeholder("New session title")
-                                .full_width(),
-                        ),
-                    )
-                    .child(rename_apply)
-                    .child(fork_button)
-                    .child(undo_button)
-                    .child(export_button)
-                    .child(delete_button),
-            );
-        let folder_view = cx.entity().clone();
-        let folder_input_entity = self.folder_input.clone();
-        let folder_card = card()
-            .child(
-                fluent_text("Working folder")
-                    .style(TypeStyle::BodyStrong)
-                    .size(15.0),
-            )
-            .child(
-                fluent_text(format!(
-                    "Current: {} — sessions below are listed from this folder.",
-                    self.cwd.display()
-                ))
-                .size(13.0)
-                .secondary(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap(px(8.0))
-                    .child(
-                        div().w(px(360.0)).child(
-                            text_box("handfree-folder", self.folder_input.clone())
-                                .placeholder("Project folder path")
-                                .full_width(),
-                        ),
-                    )
-                    .child(button("handfree-folder-apply", "Open folder").on_click(
-                        move |_, cx| {
-                            let path = folder_input_entity.read(cx).text().to_string();
-                            folder_view.update(cx, |app, cx| {
-                                app.set_folder(&path);
-                                cx.notify();
-                            });
-                        },
-                    )),
-            );
-        let about_card = card()
-            .child(fluent_text("About").style(TypeStyle::BodyStrong).size(15.0))
-            .child(
-                fluent_text(format!(
-                    "handfree {} — Rust port of Microsoft FreeHand, with Fluent Design components on GPUI (gpui-fast).",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .size(13.0)
-                .secondary(),
-            );
-        let page = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .p(px(28.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(fluent_text("Settings").style(TypeStyle::Title).size(28.0))
-                    .child(
-                        fluent_text(
-                            "Appearance, navigation shell, and session files shared with the terminal and page.",
-                        )
-                        .size(13.0)
-                        .secondary(),
-                    ),
-            )
-            .child(theme_card)
-            .child(accent_card)
-            .child(backdrop_card)
-            .child(motion_card)
-            .child(session_actions_card)
-            .child(folder_card)
-            .child(about_card);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .h_full()
-            .min_h_0()
-            .overflow_hidden()
-            .child(
-                scroll_viewer("handfree-settings-scroll")
-                    .flex_1()
-                    .child(page),
-            )
-            .into_any_element()
+fn truncate_body(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
     }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push_str(
+        "
+… (truncated)",
+    );
+    out
 }
 
 /// Display blocks of a Markdown reply as Fluent text/card elements: code blocks get a tinted rounded panel,
 /// quotes an accent bar, tables a tinted grid of text rows.
-fn render_markdown(source: &str, ink: Hsla, colors: &FluentThemeColors) -> Vec<AnyElement> {
-    md::blocks(source)
-        .into_iter()
+fn render_blocks(blocks: &[md::Block], ink: Hsla, colors: &FluentThemeColors) -> Vec<AnyElement> {
+    blocks
+        .iter()
+        .cloned()
         .map(|block| match block {
             md::Block::Heading(level, text) => div()
                 .w_full()
@@ -2418,7 +3250,7 @@ pub fn run() -> i32 {
             let focus = app.read(cx).composer.focus_handle(cx);
             window.focus(&focus, cx);
             let keys = app.downgrade();
-            cx.observe_keystrokes(move |event, window, cx| {
+            cx.intercept_keystrokes(move |event, window, cx| {
                 let key = &event.keystroke;
                 let ctrl = key.modifiers.control || key.modifiers.platform;
                 if !ctrl || key.modifiers.alt {
@@ -2431,14 +3263,107 @@ pub fn run() -> i32 {
                             app.new_session();
                             cx.notify();
                         });
+                        cx.stop_propagation();
                     }
                 } else if key.key.eq_ignore_ascii_case("k") {
                     if let Some(app) = keys.upgrade() {
                         let focus = app.read(cx).search.focus_handle(cx);
                         window.focus(&focus, cx);
+                        cx.stop_propagation();
                     }
                 } else if key.key.eq_ignore_ascii_case("b") {
                     NavigationView::toggle_pane("handfree-nav", window, cx);
+                    cx.stop_propagation();
+                } else if key.key == "," {
+                    if let Some(app) = keys.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.open_settings(None, cx);
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                    }
+                } else if key.key.eq_ignore_ascii_case("v")
+                    && let Some(app) = keys.upgrade()
+                {
+                    let handled = app.update(cx, |app, cx| app.paste_into_composer(window, cx));
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .detach();
+            let keys = app.downgrade();
+            cx.observe_keystrokes(move |event, _window, cx| {
+                let key = &event.keystroke;
+                if key.modifiers.control || key.modifiers.alt || key.modifiers.platform {
+                    return;
+                }
+                let Some(app) = keys.upgrade() else {
+                    return;
+                };
+                match key.key.as_str() {
+                    "up" => {
+                        app.update(cx, |app, cx| {
+                            if app.slash_open {
+                                app.slash_index = app.slash_index.saturating_sub(1);
+                                cx.notify();
+                            } else if app.file_suggest_open {
+                                app.file_suggest_index = app.file_suggest_index.saturating_sub(1);
+                                cx.notify();
+                            }
+                        });
+                    }
+                    "down" => {
+                        app.update(cx, |app, cx| {
+                            if app.slash_open {
+                                let word = app
+                                    .composer
+                                    .read(cx)
+                                    .text()
+                                    .trim_start()
+                                    .trim_start_matches('/')
+                                    .to_ascii_lowercase();
+                                let count = app.slash_matches(&word).len();
+                                if count > 0 {
+                                    app.slash_index = (app.slash_index + 1).min(count - 1);
+                                }
+                                cx.notify();
+                            } else if app.file_suggest_open {
+                                let text = app.composer.read(cx).text().to_string();
+                                let query =
+                                    mention_query(&text).map(|(_, q)| q).unwrap_or_default();
+                                let count = app.file_matches(&query).len();
+                                if count > 0 {
+                                    app.file_suggest_index =
+                                        (app.file_suggest_index + 1).min(count - 1);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
+                    "tab" => {
+                        app.update(cx, |app, cx| {
+                            if app.accept_suggestion(None, cx) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                    "escape" => {
+                        app.update(cx, |app, cx| {
+                            if app.slash_open || app.file_suggest_open {
+                                app.slash_open = false;
+                                app.file_suggest_open = false;
+                                cx.notify();
+                            } else if app.attachment_preview.is_some() {
+                                app.attachment_preview = None;
+                                cx.notify();
+                            } else if app.busy {
+                                app.stop();
+                                cx.notify();
+                            }
+                        });
+                    }
+                    _ => {}
                 }
             })
             .detach();
@@ -2455,6 +3380,25 @@ pub fn run() -> i32 {
         cx.activate(true);
     });
     0
+}
+
+/// The active "@query" mention at the end of the composer text: byte offset where "@" starts, and the query.
+fn mention_query(text: &str) -> Option<(usize, String)> {
+    let bytes = text.as_bytes();
+    let mut at = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'@' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
+            at = Some(index);
+        }
+        index += 1;
+    }
+    let start = at?;
+    let query = &text[start + 1..];
+    if query.contains(char::is_whitespace) || query.contains('@') {
+        return None;
+    }
+    Some((start, query.to_string()))
 }
 
 #[cfg(test)]
@@ -2477,6 +3421,35 @@ mod tests {
         assert!(messages[1].role == Role::Thought && messages[1].text == "thinking");
         assert!(messages[2].role == Role::Assistant && messages[2].text == "hi");
         assert!(messages[3].role == Role::Tool && messages[3].text == "$ ls");
+    }
+
+    #[test]
+    fn mention_query_finds_the_active_at_mention() {
+        assert_eq!(mention_query("@src"), Some((0, "src".to_string())));
+        assert_eq!(
+            mention_query("look at @src/lib"),
+            Some((8, "src/lib".to_string()))
+        );
+        assert_eq!(mention_query("mail a@b"), None);
+        assert_eq!(mention_query("@src done"), None);
+    }
+
+    #[test]
+    fn truncate_title_keeps_single_lines() {
+        assert_eq!(
+            truncate_title(
+                "a
+b", 10
+            ),
+            "a b"
+        );
+        assert!(truncate_title("abcdefghij", 5).ends_with('…'));
+    }
+
+    #[test]
+    fn civil_dates_match_unix_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
     }
 
     #[test]
