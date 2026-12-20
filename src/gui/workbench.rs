@@ -309,6 +309,7 @@ impl AppState {
                     }
                 }
                 self.file_dirs = dirs.into_iter().collect();
+                self.files_lower = files.iter().map(|file| file.to_ascii_lowercase()).collect();
                 self.files = files;
                 if self
                     .selected_file

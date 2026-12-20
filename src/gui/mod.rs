@@ -189,7 +189,7 @@ pub struct AppState {
     events: Option<Receiver<Value>>,
     messages: Vec<ChatMessage>,
     md_cache: std::collections::HashMap<usize, Vec<md::Block>>,
-    show_all_messages: bool,
+    message_limit: usize,
     composer: Entity<TextInputState>,
     search: Entity<TextInputState>,
     search_text: String,
@@ -197,6 +197,7 @@ pub struct AppState {
     activity_tab: usize,
     settings: settings::SettingsState,
     files: Vec<String>,
+    files_lower: Vec<String>,
     file_dirs: Vec<String>,
     files_loading: bool,
     files_query: String,
@@ -307,7 +308,7 @@ impl AppState {
             events: None,
             messages: Vec::new(),
             md_cache: std::collections::HashMap::new(),
-            show_all_messages: false,
+            message_limit: 80,
             composer,
             search,
             search_text: String::new(),
@@ -315,6 +316,7 @@ impl AppState {
             activity_tab: 0,
             settings: settings::SettingsState::new(cx),
             files: Vec::new(),
+            files_lower: Vec::new(),
             file_dirs: Vec::new(),
             files_loading: false,
             files_query: String::new(),
@@ -564,7 +566,7 @@ impl AppState {
         self.sync_hub();
         self.messages.clear();
         self.md_cache.clear();
-        self.show_all_messages = false;
+        self.message_limit = 80;
         self.events = None;
         self.controller = None;
         self.busy = false;
@@ -1025,36 +1027,44 @@ impl AppState {
 
     pub(super) fn file_matches(&self, query: &str) -> Vec<String> {
         let needle = query.to_ascii_lowercase();
-        let mut dirs: Vec<String> = self
+        let mut out: Vec<String> = self
             .file_dirs
             .iter()
             .filter(|dir| needle.is_empty() || dir.to_ascii_lowercase().contains(&needle))
             .take(30)
             .cloned()
             .collect();
-        let mut files: Vec<&String> = self
-            .files
-            .iter()
-            .filter(|name| needle.is_empty() || name.to_ascii_lowercase().contains(&needle))
-            .collect();
-        files.sort_by_key(|name| {
-            let lower = name.to_ascii_lowercase();
-            let base = lower.rsplit('/').next().unwrap_or(&lower).to_string();
-            let rank = if base.starts_with(&needle) {
+        let empty = needle.is_empty();
+        let mut matched: Vec<(u8, usize, usize)> = Vec::new();
+        for (index, lower) in self.files_lower.iter().enumerate() {
+            if !empty && !lower.contains(&needle) {
+                continue;
+            }
+            let rank = if empty {
                 0u8
-            } else if lower.starts_with(&needle) {
-                1
             } else {
-                2
+                let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+                if base.starts_with(&needle) {
+                    0
+                } else if lower.starts_with(&needle) {
+                    1
+                } else {
+                    2
+                }
             };
-            (rank, lower.len())
-        });
-        dirs.extend(files.into_iter().take(50).cloned());
-        if dirs.is_empty() && needle.is_empty() {
-            dirs.extend(self.files.iter().take(40).cloned());
+            matched.push((rank, lower.len(), index));
+            if matched.len() >= 400 && empty {
+                break;
+            }
         }
-        dirs.truncate(80);
-        dirs
+        matched.sort_unstable_by_key(|(rank, len, _)| (*rank, *len));
+        for (_, _, index) in matched.into_iter().take(50) {
+            if let Some(file) = self.files.get(index) {
+                out.push(file.clone());
+            }
+        }
+        out.truncate(80);
+        out
     }
 
     /// Accepts the highlighted suggestion: replaces the "/word" or "@query" with the chosen command or path.
@@ -1188,7 +1198,7 @@ impl AppState {
         }
         if self
             .history_refresh_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(350))
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(1000))
         {
             self.request_history_check();
         }
@@ -2409,12 +2419,7 @@ impl Render for AppState {
         // Markdown is parsed once per finished assistant message; the message still streaming is drawn as plain
         // text until the next event closes it, so a token never reparses the whole reply.
         let message_total = self.messages.len();
-        const MESSAGE_WINDOW: usize = 120;
-        let start_index = if self.show_all_messages {
-            0
-        } else {
-            message_total.saturating_sub(MESSAGE_WINDOW)
-        };
+        let start_index = message_total.saturating_sub(self.message_limit.max(20));
         // Only the messages on screen keep parsed blocks; older ones are dropped so memory stays bounded.
         self.md_cache
             .retain(|index, _| *index >= start_index && *index < message_total);
@@ -2438,7 +2443,12 @@ impl Render for AppState {
                 .subtle()
                 .on_click(move |_, cx| {
                     earlier_view.update(cx, |app, cx| {
-                        app.show_all_messages = true;
+                        let total = app.messages.len();
+                        app.message_limit = if app.message_limit >= total {
+                            total + 80
+                        } else {
+                            app.message_limit + 80
+                        };
                         cx.notify();
                     });
                 }),
