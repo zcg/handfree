@@ -495,6 +495,7 @@ impl AppState {
         {
             controller.interrupt();
         }
+        self.release_controller();
         match session::create(&self.cwd, true, &Map::new(), self.trusted()) {
             Ok(path) => {
                 self.current = None;
@@ -583,6 +584,15 @@ impl AppState {
         self.open_session(path);
     }
 
+    /// Lets go of the open conversation's controller. `close()` stops its watcher thread, which otherwise
+    /// keeps the controller, and the parsed transcript it holds, alive for the rest of the process.
+    fn release_controller(&mut self) {
+        self.events = None;
+        if let Some(controller) = self.controller.take() {
+            controller.close();
+        }
+    }
+
     /// Opens a session: the controller starts the agent (transcript, config, provider) and is built on a
     /// background thread; the history and metadata arrive through `bg_rx` / `meta_rx`.
     fn open_session(&mut self, path: &Path) {
@@ -598,13 +608,11 @@ impl AppState {
             controller.interrupt();
         }
         self.current = Some(path.to_path_buf());
-        self.controller = None;
+        self.release_controller();
         self.sync_hub();
         self.messages.clear();
         self.md_cache.clear();
         self.message_limit = 80;
-        self.events = None;
-        self.controller = None;
         self.busy = false;
         self.status.clear();
         self.expanded.clear();
@@ -1805,8 +1813,7 @@ impl AppState {
         if let Some(controller) = &self.controller {
             match session::trash(&controller.dir) {
                 Ok(_) => {
-                    self.controller = None;
-                    self.events = None;
+                    self.release_controller();
                     self.current = None;
                     self.sync_hub();
                     self.messages.clear();

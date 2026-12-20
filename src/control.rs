@@ -1209,8 +1209,18 @@ impl Controller {
         lock(&self.inner).closed
     }
 
+    /// Stops the watcher and releases what this controller held for an interface: its listeners and the
+    /// event ring buffer. Without it the watcher thread keeps an `Arc<Controller>` alive for good, and
+    /// with it the whole parsed transcript of a session the window has already left.
     pub fn close(&self) {
-        lock(&self.inner).closed = true;
+        let mut inner = lock(&self.inner);
+        inner.closed = true;
+        inner.listeners.clear();
+        inner.buffer.clear();
+        inner.buffer.shrink_to_fit();
+        inner.state.queued.clear();
+        inner.state.waiting.clear();
+        inner.state.pending.clear();
     }
 
     pub fn workdir(&self) -> PathBuf {

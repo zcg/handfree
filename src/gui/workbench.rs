@@ -224,6 +224,9 @@ impl AppState {
                 history,
             } => {
                 if self.current.as_deref() != Some(path.as_path()) {
+                    // A session opened while the person was leaving it: stop its watcher at once so the
+                    // controller (and the transcript it parsed) is not kept alive by the thread.
+                    controller.close();
                     return false;
                 }
                 self.messages = history_messages(history);
