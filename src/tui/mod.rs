@@ -255,12 +255,14 @@ fn quit_now() -> ! {
 pub use host::{Host, Interactive};
 
 /// The shortcuts `?` lists, in the order it shows them.
-pub const SHORTCUTS: [(&str, &str); 19] = [
+pub const SHORTCUTS: [(&str, &str); 21] = [
     ("/", "commands"),
     ("@", "mention a file"),
     ("!", "shell command"),
     ("enter", "send"),
+    ("ctrl+enter", "queue"),
     ("shift+enter", "new line"),
+    ("ctrl+q", "manage queued messages"),
     ("↑ ↓", "move between lines"),
     ("ctrl+r", "search history"),
     ("ctrl+g", "edit in $EDITOR"),
@@ -1962,6 +1964,7 @@ pub enum Read {
     History,
     Model,
     Rewind,
+    Queue,
     Quit,
 }
 
@@ -3256,6 +3259,11 @@ impl<'a> InputArea<'a> {
                 self.host.expand_last();
             }
             KeyCode::Char('f') if ctrl => self.start_find(),
+            KeyCode::Char('q') if ctrl && !menu => {
+                self.left = self.buffer.text.clone();
+                self.done = Some(Read::Queue);
+                return true;
+            }
             KeyCode::Char('r') if ctrl && !menu => {
                 // also while the model works: looking through what was sent changes nothing it is doing
                 self.left = self.buffer.text.clone();
@@ -3281,7 +3289,8 @@ impl<'a> InputArea<'a> {
             KeyCode::Char('v' | 'V') if ctrl || alt => self.paste_key(),
             KeyCode::Insert if shift => self.paste_key(),
             KeyCode::Char('z') if ctrl => {} // to the shell, as every terminal program goes: nothing to suspend to here
-            KeyCode::Enter if alt || ctrl || shift => {
+            // Shift+Enter (or Alt+Enter) breaks the line; Ctrl+Enter sends like Enter, as the GUI hint says.
+            KeyCode::Enter if alt || shift => {
                 self.buffer.insert("\n");
                 self.text_changed();
             }

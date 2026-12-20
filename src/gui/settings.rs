@@ -1153,7 +1153,7 @@ impl AppState {
             .values
             .get("notify")
             .and_then(Value::as_str)
-            .is_some_and(|value| value == "system");
+            .is_none_or(|value| value != "off");
         let view = cx.entity().clone();
         let notify_toggle =
             toggle_switch("settings-notify")
@@ -1163,8 +1163,7 @@ impl AppState {
                         if value {
                             app.save_setting_value("notify", json!("system"));
                         } else {
-                            let _ = crate::settings::save_setting("notify", Value::Null);
-                            app.settings.values.insert("notify".into(), Value::Null);
+                            app.save_setting_value("notify", json!("off"));
                         }
                         cx.notify();
                     });

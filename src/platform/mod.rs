@@ -26,6 +26,7 @@ use std::time::Duration;
 mod clipboard;
 #[cfg(windows)]
 mod clipboard_win;
+pub mod notify;
 #[cfg(windows)]
 mod win;
 pub use clipboard::{Clipboard, read_clipboard, read_clipboard_image};
@@ -617,6 +618,7 @@ pub fn clear_cancel() {
 pub fn prepare_process() {
     #[cfg(windows)]
     win::ensure_winsock_environment();
+    notify::register_identity();
 }
 
 /// What the environment holds for a socket call, for an error that has to explain itself.

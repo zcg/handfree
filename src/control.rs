@@ -1491,6 +1491,15 @@ impl Controller {
                 }
                 self.emit(event);
             }
+            "delivered" => {
+                // A queued message the model took (steered into a response, or delivered at the next step):
+                // the UI removes it from the queued list; the history poll shows it in the conversation.
+                let mut event = data.clone();
+                if let Some(map) = event.as_object_mut() {
+                    map.insert("type".into(), json!("delivered"));
+                }
+                self.emit(event);
+            }
             _ => {}
         }
     }

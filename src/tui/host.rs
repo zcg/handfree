@@ -62,6 +62,10 @@ pub trait Host {
     fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String>;
     fn expand_last(&mut self);
     fn take_back(&mut self) -> Option<String>;
+    /// Takes the queued message at `index` out of the queue: it never goes to the model.
+    fn take_back_index(&mut self, _index: usize) -> Option<String> {
+        None
+    }
     /// A queued message the model's last step never took: it starts the next turn, taken once.
     fn take_unsent(&mut self) -> Option<String> {
         None
@@ -727,6 +731,9 @@ impl Interactive {
                             session::auto_title(&dir);
                         });
                     }
+                    if ok {
+                        self.notify_turn_end();
+                    }
                 }
                 "transcript_edit" => {
                     self.flush_reply(log, p);
@@ -735,6 +742,31 @@ impl Interactive {
                 _ => {}
             }
         }
+    }
+
+    /// Says a turn is done: a system notification or a bell, when the terminal is not in the foreground and
+    /// the `notify` setting allows it (`off` silences both; `bell` only rings).
+    fn notify_turn_end(&self) {
+        if crate::platform::notify::foreground_is_terminal() {
+            return;
+        }
+        let setting = settings::load_settings();
+        let mode = setting
+            .get("notify")
+            .and_then(Value::as_str)
+            .unwrap_or("system");
+        if mode == "off" {
+            return;
+        }
+        if mode == "bell" {
+            crate::platform::notify::beep();
+            return;
+        }
+        let title = session::info(&self.dir)
+            .map(|info| info.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "Freehand".to_string());
+        crate::platform::notify::notify(&title, "The model is done.");
     }
 
     /// The share of the context window the session is using. `None` only when no usable window is configured:
@@ -2809,6 +2841,125 @@ impl Interactive {
         }
     }
 
+    /// Ctrl-Q: manage what was queued while the model works. Enter takes a message back into the input to
+    /// edit, Delete removes it from the queue for good.
+    fn queue_picker(&mut self, area: &mut InputArea) {
+        let left = area.left.clone();
+        let rows: Vec<(String, String)> = self
+            .queued
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let first: String = t
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(200)
+                    .collect();
+                let more = if t.contains(char::from(10)) {
+                    format!("+{} lines", t.lines().count() - 1)
+                } else {
+                    String::new()
+                };
+                (first, format!("#{} {}", i + 1, more))
+            })
+            .collect();
+        if rows.is_empty() {
+            area.flash("Nothing is queued", 1.5);
+            self.prefill = left;
+            return;
+        }
+        let p = self.palette();
+        let at = std::cell::Cell::new(rows.len() - 1);
+        let action = std::cell::Cell::new(0usize); // 1 = edit, 2 = delete
+        let body = || {
+            let mut out = Vec::new();
+            let mut line = Line::new();
+            line.add(" Queued messages", Style::bold());
+            out.push(line);
+            let mut hint = Line::new();
+            hint.add(
+                " enter takes one back into the input to edit · delete removes it · esc closes",
+                Style::fg(p.dim),
+            );
+            out.push(hint);
+            out.push(Line::new());
+            for (i, (label, detail)) in rows.iter().enumerate() {
+                let mut row = Line::new();
+                let chosen = i == at.get();
+                let mark = if chosen { " › " } else { "   " };
+                let style = if chosen {
+                    Style {
+                        fg: Some(p.accent.to_string()),
+                        bold: true,
+                        ..Style::default()
+                    }
+                } else {
+                    Style::default()
+                };
+                row.add(mark, style.clone());
+                row.add(label, style);
+                if !detail.is_empty() {
+                    row.add(&format!("  {detail}"), Style::fg(p.dim));
+                }
+                out.push(row);
+            }
+            out
+        };
+        let mut on_key = |key: crossterm::event::KeyEvent| -> bool {
+            use crossterm::event::KeyCode;
+            match key.code {
+                KeyCode::Up => at.set(at.get().saturating_sub(1)),
+                KeyCode::Down => at.set((at.get() + 1).min(rows.len() - 1)),
+                KeyCode::Enter => {
+                    action.set(1);
+                    return true;
+                }
+                KeyCode::Delete | KeyCode::Backspace => {
+                    action.set(2);
+                    return true;
+                }
+                KeyCode::Esc => return true,
+                _ => {}
+            }
+            false
+        };
+        super::question(
+            &mut area.log,
+            p,
+            &body,
+            &mut on_key,
+            std::time::Duration::from_millis(16),
+        );
+        match action.get() {
+            1 => match self.take_back_index(at.get()) {
+                Some(text) => {
+                    self.prefill = text;
+                    if !left.trim().is_empty() {
+                        self.prefill.push(char::from(10));
+                        self.prefill.push_str(&left);
+                    }
+                }
+                None => {
+                    area.flash("The model has read it already", 2.0);
+                    self.prefill = left;
+                }
+            },
+            2 => match self.take_back_index(at.get()) {
+                Some(_) => {
+                    area.flash("Removed from the queue", 1.5);
+                    self.prefill = left;
+                }
+                None => {
+                    area.flash("The model has read it already", 2.0);
+                    self.prefill = left;
+                }
+            },
+            _ => self.prefill = left,
+        }
+    }
+
     /// Esc Esc on an empty input: put the last message back in the input to send again or change.
     fn rewind(&mut self, area: &mut InputArea) {
         let entries = crate::export::timeline(&self.dir);
@@ -2995,6 +3146,7 @@ impl Interactive {
                     this.model_picker(&mut area, "");
                 }
                 Read::Rewind => this.rewind(&mut area),
+                Read::Queue => this.queue_picker(&mut area),
             }
         }
         let _ = quit;
@@ -3342,15 +3494,23 @@ impl Host for Interactive {
     fn expand_last(&mut self) {}
 
     fn take_back(&mut self) -> Option<String> {
-        let model = self.sent_as.last()?.model.clone();
+        let index = self.queued.len().checked_sub(1)?;
+        self.take_back_index(index)
+    }
+
+    fn take_back_index(&mut self, index: usize) -> Option<String> {
+        let typed = self.queued.get(index)?.clone();
+        let at = self.sent_as.iter().position(|s| s.typed == typed)?;
+        let model = self.sent_as[at].model.clone();
         {
             let mut inbox = lock(&self.inbox);
             if !inbox.take_back(&model) {
                 return None;
             }
         }
-        self.sent_as.pop();
-        self.queued.pop()
+        self.sent_as.remove(at);
+        self.queued.remove(index);
+        Some(typed)
     }
 
     fn take_unsent(&mut self) -> Option<String> {

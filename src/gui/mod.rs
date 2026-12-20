@@ -198,7 +198,12 @@ pub struct AppState {
     message_limit: usize,
     timeline_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, f32>>>,
     timeline_hover: Option<usize>,
+    pending_scroll_message: Option<usize>,
     composer: Entity<TextInputState>,
+    composer_expanded: bool,
+    restore_draft: Option<String>,
+    window_active: bool,
+    turn_ok: bool,
     search: Entity<TextInputState>,
     search_text: String,
     view: View,
@@ -322,7 +327,12 @@ impl AppState {
                 std::collections::HashMap::new(),
             )),
             timeline_hover: None,
+            pending_scroll_message: None,
             composer,
+            composer_expanded: false,
+            restore_draft: None,
+            window_active: true,
+            turn_ok: false,
             search,
             search_text: String::new(),
             view: View::Chat,
@@ -691,12 +701,14 @@ impl AppState {
         });
     }
 
-    fn submit(&mut self, text: String, cx: &mut Context<Self>) {
+    /// Hands what is typed to the session. Returns true when the composer should be cleared: a message that
+    /// could not be sent stays in the input, where it can be sent again.
+    fn submit(&mut self, text: String, queue: bool, cx: &mut Context<Self>) -> bool {
         let raw = text.trim().to_string();
         let images = self.pending_images.clone();
         let files = self.pending_files.clone();
         if raw.is_empty() && images.is_empty() && files.is_empty() {
-            return;
+            return false;
         }
         let mut outgoing = raw.clone();
         if outgoing.starts_with('/') && !outgoing.starts_with("//") {
@@ -705,28 +717,40 @@ impl AppState {
             let name = split.next().unwrap_or("").to_ascii_lowercase();
             let args = split.next().unwrap_or("").trim().to_string();
             if self.run_slash_command(&name, &args, cx, &mut outgoing) {
-                return;
+                return true;
             }
         }
         let Some(controller) = self.controller.clone() else {
             self.status = "No session is open.".into();
-            return;
+            return false;
         };
         let composed = self.compose_with_files(&outgoing);
-        let mode = if controller.busy() { "queue" } else { "steer" };
+        let busy = controller.busy();
+        let mode = if busy || queue { "queue" } else { "steer" };
         match controller.send(&composed, images, mode) {
-            Ok(_) => {
+            Ok(result) => {
                 self.pending_images.clear();
                 self.pending_files.clear();
                 self.busy = true;
                 self.status.clear();
+                self.turn_ok = false;
+                if result == "queued" {
+                    self.push_system(self.tr(
+                        "Queued · runs after the current turn",
+                        "已排队 · 当前回合结束后发送",
+                    ));
+                }
                 self.request_meta();
-                self.chat_scroll.scroll_to_bottom();
+                if !busy {
+                    self.chat_scroll.scroll_to_bottom();
+                }
+                true
             }
             Err(error) => {
                 let text = error.to_string();
                 self.status = text.clone();
                 self.push_system(text);
+                false
             }
         }
     }
@@ -1147,6 +1171,72 @@ impl AppState {
         false
     }
 
+    /// Says a turn is done: a system notification or a bell, when the person is in another window and the
+    /// `notify` setting allows it. `"off"` silences both; `"bell"` only beeps; anything else notifies.
+    fn notify_turn_end(&mut self) {
+        if self.window_active || crate::platform::notify::foreground_owned() {
+            return;
+        }
+        let setting = crate::settings::load_settings()
+            .get("notify")
+            .and_then(Value::as_str)
+            .unwrap_or("system")
+            .to_string();
+        if setting == "off" {
+            return;
+        }
+        if setting == "bell" {
+            crate::platform::notify::beep();
+            return;
+        }
+        let title = if self.session_title.is_empty() || self.session_title == "New conversation" {
+            "Freehand".to_string()
+        } else {
+            self.session_title.clone()
+        };
+        let body = self.tr("The model is done.", "模型已完成回复。");
+        crate::platform::notify::notify(&title, &body);
+    }
+
+    /// Takes a queued message back: removed from the queue; with `edit`, its text goes into the composer so
+    /// it can be changed and sent again.
+    fn take_back_queued(&mut self, queue_id: &str, text: &str, edit: bool, cx: &mut Context<Self>) {
+        let Some(controller) = &self.controller else {
+            return;
+        };
+        match controller.unqueue(text, queue_id) {
+            Ok(()) => {
+                if queue_id.is_empty() {
+                    if let Some(at) = self.waiting.iter().rposition(|(_, t)| t == text) {
+                        self.waiting.remove(at);
+                    }
+                } else {
+                    self.waiting.retain(|(id, _)| id != queue_id);
+                }
+                if edit {
+                    let current = self.composer.read(cx).text().to_string();
+                    let next = if current.trim().is_empty() {
+                        text.to_string()
+                    } else {
+                        format!(
+                            "{text}
+{current}"
+                        )
+                    };
+                    self.composer
+                        .update(cx, |state, cx| state.set_text(next, cx));
+                    self.status.clear();
+                } else {
+                    self.status = self.tr("Removed from the queue", "已从队列移除").into();
+                }
+            }
+            Err(error) => {
+                self.status = error.to_string();
+            }
+        }
+        self.request_meta();
+    }
+
     fn stop(&mut self) {
         if let Some(controller) = &self.controller {
             controller.interrupt();
@@ -1166,6 +1256,19 @@ impl AppState {
         let mut changed = had_events;
         for event in events {
             self.apply_event(event);
+        }
+        if let Some(draft) = self.restore_draft.take() {
+            let current = self.composer.read(cx).text().to_string();
+            let next = if current.trim().is_empty() {
+                draft
+            } else {
+                format!(
+                    "{draft}
+{current}"
+                )
+            };
+            self.composer
+                .update(cx, |state, cx| state.set_text(next, cx));
         }
         while let Ok((choices, error)) = self.model_rx.try_recv() {
             self.model_fetching = false;
@@ -1767,6 +1870,9 @@ impl AppState {
                 self.request_sessions();
                 self.close_streams();
                 let status = event["status"].as_str().unwrap_or("replied");
+                if matches!(status, "replied" | "done") {
+                    self.notify_turn_end();
+                }
                 let summary = event["summary"].as_str().unwrap_or_default();
                 if !summary.is_empty() {
                     self.messages.push(ChatMessage {
@@ -1842,16 +1948,49 @@ impl AppState {
                     self.request_sessions();
                 }
             }
+            "delivered" => {
+                let text = event["text"].as_str().unwrap_or_default();
+                if let Some(at) = self.waiting.iter().position(|(_, t)| t == text) {
+                    self.waiting.remove(at);
+                }
+            }
+            "unqueued" => {
+                if let Some(state) = event.get("state") {
+                    self.apply_state(state);
+                }
+            }
             "returned" | "unsent" => {
-                if let Some(texts) = event["texts"].as_array() {
-                    let joined: Vec<&str> = texts.iter().filter_map(Value::as_str).collect();
-                    if !joined.is_empty() {
-                        self.messages.push(ChatMessage {
-                            role: Role::System,
-                            text: format!("Not sent: {}", joined.join(" / ")),
-                            at: 0.0,
-                        });
-                    }
+                let texts: Vec<String> = event["texts"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !texts.is_empty() {
+                    // A follow-up the failed or stopped turn never took is not lost: it goes back into the
+                    // composer, where it can be sent again (applied by `pump`, which has the context).
+                    let joined = texts.join(
+                        "
+",
+                    );
+                    self.restore_draft = Some(joined.clone());
+                    self.messages.push(ChatMessage {
+                        role: Role::System,
+                        text: format!(
+                            "Not sent · back in the input: {}",
+                            truncate_title(&joined, 160)
+                        ),
+                        at: 0.0,
+                    });
+                }
+            }
+            "queue_changed" => {
+                if let Some(state) = event.get("state") {
+                    self.apply_state(state);
                 }
             }
             _ => {}
@@ -1925,6 +2064,7 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
 
 impl Render for AppState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_active = window.is_window_active();
         FluentTheme::sync_window_appearance(window, cx);
         let theme = cx.fluent_theme().clone();
         let colors = &theme.colors;
@@ -2710,7 +2850,37 @@ impl Render for AppState {
                 }
             }
         }
-        for (index, (_id, text)) in self.waiting.iter().enumerate() {
+        for (index, (id, text)) in self.waiting.iter().cloned().enumerate() {
+            let edit_view = cx.entity().clone();
+            let edit_id = id.clone();
+            let edit_text = text.clone();
+            let remove_view = cx.entity().clone();
+            let remove_id = id.clone();
+            let remove_text = text.clone();
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    icon_button(("queue-edit", index), "Edit")
+                        .style(ButtonStyle::Subtle)
+                        .on_click(move |_, cx| {
+                            edit_view.update(cx, |app, cx| {
+                                app.take_back_queued(&edit_id, &edit_text, true, cx);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    icon_button(("queue-delete", index), "Delete")
+                        .style(ButtonStyle::Subtle)
+                        .on_click(move |_, cx| {
+                            remove_view.update(cx, |app, cx| {
+                                app.take_back_queued(&remove_id, &remove_text, false, cx);
+                                cx.notify();
+                            });
+                        }),
+                );
             list = list.child(
                 div()
                     .w_full()
@@ -2732,30 +2902,37 @@ impl Render for AppState {
                             .child(SharedString::from(text.clone())),
                     )
                     .child(
-                        fluent_text(if index + 1 == self.waiting.len() {
-                            "Queued · runs after the current turn"
-                        } else {
-                            "Queued"
-                        })
-                        .size(11.0)
-                        .secondary(),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                fluent_text(if index + 1 == self.waiting.len() {
+                                    self.tr(
+                                        "Queued · runs after the current turn",
+                                        "已排队 · 当前回合结束后发送",
+                                    )
+                                } else {
+                                    self.tr("Queued", "已排队")
+                                })
+                                .size(11.0)
+                                .secondary(),
+                            )
+                            .child(actions),
                     ),
             );
         }
         let timeline_bounds = self.timeline_bounds.clone();
         let timeline_base = (show_welcome as usize) + (start_index > 0) as usize;
-        let timeline_marks: Vec<(usize, f64, String)> = self.messages[start_index..]
+        let timeline_marks: Vec<(usize, f64, String)> = self
+            .messages
             .iter()
             .enumerate()
             .filter(|(_, message)| message.role == Role::User)
-            .map(|(offset, message)| {
-                (
-                    start_index + offset,
-                    message.at,
-                    truncate_title(&message.text, 90),
-                )
-            })
+            .map(|(index, message)| (index, message.at, truncate_title(&message.text, 90)))
             .collect();
+        let scroll_for_marks = self.chat_scroll.clone();
+        let pending_scroll = self.pending_scroll_message;
         let list = list.on_children_prepainted(move |children, _window, _cx| {
             let Some(first) = children.first() else {
                 return;
@@ -2769,45 +2946,41 @@ impl Render for AppState {
                     f32::from(bounds.origin.y) - top,
                 );
             }
+            if let Some(target) = pending_scroll
+                && let Some(delta) = map.get(&target).copied()
+            {
+                let max = f32::from(scroll_for_marks.max_offset().y).abs();
+                let y = (-delta + 12.0).clamp(-max, 0.0);
+                scroll_for_marks.set_offset(gpui::point(px(0.0), px(y)));
+            }
         });
         let timeline_rail: AnyElement = if timeline_marks.is_empty() {
             div().into_any_element()
         } else {
             let mut rail = div()
+                .id("handfree-timeline-rail")
                 .absolute()
-                .left(px(12.0))
-                .top_0()
-                .bottom_0()
-                .w(px(22.0))
+                .left(px(10.0))
+                .top(px(8.0))
+                .bottom(px(8.0))
+                .w(px(24.0))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                .gap(px(4.0));
-            for (message_index, at, excerpt) in timeline_marks.iter().cloned() {
+                .gap(px(3.0))
+                .py(px(6.0));
+            for (message_index, _at, _excerpt) in timeline_marks.iter().cloned() {
                 let hovered = self.timeline_hover == Some(message_index);
                 let view_enter = cx.entity().clone();
                 let view_leave = cx.entity().clone();
                 let view_click = cx.entity().clone();
                 let bounds_for_click = self.timeline_bounds.clone();
-                let time_text = if at > 0.0 {
-                    let local = crate::home::local_time(at);
-                    if self.lang.is_zh() {
-                        format!(
-                            "{}月{}日 {:02}:{:02}",
-                            local.month, local.day, local.hour, local.minute
-                        )
-                    } else {
-                        format!("{} {:02}:{:02}", local.date(), local.hour, local.minute)
-                    }
-                } else {
-                    String::new()
-                };
-                let mut row = div()
+                let row = div()
                     .id(("timeline-mark", message_index))
-                    .relative()
-                    .w(px(22.0))
-                    .h(px(12.0))
+                    .w(px(24.0))
+                    .h(px(10.0))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2837,72 +3010,96 @@ impl Render for AppState {
                             });
                         }
                     })
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |_, _, cx| {
                         let delta = bounds_for_click.borrow().get(&message_index).copied();
                         view_click.update(cx, |app, cx| {
-                            if let Some(delta) = delta {
-                                let max = f32::from(app.chat_scroll.max_offset().y).abs();
-                                let y = (-delta + 12.0).clamp(-max, 0.0);
-                                app.chat_scroll.set_offset(gpui::point(px(0.0), px(y)));
+                            match delta {
+                                Some(delta) => {
+                                    let max = f32::from(app.chat_scroll.max_offset().y).abs();
+                                    let y = (-delta + 12.0).clamp(-max, 0.0);
+                                    app.chat_scroll.set_offset(gpui::point(px(0.0), px(y)));
+                                }
+                                None => {
+                                    app.message_limit =
+                                        app.messages.len().saturating_sub(message_index) + 10;
+                                    app.pending_scroll_message = Some(message_index);
+                                }
                             }
                             app.timeline_hover = None;
                             cx.notify();
                         });
-                        window.refresh();
                     });
-                if hovered {
-                    row = row.child(
-                        div()
-                            .absolute()
-                            .left(px(30.0))
-                            .top(px(-10.0))
-                            .w(px(320.0))
-                            .rounded(px(10.0))
-                            .border_1()
-                            .border_color(divider)
-                            .bg(card_bg)
-                            .p(px(10.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                fluent_text(time_text.clone())
-                                    .size(11.0)
-                                    .color(text_tertiary),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .whitespace_normal()
-                                    .text_size(px(12.5))
-                                    .text_color(text_primary)
-                                    .child(SharedString::from(excerpt.clone())),
-                            ),
-                    );
-                }
                 rail = rail.child(row);
             }
             rail.into_any_element()
         };
-        let chat = div()
-            .relative()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .child(
-                scroll_viewer("handfree-chat")
-                    .flex_1()
-                    .px(36.0)
-                    .scroll_handle(self.chat_scroll.clone())
+        let timeline_preview: AnyElement = self
+            .timeline_hover
+            .and_then(|index| self.messages.get(index))
+            .map(|message| {
+                let time_text = if message.at > 0.0 {
+                    let local = crate::home::local_time(message.at);
+                    if self.lang.is_zh() {
+                        format!(
+                            "{}月{}日 {:02}:{:02}",
+                            local.month, local.day, local.hour, local.minute
+                        )
+                    } else {
+                        format!("{} {:02}:{:02}", local.date(), local.hour, local.minute)
+                    }
+                } else {
+                    String::new()
+                };
+                div()
+                    .absolute()
+                    .left(px(40.0))
+                    .top(px(56.0))
+                    .w(px(340.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(divider)
+                    .bg(card_bg)
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(fluent_text(time_text).size(11.0).color(text_tertiary))
                     .child(
                         div()
                             .w_full()
-                            .flex()
-                            .justify_center()
-                            .child(div().w_full().max_w(px(920.0)).py(px(8.0)).child(list)),
-                    ),
+                            .whitespace_normal()
+                            .text_size(px(12.5))
+                            .text_color(text_primary)
+                            .child(SharedString::from(truncate_title(&message.text, 240))),
+                    )
+                    .into_any_element()
+            })
+            .unwrap_or_else(|| div().into_any_element());
+        let chat = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
+            .child(
+                div().flex().flex_col().flex_1().min_h(px(0.0)).child(
+                    scroll_viewer("handfree-chat")
+                        .flex_1()
+                        .px(36.0)
+                        .scroll_handle(self.chat_scroll.clone())
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .child(div().w_full().max_w(px(920.0)).py(px(8.0)).child(list)),
+                        ),
+                ),
             )
-            .child(timeline_rail);
+            .child(timeline_rail)
+            .child(timeline_preview);
         let send_state = cx.entity().clone();
         let send_input = self.composer.clone();
         let composer_box = text_box("handfree-composer", self.composer.clone())
@@ -2911,15 +3108,15 @@ impl Render for AppState {
                 "问点什么，或描述一个任务",
             ))
             .multiline(true)
+            .max_lines(if self.composer_expanded { 18 } else { 6 })
             .full_width()
-            .on_submit(move |text, _, cx| {
+            .on_submit_with_modifiers(move |text, queue, _, cx| {
                 send_state.update(cx, |app, cx| {
                     if (app.slash_open && !text.contains(char::is_whitespace))
                         || app.file_suggest_open
                     {
                         app.accept_suggestion(None, cx);
-                    } else {
-                        app.submit(text, cx);
+                    } else if app.submit(text, queue, cx) {
                         send_input.update(cx, |input, cx| input.clear(cx));
                     }
                     cx.notify();
@@ -2943,8 +3140,7 @@ impl Render for AppState {
                 if (app.slash_open && !text.contains(char::is_whitespace)) || app.file_suggest_open
                 {
                     app.accept_suggestion(None, cx);
-                } else {
-                    app.submit(text, cx);
+                } else if app.submit(text, app.busy, cx) {
                     click_input.update(cx, |input, cx| input.clear(cx));
                 }
                 cx.notify();
@@ -2959,6 +3155,22 @@ impl Render for AppState {
                     cx.notify();
                 });
             });
+        let expand_view = cx.entity().clone();
+        let expand_button = icon_button(
+            "handfree-expand",
+            if self.composer_expanded {
+                "ChevronDown"
+            } else {
+                "ChevronUp"
+            },
+        )
+        .style(ButtonStyle::Subtle)
+        .on_click(move |_, cx| {
+            expand_view.update(cx, |app, cx| {
+                app.composer_expanded = !app.composer_expanded;
+                cx.notify();
+            });
+        });
         let mut actions = div().flex().items_center().gap(px(8.0));
         if self.busy {
             let stop_state = cx.entity().clone();
@@ -3217,6 +3429,7 @@ impl Render for AppState {
                     .items_center()
                     .gap(px(6.0))
                     .child(attach_button)
+                    .child(expand_button)
                     .child(div().flex_1().min_w(px(0.0)))
                     .child(model_combo)
                     .child(effort_combo)
