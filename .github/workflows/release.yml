@@ -59,11 +59,13 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # Both binaries: `handfree` is the terminal / web / ACP core, `handfree-gui` the desktop window. They are
-      # shipped in one archive, because one installer has to put both on PATH (`handfree-gui` is then typed
-      # like any other command).
+      # Two products, two archives: `handfree` is the terminal / web / ACP core, `handfree-gui` the desktop
+      # window. Each is a standalone executable (the window links the core as a library), so a headless server
+      # can fetch only the core and a desktop user gets the window as its own file. The installer fetches both.
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }} --features gui --bin handfree --bin handfree-gui
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} --bin handfree
+          cargo build --release --locked --target ${{ matrix.target }} --features gui --bin handfree-gui
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -71,34 +73,37 @@ jobs:
         run: |
           # `tar -a` on a Windows runner is GNU tar from Git for Windows, which ignores -a and writes a plain
           # tar with a .zip name; Compress-Archive writes a real zip.
-          $out = "$env:BIN-${{ matrix.name }}.zip"
           $bin = "target/${{ matrix.target }}/release"
+          $core = "$env:BIN-${{ matrix.name }}.zip"
+          $gui  = "$env:BIN-gui-${{ matrix.name }}.zip"
           Copy-Item "$bin/handfree.exe" handfree.exe
           Copy-Item "$bin/handfree-gui.exe" handfree-gui.exe
-          # The window's icon and the licence travel with the binaries: Windows shows the icon from the file,
-          # and NOTICE/LICENCE are what the upstream project asks to be passed on.
-          Compress-Archive -Path handfree.exe, handfree-gui.exe, LICENSE, LICENSE-FreeHand, NOTICE -DestinationPath $out -Force
+          # NOTICE/LICENCE travel with the binaries: the upstream project asks to be passed on.
+          Compress-Archive -Path handfree.exe, LICENSE, LICENSE-FreeHand, NOTICE -DestinationPath $core -Force
+          Compress-Archive -Path handfree-gui.exe, LICENSE, LICENSE-FreeHand, NOTICE -DestinationPath $gui -Force
           Remove-Item handfree.exe, handfree-gui.exe
-          "ASSET=$out" >> $env:GITHUB_ENV
+          "ASSETS=$core $gui" >> $env:GITHUB_ENV
 
       - name: Package (macOS and Linux)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          out="$BIN-${{ matrix.name }}.tar.gz"
           bin="target/${{ matrix.target }}/release"
+          core="$BIN-${{ matrix.name }}.tar.gz"
+          gui="$BIN-gui-${{ matrix.name }}.tar.gz"
           cp "$bin/handfree" handfree
           cp "$bin/handfree-gui" handfree-gui
           chmod +x handfree handfree-gui
-          tar czf "$out" handfree handfree-gui LICENSE LICENSE-FreeHand NOTICE
+          tar czf "$core" handfree LICENSE LICENSE-FreeHand NOTICE
+          tar czf "$gui" handfree-gui LICENSE LICENSE-FreeHand NOTICE
           rm handfree handfree-gui
-          echo "ASSET=$out" >> "$GITHUB_ENV"
+          echo "ASSETS=$core $gui" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: ${{ env.ASSET }}
+          path: ${{ env.ASSETS }}
           if-no-files-found: error
           retention-days: 7
 

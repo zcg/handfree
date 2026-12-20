@@ -10,11 +10,13 @@
 #   HANDFREE_REPO      GitHub repository, default zcg/handfree
 #   HANDFREE_PREFIX    install under here, binary in <prefix>/bin (always wins over the PATH search)
 #   HANDFREE_NO_PATH   set to 1 to leave shell profiles alone
+#   HANDFREE_NO_GUI    set to 1 to install the core binary only (the desktop window is installed by default)
 #   HANDFREE_DRY_RUN   set to 1 to print the decision and stop before downloading
 set -eu
 
 REPO="${HANDFREE_REPO:-zcg/handfree}"
 DRY="${HANDFREE_DRY_RUN:-0}"
+NO_GUI="${HANDFREE_NO_GUI:-0}"
 
 say()  { printf '%s\n' "$*"; }
 note() { printf '  %s\n' "$*"; }
@@ -87,7 +89,9 @@ note "install directory: $bin_dir$( [ "$on_path" = yes ] && printf ' (already on
 # `releases/latest/download` is a stable URL: the assets carry no version, so the newest release always resolves.
 base="https://github.com/$REPO/releases/latest/download"
 asset="handfree-$name.tar.gz"
+gui_asset="handfree-gui-$name.tar.gz"
 note "asset: $asset (latest release)"
+[ "$NO_GUI" = 1 ] || note "desktop window: $gui_asset"
 
 if [ "$DRY" = 1 ]; then
   say ""
@@ -110,44 +114,71 @@ fetch() {
 tmp="$(mktemp -d 2>/dev/null || mktemp -d -t handfree)"
 trap 'rm -rf "$tmp"' EXIT
 
-say "  downloading $base/$asset"
-fetch "$base/$asset" "$tmp/$asset" || die "download failed: $base/$asset"
 fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "the release has no SHA256SUMS"
 
-want="$(awk -v f="$asset" '$2 == f { print $1; exit }' "$tmp/SHA256SUMS")"
-[ -n "$want" ] || die "$asset is not listed in SHA256SUMS"
-if command -v sha256sum >/dev/null 2>&1; then
-  got="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
-elif command -v shasum >/dev/null 2>&1; then
-  got="$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')"
-elif command -v openssl >/dev/null 2>&1; then
-  got="$(openssl dgst -sha256 "$tmp/$asset" | awk '{print $NF}')"
-else
-  die "no sha256 tool (sha256sum, shasum or openssl) to verify the download"
-fi
-[ "$want" = "$got" ] || die "checksum mismatch for $asset: expected $want, got $got"
-note "sha256 verified"
+# Downloads one archive and verifies it against the release's SHA256SUMS, unpacking it into a folder of its
+# own left in `unpacked_dir`. A missing optional archive (an older release, or a platform without the
+# window) leaves it empty.
+unpacked_dir=""
+fetch_archive() {
+  name="$1"
+  required="$2"
+  unpacked_dir=""
+  want="$(awk -v f="$name" '$2 == f { print $1; exit }' "$tmp/SHA256SUMS")"
+  if [ -z "$want" ]; then
+    [ "$required" = yes ] && die "$name is not listed in SHA256SUMS"
+    return 0
+  fi
+  say "  downloading $base/$name"
+  fetch "$base/$name" "$tmp/$name" || die "download failed: $base/$name"
+  if command -v sha256sum >/dev/null 2>&1; then
+    got="$(sha256sum "$tmp/$name" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    got="$(shasum -a 256 "$tmp/$name" | awk '{print $1}')"
+  elif command -v openssl >/dev/null 2>&1; then
+    got="$(openssl dgst -sha256 "$tmp/$name" | awk '{print $NF}')"
+  else
+    die "no sha256 tool (sha256sum, shasum or openssl) to verify the download"
+  fi
+  [ "$want" = "$got" ] || die "checksum mismatch for $name: expected $want, got $got"
+  note "sha256 verified: $name"
+  dir="$tmp/$(printf '%s' "$name" | sed 's/\.tar\.gz$//')"
+  mkdir -p "$dir"
+  tar xzf "$tmp/$name" -C "$dir" || die "cannot unpack $name"
+  unpacked_dir="$dir"
+}
 
-tar xzf "$tmp/$asset" -C "$tmp" || die "cannot unpack $asset"
-[ -f "$tmp/handfree" ] || die "the archive held no handfree binary"
+fetch_archive "$asset" yes
+core_dir="$unpacked_dir"
+[ -f "$core_dir/handfree" ] || die "the archive held no handfree binary"
+gui_dir=""
+if [ "$NO_GUI" != 1 ]; then
+  fetch_archive "$gui_asset" no
+  gui_dir="$unpacked_dir"
+fi
+if [ -n "$gui_dir" ] && [ ! -f "$gui_dir/handfree-gui" ]; then
+  gui_dir=""
+fi
 
 # ---- install ------------------------------------------------------------------------------------------ #
 
 # Never leave a running binary half-replaced: rename into place.
 install_binary() {
-  name="$1"
+  source="$1"
+  name="$2"
   target="$bin_dir/$name"
-  cp "$tmp/$name" "$bin_dir/.$name.new" || die "cannot write to $bin_dir"
+  cp "$source" "$bin_dir/.$name.new" || die "cannot write to $bin_dir"
   chmod 0755 "$bin_dir/.$name.new"
   mv -f "$bin_dir/.$name.new" "$target" || die "cannot replace $target"
   note "installed $target"
 }
 
 target="$bin_dir/handfree"
-install_binary handfree
-# The desktop window ships in the same archive since 0.4.0; an older release only has the core binary.
-if [ -f "$tmp/handfree-gui" ]; then
-  install_binary handfree-gui
+install_binary "$core_dir/handfree" handfree
+if [ -n "$gui_dir" ]; then
+  install_binary "$gui_dir/handfree-gui" handfree-gui
+elif [ "$NO_GUI" != 1 ]; then
+  note "this release has no desktop window for $name; installed the core only"
 fi
 
 "$target" --version >/dev/null 2>&1 || note "warning: $target --version failed; the binary may not run here"

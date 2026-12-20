@@ -33,6 +33,8 @@ param(
     [string] $Repo    = $(if ($env:HANDFREE_REPO)    { $env:HANDFREE_REPO }    else { 'zcg/handfree' }),
     [string] $Prefix  = $env:HANDFREE_PREFIX,
     [switch] $NoPath,
+    # Core binary only; the desktop window (handfree-gui.exe) is installed by default when the release has it.
+    [switch] $NoGui,
     [switch] $DryRun
 )
 
@@ -123,7 +125,9 @@ Note "install directory: $bin$(if ($onPath) { ' (already on PATH)' })"
 # `releases/latest/download` is a stable URL: the assets carry no version, so the newest release always resolves.
 $base  = "https://github.com/$Repo/releases/latest/download"
 $asset = "handfree-$name.zip"
+$guiAsset = "handfree-gui-$name.zip"
 Note "asset: $asset (latest release)"
+if (-not $NoGui) { Note "desktop window: $guiAsset" }
 
 if ($DryRun) {
     Say ''
@@ -136,27 +140,39 @@ if ($DryRun) {
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('handfree-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    $zip  = Join-Path $tmp $asset
     $sums = Join-Path $tmp 'SHA256SUMS'
-    Say "  downloading $base/$asset"
-    Invoke-WebRequest -Uri "$base/$asset" -OutFile $zip  -UseBasicParsing
     Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile $sums -UseBasicParsing
-
-    $want = Get-Content $sums | ForEach-Object {
+    $listed = Get-Content $sums | ForEach-Object {
         $parts = $_ -split '\s+', 2
-        if ($parts.Count -eq 2 -and $parts[1].Trim() -eq $asset) { $parts[0] }
-    } | Select-Object -First 1
-    if (-not $want) { throw "$asset is not listed in SHA256SUMS" }
+        if ($parts.Count -eq 2) { @{ Hash = $parts[0]; Name = $parts[1].Trim() } }
+    }
 
-    $got = Get-Sha256Hex $zip
-    if ($got -ne $want.ToLowerInvariant()) { throw "checksum mismatch for $asset`: expected $want, got $got" }
-    Note 'sha256 verified'
+    # Downloads one archive and verifies it against the release's SHA256SUMS; returns its path or $null when
+    # the release does not carry it (an older release, or a platform without the desktop window).
+    function Get-Archive([string] $name, [bool] $required) {
+        $entry = $listed | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+        if (-not $entry) {
+            if ($required) { throw "$name is not listed in SHA256SUMS" }
+            return $null
+        }
+        $file = Join-Path $tmp $name
+        Say "  downloading $base/$name"
+        Invoke-WebRequest -Uri "$base/$name" -OutFile $file -UseBasicParsing
+        $got = Get-Sha256Hex $file
+        if ($got -ne $entry.Hash.ToLowerInvariant()) { throw "checksum mismatch for $name`: expected $($entry.Hash), got $got" }
+        Note "sha256 verified: $name"
+        $dir = Join-Path $tmp ([System.IO.Path]::GetFileNameWithoutExtension($name))
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        Expand-Zip -Zip $file -Dest $dir
+        return $dir
+    }
 
-    Expand-Zip -Zip $zip -Dest $tmp
-    $exe = Join-Path $tmp 'handfree.exe'
+    $coreDir = Get-Archive $asset $true
+    $exe = Join-Path $coreDir 'handfree.exe'
     if (-not (Test-Path $exe)) { throw 'the archive held no handfree.exe' }
-    # The desktop window ships in the same archive since 0.4.0; an older release only has the core binary.
-    $gui = Join-Path $tmp 'handfree-gui.exe'
+    $guiDir = $null
+    if (-not $NoGui) { $guiDir = Get-Archive $guiAsset $false }
+    $gui = if ($guiDir) { Join-Path $guiDir 'handfree-gui.exe' } else { $null }
 
     # Copy beside the target and move it over, so a half-written file never replaces a good one. Windows will
     # not replace a binary that is running, so that case is named instead of surfacing as 'access denied'.
@@ -178,9 +194,11 @@ try {
     }
 
     $target = Install-Binary $exe 'handfree.exe' 'handfree'
-    if (Test-Path $gui) {
+    if ($gui -and (Test-Path $gui)) {
         $guiTarget = Install-Binary $gui 'handfree-gui.exe' 'handfree-gui'
         Note "the desktop window is $guiTarget"
+    } elseif (-not $NoGui) {
+        Note 'this release has no desktop window for this platform; installed the core only'
     }
 
     $probeVersion = & $target --version 2>$null

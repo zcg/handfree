@@ -11,8 +11,10 @@ session gives its memory back.
 
 ### Added
 
-- **`handfree-gui` ships with every release.** The Windows archives now hold both `handfree.exe` (terminal, web,
-  ACP) and `handfree-gui.exe` (the Fluent/GPUI desktop window), so the installer puts both on `PATH` in one go.
+- **`handfree-gui` ships with every release, as its own archive.** Each platform has a core archive (`handfree`:
+  terminal, web, ACP) and a desktop-window archive (`handfree-gui`), so a server can take only the core; the
+  installer downloads both and puts `handfree` and `handfree-gui` on `PATH` in one go (`-NoGui` /
+  `HANDFREE_NO_GUI=1` installs the core only).
 - A native turn notification: when a turn ends while the window is in the background, Windows shows a toast and
   plays the notification sound (macOS and Linux use `osascript` / `notify-send`, with a bell as a fallback).
   Settable in Settings → General: system notification, bell only, or off.

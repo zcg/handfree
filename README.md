@@ -65,9 +65,10 @@ irm https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.ps1 | ie
 ```
 
 Open a new terminal afterwards and both `handfree` (the terminal, browser page and ACP) and `handfree-gui` (the
-desktop window) are on your PATH — one archive, one installer, both commands. Each script reads the OS and the
-machine's architecture (x64 or arm64), picks the matching archive, verifies its SHA-256 against the published
-`SHA256SUMS`, and installs it into a directory that is **already on your PATH** when a writable one exists:
+desktop window) are on your PATH — the installer fetches the core archive and the window archive, so one command
+installs both. Each script reads the OS and the machine's architecture (x64 or arm64), picks the matching
+archives, verifies each SHA-256 against the published `SHA256SUMS`, and installs them into a directory that is
+**already on your PATH** when a writable one exists:
 `~/.local/bin`, `~/bin`, `/usr/local/bin` or `/opt/homebrew/bin` on Linux and macOS; `~/.local/bin`,
 `~/bin` or Rust's own `$CARGO_HOME/bin` (default `~/.cargo/bin`) on Windows. Rust's directory is tried
 last on both, and only when the toolchain is actually installed. When none of them qualifies it installs under your profile —
@@ -82,21 +83,23 @@ and nothing to keep up to date by hand.
 | `HANDFREE_PREFIX=…` | install somewhere else; the binary goes in `<prefix>/bin` |
 | `HANDFREE_REPO=…` | install from a fork |
 | `HANDFREE_NO_PATH=1` | leave your shell profile or user PATH alone |
+| `HANDFREE_NO_GUI=1` | install only `handfree`, not the desktop window (`-NoGui` on Windows) |
 | `HANDFREE_DRY_RUN=1` | print the chosen platform, directory and asset, then stop |
 
-Prebuilt archives, one per platform:
+Prebuilt archives, two per platform — the core (`handfree`) and the desktop window (`handfree-gui`) are separate
+downloads, so a server or a container can take just the core:
 
-| Platform | Asset |
-|---|---|
-| Linux x64 | `handfree-linux-x64.tar.gz` |
-| Linux arm64 | `handfree-linux-arm64.tar.gz` |
-| macOS Apple silicon | `handfree-macos-arm64.tar.gz` |
-| Windows x64 | `handfree-windows-x64.zip` |
-| Windows arm64 | `handfree-windows-arm64.zip` |
+| Platform | Core | Desktop window |
+|---|---|---|
+| Linux x64 | `handfree-linux-x64.tar.gz` | `handfree-gui-linux-x64.tar.gz` |
+| Linux arm64 | `handfree-linux-arm64.tar.gz` | `handfree-gui-linux-arm64.tar.gz` |
+| macOS Apple silicon | `handfree-macos-arm64.tar.gz` | `handfree-gui-macos-arm64.tar.gz` |
+| Windows x64 | `handfree-windows-x64.zip` | `handfree-gui-windows-x64.zip` |
+| Windows arm64 | `handfree-windows-arm64.zip` | `handfree-gui-windows-arm64.zip` |
 
-Every archive is a `cargo build --release` artifact and holds both binaries (`handfree`, `handfree-gui`) plus the
-licences, and each release carries a `SHA256SUMS` file beside them. Intel Macs are not built: use the source build
-below.
+Every archive is a `cargo build --release` artifact (the window with `--features gui`) plus the licences, and each
+release carries a `SHA256SUMS` file beside them. The installers install the window as well by default. Intel Macs
+are not built: use the source build below.
 
 ### The desktop window
 
