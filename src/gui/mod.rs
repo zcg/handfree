@@ -19,7 +19,8 @@ use fluent_gpui_components::{
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, InteractiveElement,
     IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
+    Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    linear_color_stop, linear_gradient, px, size,
 };
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Chat,
+    Activity,
     Files,
     Changes,
     Terminal,
@@ -51,15 +53,123 @@ struct ChatMessage {
     text: String,
 }
 
+/// One row of the sidebar, built off the UI thread from the sessions on disk.
 #[derive(Clone)]
-struct SessionEntry {
-    path: PathBuf,
-    title: String,
+pub(super) struct SessionRow {
+    pub path: PathBuf,
+    pub title: String,
+    pub project: Option<PathBuf>,
+    pub asked: f64,
+    pub pinned: bool,
+    pub busy: bool,
+    pub status: String,
+}
+
+fn scan_sessions() -> Vec<SessionRow> {
+    let mut rows: Vec<SessionRow> = Vec::new();
+    for info in session::all_sessions() {
+        if !info.interactive() {
+            continue;
+        }
+        if crate::config::truthy(info.data.get("archived").unwrap_or(&Value::Null)) {
+            continue;
+        }
+        let project = info
+            .data
+            .get("project")
+            .or_else(|| info.data.get("cwd"))
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+        let title = if info.title.trim().is_empty() {
+            "New conversation".to_string()
+        } else {
+            info.title.clone()
+        };
+        let pinned = crate::config::truthy(info.data.get("pinned").unwrap_or(&Value::Null));
+        let busy = crate::workbench::locked(&info.path);
+        let ended = std::fs::read_to_string(info.path.join(".state").join("workbench.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| value["outcome"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let meta_status = info
+            .meta
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let status = if busy {
+            "running".to_string()
+        } else if !ended.is_empty() && !matches!(ended.as_str(), "replied" | "done") {
+            ended
+        } else if meta_status == "running" {
+            "interrupted".to_string()
+        } else {
+            String::new()
+        };
+        rows.push(SessionRow {
+            path: info.path,
+            title,
+            project,
+            asked: info.asked,
+            pinned,
+            busy,
+            status,
+        });
+    }
+    rows.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.asked.total_cmp(&a.asked))
+    });
+    rows
+}
+
+/// Short relative time for a sidebar row ("5m", "3h", "2d", or a date).
+pub(super) fn relative_time(asked: f64) -> String {
+    let now = crate::home::now();
+    let ago = now - asked;
+    if asked <= 0.0 {
+        return String::new();
+    }
+    if ago < 60.0 {
+        "now".to_string()
+    } else if ago < 3600.0 {
+        format!("{}m", (ago / 60.0) as i64)
+    } else if ago < 86_400.0 {
+        format!("{}h", (ago / 3600.0) as i64)
+    } else if ago < 30.0 * 86_400.0 {
+        format!("{}d", (ago / 86_400.0) as i64)
+    } else {
+        // civil date from unix seconds (UTC-shifted to local approximated by system offset through time crate-free math)
+        let days = (asked / 86_400.0) as i64;
+        let (_, month, day) = civil_from_days(days);
+        format!("{month}/{day}")
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm: (year, month 1-12, day 1-31) for days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 pub struct AppState {
     cwd: PathBuf,
-    sessions: Vec<SessionEntry>,
+    sessions: Vec<SessionRow>,
+    sessions_fetching: bool,
+    last_sessions_scan: Option<std::time::Instant>,
+    expanded_groups: std::collections::HashSet<String>,
+    waiting: Vec<(String, String)>,
     current: Option<PathBuf>,
     controller: Option<Arc<Controller>>,
     events: Option<Receiver<Value>>,
@@ -67,7 +177,6 @@ pub struct AppState {
     composer: Entity<TextInputState>,
     search: Entity<TextInputState>,
     search_text: String,
-    visible_sessions: Vec<SessionEntry>,
     view: View,
     files: Vec<String>,
     files_query: String,
@@ -163,7 +272,10 @@ impl AppState {
         let mut app = Self {
             cwd: cwd.clone(),
             sessions: Vec::new(),
-            visible_sessions: Vec::new(),
+            sessions_fetching: false,
+            last_sessions_scan: None,
+            expanded_groups: std::collections::HashSet::new(),
+            waiting: Vec::new(),
             current: None,
             controller: None,
             events: None,
@@ -229,9 +341,9 @@ impl AppState {
             chat_scroll: ScrollHandle::new(),
             terminal_scroll: ScrollHandle::new(),
         };
-        app.refresh_sessions();
-        if let Some(path) = app.sessions.first().map(|entry| entry.path.clone()) {
-            app.open_session(&path);
+        app.request_sessions();
+        if let Some(info) = session::for_cwd(&cwd, false).into_iter().next() {
+            app.open_session(&info.path);
         } else {
             app.new_session();
         }
@@ -262,36 +374,13 @@ impl AppState {
         crate::settings::trust(&self.cwd) == Some(true)
     }
 
-    fn refresh_sessions(&mut self) -> Vec<SessionEntry> {
-        let mut entries: Vec<SessionEntry> = Vec::new();
-        if let Some(current) = &self.current
-            && let Some(info) = session::info(current)
-        {
-            entries.push(SessionEntry {
-                path: current.clone(),
-                title: self.title_of(&info),
-            });
+    fn request_sessions(&mut self) {
+        if self.sessions_fetching {
+            return;
         }
-        for info in session::for_cwd(&self.cwd, false) {
-            if entries.iter().any(|e| e.path == info.path) {
-                continue;
-            }
-            entries.push(SessionEntry {
-                path: info.path.clone(),
-                title: self.title_of(&info),
-            });
-        }
-        self.sessions = entries.clone();
-        self.visible_sessions = entries.clone();
-        entries
-    }
-
-    fn title_of(&self, info: &session::SessionInfo) -> String {
-        if !info.title.trim().is_empty() {
-            info.title.clone()
-        } else {
-            info.id.clone()
-        }
+        self.sessions_fetching = true;
+        self.last_sessions_scan = Some(std::time::Instant::now());
+        self.spawn_bg(|| workbench::Bg::Sessions(scan_sessions()));
     }
 
     fn new_session(&mut self) {
@@ -314,6 +403,17 @@ impl AppState {
                 });
             }
         }
+    }
+
+    /// Opens a session in its own project folder, so Files/Changes/Terminal and new turns use that folder.
+    fn open_session_in(&mut self, path: &Path, project: Option<&Path>) {
+        if let Some(project) = project.filter(|folder| folder.is_dir())
+            && project != self.cwd
+        {
+            self.cwd = project.to_path_buf();
+            self.reset_workbench();
+        }
+        self.open_session(path);
     }
 
     /// Opens a session: the controller starts the agent (transcript, config, provider) and is built on a
@@ -400,11 +500,24 @@ impl AppState {
             Some(share) => format!("{}% context", (share * 100.0).round() as i64),
             None => state["cost"].as_str().unwrap_or_default().to_string(),
         };
-        if let Some(title) = state["title"].as_str().filter(|s| !s.is_empty()) {
-            self.session_title = title.to_string();
-        } else if let Some(id) = state["id"].as_str() {
-            self.session_title = id.to_string();
-        }
+        self.session_title = state["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("New conversation")
+            .to_string();
+        self.waiting = state["queued_messages"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let id = item["id"].as_str().unwrap_or_default().to_string();
+                        let text = item["text"].as_str().unwrap_or_default().to_string();
+                        (!text.is_empty()).then_some((id, text))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     }
 
     fn submit(&mut self, text: String) {
@@ -481,6 +594,12 @@ impl AppState {
         }
         if self.poll_terminal() {
             changed = true;
+        }
+        if self
+            .last_sessions_scan
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(3))
+        {
+            self.request_sessions();
         }
         if changed {
             self.chat_scroll.scroll_to_bottom();
@@ -593,7 +712,7 @@ impl AppState {
         match session::set_title(&controller.dir, title) {
             Ok(()) => {
                 self.session_title = title.to_string();
-                self.refresh_sessions();
+                self.request_sessions();
                 self.status = format!("Renamed to {title}");
             }
             Err(error) => self.status = format!("Rename failed: {error}"),
@@ -630,9 +749,9 @@ impl AppState {
                     self.events = None;
                     self.current = None;
                     self.messages.clear();
-                    self.refresh_sessions();
-                    if let Some(first) = self.sessions.first().map(|entry| entry.path.clone()) {
-                        self.open_session(&first);
+                    self.request_sessions();
+                    if let Some(info) = session::for_cwd(&self.cwd, false).into_iter().next() {
+                        self.open_session(&info.path);
                     } else {
                         self.new_session();
                     }
@@ -665,9 +784,9 @@ impl AppState {
         self.cwd = path;
         self.current = None;
         self.reset_workbench();
-        self.refresh_sessions();
-        if let Some(first) = self.sessions.first().map(|entry| entry.path.clone()) {
-            self.open_session(&first);
+        self.request_sessions();
+        if let Some(info) = session::for_cwd(&self.cwd, false).into_iter().next() {
+            self.open_session(&info.path);
         } else {
             self.new_session();
         }
@@ -777,6 +896,8 @@ impl AppState {
                 if self.status.starts_with("Stopping") {
                     self.status.clear();
                 }
+                self.waiting.clear();
+                self.request_sessions();
                 self.close_streams();
                 let status = event["status"].as_str().unwrap_or("replied");
                 let summary = event["summary"].as_str().unwrap_or_default();
@@ -822,7 +943,7 @@ impl AppState {
             "title" => {
                 if let Some(title) = event["title"].as_str() {
                     self.session_title = title.to_string();
-                    self.refresh_sessions();
+                    self.request_sessions();
                 }
             }
             "returned" | "unsent" => {
@@ -942,32 +1063,176 @@ impl Render for AppState {
             .show_pane_toggle(true);
 
         let needle = self.search_text.trim().to_lowercase();
-        let visible: Vec<SessionEntry> = self
+        let matches_needle = |row: &SessionRow| -> bool {
+            needle.is_empty()
+                || row.title.to_lowercase().contains(&needle)
+                || row
+                    .project
+                    .as_ref()
+                    .is_some_and(|p| p.to_string_lossy().to_lowercase().contains(&needle))
+        };
+        let filtered: Vec<SessionRow> = self
             .sessions
             .iter()
-            .filter(|entry| needle.is_empty() || entry.title.to_lowercase().contains(&needle))
+            .filter(|row| matches_needle(row))
             .cloned()
             .collect();
-        self.visible_sessions = visible.clone();
+        let activity_count = self
+            .sessions
+            .iter()
+            .filter(|row| {
+                row.busy
+                    || matches!(
+                        row.status.as_str(),
+                        "error"
+                            | "interrupted"
+                            | "stopped"
+                            | "stopped_usage_limit"
+                            | "stopped_refusal"
+                    )
+            })
+            .count();
 
         // NavigationView reports `NavItem.id` to `on_select` and matches `selected` against it, so every
         // id below is the value compared in the handler (not the Vec index).
         const NAV_NEW: usize = 0;
+        const NAV_ACTIVITY: usize = 9;
         const NAV_SESSION_BASE: usize = 100;
         const NAV_FILES: usize = 5001;
         const NAV_CHANGES: usize = 5002;
         const NAV_TERMINAL: usize = 5003;
         const NAV_SETTINGS: usize = 6000;
-        let mut nav_items = vec![
-            NavItem::item(NAV_NEW, Some("Add"), "New conversation"),
-            NavItem::header(1, "Conversations"),
-        ];
-        for (index, entry) in visible.iter().enumerate().take(200) {
-            nav_items.push(NavItem::item(
-                NAV_SESSION_BASE + index,
-                Some("Message"),
-                truncate_title(&entry.title, 34),
-            ));
+        const NAV_MORE_BASE: usize = 8000;
+
+        let mut nav_items: Vec<NavItem> = Vec::new();
+        nav_items.push(NavItem::item(NAV_NEW, Some("Add"), "New conversation"));
+        nav_items.push(NavItem::item(
+            NAV_ACTIVITY,
+            Some("Sync"),
+            if activity_count > 0 {
+                format!("Activity  ·  {activity_count}")
+            } else {
+                "Activity".to_string()
+            },
+        ));
+
+        let mut session_paths: Vec<PathBuf> = Vec::new();
+        let mut session_projects: Vec<Option<PathBuf>> = Vec::new();
+        let mut more_keys: Vec<String> = Vec::new();
+        let mut header_id = 1000usize;
+        {
+            let push_session = |items: &mut Vec<NavItem>,
+                                paths: &mut Vec<PathBuf>,
+                                projects: &mut Vec<Option<PathBuf>>,
+                                row: &SessionRow| {
+                let index = paths.len();
+                paths.push(row.path.clone());
+                projects.push(row.project.clone());
+                let age = relative_time(row.asked);
+                let label = if age.is_empty() {
+                    truncate_title(&row.title, 38)
+                } else {
+                    format!("{}  ·  {age}", truncate_title(&row.title, 30))
+                };
+                items.push(NavItem::item(
+                    NAV_SESSION_BASE + index,
+                    Some("Message"),
+                    label,
+                ));
+            };
+            let pinned: Vec<SessionRow> =
+                filtered.iter().filter(|row| row.pinned).cloned().collect();
+            if !pinned.is_empty() {
+                nav_items.push(NavItem::header(header_id, "Pinned"));
+                header_id += 1;
+                for row in pinned.iter().take(20) {
+                    push_session(
+                        &mut nav_items,
+                        &mut session_paths,
+                        &mut session_projects,
+                        row,
+                    );
+                }
+            }
+            let loose: Vec<SessionRow> = filtered
+                .iter()
+                .filter(|row| !row.pinned && row.project.is_none())
+                .cloned()
+                .collect();
+            let mut groups: Vec<(PathBuf, Vec<SessionRow>)> = Vec::new();
+            for row in filtered.iter().filter(|row| !row.pinned) {
+                let Some(project) = row.project.as_ref() else {
+                    continue;
+                };
+                if let Some((_, list)) = groups.iter_mut().find(|(path, _)| path == project) {
+                    list.push(row.clone());
+                } else {
+                    groups.push((project.clone(), vec![row.clone()]));
+                }
+            }
+            if !loose.is_empty() || groups.is_empty() {
+                nav_items.push(NavItem::header(header_id, "Conversations"));
+                header_id += 1;
+                let expanded = self.expanded_groups.contains("loose");
+                let shown = if expanded {
+                    loose.len()
+                } else {
+                    loose.len().min(6)
+                };
+                for row in loose.iter().take(shown) {
+                    push_session(
+                        &mut nav_items,
+                        &mut session_paths,
+                        &mut session_projects,
+                        row,
+                    );
+                }
+                if loose.len() > shown {
+                    let id = NAV_MORE_BASE + more_keys.len();
+                    more_keys.push("loose".to_string());
+                    nav_items.push(NavItem::item(
+                        id,
+                        Some("ChevronDown"),
+                        format!("Show {} more", loose.len() - shown),
+                    ));
+                }
+            }
+            if !groups.is_empty() {
+                nav_items.push(NavItem::header(header_id, "Projects"));
+                header_id += 1;
+                for (project, rows) in &groups {
+                    let name = project
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| project.display().to_string());
+                    nav_items.push(NavItem::header(header_id, truncate_title(&name, 30)));
+                    header_id += 1;
+                    let key = project.to_string_lossy().to_string();
+                    let expanded = self.expanded_groups.contains(&key);
+                    let shown = if expanded {
+                        rows.len()
+                    } else {
+                        rows.len().min(5)
+                    };
+                    for row in rows.iter().take(shown) {
+                        push_session(
+                            &mut nav_items,
+                            &mut session_paths,
+                            &mut session_projects,
+                            row,
+                        );
+                    }
+                    if rows.len() > shown {
+                        let id = NAV_MORE_BASE + more_keys.len();
+                        more_keys.push(key);
+                        nav_items.push(NavItem::item(
+                            id,
+                            Some("ChevronDown"),
+                            format!("Show {} more", rows.len() - shown),
+                        ));
+                    }
+                }
+            }
         }
         nav_items.push(NavItem::header(5000, "Workspace"));
         nav_items.push(NavItem::item(NAV_FILES, Some("Folder"), "Files"));
@@ -975,7 +1240,6 @@ impl Render for AppState {
         nav_items.push(NavItem::item(NAV_TERMINAL, Some("Play"), "Terminal"));
         nav_items.push(NavItem::footer(NAV_SETTINGS, Some("Settings"), "Settings"));
 
-        let session_paths: Vec<PathBuf> = visible.iter().map(|entry| entry.path.clone()).collect();
         let selected_idx = match self.view {
             View::Chat => self
                 .current
@@ -987,47 +1251,63 @@ impl Render for AppState {
                         .map(|index| NAV_SESSION_BASE + index)
                 })
                 .unwrap_or(NAV_NEW),
+            View::Activity => NAV_ACTIVITY,
             View::Files => NAV_FILES,
             View::Changes => NAV_CHANGES,
             View::Terminal => NAV_TERMINAL,
             View::Settings => NAV_SETTINGS,
         };
 
-        let suggestions: Vec<SharedString> = visible
+        let suggestions: Vec<SharedString> = filtered
             .iter()
             .take(120)
             .map(|entry| SharedString::from(truncate_title(&entry.title, 40)))
             .collect();
         let pick_view = cx.entity().clone();
-        let pick_paths = session_paths.clone();
-        let pick_titles: Vec<String> = visible.iter().map(|entry| entry.title.clone()).collect();
+        let pick_rows: Vec<SessionRow> = filtered.iter().take(120).cloned().collect();
         let search = auto_suggest_box("handfree-search", self.search.clone())
             .placeholder("Search conversations")
             .suggestions(suggestions)
             .on_pick(move |picked, _, cx| {
-                if let Some(index) = pick_titles
+                if let Some(row) = pick_rows
                     .iter()
-                    .position(|title| title == picked.as_ref())
+                    .find(|row| truncate_title(&row.title, 40) == picked.as_ref())
+                    .cloned()
                 {
-                    if let Some(path) = pick_paths.get(index).cloned() {
-                        pick_view.update(cx, |app, cx| {
-                            app.view = View::Chat;
-                            app.open_session(&path);
-                            cx.notify();
-                        });
-                    }
+                    pick_view.update(cx, |app, cx| {
+                        app.view = View::Chat;
+                        app.open_session_in(&row.path, row.project.as_deref());
+                        cx.notify();
+                    });
                 }
             });
+        let brand_logo = div()
+            .w(px(22.0))
+            .h(px(22.0))
+            .rounded(px(6.0))
+            .bg(linear_gradient(
+                120.0,
+                linear_color_stop(rgb_bytes(255, 138, 42), 0.0),
+                linear_color_stop(rgb_bytes(122, 77, 255), 0.55),
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(colors.text_on_accent_primary)
+            .child("F");
         let pane_header = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .px(px(16.0))
             .py(px(10.0))
+            .child(brand_logo)
             .child(
-                fluent_text("handfree")
+                fluent_text("Freehand")
                     .style(TypeStyle::BodyStrong)
-                    .size(15.0)
+                    .size(16.0)
                     .color(text_primary),
             )
             .child(
@@ -1054,7 +1334,7 @@ impl Render for AppState {
             .position(|name| *name == self.model)
             .unwrap_or(0);
         let model_combo = combo_box("handfree-model", model_items)
-            .width(220.0)
+            .width(190.0)
             .placeholder("Model")
             .selected(Some(model_index))
             .open(self.model_open)
@@ -1095,7 +1375,7 @@ impl Render for AppState {
         let effort_open_view = cx.entity().clone();
         let effort_select_view = cx.entity().clone();
         let effort_combo = combo_box("handfree-effort", effort_items)
-            .width(120.0)
+            .width(100.0)
             .placeholder("Effort")
             .selected(Some(effort_index))
             .open(self.effort_open)
@@ -1155,35 +1435,52 @@ impl Render for AppState {
             .pt(px(28.0))
             .pb(px(14.0))
             .child(header_info)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(model_combo)
-                    .child(effort_combo)
-                    .child(context_chip),
-            );
+            .child(context_chip);
 
+        let show_welcome = self.messages.is_empty() && self.waiting.is_empty();
+        let hero_logo = div()
+            .w(px(64.0))
+            .h(px(64.0))
+            .rounded(px(16.0))
+            .bg(linear_gradient(
+                120.0,
+                linear_color_stop(rgb_bytes(255, 138, 42), 0.0),
+                linear_color_stop(rgb_bytes(122, 77, 255), 0.55),
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(36.0))
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(colors.text_on_accent_primary)
+            .child("F");
         let mut list = div().w_full().flex().flex_col().gap(px(20.0)).pb(px(8.0));
-        if self.messages.is_empty() {
+        if show_welcome {
             list = list.child(
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(8.0))
-                    .py(px(100.0))
+                    .gap(px(10.0))
+                    .pt(px(150.0))
+                    .pb(px(40.0))
+                    .child(hero_logo)
                     .child(
-                        fluent_text("What should we work on?")
-                            .style(TypeStyle::Subtitle)
-                            .size(22.0)
+                        fluent_text("Freehand")
+                            .style(TypeStyle::Display)
+                            .size(46.0)
                             .color(text_primary),
                     )
                     .child(
-                        fluent_text("Ask a question, describe a task, or paste a screenshot.")
-                            .size(13.0)
+                        fluent_text("Give the model a freehand!")
+                            .style(TypeStyle::BodyLarge)
+                            .size(18.0)
+                            .color(accent),
+                    )
+                    .child(
+                        fluent_text(format!("Working in  {}", self.cwd.display()))
+                            .size(12.0)
                             .secondary(),
                     ),
             );
@@ -1337,6 +1634,38 @@ impl Render for AppState {
                 }
             }
         }
+        for (index, (_id, text)) in self.waiting.iter().enumerate() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .max_w(px(680.0))
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(divider)
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .whitespace_normal()
+                            .text_size(px(14.0))
+                            .text_color(text_secondary)
+                            .child(SharedString::from(text.clone())),
+                    )
+                    .child(
+                        fluent_text(if index + 1 == self.waiting.len() {
+                            "Queued · runs after the current turn"
+                        } else {
+                            "Queued"
+                        })
+                        .size(11.0)
+                        .secondary(),
+                    ),
+            );
+        }
         let chat = scroll_viewer("handfree-chat")
             .flex_1()
             .px(36.0)
@@ -1351,7 +1680,7 @@ impl Render for AppState {
         let send_state = cx.entity().clone();
         let send_input = self.composer.clone();
         let composer_box = text_box("handfree-composer", self.composer.clone())
-            .placeholder("Message handfree  ·  Shift+Enter for a new line")
+            .placeholder("Ask anything, or describe a task")
             .multiline(true)
             .full_width()
             .on_submit(move |text, _, cx| {
@@ -1375,8 +1704,7 @@ impl Render for AppState {
                 });
             });
         let attach_view = cx.entity().clone();
-        let attach_button = button("handfree-attach", "Attach image")
-            .icon("Attach")
+        let attach_button = icon_button("handfree-attach", "Add")
             .style(ButtonStyle::Subtle)
             .on_click(move |_, cx| {
                 attach_view.update(cx, |app, cx| {
@@ -1404,24 +1732,23 @@ impl Render for AppState {
             .bg(card_bg)
             .border_1()
             .border_color(divider)
-            .rounded(px(12.0))
-            .p(px(8.0))
+            .rounded(px(16.0))
+            .px(px(12.0))
+            .pt(px(10.0))
+            .pb(px(8.0))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .child(composer_box)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(attach_button)
-                    .child(
-                        fluent_text("Enter to send  ·  Shift+Enter for a new line")
-                            .size(11.0)
-                            .secondary(),
-                    )
-                    .child(div().flex_1())
+                    .child(div().flex_1().min_w(px(0.0)))
+                    .child(model_combo)
+                    .child(effort_combo)
                     .child(actions),
             );
         let mut composer_children = div()
@@ -1458,24 +1785,33 @@ impl Render for AppState {
                     },
                 ));
         }
+        let composer_children = composer_children.child(composer_card).child(
+            fluent_text("Enter to send  ·  Ctrl+Enter to queue  ·  Shift+Enter for a new line")
+                .size(11.0)
+                .secondary(),
+        );
         let composer_dock = div()
             .w_full()
             .flex()
             .justify_center()
             .px(px(36.0))
-            .pb(px(24.0))
-            .child(composer_children.child(composer_card));
-        let chat_page = div()
+            .pb(px(20.0))
+            .child(composer_children);
+        let mut chat_page = div()
             .flex()
             .flex_col()
             .size_full()
             .min_h(px(0.0))
-            .overflow_hidden()
-            .child(div().flex_shrink_0().child(page_header))
+            .overflow_hidden();
+        if !show_welcome {
+            chat_page = chat_page.child(div().flex_shrink_0().child(page_header));
+        }
+        let chat_page = chat_page
             .child(chat)
             .child(div().flex_shrink_0().child(composer_dock));
         let content: AnyElement = match self.view {
             View::Chat => chat_page.into_any_element(),
+            View::Activity => self.render_activity(cx),
             View::Settings => self.render_settings(window, cx),
             View::Files => div()
                 .flex()
@@ -1505,6 +1841,8 @@ impl Render for AppState {
 
         let nav_view = cx.entity().clone();
         let session_paths_select = session_paths.clone();
+        let session_projects_select = session_projects.clone();
+        let more_keys_select = more_keys.clone();
         let shell = navigation_view("handfree-nav", nav_items, selected_idx)
             .mode(NavPaneMode::Auto)
             .pane_width(280.0)
@@ -1517,12 +1855,21 @@ impl Render for AppState {
                     if idx == NAV_NEW {
                         app.view = View::Chat;
                         app.new_session();
+                    } else if idx == NAV_ACTIVITY {
+                        app.view = View::Activity;
                     } else if idx >= NAV_SESSION_BASE
                         && idx < NAV_SESSION_BASE + session_paths_select.len()
                     {
-                        let path = session_paths_select[idx - NAV_SESSION_BASE].clone();
+                        let at = idx - NAV_SESSION_BASE;
+                        let path = session_paths_select[at].clone();
+                        let project = session_projects_select[at].clone();
                         app.view = View::Chat;
-                        app.open_session(&path);
+                        app.open_session_in(&path, project.as_deref());
+                    } else if idx >= NAV_MORE_BASE && idx < NAV_MORE_BASE + more_keys_select.len() {
+                        let key = more_keys_select[idx - NAV_MORE_BASE].clone();
+                        if !app.expanded_groups.remove(&key) {
+                            app.expanded_groups.insert(key);
+                        }
                     } else if idx == NAV_FILES {
                         app.view = View::Files;
                         app.load_files();
@@ -2070,6 +2417,31 @@ pub fn run() -> i32 {
             let app = cx.new(AppState::new);
             let focus = app.read(cx).composer.focus_handle(cx);
             window.focus(&focus, cx);
+            let keys = app.downgrade();
+            cx.observe_keystrokes(move |event, window, cx| {
+                let key = &event.keystroke;
+                let ctrl = key.modifiers.control || key.modifiers.platform;
+                if !ctrl || key.modifiers.alt {
+                    return;
+                }
+                if key.key.eq_ignore_ascii_case("n") {
+                    if let Some(app) = keys.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.view = View::Chat;
+                            app.new_session();
+                            cx.notify();
+                        });
+                    }
+                } else if key.key.eq_ignore_ascii_case("k") {
+                    if let Some(app) = keys.upgrade() {
+                        let focus = app.read(cx).search.focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }
+                } else if key.key.eq_ignore_ascii_case("b") {
+                    NavigationView::toggle_pane("handfree-nav", window, cx);
+                }
+            })
+            .detach();
             let observer = app.clone();
             window
                 .observe_window_appearance(move |window, cx| {

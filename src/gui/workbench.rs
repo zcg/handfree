@@ -115,6 +115,7 @@ pub(super) enum Bg {
         history: Vec<Value>,
     },
     OpenFailed(String),
+    Sessions(Vec<SessionRow>),
     Files(Vec<String>),
     Preview {
         name: String,
@@ -216,7 +217,7 @@ impl AppState {
                 self.busy = controller.busy();
                 self.controller = Some(controller);
                 self.request_meta();
-                self.refresh_sessions();
+                self.request_sessions();
                 self.chat_scroll.scroll_to_bottom();
                 true
             }
@@ -226,6 +227,28 @@ impl AppState {
                     role: Role::System,
                     text: self.status.clone(),
                 });
+                true
+            }
+            Bg::Sessions(mut rows) => {
+                self.sessions_fetching = false;
+                if let Some(current) = &self.current
+                    && !rows.iter().any(|row| row.path == *current)
+                {
+                    rows.push(SessionRow {
+                        path: current.clone(),
+                        title: if self.session_title.trim().is_empty() {
+                            "New conversation".to_string()
+                        } else {
+                            self.session_title.clone()
+                        },
+                        project: Some(self.cwd.clone()),
+                        asked: crate::home::now(),
+                        pinned: false,
+                        busy: self.busy,
+                        status: String::new(),
+                    });
+                }
+                self.sessions = rows;
                 true
             }
             Bg::Files(files) => {
@@ -394,6 +417,137 @@ impl AppState {
             terminal.close();
         }
         self.terminal_exit = Some(0);
+    }
+
+    /// Activity: conversations that are running, failed or were interrupted, newest first.
+    pub(super) fn render_activity(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.fluent_theme().clone();
+        let colors = &theme.colors;
+        let text_primary = colors.text_primary;
+        let text_secondary = colors.text_secondary;
+        let text_tertiary = colors.text_tertiary;
+        let divider = colors.divider_stroke_default;
+        let rows: Vec<SessionRow> = self
+            .sessions
+            .iter()
+            .filter(|row| {
+                row.busy
+                    || matches!(
+                        row.status.as_str(),
+                        "error"
+                            | "interrupted"
+                            | "stopped"
+                            | "stopped_usage_limit"
+                            | "stopped_refusal"
+                    )
+            })
+            .cloned()
+            .collect();
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                fluent_text("Activity")
+                    .style(TypeStyle::Title)
+                    .size(24.0)
+                    .color(text_primary),
+            )
+            .child(
+                fluent_text("Running, failed and interrupted conversations.")
+                    .size(13.0)
+                    .secondary(),
+            );
+        let mut list = div().flex().flex_col().gap(px(8.0)).pt(px(12.0));
+        if rows.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .bg(colors.ctrl_fill_secondary)
+                    .child(
+                        fluent_text("Nothing is running or failed right now.")
+                            .size(13.0)
+                            .secondary(),
+                    ),
+            );
+        }
+        for row in rows.into_iter().take(100) {
+            let view = cx.entity().clone();
+            let path = row.path.clone();
+            let project = row.project.clone();
+            let (label, color) = if row.busy || row.status == "running" {
+                ("Running".to_string(), colors.info_success.icon_fg)
+            } else if row.status == "error" {
+                ("Failed".to_string(), colors.info_error.icon_fg)
+            } else if row.status.is_empty() {
+                ("Recent".to_string(), text_tertiary)
+            } else {
+                (row.status.replace('_', " "), colors.info_warning.icon_fg)
+            };
+            let project_name = project
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "No project".to_string());
+            list = list.child(
+                div()
+                    .id(gpui::ElementId::Name(
+                        format!("activity-{}", row.path.display()).into(),
+                    ))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(colors.ctrl_fill_secondary)
+                    .border_1()
+                    .border_color(divider)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                fluent_text(truncate_title(&row.title, 70))
+                                    .size(14.0)
+                                    .color(text_primary),
+                            )
+                            .child(
+                                fluent_text(format!(
+                                    "{}  ·  {}",
+                                    project_name,
+                                    relative_time(row.asked)
+                                ))
+                                .size(12.0)
+                                .color(text_secondary),
+                            ),
+                    )
+                    .child(fluent_text(label).size(12.0).color(color))
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |app, cx| {
+                            app.view = View::Chat;
+                            app.open_session_in(&path, project.as_deref());
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(28.0))
+            .child(header)
+            .child(scroll_viewer("handfree-activity").flex_1().child(list))
+            .into_any_element()
     }
 
     pub(super) fn render_files(&mut self, cx: &mut Context<Self>) -> AnyElement {
