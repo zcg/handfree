@@ -186,29 +186,37 @@ handfree-gui
 
 A native Fluent Design window built with [`fluent-gpui-components`](../../gpui/fluent-gpui-components) on GPUI
 (`gpui-fast`, pinned to the same revision as the component library). It drives the same `control::Controller`
-and session files as the terminal and page:
+and session files as the terminal and page, and the two stay in step: a turn started in the terminal shows up in
+the window as it runs.
 
-- `NavigationView` sidebar with `AutoSuggestBox` session search, `New session`, and a `Settings` footer entry;
-  sessions from the chosen working folder are listed and switching opens the same on-disk conversation.
-- Conversation pane renders streamed replies as Markdown blocks (headings, paragraphs, code panels, quotes,
-  lists, tables, rules), `Thinking` and `Bash` entries collapse into `Expander` cards, and assistant replies have
-  a Fluent copy button. New output auto-scrolls to the bottom.
-- Header has model and reasoning-effort `ComboBox` pickers (model lists come from `Controller::model_choices()` on a
-  background thread, cached by the model picker), the context/cost caption, and an indeterminate `ProgressBar`
-  while a turn runs; `InfoBar` reports errors, retries and stops.
-- Composer sends on Enter with `Send`/`Queue`, `Stop`, clipboard-image attach (`Attach`), and `Save` to export the
-  session as Markdown beside the working folder.
-- Settings page mirrors the gallery: app theme (system/light/dark), six accent colours, window backdrop
-  (solid/Mica/Mica Alt/Acrylic/Acrylic Thin), top/compact navigation, Fluent motion toggle, working-folder
-  switcher and an About card. Changes apply live through `FluentTheme`; the title bar has the settings and
-  light/dark ripple toggles.
+- `NavigationView` sidebar: brand header, New conversation, Activity (running / failed / interrupted tabs),
+  **Open folder…** (native folder picker) at the top, session search (`AutoSuggestBox`), pinned conversations,
+  collapsible project groups (all collapsed / half open / all expanded; hover a collapsed icon for its name), and
+  a status-tinted icon per session. Files, Changes, Terminal and the Settings footer sit below.
+- Conversation pane: streamed replies as Markdown blocks (headings, paragraphs, code panels, quotes, lists,
+  tables, rules) with a copy button, collapsible Thinking / Tool rows that show command output, queued-message
+  bubbles, a welcome hero when idle, and auto-scroll. Long histories render the latest 60 messages and grow by 60
+  on demand; parsed Markdown is cached for the visible window only.
+- Composer: the component library's multi-line `TextBox` (Enter sends, Ctrl+Enter queues, Shift+Enter newline) with
+  IME support, slash-command palette (`/new /model /effort /status /context /rename /fork /export /undo /copy
+  /stop /theme /folder /mcp /skills /settings /help`, plus `/init`, `/review`, command files and skills), `@`
+  project-file mentions with directory entries, a file picker behind `+`, Ctrl+V for clipboard images and large
+  pasted text folded into a clickable chip with a preview overlay, and model / reasoning-effort pickers in the
+  card. Attachments: images and text files by content, other files by path.
+- Settings centre with grouped navigation (General, Appearance, Shortcuts, Models, Connections, Context, MCP
+  servers, Skills, Usage, Workspaces, Trash, About), backed by the same workbench actions as the browser page:
+  theme / accent / backdrop material / motion / language (follows the Windows UI language, switchable between
+  System, English and 中文), configured connections listed above a scrollable template grid (including a Custom
+  compatible service preset and API-format selector), compaction, MCP add/check/remove, skill import / edit, usage
+  estimates, folder switcher and Trash restore / purge.
+- Workbench pages: Files (filter + read-only preview), Changes (checkpoint diff with tinted lines and undo) and
+  Terminal (basic PTY shell with output and command box).
 
 The default build (`cargo build`) still compiles only the terminal + browser + ACP core; GPUI and the component
-library are pulled in only with `--features gui`. Known GUI limits: the composer uses the library's single-line
-`TextBox` (multi-line editing/IME is the next milestone), and the file/Git/terminal workbench panels are not
-there yet — those still live in the browser page. Building the GUI expects the component library at
+library are pulled in only with `--features gui`. Building the GUI expects the component library at
 `../../gpui/fluent-gpui-components/src/fluent-gpui-components` (see `Cargo.toml`); the default build does not
-touch it.
+touch it. On Windows the executable embeds its icon (`assets/handfree.ico` via `build.rs`) and is built as a GUI
+subsystem binary in release.
 
 ### The headless mode
 

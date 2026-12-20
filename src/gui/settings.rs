@@ -692,10 +692,8 @@ impl AppState {
                     self.settings.load_trash();
                 }
             }
-            SettingsTab::About => {
-                if self.settings.health.is_null() {
-                    self.settings.load_health();
-                }
+            SettingsTab::About if self.settings.health.is_null() => {
+                self.settings.load_health();
             }
             _ => {}
         }
@@ -2334,47 +2332,47 @@ impl AppState {
             .gap(px(8.0))
             .child(check_button)
             .child(save_button);
-        if let Some(id) = &existing {
+        if let Some(id) = &existing
+            && *id != active
+        {
+            let view = cx.entity().clone();
+            let activate_id = id.clone();
+            actions = actions.child(
+                button(
+                    "settings-conn-activate",
+                    self.tr("Use as default", "设为默认"),
+                )
+                .subtle()
+                .on_click(move |_, cx| {
+                    let id = activate_id.clone();
+                    view.update(cx, |app, cx| {
+                        app.settings.post_action(
+                            "connections-changed",
+                            "connection",
+                            json!({ "operation": "activate", "id": id }),
+                        );
+                        cx.notify();
+                    });
+                }),
+            );
             if *id != active {
                 let view = cx.entity().clone();
-                let activate_id = id.clone();
+                let delete_id = id.clone();
                 actions = actions.child(
-                    button(
-                        "settings-conn-activate",
-                        self.tr("Use as default", "设为默认"),
-                    )
-                    .subtle()
-                    .on_click(move |_, cx| {
-                        let id = activate_id.clone();
-                        view.update(cx, |app, cx| {
-                            app.settings.post_action(
-                                "connections-changed",
-                                "connection",
-                                json!({ "operation": "activate", "id": id }),
-                            );
-                            cx.notify();
-                        });
-                    }),
+                    button("settings-conn-delete", self.tr("Delete", "删除"))
+                        .subtle()
+                        .on_click(move |_, cx| {
+                            let id = delete_id.clone();
+                            view.update(cx, |app, cx| {
+                                app.settings.post_action(
+                                    "connections-changed",
+                                    "connection",
+                                    json!({ "operation": "delete", "id": id, "confirm": true }),
+                                );
+                                cx.notify();
+                            });
+                        }),
                 );
-                if *id != active {
-                    let view = cx.entity().clone();
-                    let delete_id = id.clone();
-                    actions = actions.child(
-                        button("settings-conn-delete", self.tr("Delete", "删除"))
-                            .subtle()
-                            .on_click(move |_, cx| {
-                                let id = delete_id.clone();
-                                view.update(cx, |app, cx| {
-                                    app.settings.post_action(
-                                        "connections-changed",
-                                        "connection",
-                                        json!({ "operation": "delete", "id": id, "confirm": true }),
-                                    );
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
             }
         }
         col = col

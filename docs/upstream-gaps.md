@@ -56,5 +56,5 @@ covered by the unit/differential suites where noted:
 - The optional GUI currently uses the component library from a local path
   (`../../gpui/fluent-gpui-components/src/fluent-gpui-components`) and pins `gpui-fast` to the revision the
   library uses. Building `--features gui` elsewhere needs that checkout (or a matching git dependency).
-- The terminal composer's multi-line editing and IME still live in the TUI; the GUI MVP's composer is the
-  Fluent single-line `TextBox` until the component library gains a multi-line input.
+- The GUI composer uses the component library's multi-line `TextBox` with IME support; the terminal keeps its own
+  composer.

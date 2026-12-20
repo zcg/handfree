@@ -70,7 +70,9 @@ pub(super) fn dropped_paths(dropfiles: &[u8]) -> Vec<String> {
     };
     let names: Vec<String> = if wide != 0 {
         let units: Vec<u16> = tail
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         units
@@ -91,7 +93,9 @@ pub(super) fn dropped_paths(dropfiles: &[u8]) -> Vec<String> {
 fn text_while_open() -> Option<String> {
     let raw = unsafe { clipboard_bytes(CF_UNICODETEXT) }?;
     let units: Vec<u16> = raw
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take(MAX_TEXT_UNITS)
         .take_while(|u| *u != 0)

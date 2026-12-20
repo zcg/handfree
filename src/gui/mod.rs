@@ -52,6 +52,8 @@ enum Role {
 struct ChatMessage {
     role: Role,
     text: String,
+    /// Unix seconds when the message was sent (0 when the record carries no time).
+    at: f64,
 }
 
 /// A file attached to the next message: its text goes into the message fenced under its name, a binary or large
@@ -82,6 +84,9 @@ fn scan_sessions() -> Vec<SessionRow> {
             continue;
         }
         if crate::config::truthy(info.data.get("archived").unwrap_or(&Value::Null)) {
+            continue;
+        }
+        if info.turns == 0 && !info.has_messages {
             continue;
         }
         let project = info
@@ -179,6 +184,7 @@ pub struct AppState {
     sessions_fetching: bool,
     last_sessions_scan: Option<std::time::Instant>,
     expanded_groups: std::collections::HashSet<String>,
+    groups_mode: u8,
     waiting: Vec<(String, String)>,
     current: Option<PathBuf>,
     open_session_path: Option<PathBuf>,
@@ -190,6 +196,8 @@ pub struct AppState {
     messages: Vec<ChatMessage>,
     md_cache: std::collections::HashMap<usize, Vec<md::Block>>,
     message_limit: usize,
+    timeline_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, f32>>>,
+    timeline_hover: Option<usize>,
     composer: Entity<TextInputState>,
     search: Entity<TextInputState>,
     search_text: String,
@@ -298,6 +306,7 @@ impl AppState {
             sessions_fetching: false,
             last_sessions_scan: None,
             expanded_groups: std::collections::HashSet::new(),
+            groups_mode: 0,
             waiting: Vec::new(),
             current: None,
             open_session_path: None,
@@ -309,6 +318,10 @@ impl AppState {
             messages: Vec::new(),
             md_cache: std::collections::HashMap::new(),
             message_limit: 60,
+            timeline_bounds: std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::HashMap::new(),
+            )),
+            timeline_hover: None,
             composer,
             search,
             search_text: String::new(),
@@ -385,11 +398,9 @@ impl AppState {
         app.sync_hub();
         app.request_commands();
         app.request_sessions();
-        if let Some(info) = session::for_cwd(&cwd, false).into_iter().next() {
-            app.open_session(&info.path);
-        } else {
-            app.new_session();
-        }
+        // Start on a fresh empty conversation. The session folder exists only so the first message has somewhere
+        // to go; an empty one is hidden from the sidebar and never opened again on its own.
+        app.new_session();
         // Poll the controller's event stream on the foreground executor; `pump` only wakes GPUI when something
         // arrived, so an idle window costs one timer tick every 60ms.
         cx.spawn(async move |this, cx| {
@@ -472,6 +483,7 @@ impl AppState {
                 self.messages.push(ChatMessage {
                     role: Role::System,
                     text: self.status.clone(),
+                    at: 0.0,
                 });
             }
         }
@@ -675,6 +687,7 @@ impl AppState {
         self.messages.push(ChatMessage {
             role: Role::System,
             text: text.into(),
+            at: 0.0,
         });
     }
 
@@ -1088,12 +1101,6 @@ impl AppState {
             else {
                 return false;
             };
-            let replacement = if is_message {
-                format!("/{name} ")
-            } else {
-                format!("/{name} ")
-            };
-            let _ = replacement;
             if is_message {
                 self.composer
                     .update(cx, |state, cx| state.set_text(format!("/{name} "), cx));
@@ -1292,6 +1299,7 @@ impl AppState {
                 self.messages.push(ChatMessage {
                     role: Role::System,
                     text,
+                    at: 0.0,
                 });
             }
         }
@@ -1317,6 +1325,7 @@ impl AppState {
                 self.messages.push(ChatMessage {
                     role: Role::System,
                     text,
+                    at: 0.0,
                 });
             }
         }
@@ -1478,22 +1487,22 @@ impl AppState {
                 | "gradle"
                 | "cmake"
         );
-        if textish && size <= 200_000 {
-            if let Ok(bytes) = std::fs::read(&path)
-                && !bytes.contains(&0)
-            {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                self.pending_files.push(PendingFile {
-                    name,
-                    path: Some(path),
-                    text: Some(text),
-                });
-                self.status = format!(
-                    "{} attachment(s)",
-                    self.pending_images.len() + self.pending_files.len()
-                );
-                return;
-            }
+        if textish
+            && size <= 200_000
+            && let Ok(bytes) = std::fs::read(&path)
+            && !bytes.contains(&0)
+        {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            self.pending_files.push(PendingFile {
+                name,
+                path: Some(path),
+                text: Some(text),
+            });
+            self.status = format!(
+                "{} attachment(s)",
+                self.pending_images.len() + self.pending_files.len()
+            );
+            return;
         }
         self.pending_files.push(PendingFile {
             name,
@@ -1628,6 +1637,7 @@ impl AppState {
                     self.messages.push(ChatMessage {
                         role: Role::System,
                         text,
+                        at: 0.0,
                     });
                 }
             }
@@ -1647,9 +1657,11 @@ impl AppState {
             "user" => {
                 let text = event["text"].as_str().unwrap_or_default().to_string();
                 if !text.is_empty() {
+                    let at = event["at"].as_f64().unwrap_or_else(crate::home::now);
                     self.messages.push(ChatMessage {
                         role: Role::User,
                         text,
+                        at,
                     });
                 }
                 self.busy = true;
@@ -1674,6 +1686,7 @@ impl AppState {
                 self.messages.push(ChatMessage {
                     role: Role::Assistant,
                     text: delta.to_string(),
+                    at: 0.0,
                 });
             }
             "reasoning" => {
@@ -1692,6 +1705,7 @@ impl AppState {
                 self.messages.push(ChatMessage {
                     role: Role::Thought,
                     text: delta.to_string(),
+                    at: 0.0,
                 });
             }
             "tool_start" => {
@@ -1706,6 +1720,7 @@ impl AppState {
                     } else {
                         format!("$ {command}")
                     },
+                    at: crate::home::now(),
                 });
             }
             "tool_output" => {
@@ -1757,11 +1772,13 @@ impl AppState {
                     self.messages.push(ChatMessage {
                         role: Role::System,
                         text: summary.to_string(),
+                        at: 0.0,
                     });
                 } else if status != "replied" {
                     self.messages.push(ChatMessage {
                         role: Role::System,
                         text: format!("Turn ended: {status}"),
+                        at: 0.0,
                     });
                 }
             }
@@ -1806,6 +1823,7 @@ impl AppState {
                     self.messages.push(ChatMessage {
                         role: Role::System,
                         text: note.to_string(),
+                        at: 0.0,
                     });
                 }
             }
@@ -1814,6 +1832,7 @@ impl AppState {
                     self.messages.push(ChatMessage {
                         role: Role::System,
                         text: text.to_string(),
+                        at: 0.0,
                     });
                 }
             }
@@ -1830,6 +1849,7 @@ impl AppState {
                         self.messages.push(ChatMessage {
                             role: Role::System,
                             text: format!("Not sent: {}", joined.join(" / ")),
+                            at: 0.0,
                         });
                     }
                 }
@@ -1851,7 +1871,7 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
                 let name = record["name"].as_str().unwrap_or("tool");
                 let command = record["args"]["command"].as_str().unwrap_or("");
                 let mut text = if command.is_empty() {
-                    format!("{name}")
+                    name.to_string()
                 } else {
                     format!("$ {command}")
                 };
@@ -1867,6 +1887,7 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
                 messages.push(ChatMessage {
                     role: Role::Tool,
                     text,
+                    at: 0.0,
                 });
                 continue;
             }
@@ -1896,6 +1917,7 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
         messages.push(ChatMessage {
             role,
             text: text.to_string(),
+            at: 0.0,
         });
     }
     messages
@@ -1999,6 +2021,8 @@ impl Render for AppState {
         const NAV_SETTINGS: usize = 6000;
         const NAV_OPEN_FOLDER: usize = 5006;
         const NAV_MORE_BASE: usize = 8000;
+        const NAV_GROUP_BASE: usize = 9000;
+        const NAV_GROUPS_CYCLE: usize = 5007;
 
         let mut nav_items: Vec<NavItem> = Vec::new();
         nav_items.push(NavItem::item(
@@ -2015,10 +2039,29 @@ impl Render for AppState {
                 self.tr("Activity", "活动").to_string()
             },
         ));
+        nav_items.push(NavItem::item(
+            NAV_OPEN_FOLDER,
+            Some("NewFolder"),
+            self.tr("Open folder…", "打开文件夹…"),
+        ));
+        nav_items.push(NavItem::item(
+            NAV_GROUPS_CYCLE,
+            Some("View"),
+            format!(
+                "{}: {}",
+                self.tr("Groups", "分组"),
+                match self.groups_mode {
+                    0 => self.tr("all collapsed", "全部收拢"),
+                    2 => self.tr("all expanded", "全部展开"),
+                    _ => self.tr("half open", "半展开"),
+                }
+            ),
+        ));
 
         let mut session_paths: Vec<PathBuf> = Vec::new();
         let mut session_projects: Vec<Option<PathBuf>> = Vec::new();
         let mut more_keys: Vec<String> = Vec::new();
+        let mut project_keys: Vec<String> = Vec::new();
         let mut header_id = 1000usize;
         {
             let push_session = |items: &mut Vec<NavItem>,
@@ -2034,11 +2077,18 @@ impl Render for AppState {
                 } else {
                     format!("{}  ·  {age}", truncate_title(&row.title, 30))
                 };
-                items.push(NavItem::item(
-                    NAV_SESSION_BASE + index,
-                    Some("Message"),
-                    label,
-                ));
+                let mut item = NavItem::item(NAV_SESSION_BASE + index, Some("Message"), label);
+                if row.busy || row.status == "running" {
+                    item.icon = Some(SharedString::from("CheckMark"));
+                    item.icon_color = Some(colors.info_success.icon_fg);
+                } else if row.status == "error" {
+                    item.icon = Some(SharedString::from("Warning"));
+                    item.icon_color = Some(colors.info_error.icon_fg);
+                } else if !row.status.is_empty() {
+                    item.icon = Some(SharedString::from("Warning"));
+                    item.icon_color = Some(colors.info_warning.icon_fg);
+                }
+                items.push(item);
             };
             let pinned: Vec<SessionRow> =
                 filtered.iter().filter(|row| row.pinned).cloned().collect();
@@ -2070,14 +2120,15 @@ impl Render for AppState {
                     groups.push((project.clone(), vec![row.clone()]));
                 }
             }
+            let mode = self.groups_mode;
             if !loose.is_empty() || groups.is_empty() {
                 nav_items.push(NavItem::header(header_id, self.tr("Conversations", "会话")));
                 header_id += 1;
-                let expanded = self.expanded_groups.contains("loose");
+                let expanded = mode == 2 || (mode == 1 && self.expanded_groups.contains("loose"));
                 let shown = if expanded {
                     loose.len()
                 } else {
-                    loose.len().min(6)
+                    loose.len().min(4)
                 };
                 for row in loose.iter().take(shown) {
                     push_session(
@@ -2099,46 +2150,74 @@ impl Render for AppState {
             }
             if !groups.is_empty() {
                 nav_items.push(NavItem::header(header_id, self.tr("Projects", "项目")));
-                header_id += 1;
                 for (project, rows) in &groups {
                     let name = project
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| project.display().to_string());
-                    nav_items.push(NavItem::header(header_id, truncate_title(&name, 30)));
-                    header_id += 1;
                     let key = project.to_string_lossy().to_string();
-                    let expanded = self.expanded_groups.contains(&key);
-                    let shown = if expanded {
-                        rows.len()
-                    } else {
-                        rows.len().min(5)
+                    let expanded = match mode {
+                        0 => false,
+                        2 => true,
+                        _ => self.expanded_groups.contains(&key),
                     };
-                    for row in rows.iter().take(shown) {
-                        push_session(
-                            &mut nav_items,
-                            &mut session_paths,
-                            &mut session_projects,
-                            row,
-                        );
-                    }
-                    if rows.len() > shown {
-                        let id = NAV_MORE_BASE + more_keys.len();
-                        more_keys.push(key);
-                        nav_items.push(NavItem::item(
-                            id,
-                            Some("ChevronDown"),
-                            format!("{} {}", self.tr("Show more", "再显示"), rows.len() - shown),
-                        ));
+                    let id = NAV_GROUP_BASE + project_keys.len();
+                    project_keys.push(key.clone());
+                    let mut group = NavItem::item(
+                        id,
+                        Some("Folder"),
+                        format!("{}  ({})", truncate_title(&name, 26), rows.len()),
+                    );
+                    group.has_children = true;
+                    group.expanded = expanded;
+                    nav_items.push(group);
+                    if expanded {
+                        let shown = if mode == 2 {
+                            rows.len()
+                        } else {
+                            rows.len().min(5)
+                        };
+                        for row in rows.iter().take(shown) {
+                            let index = session_paths.len();
+                            session_paths.push(row.path.clone());
+                            session_projects.push(row.project.clone());
+                            let age = relative_time(row.asked);
+                            let label = if age.is_empty() {
+                                truncate_title(&row.title, 36)
+                            } else {
+                                format!("{}  ·  {age}", truncate_title(&row.title, 28))
+                            };
+                            let mut child = NavItem::child(NAV_SESSION_BASE + index, label);
+                            if row.busy || row.status == "running" {
+                                child.icon = Some(SharedString::from("CheckMark"));
+                                child.icon_color = Some(colors.info_success.icon_fg);
+                            } else if !row.status.is_empty() {
+                                child.icon = Some(SharedString::from("Warning"));
+                                child.icon_color = Some(if row.status == "error" {
+                                    colors.info_error.icon_fg
+                                } else {
+                                    colors.info_warning.icon_fg
+                                });
+                            }
+                            nav_items.push(child);
+                        }
+                        if rows.len() > shown {
+                            let more = NAV_MORE_BASE + more_keys.len();
+                            more_keys.push(key);
+                            nav_items.push(NavItem::item(
+                                more,
+                                Some("ChevronDown"),
+                                format!(
+                                    "{} {}",
+                                    self.tr("Show more", "再显示"),
+                                    rows.len() - shown
+                                ),
+                            ));
+                        }
                     }
                 }
             }
         }
-        nav_items.push(NavItem::item(
-            NAV_OPEN_FOLDER,
-            Some("NewFolder"),
-            self.tr("Open folder…", "打开文件夹…"),
-        ));
         nav_items.push(NavItem::header(5000, self.tr("Workspace", "工作区")));
         nav_items.push(NavItem::item(
             NAV_FILES,
@@ -2663,17 +2742,167 @@ impl Render for AppState {
                     ),
             );
         }
-        let chat = scroll_viewer("handfree-chat")
-            .flex_1()
-            .px(36.0)
-            .scroll_handle(self.chat_scroll.clone())
-            .child(
-                div()
-                    .w_full()
+        let timeline_bounds = self.timeline_bounds.clone();
+        let timeline_base = (show_welcome as usize) + (start_index > 0) as usize;
+        let timeline_marks: Vec<(usize, f64, String)> = self.messages[start_index..]
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.role == Role::User)
+            .map(|(offset, message)| {
+                (
+                    start_index + offset,
+                    message.at,
+                    truncate_title(&message.text, 90),
+                )
+            })
+            .collect();
+        let list = list.on_children_prepainted(move |children, _window, _cx| {
+            let Some(first) = children.first() else {
+                return;
+            };
+            let top = f32::from(first.origin.y);
+            let mut map = timeline_bounds.borrow_mut();
+            map.clear();
+            for (k, bounds) in children.iter().enumerate().skip(timeline_base) {
+                map.insert(
+                    k - timeline_base + start_index,
+                    f32::from(bounds.origin.y) - top,
+                );
+            }
+        });
+        let timeline_rail: AnyElement = if timeline_marks.is_empty() {
+            div().into_any_element()
+        } else {
+            let mut rail = div()
+                .absolute()
+                .left(px(12.0))
+                .top_0()
+                .bottom_0()
+                .w(px(22.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0));
+            for (message_index, at, excerpt) in timeline_marks.iter().cloned() {
+                let hovered = self.timeline_hover == Some(message_index);
+                let view_enter = cx.entity().clone();
+                let view_leave = cx.entity().clone();
+                let view_click = cx.entity().clone();
+                let bounds_for_click = self.timeline_bounds.clone();
+                let time_text = if at > 0.0 {
+                    let local = crate::home::local_time(at);
+                    if self.lang.is_zh() {
+                        format!(
+                            "{}月{}日 {:02}:{:02}",
+                            local.month, local.day, local.hour, local.minute
+                        )
+                    } else {
+                        format!("{} {:02}:{:02}", local.date(), local.hour, local.minute)
+                    }
+                } else {
+                    String::new()
+                };
+                let mut row = div()
+                    .id(("timeline-mark", message_index))
+                    .relative()
+                    .w(px(22.0))
+                    .h(px(12.0))
                     .flex()
+                    .items_center()
                     .justify_center()
-                    .child(div().w_full().max_w(px(920.0)).py(px(8.0)).child(list)),
-            );
+                    .child(
+                        div()
+                            .w(if hovered { px(8.0) } else { px(5.0) })
+                            .h(if hovered { px(8.0) } else { px(5.0) })
+                            .rounded(px(4.0))
+                            .bg(if hovered {
+                                accent
+                            } else {
+                                colors.text_tertiary.opacity(0.55)
+                            }),
+                    )
+                    .on_hover(move |over, _, cx| {
+                        if *over {
+                            view_enter.update(cx, |app, cx| {
+                                app.timeline_hover = Some(message_index);
+                                cx.notify();
+                            });
+                        } else {
+                            view_leave.update(cx, |app, cx| {
+                                if app.timeline_hover == Some(message_index) {
+                                    app.timeline_hover = None;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .on_click(move |_, window, cx| {
+                        let delta = bounds_for_click.borrow().get(&message_index).copied();
+                        view_click.update(cx, |app, cx| {
+                            if let Some(delta) = delta {
+                                let max = f32::from(app.chat_scroll.max_offset().y).abs();
+                                let y = (-delta + 12.0).clamp(-max, 0.0);
+                                app.chat_scroll.set_offset(gpui::point(px(0.0), px(y)));
+                            }
+                            app.timeline_hover = None;
+                            cx.notify();
+                        });
+                        window.refresh();
+                    });
+                if hovered {
+                    row = row.child(
+                        div()
+                            .absolute()
+                            .left(px(30.0))
+                            .top(px(-10.0))
+                            .w(px(320.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(divider)
+                            .bg(card_bg)
+                            .p(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                fluent_text(time_text.clone())
+                                    .size(11.0)
+                                    .color(text_tertiary),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .text_size(px(12.5))
+                                    .text_color(text_primary)
+                                    .child(SharedString::from(excerpt.clone())),
+                            ),
+                    );
+                }
+                rail = rail.child(row);
+            }
+            rail.into_any_element()
+        };
+        let chat = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(
+                scroll_viewer("handfree-chat")
+                    .flex_1()
+                    .px(36.0)
+                    .scroll_handle(self.chat_scroll.clone())
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(div().w_full().max_w(px(920.0)).py(px(8.0)).child(list)),
+                    ),
+            )
+            .child(timeline_rail);
         let send_state = cx.entity().clone();
         let send_input = self.composer.clone();
         let composer_box = text_box("handfree-composer", self.composer.clone())
@@ -2685,9 +2914,9 @@ impl Render for AppState {
             .full_width()
             .on_submit(move |text, _, cx| {
                 send_state.update(cx, |app, cx| {
-                    if app.slash_open && !text.contains(char::is_whitespace) {
-                        app.accept_suggestion(None, cx);
-                    } else if app.file_suggest_open {
+                    if (app.slash_open && !text.contains(char::is_whitespace))
+                        || app.file_suggest_open
+                    {
                         app.accept_suggestion(None, cx);
                     } else {
                         app.submit(text, cx);
@@ -2711,9 +2940,8 @@ impl Render for AppState {
         .on_click(move |_, cx| {
             let text = click_state.read(cx).composer.read(cx).text().to_string();
             click_state.update(cx, |app, cx| {
-                if app.slash_open && !text.contains(char::is_whitespace) {
-                    app.accept_suggestion(None, cx);
-                } else if app.file_suggest_open {
+                if (app.slash_open && !text.contains(char::is_whitespace)) || app.file_suggest_open
+                {
                     app.accept_suggestion(None, cx);
                 } else {
                     app.submit(text, cx);
@@ -3057,36 +3285,16 @@ impl Render for AppState {
             View::Chat => chat_page.into_any_element(),
             View::Activity => self.render_activity(cx),
             View::Settings => self.render_settings(window, cx),
-            View::Files => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .p(px(24.0))
-                .child(self.render_files(cx))
-                .into_any_element(),
-            View::Changes => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .p(px(24.0))
-                .child(self.render_changes(cx))
-                .into_any_element(),
-            View::Terminal => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .p(px(24.0))
-                .child(self.render_terminal(cx))
-                .into_any_element(),
+            View::Files => self.render_files(cx),
+            View::Changes => self.render_changes(cx),
+            View::Terminal => self.render_terminal(cx),
         };
 
         let nav_view = cx.entity().clone();
         let session_paths_select = session_paths.clone();
         let session_projects_select = session_projects.clone();
         let more_keys_select = more_keys.clone();
+        let project_keys_select = project_keys.clone();
         let shell = navigation_view("handfree-nav", nav_items, selected_idx)
             .mode(NavPaneMode::Auto)
             .pane_width(280.0)
@@ -3118,6 +3326,22 @@ impl Render for AppState {
                         }
                     } else if idx == NAV_OPEN_FOLDER {
                         app.choose_folder(cx);
+                    } else if idx == NAV_GROUPS_CYCLE {
+                        app.groups_mode = (app.groups_mode + 1) % 3;
+                    } else if idx >= NAV_GROUP_BASE
+                        && idx < NAV_GROUP_BASE + project_keys_select.len()
+                    {
+                        let key = project_keys_select[idx - NAV_GROUP_BASE].clone();
+                        if app.groups_mode == 2 {
+                            app.groups_mode = 1;
+                            app.expanded_groups.clear();
+                        } else if app.groups_mode == 0 {
+                            app.groups_mode = 1;
+                            app.expanded_groups.clear();
+                            app.expanded_groups.insert(key);
+                        } else if !app.expanded_groups.remove(&key) {
+                            app.expanded_groups.insert(key);
+                        }
                     } else if idx == NAV_FILES {
                         app.view = View::Files;
                         app.load_files();

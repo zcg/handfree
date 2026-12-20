@@ -170,9 +170,9 @@ fn wrap(runs: &[Run], width: usize, indent: &str, mark: &Style) -> Vec<Line> {
     let mut used = 0usize;
     let mut started = false;
     for run in runs {
-        let mut segments = run.text.split('\n');
+        let segments = run.text.split('\n');
         let mut first_segment = true;
-        while let Some(segment) = segments.next() {
+        for segment in segments {
             if !first_segment {
                 if !row.parts.is_empty() {
                     rows.push(std::mem::take(&mut row));
@@ -501,13 +501,9 @@ pub fn block(text: &str, width: usize, first: &str, rest: &str, p: &Palette) -> 
             while i < lines.len() && lines[i].trim_start().starts_with('>') {
                 let mut rest_line = lines[i].trim_start();
                 let mut level = 0usize;
-                loop {
-                    if let Some(after) = rest_line.strip_prefix('>') {
-                        level += 1;
-                        rest_line = after.strip_prefix(' ').unwrap_or(after);
-                    } else {
-                        break;
-                    }
+                while let Some(after) = rest_line.strip_prefix('>') {
+                    level += 1;
+                    rest_line = after.strip_prefix(' ').unwrap_or(after);
                 }
                 let text = rest_line.trim().to_string();
                 if level != depth || text.is_empty() {
