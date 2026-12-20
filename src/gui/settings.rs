@@ -36,62 +36,93 @@ impl SettingsTab {
         SettingsTab::About,
     ];
 
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            SettingsTab::General => "General",
-            SettingsTab::Appearance => "Appearance",
-            SettingsTab::Shortcuts => "Shortcuts",
-            SettingsTab::Models => "Models",
-            SettingsTab::Connections => "Connections",
-            SettingsTab::Context => "Context",
-            SettingsTab::Mcp => "MCP servers",
-            SettingsTab::Skills => "Skills",
-            SettingsTab::Usage => "Usage",
-            SettingsTab::Workspaces => "Workspaces",
-            SettingsTab::Trash => "Trash",
-            SettingsTab::About => "About",
+    pub(super) fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (SettingsTab::General, false) => "General",
+            (SettingsTab::General, true) => "通用",
+            (SettingsTab::Appearance, false) => "Appearance",
+            (SettingsTab::Appearance, true) => "外观",
+            (SettingsTab::Shortcuts, false) => "Shortcuts",
+            (SettingsTab::Shortcuts, true) => "快捷键",
+            (SettingsTab::Models, false) => "Models",
+            (SettingsTab::Models, true) => "模型",
+            (SettingsTab::Connections, false) => "Connections",
+            (SettingsTab::Connections, true) => "连接与参数",
+            (SettingsTab::Context, false) => "Context",
+            (SettingsTab::Context, true) => "上下文",
+            (SettingsTab::Mcp, false) => "MCP servers",
+            (SettingsTab::Mcp, true) => "MCP 服务",
+            (SettingsTab::Skills, false) => "Skills",
+            (SettingsTab::Skills, true) => "技能",
+            (SettingsTab::Usage, false) => "Usage",
+            (SettingsTab::Usage, true) => "用量",
+            (SettingsTab::Workspaces, false) => "Workspaces",
+            (SettingsTab::Workspaces, true) => "工作空间",
+            (SettingsTab::Trash, false) => "Trash",
+            (SettingsTab::Trash, true) => "废纸篓",
+            (SettingsTab::About, false) => "About",
+            (SettingsTab::About, true) => "关于",
         }
     }
 
-    pub(super) fn caption(self) -> Option<&'static str> {
-        match self {
-            SettingsTab::Mcp => Some("Tools"),
-            SettingsTab::Usage => Some("Data"),
-            SettingsTab::About => Some("Freehand"),
+    pub(super) fn caption(self, zh: bool) -> Option<&'static str> {
+        match (self, zh) {
+            (SettingsTab::Mcp, false) => Some("Tools"),
+            (SettingsTab::Mcp, true) => Some("工具"),
+            (SettingsTab::Usage, false) => Some("Data"),
+            (SettingsTab::Usage, true) => Some("数据"),
+            (SettingsTab::About, false) => Some("Freehand"),
+            (SettingsTab::About, true) => Some("Freehand"),
             _ => None,
         }
     }
 
-    pub(super) fn subtitle(self) -> &'static str {
-        match self {
-            SettingsTab::General => {
+    pub(super) fn subtitle(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (SettingsTab::General, false) => {
                 "How conversations behave, and when Freehand asks for your attention."
             }
-            SettingsTab::Appearance => "Theme, accent colour, material and motion.",
-            SettingsTab::Shortcuts => "Keys for what you do most.",
-            SettingsTab::Models => "The model new conversations use, and how Freehand reaches it.",
-            SettingsTab::Connections => {
+            (SettingsTab::General, true) => "会话如何运作，以及 Freehand 何时提醒你。",
+            (SettingsTab::Appearance, false) => "Theme, accent colour, material and motion.",
+            (SettingsTab::Appearance, true) => "主题、强调色、材质与动效。",
+            (SettingsTab::Shortcuts, false) => "Keys for what you do most.",
+            (SettingsTab::Shortcuts, true) => "常用操作的快捷键。",
+            (SettingsTab::Models, false) => {
+                "The model new conversations use, and how Freehand reaches it."
+            }
+            (SettingsTab::Models, true) => "新会话使用的模型，以及 Freehand 如何连接它。",
+            (SettingsTab::Connections, false) => {
                 "The services that run your models. Keys stay on this computer."
             }
-            SettingsTab::Context => {
+            (SettingsTab::Connections, true) => "运行模型的服务。密钥只保存在本机。",
+            (SettingsTab::Context, false) => {
                 "What happens when a long conversation outgrows the model's context window."
             }
-            SettingsTab::Mcp => {
+            (SettingsTab::Context, true) => "长对话超出模型上下文窗口时的处理方式。",
+            (SettingsTab::Mcp, false) => {
                 "Tools from MCP servers. The model reaches them from bash with handfree mcp."
             }
-            SettingsTab::Skills => {
+            (SettingsTab::Mcp, true) => {
+                "来自 MCP 服务器的工具。模型通过 bash 中的 handfree mcp 使用它们。"
+            }
+            (SettingsTab::Skills, false) => {
                 "Instructions you keep for particular kinds of task, read by the model when one matches."
             }
-            SettingsTab::Usage => {
+            (SettingsTab::Skills, true) => "为特定任务准备的说明，任务匹配时模型会读取。",
+            (SettingsTab::Usage, false) => {
                 "What your conversations cost, estimated from the tokens they used."
             }
-            SettingsTab::Workspaces => {
+            (SettingsTab::Usage, true) => "根据用量估算的会话花费。",
+            (SettingsTab::Workspaces, false) => {
                 "Folders Freehand made so a conversation could work apart from your checkout."
             }
-            SettingsTab::Trash => {
+            (SettingsTab::Workspaces, true) => "Freehand 创建的独立工作文件夹。",
+            (SettingsTab::Trash, false) => {
                 "Deleted conversations, with their history, until you delete them for good."
             }
-            SettingsTab::About => "Where things are, and the version you are running.",
+            (SettingsTab::Trash, true) => "已删除的会话及其历史，直到永久删除。",
+            (SettingsTab::About, false) => "Where things are, and the version you are running.",
+            (SettingsTab::About, true) => "文件位置与当前版本。",
         }
     }
 }
@@ -244,6 +275,7 @@ pub(super) struct SettingsState {
     pub compact_recent: Entity<TextInputState>,
     pub compact_notice: String,
     pub editor_open: bool,
+    pub provider_open: bool,
 }
 
 impl SettingsState {
@@ -316,6 +348,7 @@ impl SettingsState {
             compact_recent: field(cx, num(compaction.get("keep_recent_tokens"))),
             compact_notice: String::new(),
             editor_open: false,
+            provider_open: false,
         }
     }
 
@@ -914,10 +947,10 @@ impl AppState {
                     .pb(px(6.0))
                     .text_size(px(12.0))
                     .text_color(text_secondary)
-                    .child("Settings"),
+                    .child(self.tr("Settings", "设置")),
             );
         for tab in SettingsTab::ALL {
-            if let Some(caption) = tab.caption() {
+            if let Some(caption) = tab.caption(self.lang.is_zh()) {
                 nav = nav.child(
                     div()
                         .px(px(10.0))
@@ -950,11 +983,11 @@ impl AppState {
                     } else {
                         gpui::transparent_black()
                     }))
-                    .child(fluent_text(tab.label()).size(13.0).color(if active {
-                        text_primary
-                    } else {
-                        text_secondary
-                    }))
+                    .child(
+                        fluent_text(tab.label(self.lang.is_zh()))
+                            .size(13.0)
+                            .color(if active { text_primary } else { text_secondary }),
+                    )
                     .on_click(move |_, _, cx| {
                         view.update(cx, |app, cx| {
                             app.settings.tab = tab;
@@ -973,8 +1006,8 @@ impl AppState {
             .gap(px(12.0))
             .p(px(28.0))
             .child(page_intro(
-                self.settings.tab.label(),
-                self.settings.tab.subtitle(),
+                self.settings.tab.label(self.lang.is_zh()),
+                self.settings.tab.subtitle(self.lang.is_zh()),
                 &colors,
             ));
         page = page.child(self.render_settings_page(&colors, cx));
@@ -1142,29 +1175,38 @@ impl AppState {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(section_title("Conversation", colors))
+            .child(section_title(self.tr("Conversation", "对话").as_ref(), colors))
             .child(row_card(
-                "Progress updates",
-                "Brief updates before tools, at key findings and when work goes quiet. On by default.",
+                &self.tr("Progress updates", "进度汇报"),
+                &self.tr(
+                    "Brief updates before tools, at key findings and when work goes quiet. On by default.",
+                    "在调用工具前、有重要发现或持续未汇报时简短更新。默认开启。",
+                ),
                 progress_toggle,
                 colors,
             ))
             .child(row_card(
-                "Next question",
-                "A suggested next message after a reply. Tab or → accepts; nothing is sent automatically.",
+                &self.tr("Next question", "下一问建议"),
+                &self.tr(
+                    "A suggested next message after a reply. Tab or → accepts; nothing is sent automatically.",
+                    "回复后显示一条下一问建议。按 Tab 或点击采用，不会自动发送。",
+                ),
                 next_toggle,
                 colors,
             ))
             .child(row_card(
-                "Open files in",
-                "The editor “Open in editor” uses.",
+                &self.tr("Open files in", "打开文件方式"),
+                &self.tr("The editor “Open in editor” uses.", "“在编辑器中打开”使用的编辑器。"),
                 editor_combo,
                 colors,
             ))
-            .child(section_title("Notifications", colors))
+            .child(section_title(self.tr("Notifications", "通知").as_ref(), colors))
             .child(row_card(
-                "When a reply is ready",
-                "A notification while you are in another window or conversation.",
+                &self.tr("When a reply is ready", "回复完成时"),
+                &self.tr(
+                    "A notification while you are in another window or conversation.",
+                    "当你在其他窗口或会话时发送通知。",
+                ),
                 notify_toggle,
                 colors,
             ))
@@ -1271,6 +1313,32 @@ impl AppState {
             });
         });
 
+        let mut language_row = div().flex().items_center().gap(px(6.0));
+        for (lang, en, zh) in [(Lang::En, "English", "English"), (Lang::Zh, "中文", "中文")] {
+            let view = cx.entity().clone();
+            let active = self.lang == lang;
+            language_row = language_row.child(
+                button(
+                    ("settings-lang", lang as usize),
+                    SharedString::from(if lang.is_zh() { zh } else { en }),
+                )
+                .style(if active {
+                    ButtonStyle::Accent
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(move |_, cx| {
+                    view.update(cx, |app, cx| {
+                        app.lang = lang;
+                        let _ = crate::settings::save_setting(
+                            "language",
+                            json!(lang_setting_name(lang)),
+                        );
+                        cx.notify();
+                    });
+                }),
+            );
+        }
         let view_motion = cx.entity().clone();
         let motion_toggle = toggle_switch("settings-motion")
             .on(theme.animations_enabled)
@@ -1287,29 +1355,44 @@ impl AppState {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(section_title("Theme", colors))
+            .child(section_title(self.tr("Theme", "主题").as_ref(), colors))
             .child(row_card(
-                "App theme",
-                "Follow the system, or keep Light or Dark in every window.",
+                &self.tr("App theme", "应用主题"),
+                &self.tr(
+                    "Follow the system, or keep Light or Dark in every window.",
+                    "跟随系统，或固定浅色 / 深色。",
+                ),
                 theme_combo,
                 colors,
             ))
             .child(row_card(
-                "Accent colour",
-                "Used for highlights, selection and the send button.",
+                &self.tr("Accent colour", "强调色"),
+                &self.tr("Used for highlights, selection and the send button.", "用于高亮、选中状态和发送按钮。"),
                 accent_row,
                 colors,
             ))
-            .child(section_title("Material & motion", colors))
             .child(row_card(
-                "Backdrop material",
-                "Mica and Acrylic show through the window; Solid keeps it opaque.",
+                &self.tr("Language", "语言"),
+                &self.tr(
+                    "Follow the system (Chinese on a Chinese system, English otherwise), or choose one.",
+                    "默认跟随系统（中文系统显示中文，否则英文），也可以手动选择。",
+                ),
+                language_row,
+                colors,
+            ))
+            .child(section_title(self.tr("Material & motion", "材质与动效").as_ref(), colors))
+            .child(row_card(
+                &self.tr("Backdrop material", "背景材质"),
+                &self.tr(
+                    "Mica and Acrylic show through the window; Solid keeps it opaque.",
+                    "Mica 与 Acrylic 会透出窗口背景；Solid 保持不透明。",
+                ),
                 backdrop_combo,
                 colors,
             ))
             .child(row_card(
-                "Fluent motion",
-                "Ripple, transitions and caret animations.",
+                &self.tr("Fluent motion", "Fluent 动效"),
+                &self.tr("Ripple, transitions and caret animations.", "水波纹、过渡与光标动画。"),
                 motion_toggle,
                 colors,
             ))
@@ -1400,6 +1483,18 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Result<Map<String, Value>, String> {
         let mut config = self.connection_base_config(cx);
+        let is_new = self.connection_existing_id().is_none();
+        if is_new {
+            let key_text = self.settings.conn_key.read(cx).text().trim().to_string();
+            let auth = if key_text.is_empty() {
+                "none"
+            } else {
+                "api_key"
+            };
+            if config.get("auth").and_then(Value::as_str) == Some("auto") {
+                config.insert("auth".into(), json!(auth));
+            }
+        }
         let pair = |key: &str, text: String| -> Option<(String, Value)> {
             let trimmed = text.trim().to_string();
             if trimmed.is_empty() {
@@ -1510,10 +1605,18 @@ impl AppState {
             .and_then(|item| item["credential"]["ready"].as_bool())
             .unwrap_or(false);
         let mut new_col = div().flex().flex_wrap().gap(px(10.0));
-        let presets = self.settings.connections["presets"]
+        let mut presets = self.settings.connections["presets"]
             .as_array()
             .cloned()
             .unwrap_or_default();
+        if !presets.iter().any(|preset| preset["id"] == "custom") {
+            presets.push(json!({
+                "id": "custom",
+                "name": "Custom compatible service",
+                "address": "Any compatible endpoint",
+                "config": { "provider": "openai-chat", "auth": "api_key" }
+            }));
+        }
         for (index, preset) in presets.iter().enumerate() {
             let view = cx.entity().clone();
             let preset_clone = preset.clone();
@@ -1787,6 +1890,66 @@ impl AppState {
             colors,
         ));
         let mut form = div().flex().flex_col().gap(px(10.0)).w_full();
+        let is_custom = self.settings.selected_connection == "__new__"
+            && self
+                .settings
+                .connection_preset
+                .as_ref()
+                .and_then(|preset| preset["id"].as_str())
+                == Some("custom");
+        if is_custom || editing_new {
+            let base_provider = self
+                .connection_base_config(cx)
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("openai-chat")
+                .to_string();
+            let options = ["openai-chat", "openai-responses", "anthropic"];
+            let labels = [
+                "OpenAI compatible (Chat Completions)",
+                "OpenAI Responses",
+                "Anthropic Messages",
+            ];
+            let selected_index = options
+                .iter()
+                .position(|name| *name == base_provider)
+                .unwrap_or(0);
+            let view_open = cx.entity().clone();
+            let view_pick = cx.entity().clone();
+            let provider_combo = combo_box(
+                "settings-conn-provider",
+                labels
+                    .iter()
+                    .map(|label| SharedString::from(*label))
+                    .collect::<Vec<_>>(),
+            )
+            .width(320.0)
+            .selected(Some(selected_index))
+            .open(self.settings.provider_open)
+            .on_toggle(move |open, _, cx| {
+                view_open.update(cx, |app, cx| {
+                    app.settings.provider_open = open;
+                    cx.notify();
+                });
+            })
+            .on_select(move |index, _, cx| {
+                view_pick.update(cx, |app, cx| {
+                    app.settings.provider_open = false;
+                    let provider = options.get(index).copied().unwrap_or("openai-chat");
+                    app.settings
+                        .connection_preset
+                        .get_or_insert_with(|| json!({ "config": {} }));
+                    if let Some(preset) = app.settings.connection_preset.as_mut() {
+                        if !preset["config"].is_object() {
+                            preset["config"] = json!({});
+                        }
+                        preset["config"]["provider"] = json!(provider);
+                    }
+                    cx.notify();
+                });
+            });
+            form = form.child(form_field("API format", provider_combo, colors));
+        }
         form = form.child(form_field(
             "Name",
             text_box("settings-conn-name", self.settings.conn_name.clone())
@@ -2349,6 +2512,60 @@ impl AppState {
                         cx.notify();
                     });
                 });
+        let view_import = cx.entity().clone();
+        let import_button = button("settings-skill-import", "Import SKILL.md…")
+            .subtle()
+            .on_click(move |_, cx| {
+                let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(SharedString::from("Import SKILL.md")),
+                });
+                let view = view_import.clone();
+                cx.spawn(async move |cx| {
+                    if let Ok(Ok(Some(paths))) = receiver.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => {
+                                view.update(cx, |app, cx| {
+                                    let folder = path
+                                        .parent()
+                                        .and_then(|parent| parent.file_name())
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let lower = text.to_ascii_lowercase();
+                                    let skill_name = if lower.contains("name:") {
+                                        crate::skills::front_matter(&text)
+                                            .get("name")
+                                            .cloned()
+                                            .unwrap_or(folder)
+                                    } else {
+                                        folder
+                                    };
+                                    app.settings.editing_skill = skill_name.clone();
+                                    set_input(&app.settings.skill_name, &skill_name, cx);
+                                    app.settings
+                                        .skill_text
+                                        .update(cx, |state, cx| state.set_text(text, cx));
+                                    app.settings.skill_notice =
+                                        "Loaded. Review the contents and press Save skill.".into();
+                                    cx.notify();
+                                });
+                            }
+                            Err(error) => {
+                                view.update(cx, |app, cx| {
+                                    app.settings.skill_notice =
+                                        format!("Could not read the file: {error}");
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                })
+                .detach();
+            });
         col = col.child(
             div()
                 .w_full()
@@ -2356,7 +2573,14 @@ impl AppState {
                 .items_center()
                 .justify_between()
                 .child(section_title("Your skills", colors))
-                .child(new_button),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(import_button)
+                        .child(new_button),
+                ),
         );
         if self.settings.user_skills.is_empty() {
             col = col.child(

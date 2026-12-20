@@ -460,36 +460,86 @@ impl AppState {
         let text_secondary = colors.text_secondary;
         let text_tertiary = colors.text_tertiary;
         let divider = colors.divider_stroke_default;
+        let is_running = |row: &SessionRow| row.busy || row.status == "running";
+        let is_failed = |row: &SessionRow| row.status == "error";
+        let is_interrupted = |row: &SessionRow| {
+            matches!(
+                row.status.as_str(),
+                "interrupted" | "stopped" | "stopped_usage_limit" | "stopped_refusal"
+            )
+        };
+        let tab = self.activity_tab;
         let rows: Vec<SessionRow> = self
             .sessions
             .iter()
-            .filter(|row| {
-                row.busy
-                    || matches!(
-                        row.status.as_str(),
-                        "error"
-                            | "interrupted"
-                            | "stopped"
-                            | "stopped_usage_limit"
-                            | "stopped_refusal"
-                    )
+            .filter(|row| match tab {
+                0 => is_running(row),
+                1 => is_failed(row),
+                2 => is_interrupted(row),
+                3 => {
+                    is_running(row)
+                        || is_failed(row)
+                        || is_interrupted(row)
+                        || row.status.is_empty()
+                }
+                _ => true,
             })
             .cloned()
             .collect();
+        let count = |pred: &dyn Fn(&SessionRow) -> bool| {
+            self.sessions.iter().filter(|row| pred(row)).count()
+        };
+        let counts = [
+            count(&is_running),
+            count(&is_failed),
+            count(&is_interrupted),
+            self.sessions.len(),
+        ];
+        let tabs = [
+            self.tr("Running", "运行中"),
+            self.tr("Failed", "失败"),
+            self.tr("Interrupted", "被中断"),
+            self.tr("All", "全部"),
+        ];
+        let mut tab_row = div().flex().items_center().gap(px(6.0)).pt(px(8.0));
+        for (index, label) in tabs.into_iter().enumerate() {
+            let view = cx.entity().clone();
+            let active = self.activity_tab == index;
+            tab_row = tab_row.child(
+                button(
+                    ("activity-tab", index),
+                    SharedString::from(format!("{label}  {}", counts[index])),
+                )
+                .style(if active {
+                    ButtonStyle::Accent
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(move |_, cx| {
+                    view.update(cx, |app, cx| {
+                        app.activity_tab = index;
+                        cx.notify();
+                    });
+                }),
+            );
+        }
         let header = div()
             .flex()
             .flex_col()
             .gap(px(2.0))
             .child(
-                fluent_text("Activity")
+                fluent_text(self.tr("Activity", "活动"))
                     .style(TypeStyle::Title)
                     .size(24.0)
                     .color(text_primary),
             )
             .child(
-                fluent_text("Running, failed and interrupted conversations.")
-                    .size(13.0)
-                    .secondary(),
+                fluent_text(self.tr(
+                    "Running, failed and interrupted conversations.",
+                    "正在运行、失败或被中断的会话。",
+                ))
+                .size(13.0)
+                .secondary(),
             );
         let mut list = div().flex().flex_col().gap(px(8.0)).pt(px(12.0));
         if rows.is_empty() {
@@ -579,6 +629,7 @@ impl AppState {
             .w_full()
             .p(px(28.0))
             .child(header)
+            .child(tab_row)
             .child(scroll_viewer("handfree-activity").flex_1().child(list))
             .into_any_element()
     }

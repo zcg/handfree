@@ -194,6 +194,7 @@ pub struct AppState {
     search: Entity<TextInputState>,
     search_text: String,
     view: View,
+    activity_tab: usize,
     settings: settings::SettingsState,
     files: Vec<String>,
     files_loading: bool,
@@ -244,6 +245,7 @@ pub struct AppState {
     delete_confirm: bool,
     context: String,
     session_title: String,
+    lang: Lang,
     assistant_open: bool,
     thought_open: bool,
     tool_open: bool,
@@ -305,6 +307,7 @@ impl AppState {
             search,
             search_text: String::new(),
             view: View::Chat,
+            activity_tab: 0,
             settings: settings::SettingsState::new(cx),
             files: Vec::new(),
             files_loading: false,
@@ -360,6 +363,7 @@ impl AppState {
             delete_confirm: false,
             context: String::new(),
             session_title: "handfree".into(),
+            lang: setting_lang(&crate::settings::load_settings()),
             assistant_open: false,
             thought_open: false,
             tool_open: false,
@@ -394,6 +398,11 @@ impl AppState {
         })
         .detach();
         app
+    }
+
+    /// The window's text in the current language: English unless the person (or the system) is on Chinese.
+    pub(super) fn tr(&self, en: &'static str, zh: &'static str) -> SharedString {
+        SharedString::from(self.lang.t(en, zh))
     }
 
     fn trusted(&self) -> bool {
@@ -1815,7 +1824,7 @@ impl Render for AppState {
         } else {
             truncate_title(&self.session_title, 56)
         };
-        let tb = title_bar("handfree-titlebar", "handfree")
+        let tb = title_bar("handfree-titlebar", "Freehand")
             .subtitle(subtitle)
             .tall(true)
             .trailing(theme_toggle)
@@ -1866,14 +1875,18 @@ impl Render for AppState {
         const NAV_MORE_BASE: usize = 8000;
 
         let mut nav_items: Vec<NavItem> = Vec::new();
-        nav_items.push(NavItem::item(NAV_NEW, Some("Add"), "New conversation"));
+        nav_items.push(NavItem::item(
+            NAV_NEW,
+            Some("Add"),
+            self.tr("New conversation", "新建会话"),
+        ));
         nav_items.push(NavItem::item(
             NAV_ACTIVITY,
             Some("Sync"),
             if activity_count > 0 {
-                format!("Activity  ·  {activity_count}")
+                format!("{}  ·  {activity_count}", self.tr("Activity", "活动"))
             } else {
-                "Activity".to_string()
+                self.tr("Activity", "活动").to_string()
             },
         ));
 
@@ -1904,7 +1917,7 @@ impl Render for AppState {
             let pinned: Vec<SessionRow> =
                 filtered.iter().filter(|row| row.pinned).cloned().collect();
             if !pinned.is_empty() {
-                nav_items.push(NavItem::header(header_id, "Pinned"));
+                nav_items.push(NavItem::header(header_id, self.tr("Pinned", "已置顶")));
                 header_id += 1;
                 for row in pinned.iter().take(20) {
                     push_session(
@@ -1932,7 +1945,7 @@ impl Render for AppState {
                 }
             }
             if !loose.is_empty() || groups.is_empty() {
-                nav_items.push(NavItem::header(header_id, "Conversations"));
+                nav_items.push(NavItem::header(header_id, self.tr("Conversations", "会话")));
                 header_id += 1;
                 let expanded = self.expanded_groups.contains("loose");
                 let shown = if expanded {
@@ -1954,12 +1967,12 @@ impl Render for AppState {
                     nav_items.push(NavItem::item(
                         id,
                         Some("ChevronDown"),
-                        format!("Show {} more", loose.len() - shown),
+                        format!("{} {}", self.tr("Show more", "再显示"), loose.len() - shown),
                     ));
                 }
             }
             if !groups.is_empty() {
-                nav_items.push(NavItem::header(header_id, "Projects"));
+                nav_items.push(NavItem::header(header_id, self.tr("Projects", "项目")));
                 header_id += 1;
                 for (project, rows) in &groups {
                     let name = project
@@ -1989,7 +2002,7 @@ impl Render for AppState {
                         nav_items.push(NavItem::item(
                             id,
                             Some("ChevronDown"),
-                            format!("Show {} more", rows.len() - shown),
+                            format!("{} {}", self.tr("Show more", "再显示"), rows.len() - shown),
                         ));
                     }
                 }
@@ -1998,13 +2011,29 @@ impl Render for AppState {
         nav_items.push(NavItem::item(
             NAV_OPEN_FOLDER,
             Some("NewFolder"),
-            "Open folder…",
+            self.tr("Open folder…", "打开文件夹…"),
         ));
-        nav_items.push(NavItem::header(5000, "Workspace"));
-        nav_items.push(NavItem::item(NAV_FILES, Some("Folder"), "Files"));
-        nav_items.push(NavItem::item(NAV_CHANGES, Some("Edit"), "Changes"));
-        nav_items.push(NavItem::item(NAV_TERMINAL, Some("Play"), "Terminal"));
-        nav_items.push(NavItem::footer(NAV_SETTINGS, Some("Settings"), "Settings"));
+        nav_items.push(NavItem::header(5000, self.tr("Workspace", "工作区")));
+        nav_items.push(NavItem::item(
+            NAV_FILES,
+            Some("Folder"),
+            self.tr("Files", "文件"),
+        ));
+        nav_items.push(NavItem::item(
+            NAV_CHANGES,
+            Some("Edit"),
+            self.tr("Changes", "改动"),
+        ));
+        nav_items.push(NavItem::item(
+            NAV_TERMINAL,
+            Some("Play"),
+            self.tr("Terminal", "终端"),
+        ));
+        nav_items.push(NavItem::footer(
+            NAV_SETTINGS,
+            Some("Settings"),
+            self.tr("Settings", "设置"),
+        ));
 
         let selected_idx = match self.view {
             View::Chat => self
@@ -2032,7 +2061,7 @@ impl Render for AppState {
         let pick_view = cx.entity().clone();
         let pick_rows: Vec<SessionRow> = filtered.iter().take(120).cloned().collect();
         let search = auto_suggest_box("handfree-search", self.search.clone())
-            .placeholder("Search conversations")
+            .placeholder(self.tr("Search conversations", "搜索会话"))
             .suggestions(suggestions)
             .on_pick(move |picked, _, cx| {
                 if let Some(row) = pick_rows
@@ -2162,11 +2191,12 @@ impl Render for AppState {
                 });
             });
 
-        let title = if self.session_title.trim().is_empty() {
-            "New conversation".to_string()
-        } else {
-            truncate_title(&self.session_title, 80)
-        };
+        let title =
+            if self.session_title.trim().is_empty() || self.session_title == "New conversation" {
+                self.tr("New conversation", "新建会话").to_string()
+            } else {
+                truncate_title(&self.session_title, 80)
+            };
         let mut header_info = div()
             .flex()
             .flex_col()
@@ -2240,7 +2270,7 @@ impl Render for AppState {
                             .color(text_primary),
                     )
                     .child(
-                        fluent_text("Give the model a freehand!")
+                        fluent_text(self.tr("Give the model a freehand!", "让模型放手去做！"))
                             .style(TypeStyle::BodyLarge)
                             .size(18.0)
                             .color(accent),
@@ -2258,9 +2288,13 @@ impl Render for AppState {
                             .border_color(divider)
                             .child(font_icon("Folder").size(13.0).color(text_secondary))
                             .child(
-                                fluent_text(format!("Working in  {}", self.cwd.display()))
-                                    .size(12.0)
-                                    .color(text_secondary),
+                                fluent_text(format!(
+                                    "{}  {}",
+                                    self.tr("Working in", "当前文件夹"),
+                                    self.cwd.display()
+                                ))
+                                .size(12.0)
+                                .color(text_secondary),
                             )
                             .child(font_icon("ChevronDown").size(11.0).color(text_tertiary))
                             .on_click(move |_, _, cx| {
@@ -2380,9 +2414,9 @@ impl Render for AppState {
                     let expanded = self.expanded.contains(&index);
                     let fold_view = cx.entity().clone();
                     let label = if message.role == Role::Thought {
-                        "Thinking"
+                        self.tr("Thinking", "思考")
                     } else {
-                        "Tool"
+                        self.tr("Tool", "工具")
                     };
                     let summary =
                         truncate_title(message.text.lines().next().unwrap_or_default(), 80);
@@ -2512,7 +2546,10 @@ impl Render for AppState {
         let send_state = cx.entity().clone();
         let send_input = self.composer.clone();
         let composer_box = text_box("handfree-composer", self.composer.clone())
-            .placeholder("Ask anything, or describe a task")
+            .placeholder(self.tr(
+                "Ask anything, or describe a task",
+                "问点什么，或描述一个任务",
+            ))
             .multiline(true)
             .full_width()
             .on_submit(move |text, _, cx| {
@@ -2530,23 +2567,30 @@ impl Render for AppState {
             });
         let click_state = cx.entity().clone();
         let click_input = self.composer.clone();
-        let send_button = button("handfree-send", if self.busy { "Queue" } else { "Send" })
-            .icon("Send")
-            .accent()
-            .on_click(move |_, cx| {
-                let text = click_state.read(cx).composer.read(cx).text().to_string();
-                click_state.update(cx, |app, cx| {
-                    if app.slash_open && !text.contains(char::is_whitespace) {
-                        app.accept_suggestion(None, cx);
-                    } else if app.file_suggest_open {
-                        app.accept_suggestion(None, cx);
-                    } else {
-                        app.submit(text, cx);
-                        click_input.update(cx, |input, cx| input.clear(cx));
-                    }
-                    cx.notify();
-                });
+        let send_button = button(
+            "handfree-send",
+            if self.busy {
+                self.tr("Queue", "排队")
+            } else {
+                self.tr("Send", "发送")
+            },
+        )
+        .icon("Send")
+        .accent()
+        .on_click(move |_, cx| {
+            let text = click_state.read(cx).composer.read(cx).text().to_string();
+            click_state.update(cx, |app, cx| {
+                if app.slash_open && !text.contains(char::is_whitespace) {
+                    app.accept_suggestion(None, cx);
+                } else if app.file_suggest_open {
+                    app.accept_suggestion(None, cx);
+                } else {
+                    app.submit(text, cx);
+                    click_input.update(cx, |input, cx| input.clear(cx));
+                }
+                cx.notify();
             });
+        });
         let attach_view = cx.entity().clone();
         let attach_button = icon_button("handfree-attach", "Add")
             .style(ButtonStyle::Subtle)
@@ -2559,7 +2603,7 @@ impl Render for AppState {
         let mut actions = div().flex().items_center().gap(px(8.0));
         if self.busy {
             let stop_state = cx.entity().clone();
-            let stop_button = button("handfree-stop", "Stop")
+            let stop_button = button("handfree-stop", self.tr("Stop", "停止"))
                 .icon("Stop")
                 .style(ButtonStyle::Subtle)
                 .on_click(move |_, cx| {
@@ -2848,9 +2892,12 @@ impl Render for AppState {
             .child(attachment_row)
             .child(composer_card)
             .child(
-                fluent_text("Enter to send  ·  Ctrl+Enter to queue  ·  Shift+Enter for a new line")
-                    .size(11.0)
-                    .secondary(),
+                fluent_text(self.tr(
+                    "Enter to send  ·  Ctrl+Enter to queue  ·  Shift+Enter for a new line",
+                    "Enter 发送  ·  Ctrl+Enter 排队  ·  Shift+Enter 换行",
+                ))
+                .size(11.0)
+                .secondary(),
             );
         let composer_dock = div()
             .w_full()
@@ -3181,6 +3228,70 @@ fn accent_choices() -> [(&'static str, Option<Hsla>); 6] {
         ("Amber", Some(rgb_bytes(0xCA, 0x50, 0x10))),
         ("Crimson", Some(rgb_bytes(0xC4, 0x2B, 0x1C))),
     ]
+}
+
+/// The window's language: Chinese for a Chinese system, English otherwise; the person can choose either.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lang {
+    En,
+    Zh,
+}
+
+impl Lang {
+    pub(super) fn is_zh(self) -> bool {
+        matches!(self, Lang::Zh)
+    }
+
+    /// Picks the first candidate whose language is Chinese.
+    pub(super) fn t(self, en: &'static str, zh: &'static str) -> String {
+        if self.is_zh() {
+            zh.to_string()
+        } else {
+            en.to_string()
+        }
+    }
+}
+
+/// The system UI language as a short tag ("zh", "en"), from the Windows user locale or the POSIX environment.
+fn system_lang() -> Lang {
+    #[cfg(windows)]
+    {
+        let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+        if (id & 0x3ff) == 0x04 {
+            return Lang::Zh;
+        }
+        return Lang::En;
+    }
+    #[allow(unreachable_code)]
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(value) = std::env::var(key)
+                && !value.is_empty()
+            {
+                return if value.to_ascii_lowercase().starts_with("zh") {
+                    Lang::Zh
+                } else {
+                    Lang::En
+                };
+            }
+        }
+        Lang::En
+    }
+}
+
+fn setting_lang(settings: &Map<String, Value>) -> Lang {
+    match settings.get("language").and_then(Value::as_str) {
+        Some("zh") => Lang::Zh,
+        Some("en") => Lang::En,
+        _ => system_lang(),
+    }
+}
+
+fn lang_setting_name(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => "zh",
+        Lang::En => "en",
+    }
 }
 
 fn setting_theme(settings: &Map<String, Value>) -> ThemeMode {

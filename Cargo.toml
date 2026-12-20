@@ -91,6 +91,7 @@ ctrlc = { version = "3", features = ["termination"] }
 version = "0.101"
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
