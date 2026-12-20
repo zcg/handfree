@@ -954,6 +954,22 @@ impl RunningAgent {
     }
 }
 
+/// Follows the controller for as long as it is alive: the thread only holds a weak reference, so a
+/// controller no interface uses any more is dropped, and its transcript with it, without anybody
+/// having to call `close()`.
+fn watch(watcher: std::sync::Weak<Controller>) {
+    loop {
+        std::thread::sleep(WATCH_EVERY);
+        let Some(controller) = watcher.upgrade() else {
+            return;
+        };
+        if controller.closed() {
+            return;
+        }
+        controller.watch_once();
+    }
+}
+
 impl Drop for RunningAgent {
     fn drop(&mut self) {
         RUNNING.with(|r| r.set(std::ptr::null_mut()));
@@ -1081,8 +1097,11 @@ impl Controller {
         lock(&controller.inner).journal_size = controller.journal_size();
         controller.remember_view(&controller.agent.0.lock().unwrap_or_else(|e| e.into_inner()));
         sweep_old_queue_pictures(session_dir);
-        let watcher = Arc::clone(&controller);
-        std::thread::spawn(move || watcher.watch());
+        // The watcher holds a weak reference: while any interface (or a turn) keeps the controller, the
+        // thread follows the session; once the last strong reference goes, it stops by itself instead of
+        // keeping the parsed transcript and agent state alive for the rest of the process.
+        let watcher = Arc::downgrade(&controller);
+        std::thread::spawn(move || watch(watcher));
         Ok(controller)
     }
 
@@ -1370,72 +1389,70 @@ impl Controller {
     /// Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
     /// again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
     /// transcript, so the next message here goes on from it.
-    fn watch(self: Arc<Self>) {
-        loop {
-            std::thread::sleep(WATCH_EVERY);
-            if self.closed() {
+    /// One pass of the watcher: sleeps `WATCH_EVERY`, then reports an external turn if there is one.
+    fn watch_once(self: &Arc<Self>) {
+        if self.closed() {
+            return;
+        }
+        if self.busy() {
+            return;
+        }
+        let size = self.journal_size();
+        let (known, was) = {
+            let inner = lock(&self.inner);
+            (inner.journal_size, inner.state.elsewhere)
+        };
+        if size == known && !was {
+            return;
+        }
+        let now = self.locked_elsewhere(self.busy());
+        if size == known && now == was {
+            return;
+        }
+        if self.busy() || self.closed() {
+            return;
+        }
+        // A line half written as it was read is looked at again next time.
+        let with_history = self.watch_history.load(std::sync::atomic::Ordering::SeqCst);
+        let shown = if with_history {
+            history(&self.dir)
+        } else {
+            Vec::new()
+        };
+        // Another process's turn is taken up before this controller's lock, never under it: a turn holds the
+        // agent for as long as it runs and its observer asks for this lock.
+        let empty = if now {
+            false
+        } else {
+            let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            agent.sync();
+            agent.items.is_empty()
+        };
+        {
+            let mut inner = lock(&self.inner);
+            if inner.state.busy || inner.closed {
                 return;
             }
-            if self.busy() {
-                continue;
+            inner.journal_size = size;
+            inner.state.elsewhere = now;
+            if !now {
+                inner.fresh = inner.fresh && empty;
             }
-            let size = self.journal_size();
-            let (known, was) = {
-                let inner = lock(&self.inner);
-                (inner.journal_size, inner.state.elsewhere)
-            };
-            if size == known && !was {
-                continue;
-            }
-            let now = self.locked_elsewhere(self.busy());
-            if size == known && now == was {
-                continue;
-            }
-            if self.busy() || self.closed() {
-                continue;
-            }
-            // A line half written as it was read is looked at again next time.
-            let with_history = self.watch_history.load(std::sync::atomic::Ordering::SeqCst);
-            let shown = if with_history {
-                history(&self.dir)
+            let asks: Vec<&Value> = shown
+                .iter()
+                .filter(|e| e["type"] == "user" && !truthy(&e["queued"]))
+                .collect();
+            inner.state.elsewhere_since = if now {
+                Some(
+                    asks.last()
+                        .and_then(|e| e["at"].as_f64())
+                        .unwrap_or_else(home::now),
+                )
             } else {
-                Vec::new()
+                None
             };
-            // Another process's turn is taken up before this controller's lock, never under it: a turn holds the
-            // agent for as long as it runs and its observer asks for this lock.
-            let empty = if now {
-                false
-            } else {
-                let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
-                agent.sync();
-                agent.items.is_empty()
-            };
-            {
-                let mut inner = lock(&self.inner);
-                if inner.state.busy || inner.closed {
-                    continue;
-                }
-                inner.journal_size = size;
-                inner.state.elsewhere = now;
-                if !now {
-                    inner.fresh = inner.fresh && empty;
-                }
-                let asks: Vec<&Value> = shown
-                    .iter()
-                    .filter(|e| e["type"] == "user" && !truthy(&e["queued"]))
-                    .collect();
-                inner.state.elsewhere_since = if now {
-                    Some(
-                        asks.last()
-                            .and_then(|e| e["at"].as_f64())
-                            .unwrap_or_else(home::now),
-                    )
-                } else {
-                    None
-                };
-            }
-            self.emit(json!({"type": "external", "state": self.state(), "history": shown, "done": was && !now, "light": !with_history}));
         }
+        self.emit(json!({"type": "external", "state": self.state(), "history": shown, "done": was && !now, "light": !with_history}));
     }
 
     // ---- the agent's events ----------------------------------------------------------------------------------- //
