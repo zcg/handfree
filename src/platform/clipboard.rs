@@ -194,7 +194,8 @@ $tmp = [System.IO.Path]::GetTempFileName() + '.png'
 $img.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
 [Console]::Out.Write($tmp)"#;
 
-    let out = Command::new("powershell")
+    let mut command = Command::new("powershell");
+    command
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -204,9 +205,14 @@ $img.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
             script,
         ])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = command.output().ok()?;
     if !out.status.success() {
         return None;
     }

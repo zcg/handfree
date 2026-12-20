@@ -1157,7 +1157,8 @@ impl Hub {
     /// Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one.
     fn files(&self, cwd: &Path, q: &str) -> Vec<String> {
         let mut names: Option<Vec<String>> = None;
-        if let Ok(out) = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        command
             .args([
                 "-c",
                 "core.fsmonitor=false",
@@ -1170,8 +1171,9 @@ impl Hub {
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
+            .stderr(std::process::Stdio::piped());
+        crate::platform::detach_process_group(&mut command);
+        if let Ok(out) = command.output()
             && out.status.success()
         {
             names = Some(

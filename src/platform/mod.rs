@@ -310,8 +310,10 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Puts the child in a process group of its own on Unix, so a timeout can reach everything it started. Windows
-/// needs nothing here: the spawn sites call `contain`, which puts the child in a job object.
+/// Puts the child in a process group of its own on Unix, so a timeout can reach everything it started. On
+/// Windows the child gets no console of its own: this program is a GUI-subsystem executable, so a console
+/// program it starts (git, a shell, a checker) would otherwise open a visible console window for each run.
+/// The spawn sites also call `contain`, which puts the child in a job object.
 pub fn detach_process_group(command: &mut Command) {
     #[cfg(unix)]
     {
@@ -319,7 +321,11 @@ pub fn detach_process_group(command: &mut Command) {
         command.process_group(0);
     }
     #[cfg(windows)]
-    let _ = command;
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 }
 
 /// Stops `child` and everything it started, through the job object `contain` assigned when it was spawned, or a

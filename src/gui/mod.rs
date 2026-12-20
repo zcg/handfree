@@ -33,9 +33,6 @@ use std::time::Duration;
 enum View {
     Chat,
     Activity,
-    Files,
-    Changes,
-    Terminal,
     Settings,
 }
 
@@ -223,21 +220,6 @@ pub struct AppState {
     file_dirs: Vec<String>,
     files_loading: bool,
     files_query: String,
-    files_search: Entity<TextInputState>,
-    selected_file: Option<String>,
-    file_preview: String,
-    file_preview_name: String,
-    changes_files: Vec<String>,
-    changes_patch: String,
-    changes_label: String,
-    changes_off: Option<String>,
-    changes_error: String,
-    terminal: Option<Arc<crate::terminals::Terminal>>,
-    terminal_output: String,
-    terminal_cursor: usize,
-    terminal_exit: Option<i32>,
-    terminal_starting: bool,
-    terminal_input: Entity<TextInputState>,
     expanded: std::collections::HashSet<usize>,
     theme_open: bool,
     backdrop_open: bool,
@@ -279,7 +261,6 @@ pub struct AppState {
     thought_open: bool,
     tool_open: bool,
     chat_scroll: ScrollHandle,
-    terminal_scroll: ScrollHandle,
 }
 
 impl AppState {
@@ -287,8 +268,7 @@ impl AppState {
         let cwd = std::env::current_dir().unwrap_or_default();
         let composer = cx.new(|cx| TextInputState::new("", cx));
         let search = cx.new(|cx| TextInputState::new("", cx));
-        let files_search = cx.new(|cx| TextInputState::new("", cx));
-        let terminal_input = cx.new(|cx| TextInputState::new("", cx));
+
         let (model_tx, model_rx) = channel();
         let (meta_tx, meta_rx) = channel();
         let (bg_tx, bg_rx) = channel();
@@ -305,16 +285,7 @@ impl AppState {
                 this.update_composer_suggestions(cx);
                 cx.notify();
             });
-        let files_search_subscription =
-            cx.subscribe(&files_search, |this, _, event: &TextInputEvent, cx| {
-                let (TextInputEvent::Changed(value) | TextInputEvent::Submit(value)) = event;
-                this.files_query = value.clone();
-                cx.notify();
-            });
-        let terminal_subscription = cx
-            .subscribe(&terminal_input, |_, _, _event: &TextInputEvent, cx| {
-                cx.notify()
-            });
+
         let mut app = Self {
             cwd: cwd.clone(),
             sessions: Vec::new(),
@@ -355,31 +326,11 @@ impl AppState {
             file_dirs: Vec::new(),
             files_loading: false,
             files_query: String::new(),
-            files_search,
-            selected_file: None,
-            file_preview: String::new(),
-            file_preview_name: String::new(),
-            changes_files: Vec::new(),
-            changes_patch: String::new(),
-            changes_label: String::new(),
-            changes_off: None,
-            changes_error: String::new(),
-            terminal: None,
-            terminal_output: String::new(),
-            terminal_cursor: 0,
-            terminal_exit: None,
-            terminal_starting: false,
-            terminal_input,
             expanded: std::collections::HashSet::new(),
             theme_open: false,
             backdrop_open: false,
             provider: String::new(),
-            _subscriptions: vec![
-                search_subscription,
-                composer_subscription,
-                files_search_subscription,
-                terminal_subscription,
-            ],
+            _subscriptions: vec![search_subscription, composer_subscription],
             busy: false,
             status: String::new(),
             model: String::new(),
@@ -416,7 +367,6 @@ impl AppState {
             thought_open: false,
             tool_open: false,
             chat_scroll: ScrollHandle::new(),
-            terminal_scroll: ScrollHandle::new(),
         };
         app.sync_hub();
         app.request_commands();
@@ -572,7 +522,7 @@ impl AppState {
         }
     }
 
-    /// Opens a session in its own project folder, so Files/Changes/Terminal and new turns use that folder.
+    /// Opens a session in its own project folder, so a new turn and its `@` file mentions use that folder.
     fn open_session_in(&mut self, path: &Path, project: Option<&Path>) {
         if let Some(project) = project.filter(|folder| folder.is_dir())
             && project != self.cwd
@@ -1347,9 +1297,6 @@ impl AppState {
         }
         while let Ok(message) = self.settings.rx.try_recv() {
             self.apply_settings_msg(message, cx);
-            changed = true;
-        }
-        if self.view == View::Terminal && self.poll_terminal() {
             changed = true;
         }
         if self
@@ -2248,9 +2195,7 @@ impl Render for AppState {
         const NAV_NEW: usize = 0;
         const NAV_ACTIVITY: usize = 9;
         const NAV_SESSION_BASE: usize = 100;
-        const NAV_FILES: usize = 5001;
-        const NAV_CHANGES: usize = 5002;
-        const NAV_TERMINAL: usize = 5003;
+
         const NAV_SETTINGS: usize = 6000;
         const NAV_OPEN_FOLDER: usize = 5006;
         const NAV_MORE_BASE: usize = 8000;
@@ -2499,22 +2444,6 @@ impl Render for AppState {
             ));
             nav_items.push(toggle);
         }
-        nav_items.push(NavItem::header(5000, self.tr("Workspace", "工作区")));
-        nav_items.push(NavItem::item(
-            NAV_FILES,
-            Some("Folder"),
-            self.tr("Files", "文件"),
-        ));
-        nav_items.push(NavItem::item(
-            NAV_CHANGES,
-            Some("Edit"),
-            self.tr("Changes", "改动"),
-        ));
-        nav_items.push(NavItem::item(
-            NAV_TERMINAL,
-            Some("Play"),
-            self.tr("Terminal", "终端"),
-        ));
         nav_items.push(NavItem::footer(
             NAV_SETTINGS,
             Some("Settings"),
@@ -2533,9 +2462,6 @@ impl Render for AppState {
                 })
                 .unwrap_or(NAV_NEW),
             View::Activity => NAV_ACTIVITY,
-            View::Files => NAV_FILES,
-            View::Changes => NAV_CHANGES,
-            View::Terminal => NAV_TERMINAL,
             View::Settings => NAV_SETTINGS,
         };
 
@@ -3723,9 +3649,6 @@ impl Render for AppState {
             View::Chat => chat_page.into_any_element(),
             View::Activity => self.render_activity(cx),
             View::Settings => self.render_settings(window, cx),
-            View::Files => self.render_files(cx),
-            View::Changes => self.render_changes(cx),
-            View::Terminal => self.render_terminal(cx),
         };
 
         let nav_view = cx.entity().clone();
@@ -3792,16 +3715,6 @@ impl Render for AppState {
                         } else if !app.expanded_groups.remove(&key) {
                             app.expanded_groups.insert(key);
                         }
-                    } else if idx == NAV_FILES {
-                        app.view = View::Files;
-                        app.load_files();
-                    } else if idx == NAV_CHANGES {
-                        app.view = View::Changes;
-                        app.load_changes();
-                    } else if idx == NAV_TERMINAL {
-                        app.view = View::Terminal;
-                        app.ensure_terminal();
-                        app.poll_terminal();
                     } else if idx == NAV_SETTINGS {
                         app.open_settings(None, cx);
                     }

@@ -340,7 +340,8 @@ impl FileIndex {
 
     fn scan(&self) -> Vec<String> {
         // NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
-        if let Ok(out) = Command::new("git")
+        let mut command = Command::new("git");
+        command
             .args([
                 "-c",
                 "core.fsmonitor=false",
@@ -350,8 +351,9 @@ impl FileIndex {
                 "--exclude-standard",
             ])
             .current_dir(&self.root)
-            .stderr(Stdio::null())
-            .output()
+            .stderr(Stdio::null());
+        platform::detach_process_group(&mut command);
+        if let Ok(out) = command.output()
             && out.status.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);

@@ -482,6 +482,7 @@ pub(crate) fn filters(cwd: &Path) -> Vec<String> {
     for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("GIT_")) {
         command.env_remove(key);
     }
+    crate::platform::detach_process_group(&mut command);
     let Ok(output) = command.output() else {
         return vec![];
     };

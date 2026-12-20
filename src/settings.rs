@@ -569,12 +569,13 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
     {
         return found.clone();
     }
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
         .current_dir(cwd)
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok();
+        .stderr(std::process::Stdio::null());
+    crate::platform::detach_process_group(&mut command);
+    let out = command.output().ok();
     let root = out.and_then(|out| {
         let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (out.status.success() && !root.is_empty()).then(|| PathBuf::from(root))
