@@ -110,11 +110,12 @@ fn clean_terminal_output(raw: &str) -> String {
 /// Results of workbench work done off the UI thread: `git ls-files`, checkpoint diffs, undo, PTY startup.
 pub(super) enum Bg {
     Opened {
+        path: PathBuf,
         controller: Arc<Controller>,
         receiver: Receiver<Value>,
         history: Vec<Value>,
     },
-    OpenFailed(String),
+    OpenFailed(PathBuf, String),
     History {
         path: PathBuf,
         records: Vec<Value>,
@@ -217,10 +218,14 @@ impl AppState {
     pub(super) fn apply_bg(&mut self, item: Bg) -> bool {
         match item {
             Bg::Opened {
+                path,
                 controller,
                 receiver,
                 history,
             } => {
+                if self.current.as_deref() != Some(path.as_path()) {
+                    return false;
+                }
                 self.messages = history_messages(history);
                 self.events = Some(receiver);
                 self.busy = controller.busy();
@@ -233,7 +238,10 @@ impl AppState {
                 self.chat_scroll.scroll_to_bottom();
                 true
             }
-            Bg::OpenFailed(error) => {
+            Bg::OpenFailed(path, error) => {
+                if self.current.as_deref() != Some(path.as_path()) {
+                    return false;
+                }
                 self.loading_history = false;
                 self.open_session_path = None;
                 self.status = format!("Could not open session: {error}");
@@ -292,6 +300,15 @@ impl AppState {
             }
             Bg::Files(files) => {
                 self.files_loading = false;
+                let mut dirs = std::collections::BTreeSet::new();
+                for file in &files {
+                    let mut at = 0usize;
+                    while let Some(pos) = file[at..].find('/') {
+                        at += pos + 1;
+                        dirs.insert(format!("{}/", &file[..at]));
+                    }
+                }
+                self.file_dirs = dirs.into_iter().collect();
                 self.files = files;
                 if self
                     .selected_file

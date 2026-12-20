@@ -197,6 +197,7 @@ pub struct AppState {
     activity_tab: usize,
     settings: settings::SettingsState,
     files: Vec<String>,
+    file_dirs: Vec<String>,
     files_loading: bool,
     files_query: String,
     files_search: Entity<TextInputState>,
@@ -314,6 +315,7 @@ impl AppState {
             activity_tab: 0,
             settings: settings::SettingsState::new(cx),
             files: Vec::new(),
+            file_dirs: Vec::new(),
             files_loading: false,
             files_query: String::new(),
             files_search,
@@ -547,7 +549,9 @@ impl AppState {
     /// background thread; the history and metadata arrive through `bg_rx` / `meta_rx`.
     fn open_session(&mut self, path: &Path) {
         // Asking for the session already open is not a reason to restart its controller.
-        if self.current.as_deref() == Some(path) && self.controller.is_some() {
+        if self.current.as_deref() == Some(path)
+            && (self.controller.is_some() || self.loading_history)
+        {
             return;
         }
         if let Some(controller) = &self.controller
@@ -579,12 +583,13 @@ impl AppState {
                     .map(|(records, _, _)| records)
                     .unwrap_or_default();
                 workbench::Bg::Opened {
+                    path,
                     controller,
                     receiver,
                     history,
                 }
             }
-            Err(error) => workbench::Bg::OpenFailed(error.to_string()),
+            Err(error) => workbench::Bg::OpenFailed(path, error.to_string()),
         });
     }
 
@@ -1020,17 +1025,36 @@ impl AppState {
 
     pub(super) fn file_matches(&self, query: &str) -> Vec<String> {
         let needle = query.to_ascii_lowercase();
-        let mut found: Vec<String> = self
+        let mut dirs: Vec<String> = self
+            .file_dirs
+            .iter()
+            .filter(|dir| needle.is_empty() || dir.to_ascii_lowercase().contains(&needle))
+            .take(30)
+            .cloned()
+            .collect();
+        let mut files: Vec<&String> = self
             .files
             .iter()
             .filter(|name| needle.is_empty() || name.to_ascii_lowercase().contains(&needle))
-            .take(40)
-            .cloned()
             .collect();
-        if found.is_empty() {
-            found = self.files.iter().take(40).cloned().collect();
+        files.sort_by_key(|name| {
+            let lower = name.to_ascii_lowercase();
+            let base = lower.rsplit('/').next().unwrap_or(&lower).to_string();
+            let rank = if base.starts_with(&needle) {
+                0u8
+            } else if lower.starts_with(&needle) {
+                1
+            } else {
+                2
+            };
+            (rank, lower.len())
+        });
+        dirs.extend(files.into_iter().take(50).cloned());
+        if dirs.is_empty() && needle.is_empty() {
+            dirs.extend(self.files.iter().take(40).cloned());
         }
-        found
+        dirs.truncate(80);
+        dirs
     }
 
     /// Accepts the highlighted suggestion: replaces the "/word" or "@query" with the chosen command or path.
@@ -1153,7 +1177,7 @@ impl AppState {
             self.apply_settings_msg(message, cx);
             changed = true;
         }
-        if self.poll_terminal() {
+        if self.view == View::Terminal && self.poll_terminal() {
             changed = true;
         }
         if self
@@ -2385,8 +2409,17 @@ impl Render for AppState {
         // Markdown is parsed once per finished assistant message; the message still streaming is drawn as plain
         // text until the next event closes it, so a token never reparses the whole reply.
         let message_total = self.messages.len();
-        self.md_cache.retain(|index, _| *index < message_total);
-        for (index, message) in self.messages.iter().enumerate() {
+        const MESSAGE_WINDOW: usize = 120;
+        let start_index = if self.show_all_messages {
+            0
+        } else {
+            message_total.saturating_sub(MESSAGE_WINDOW)
+        };
+        // Only the messages on screen keep parsed blocks; older ones are dropped so memory stays bounded.
+        self.md_cache
+            .retain(|index, _| *index >= start_index && *index < message_total);
+        for index in start_index..message_total {
+            let message = &self.messages[index];
             if message.role != Role::Assistant || self.md_cache.contains_key(&index) {
                 continue;
             }
@@ -2395,12 +2428,6 @@ impl Render for AppState {
                 self.md_cache.insert(index, md::blocks(&message.text));
             }
         }
-        const MESSAGE_WINDOW: usize = 120;
-        let start_index = if self.show_all_messages {
-            0
-        } else {
-            message_total.saturating_sub(MESSAGE_WINDOW)
-        };
         if start_index > 0 {
             let earlier_view = cx.entity().clone();
             list = list.child(
@@ -2829,7 +2856,7 @@ impl Render for AppState {
                 .trim_start_matches('/')
                 .to_ascii_lowercase();
             let matches = self.slash_matches(&word);
-            for (index, (name, about, is_message)) in matches.iter().take(8).enumerate() {
+            for (index, (name, about, is_message)) in matches.iter().enumerate() {
                 let view = cx.entity().clone();
                 let active = index == self.slash_index;
                 suggestion_list = suggestion_list.child(
@@ -2882,7 +2909,7 @@ impl Render for AppState {
             let text = self.composer.read(cx).text().to_string();
             let query = mention_query(&text).map(|(_, q)| q).unwrap_or_default();
             let matches = self.file_matches(&query);
-            for (index, path) in matches.iter().take(8).enumerate() {
+            for (index, path) in matches.iter().take(60).enumerate() {
                 let view = cx.entity().clone();
                 let active = index == self.file_suggest_index;
                 suggestion_list = suggestion_list.child(
@@ -2964,7 +2991,11 @@ impl Render for AppState {
                 ));
         }
         if show_suggestions {
-            composer_children = composer_children.child(suggestion_list);
+            composer_children = composer_children.child(
+                scroll_viewer("composer-suggestions")
+                    .max_h(280.0)
+                    .child(suggestion_list),
+            );
         }
         let composer_children = composer_children
             .child(attachment_row)
@@ -3366,13 +3397,6 @@ fn setting_lang(settings: &Map<String, Value>) -> Lang {
         Some("zh") => Lang::Zh,
         Some("en") => Lang::En,
         _ => system_lang(),
-    }
-}
-
-fn lang_setting_name(lang: Lang) -> &'static str {
-    match lang {
-        Lang::Zh => "zh",
-        Lang::En => "en",
     }
 }
 

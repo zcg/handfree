@@ -1314,30 +1314,39 @@ impl AppState {
             });
         });
 
+        let current_language = self
+            .settings
+            .values
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .to_string();
         let mut language_row = div().flex().items_center().gap(px(6.0));
-        for (lang, en, zh) in [(Lang::En, "English", "English"), (Lang::Zh, "中文", "中文")] {
+        for (choice, label) in [
+            ("auto", self.tr("System", "跟随系统")),
+            ("en", SharedString::from("English")),
+            ("zh", SharedString::from("中文")),
+        ] {
             let view = cx.entity().clone();
-            let active = self.lang == lang;
+            let active = current_language == choice;
             language_row = language_row.child(
-                button(
-                    ("settings-lang", lang as usize),
-                    SharedString::from(if lang.is_zh() { zh } else { en }),
-                )
-                .style(if active {
-                    ButtonStyle::Accent
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .on_click(move |_, cx| {
-                    view.update(cx, |app, cx| {
-                        app.lang = lang;
-                        let _ = crate::settings::save_setting(
-                            "language",
-                            json!(lang_setting_name(lang)),
-                        );
-                        cx.notify();
-                    });
-                }),
+                button(SharedString::from(format!("settings-lang-{choice}")), label)
+                    .style(if active {
+                        ButtonStyle::Accent
+                    } else {
+                        ButtonStyle::Subtle
+                    })
+                    .on_click(move |_, cx| {
+                        view.update(cx, |app, cx| {
+                            app.lang = match choice {
+                                "zh" => Lang::Zh,
+                                "en" => Lang::En,
+                                _ => super::system_lang(),
+                            };
+                            app.save_setting_value("language", json!(choice));
+                            cx.notify();
+                        });
+                    }),
             );
         }
         let view_motion = cx.entity().clone();
