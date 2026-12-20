@@ -899,6 +899,9 @@ pub struct Controller {
     tail_stop: Mutex<Option<StopFlag>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     snaps: SnapCell,
+    /// Whether the watcher includes the whole history in "external" events. The desktop window turns this
+    /// off and reads a bounded page itself, so a large session is not rebuilt every watcher tick.
+    watch_history: std::sync::atomic::AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1046,6 +1049,7 @@ impl Controller {
             }),
             tail_stop: Mutex::new(None),
             worker: Mutex::new(None),
+            watch_history: std::sync::atomic::AtomicBool::new(true),
         });
         lock(&controller.inner).journal_size = controller.journal_size();
         controller.remember_view(&controller.agent.0.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1133,6 +1137,12 @@ impl Controller {
     }
 
     /// Registers a listener for the events emitted from now on; returns its channel and the current sequence.
+    /// Lets the watcher report another process's turn with state only (no full history payload).
+    pub fn skip_watch_history(&self) {
+        self.watch_history
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn listen(&self) -> (std::sync::mpsc::Receiver<Value>, i64) {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut inner = lock(&self.inner);
@@ -1347,7 +1357,12 @@ impl Controller {
                 continue;
             }
             // A line half written as it was read is looked at again next time.
-            let shown = history(&self.dir);
+            let with_history = self.watch_history.load(std::sync::atomic::Ordering::SeqCst);
+            let shown = if with_history {
+                history(&self.dir)
+            } else {
+                Vec::new()
+            };
             // Another process's turn is taken up before this controller's lock, never under it: a turn holds the
             // agent for as long as it runs and its observer asks for this lock.
             let empty = if now {
@@ -1381,7 +1396,7 @@ impl Controller {
                     None
                 };
             }
-            self.emit(json!({"type": "external", "state": self.state(), "history": shown, "done": was && !now}));
+            self.emit(json!({"type": "external", "state": self.state(), "history": shown, "done": was && !now, "light": !with_history}));
         }
     }
 

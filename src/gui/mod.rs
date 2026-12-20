@@ -579,6 +579,7 @@ impl AppState {
         let cwd = self.cwd.clone();
         self.spawn_bg(move || match Controller::open(&path, &cwd) {
             Ok(controller) => {
+                controller.skip_watch_history();
                 let (receiver, _) = controller.listen();
                 let history = controller
                     .page_history("")
@@ -1198,7 +1199,7 @@ impl AppState {
         }
         if self
             .history_refresh_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(1000))
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(700))
         {
             self.request_history_check();
         }
@@ -1255,10 +1256,18 @@ impl AppState {
             return;
         }
         self.history_hashes.insert(dir.clone(), encoded);
+        let Some(controller) = self.controller.clone() else {
+            return;
+        };
         let path = dir.clone();
         let sender = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let records = crate::control::history(&dir);
+            // One bounded page (420 journal lines / 512 KB), not the whole session: a large session rebuilt
+            // in full on every tick would keep hundreds of megabytes alive between updates.
+            let records = controller
+                .page_history("")
+                .map(|(records, _, _)| records)
+                .unwrap_or_default();
             let _ = sender.send(workbench::Bg::History { path, records });
         });
     }
@@ -1767,7 +1776,11 @@ impl AppState {
                 self.status = format!("Retrying: {reason}");
             }
             "external" => {
-                if let Some(items) = event["history"].as_array() {
+                let light = event["light"].as_bool().unwrap_or(false);
+                if !light
+                    && let Some(items) = event["history"].as_array()
+                    && !items.is_empty()
+                {
                     let rebuilt = history_messages(items.clone());
                     if rebuilt != self.messages {
                         self.messages = rebuilt;
@@ -1783,6 +1796,8 @@ impl AppState {
                 } else {
                     self.status = "Working in another window…".into();
                 }
+                // Read the bounded page on the next pump tick instead of trusting an unbounded payload.
+                self.history_refresh_at = None;
                 self.request_sessions();
             }
             "compaction" => {
