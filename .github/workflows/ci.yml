@@ -19,6 +19,19 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+
+      # The desktop window links a Wayland/X11/GPU stack on Linux; same list as the release workflow, which
+      # takes it from gpui-fast's own release so the two cannot drift apart.
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
+            libvulkan1 libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -51,3 +64,41 @@ jobs:
         run: cargo fmt --all --check
       - name: Web math
         run: node tests/web_math.js
+
+  gui:
+    name: desktop window (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
+            libvulkan1 libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # No `key:` override: the cache has to hold the GPUI/gpui-fast build for the workspace as well.
+      - uses: Swatinem/rust-cache@v2
+
+      # The desktop window is an optional feature: this job is what keeps it building on all three
+      # platforms, so a component-library change cannot quietly break it.
+      - name: Build the desktop window
+        run: cargo build --locked --features gui --bin handfree-gui
+
+      - name: Its tests
+        run: cargo test --locked --features gui --lib
+
+      - name: Clippy
+        run: cargo clippy --locked --features gui --all-targets -- -D warnings

@@ -24,6 +24,8 @@ file to.
 It tracks FreeHand 0.1.5 (`f0e2395`). The core harness, providers, sessions, browser page and ACP are ported; the Electron desktop app, the Copilot provider and model brand icons remain out of scope. The model is told which inputs it accepts; images go natively when supported, and otherwise stay local files the model can inspect.
 
 
+![the handfree desktop window](docs/assets/gui.jpg)
+
 ![handfree in a terminal](docs/assets/readme-demo.jpg)
 
 ---
@@ -40,8 +42,9 @@ handfree removes the tax and keeps the design:
   musl builds for Linux land around 3 MB.
 - **The same sessions.** It writes FreeHand's layout — `prompt.md`, `config.json`, `transcript.json`,
   `log/journal.jsonl`, `.state/meta.json` — so `freehand` and `handfree` continue each other's work.
-- **Three interfaces, one core.** A full-screen terminal, a browser page, ACP for editors, and a headless mode
-  for scripts all drive the same loop.
+- **Three interfaces, one core.** A full-screen terminal, a native desktop window, a browser page, ACP for
+  editors, and a headless mode for scripts all drive the same loop — and the same session files, so a turn
+  started in one continues in another.
 - **Native where it runs.** On Windows it speaks PowerShell by default, uses job objects to kill process trees,
   reads clipboard images, and sets UTF-8 console code pages — no Git Bash required.
 
@@ -61,8 +64,9 @@ curl -fsSL https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.s
 irm https://raw.githubusercontent.com/zcg/handfree/main/scripts/install.ps1 | iex
 ```
 
-Open a new terminal afterwards and `handfree` is on your PATH. Each script reads the OS and the machine's
-architecture (x64 or arm64), picks the matching archive, verifies its SHA-256 against the published
+Open a new terminal afterwards and both `handfree` (the terminal, browser page and ACP) and `handfree-gui` (the
+desktop window) are on your PATH — one archive, one installer, both commands. Each script reads the OS and the
+machine's architecture (x64 or arm64), picks the matching archive, verifies its SHA-256 against the published
 `SHA256SUMS`, and installs it into a directory that is **already on your PATH** when a writable one exists:
 `~/.local/bin`, `~/bin`, `/usr/local/bin` or `/opt/homebrew/bin` on Linux and macOS; `~/.local/bin`,
 `~/bin` or Rust's own `$CARGO_HOME/bin` (default `~/.cargo/bin`) on Windows. Rust's directory is tried
@@ -90,8 +94,26 @@ Prebuilt archives, one per platform:
 | Windows x64 | `handfree-windows-x64.zip` |
 | Windows arm64 | `handfree-windows-arm64.zip` |
 
-Every archive is a `cargo build --release` artifact, and each release carries a `SHA256SUMS` file beside them.
-Intel Macs are not built: use the source build below.
+Every archive is a `cargo build --release` artifact and holds both binaries (`handfree`, `handfree-gui`) plus the
+licences, and each release carries a `SHA256SUMS` file beside them. Intel Macs are not built: use the source build
+below.
+
+### The desktop window
+
+`handfree-gui` opens the native Fluent Design window; it drives the same `control::Controller` and session files
+as the terminal and the browser page, so a turn started in one shows up in the others as it runs.
+
+```powershell
+handfree-gui            # Windows
+```
+```bash
+handfree-gui            # Linux, macOS
+```
+
+The window needs a GPU-capable desktop session: Mica/Acrylic backdrops through DWM on Windows 11, Metal on macOS,
+Wayland or X11 with Vulkan on Linux. On Linux the release build expects a desktop with the usual Wayland/X11
+libraries (the CI job and `scripts/install.sh` do not install them for you); a headless box should use the
+terminal or the browser page.
 
 ### From source
 
@@ -177,29 +199,31 @@ It prints a URL with a one-time token; the page binds to loopback only and check
 `Origin` on every request. There you get sessions and their event stream, file previews, the workbench (files,
 Git, terminals, settings, connections, skills, limits), and per-turn snapshots with undo, revert and rewind.
 
-### The desktop window (optional)
+### The desktop window
 
 ```bash
-cargo build --release --features gui --bin handfree-gui
+cargo build --release --features gui --bin handfree-gui   # or: install the release, then `handfree-gui`
 handfree-gui
 ```
 
-A native Fluent Design window built with [`fluent-gpui-components`](../../gpui/fluent-gpui-components) on GPUI
-(`gpui-fast`, pinned to the same revision as the component library). It drives the same `control::Controller`
-and session files as the terminal and page, and the two stay in step: a turn started in the terminal shows up in
-the window as it runs.
+A native Fluent Design window built with [`fluent-gpui-components`](https://github.com/zcg/fluent-gpui-components)
+on GPUI (`gpui-fast`, pinned to the same revision as the component library; both come from GitHub, so a checkout
+builds without a sibling folder). It drives the same `control::Controller` and session files as the terminal and
+page, and the two stay in step: a turn started in the terminal shows up in the window as it runs.
 
 - `NavigationView` sidebar: brand header, New conversation, Activity (running / failed / interrupted tabs),
   **Open folder…** (native folder picker) at the top, session search (`AutoSuggestBox`), pinned conversations,
   collapsible project groups (all collapsed / half open / all expanded; hover a collapsed icon for its name), and
-  a status-tinted icon per session. Files, Changes, Terminal and the Settings footer sit below.
+  a status-tinted icon per session (green running, red failed, amber interrupted, pin, archive — each with a
+  tooltip), an "Archived conversations" row that unfolds archived sessions, and the Settings footer.
 - Conversation pane: streamed replies as Markdown blocks (headings, paragraphs, code panels, quotes, lists,
   tables, rules) with a copy button, collapsible Thinking / Tool rows that show command output, queued-message
   bubbles, a welcome hero when idle, and auto-scroll. Long histories render the latest 60 messages and grow by 60
   on demand; parsed Markdown is cached for the visible window only.
 - Composer: the component library's multi-line `TextBox` (Enter sends, Ctrl+Enter queues, Shift+Enter newline) with
-  IME support, slash-command palette (`/new /model /effort /status /context /rename /fork /export /undo /copy
-  /stop /theme /folder /mcp /skills /settings /help`, plus `/init`, `/review`, command files and skills), `@`
+  IME support, an expand control that appears once the text outgrows the collapsed six lines, slash-command
+  palette (`/new /model /effort /status /context /rename /fork /export /undo /copy /stop /theme /folder /mcp
+  /skills /settings /pin /archive /help`, plus `/init`, `/review`, command files and skills), `@`
   project-file mentions with directory entries, a file picker behind `+`, Ctrl+V for clipboard images and large
   pasted text folded into a clickable chip with a preview overlay, and model / reasoning-effort pickers in the
   card. Attachments: images and text files by content, other files by path.
@@ -209,14 +233,16 @@ the window as it runs.
   System, English and 中文), configured connections listed above a scrollable template grid (including a Custom
   compatible service preset and API-format selector), compaction, MCP add/check/remove, skill import / edit, usage
   estimates, folder switcher and Trash restore / purge.
-- Workbench pages: Files (filter + read-only preview), Changes (checkpoint diff with tinted lines and undo) and
-  Terminal (basic PTY shell with output and command box).
+- A native turn notification: when a turn ends while the window is in the background, the system shows it
+  (toast and sound on Windows; `osascript` / `notify-send` on macOS and Linux), with a bell-only and an off
+  setting in Settings → General.
 
-The default build (`cargo build`) still compiles only the terminal + browser + ACP core; GPUI and the component
-library are pulled in only with `--features gui`. Building the GUI expects the component library at
-`../../gpui/fluent-gpui-components/src/fluent-gpui-components` (see `Cargo.toml`); the default build does not
-touch it. On Windows the executable embeds its icon (`assets/handfree.ico` via `build.rs`) and is built as a GUI
-subsystem binary in release.
+The window keeps conversations and Settings; the file browser, checkpoint diff and PTY shell it used to carry
+were removed in 0.4.0, because the browser page's workbench does that work properly and the window's copies were
+not worth their weight. The default build (`cargo build`) still compiles only the terminal + browser + ACP core;
+GPUI and the component library are pulled in only with `--features gui`, and both are pinned by `rev` in
+`Cargo.toml` so every machine builds the same tree. On Windows the executable embeds its icon
+(`assets/handfree.ico` via `build.rs`) and is built as a GUI subsystem binary in release.
 
 ### The headless mode
 

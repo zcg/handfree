@@ -134,11 +134,21 @@ tar xzf "$tmp/$asset" -C "$tmp" || die "cannot unpack $asset"
 # ---- install ------------------------------------------------------------------------------------------ #
 
 # Never leave a running binary half-replaced: rename into place.
+install_binary() {
+  name="$1"
+  target="$bin_dir/$name"
+  cp "$tmp/$name" "$bin_dir/.$name.new" || die "cannot write to $bin_dir"
+  chmod 0755 "$bin_dir/.$name.new"
+  mv -f "$bin_dir/.$name.new" "$target" || die "cannot replace $target"
+  note "installed $target"
+}
+
 target="$bin_dir/handfree"
-cp "$tmp/handfree" "$bin_dir/.handfree.new" || die "cannot write to $bin_dir"
-chmod 0755 "$bin_dir/.handfree.new"
-mv -f "$bin_dir/.handfree.new" "$target" || die "cannot replace $target"
-note "installed $target"
+install_binary handfree
+# The desktop window ships in the same archive since 0.4.0; an older release only has the core binary.
+if [ -f "$tmp/handfree-gui" ]; then
+  install_binary handfree-gui
+fi
 
 "$target" --version >/dev/null 2>&1 || note "warning: $target --version failed; the binary may not run here"
 
@@ -186,5 +196,6 @@ fi
 
 say ""
 say "Next:  handfree --help          start a session:  handfree"
+say "The desktop window:              handfree-gui"
 say "Sign in with an API key:         handfree login deepseek"
 say "or with a ChatGPT plan:          handfree login"

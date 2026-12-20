@@ -1272,6 +1272,7 @@ checksum = "8ce81f49ae8a0482e4c55ea62ebbd7e5a686af544c00b9d090bba3ff9be97b3d"
 [[package]]
 name = "fluent-gpui-components"
 version = "0.1.0"
+source = "git+https://github.com/zcg/fluent-gpui-components?rev=421316567b71c0357de545a5dcc38ea75aeb8065#421316567b71c0357de545a5dcc38ea75aeb8065"
 dependencies = [
  "gpui",
  "image",
@@ -2013,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "handfree"
-version = "0.3.32"
+version = "0.4.0"
 dependencies = [
  "base64",
  "crossterm",

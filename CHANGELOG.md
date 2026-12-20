@@ -3,6 +3,69 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0] - 2026-12-20
+
+The desktop window is now part of the release, and the first thing people notice about it is that it stays
+responsive: scrolling never springs back, the conversation no longer rebuilds itself every frame, and leaving a
+session gives its memory back.
+
+### Added
+
+- **`handfree-gui` ships with every release.** The Windows archives now hold both `handfree.exe` (terminal, web,
+  ACP) and `handfree-gui.exe` (the Fluent/GPUI desktop window), so the installer puts both on `PATH` in one go.
+- A native turn notification: when a turn ends while the window is in the background, Windows shows a toast and
+  plays the notification sound (macOS and Linux use `osascript` / `notify-send`, with a bell as a fallback).
+  Settable in Settings → General: system notification, bell only, or off.
+- Session archive and pin: `/archive` and `/pin` (and the buttons beside the conversation title) write the same
+  `archived` / `pinned` flags the browser workbench uses. Archived conversations are hidden behind a
+  "Archived conversations" row in the sidebar, which can be unfolded to reopen or unarchive them.
+- Sidebar status icons now say what they mean, each with a tooltip: a green activity glyph for a running turn, a
+  red warning for a failed one, an amber warning for an interrupted one, a pin, and an archive mark.
+- A composer expand control, shown only when the text needs more than the collapsed six lines (Shift+Enter and
+  Ctrl+Enter still work as before: newline and queue).
+
+### Changed
+
+- The desktop **Files, Changes and Terminal** panels were removed. They repeated the browser workbench with less
+  to offer — a static file list with a plain-text preview, a checkpoint diff, and a PTY drawn as stripped text
+  behind a command box — so the sidebar's Workspace section is gone and the window concentrates on conversations.
+  The browser workbench is unchanged.
+- History polling in the desktop window went from 800 ms to 1.2 s and the session scan from 20 s to 45 s; an idle
+  window now costs one timer tick and no disk traffic.
+
+### Fixed
+
+- **Scrolling the conversation no longer snaps back.** The timeline jump left its target set, so every repaint
+  pulled the view back to that message: the wheel and the scrollbar thumb could not move it at all. The request is
+  now consumed once, and a message that is not yet on screen is laid out and jumped to on the following frame.
+- **The chat scrollbar can be dragged.** The overlay thumb listened for pointer movement on a 12 px track, so the
+  drag stopped the moment the pointer left it; the drag is now driven by window-level listeners.
+- **Background programs no longer flash console windows.** The window is a GUI-subsystem executable, so every
+  console child it started (git for checkpoints and undo, shells, checkers) opened a visible console — which made
+  the Changes panel look as if it kept launching terminals. Every child is now created with `CREATE_NO_WINDOW`.
+- The conversation follows the bottom only while it already is there, so reading earlier messages is no longer
+  interrupted by incoming text.
+- Clicking **New conversation** starts one; the window used to mark the new folder as current first and then skip
+  the open as a duplicate.
+- A session whose `session.json` says `"project": null` keeps its folder and stays in that project's group.
+- Sidebar status icons were near-black (`severity.icon_fg`); they now use the severity colour itself.
+- "Show more" in a project group no longer collapses the group it belongs to.
+- The window no longer holds a session's controller after leaving it: the watcher
+  thread keeps a weak reference, so the parsed transcript, history index and agent state are released (measured:
+  152 MB → 98 MB at rest, and switching between sessions no longer grows).
+- Text output in a conversation is truncated for display, so a session with very large tool output no longer keeps
+  megabytes of it alive between turns.
+
+### Performance
+
+- The component library no longer writes GPUI globals from render, prepaint and scroll paths. In `gpui-fast` a
+  `global_mut` marks the global changed, which invalidates every retained subtree that read it — the whole
+  component tree was being rebuilt every frame, which is what made the sidebar feel heavy and kept the CPU warm.
+  The animator, navigation, text-box, scrollbar, expander, title-bar, dialog and progress stores now keep their
+  state behind interior mutability, and only read the global.
+- Hover, press and caret timers notify the drawing view instead of refreshing the window, so a hover no longer
+  disables retained-subtree reuse for the frame.
+
 ## [0.3.32] - 2026-12-19
 
 Syncs official FreeHand fixes through `5415e45` (#675, #676, #677, #774, #780, #797).

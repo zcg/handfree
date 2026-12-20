@@ -538,6 +538,8 @@ impl AppState {
     /// keeps the controller, and the parsed transcript it holds, alive for the rest of the process.
     fn release_controller(&mut self) {
         self.events = None;
+        self.loading_history = false;
+        self.open_session_path = None;
         if let Some(controller) = self.controller.take() {
             controller.close();
         }
@@ -559,6 +561,8 @@ impl AppState {
         }
         self.current = Some(path.to_path_buf());
         self.release_controller();
+        self.loading_history = true;
+        self.open_session_path = Some(path.to_path_buf());
         self.sync_hub();
         self.messages.clear();
         self.md_cache.clear();

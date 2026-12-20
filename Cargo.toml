@@ -1,6 +1,6 @@
 [package]
 name = "handfree"
-version = "0.3.32"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -40,7 +40,9 @@ vte = { version = "0.15", default-features = false, features = ["std"] }
 # and the application share one `gpui` type identity.
 gpui = { git = "https://github.com/zcg/gpui-fast", rev = "d7d365a0a462d87b97f87cd0cd855c4e9d3ccd03", optional = true }
 gpui_platform = { git = "https://github.com/zcg/gpui-fast", rev = "d7d365a0a462d87b97f87cd0cd855c4e9d3ccd03", optional = true }
-fluent-gpui-components = { path = "../../gpui/fluent-gpui-components/src/fluent-gpui-components", optional = true }
+# Pinned to the same revision as gpui-fast, so the component crate and the application share one `gpui`
+# type identity. From GitHub rather than a sibling folder: CI and every other machine build from the same tree.
+fluent-gpui-components = { git = "https://github.com/zcg/fluent-gpui-components", rev = "421316567b71c0357de545a5dcc38ea75aeb8065", optional = true }
 syntect = { version = "5.3", optional = true, default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.5.3", optional = true, default-features = false, features = ["syntect-fancy"] }
 # A picture dropped into the terminal that is larger than the sending budget has to be decoded and re-encoded

@@ -155,22 +155,33 @@ try {
     Expand-Zip -Zip $zip -Dest $tmp
     $exe = Join-Path $tmp 'handfree.exe'
     if (-not (Test-Path $exe)) { throw 'the archive held no handfree.exe' }
+    # The desktop window ships in the same archive since 0.4.0; an older release only has the core binary.
+    $gui = Join-Path $tmp 'handfree-gui.exe'
 
     # Copy beside the target and move it over, so a half-written file never replaces a good one. Windows will
     # not replace a binary that is running, so that case is named instead of surfacing as 'access denied'.
-    $target = Join-Path $bin 'handfree.exe'
-    $stage  = Join-Path $bin ('.handfree-new-' + [guid]::NewGuid().ToString('N'))
-    Copy-Item $exe $stage -Force
-    try {
-        if (Test-Path $target) { Remove-Item $target -Force -ErrorAction Stop }
-        Move-Item $stage $target -Force -ErrorAction Stop
-    } catch {
-        Remove-Item $stage -Force -ErrorAction SilentlyContinue
-        $pids = @(Get-Process handfree -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-        $why  = if ($pids.Count -gt 0) { "handfree is running (pid $($pids -join ', '))" } else { 'the file is in use' }
-        throw "cannot replace $target - $why. Close it (a 'handfree web' server counts) and run this again."
+    function Install-Binary([string] $source, [string] $name, [string] $process) {
+        $target = Join-Path $bin $name
+        $stage  = Join-Path $bin ('.' + $name + '-new-' + [guid]::NewGuid().ToString('N'))
+        Copy-Item $source $stage -Force
+        try {
+            if (Test-Path $target) { Remove-Item $target -Force -ErrorAction Stop }
+            Move-Item $stage $target -Force -ErrorAction Stop
+        } catch {
+            Remove-Item $stage -Force -ErrorAction SilentlyContinue
+            $pids = @(Get-Process $process -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+            $why  = if ($pids.Count -gt 0) { "$process is running (pid $($pids -join ', '))" } else { 'the file is in use' }
+            throw "cannot replace $target - $why. Close it (a 'handfree web' server counts) and run this again."
+        }
+        Note "installed $target"
+        return $target
     }
-    Note "installed $target"
+
+    $target = Install-Binary $exe 'handfree.exe' 'handfree'
+    if (Test-Path $gui) {
+        $guiTarget = Install-Binary $gui 'handfree-gui.exe' 'handfree-gui'
+        Note "the desktop window is $guiTarget"
+    }
 
     $probeVersion = & $target --version 2>$null
     if ($LASTEXITCODE -ne 0) { Note 'warning: the new binary did not report a version; it may not run here' }
@@ -210,5 +221,6 @@ if ($first -and ($first.Source -ine (Join-Path $bin 'handfree.exe'))) {
 
 Say ''
 Say 'Next:  handfree --help          start a session:  handfree'
+Say 'The desktop window:              handfree-gui'
 Say 'Sign in with an API key:         handfree login deepseek'
 Say 'or with a ChatGPT plan:          handfree login'

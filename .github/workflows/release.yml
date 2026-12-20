@@ -1,8 +1,9 @@
 name: release
 
-# Tag a commit `v0.1.1` and this builds every platform, publishes one GitHub release with the six
-# archives and a SHA256SUMS file. `workflow_dispatch` builds the same artifacts without publishing,
-# which is how to check a runner change before tagging.
+# Tag a commit `v0.4.0` and this builds every platform, publishes one GitHub release with an archive per
+# platform and a SHA256SUMS file, and installs both binaries from `releases/latest/download`, which is what
+# `scripts/install.ps1` and `scripts/install.sh` fetch. `workflow_dispatch` builds the same artifacts without
+# publishing, which is how to check a runner change before tagging.
 on:
   push:
     tags: ["v*"]
@@ -26,8 +27,7 @@ jobs:
         include:
           - { os: windows-latest,  target: x86_64-pc-windows-msvc,  name: windows-x64 }
           # windows-11-arm is GitHub's native Arm64 Windows runner. If it is not available to the
-          # repository yet, drop this entry: the other five cover every platform the installers
-          # offer, and Arm64 Windows is the one that needs a native toolchain.
+          # repository yet, drop this entry: the other entries cover every platform the installers offer.
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc, name: windows-arm64 }
           # 22.04 for x64: the oldest still-supported glibc, so the binary runs on more distros.
           - { os: ubuntu-22.04,    target: x86_64-unknown-linux-gnu, name: linux-x64 }
@@ -39,6 +39,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The desktop window links a Wayland/X11/GPU stack on Linux; these are the packages gpui-fast's own
+      # release workflow installs, so the two cannot drift apart.
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev \
+            libvulkan1 libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -47,8 +59,11 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      # Both binaries: `handfree` is the terminal / web / ACP core, `handfree-gui` the desktop window. They are
+      # shipped in one archive, because one installer has to put both on PATH (`handfree-gui` is then typed
+      # like any other command).
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }} --features gui --bin handfree --bin handfree-gui
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -57,9 +72,13 @@ jobs:
           # `tar -a` on a Windows runner is GNU tar from Git for Windows, which ignores -a and writes a plain
           # tar with a .zip name; Compress-Archive writes a real zip.
           $out = "$env:BIN-${{ matrix.name }}.zip"
-          Copy-Item "target/${{ matrix.target }}/release/handfree.exe" handfree.exe
-          Compress-Archive -Path handfree.exe -DestinationPath $out -Force
-          Remove-Item handfree.exe
+          $bin = "target/${{ matrix.target }}/release"
+          Copy-Item "$bin/handfree.exe" handfree.exe
+          Copy-Item "$bin/handfree-gui.exe" handfree-gui.exe
+          # The window's icon and the licence travel with the binaries: Windows shows the icon from the file,
+          # and NOTICE/LICENCE are what the upstream project asks to be passed on.
+          Compress-Archive -Path handfree.exe, handfree-gui.exe, LICENSE, LICENSE-FreeHand, NOTICE -DestinationPath $out -Force
+          Remove-Item handfree.exe, handfree-gui.exe
           "ASSET=$out" >> $env:GITHUB_ENV
 
       - name: Package (macOS and Linux)
@@ -68,10 +87,12 @@ jobs:
         run: |
           set -euo pipefail
           out="$BIN-${{ matrix.name }}.tar.gz"
-          cp "target/${{ matrix.target }}/release/handfree" handfree
-          chmod +x handfree
-          tar czf "$out" handfree
-          rm handfree
+          bin="target/${{ matrix.target }}/release"
+          cp "$bin/handfree" handfree
+          cp "$bin/handfree-gui" handfree-gui
+          chmod +x handfree handfree-gui
+          tar czf "$out" handfree handfree-gui LICENSE LICENSE-FreeHand NOTICE
+          rm handfree handfree-gui
           echo "ASSET=$out" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
