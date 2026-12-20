@@ -473,6 +473,25 @@ pub fn set_title(d: &Path, title: &str) -> Result<(), String> {
     fs::write(&path, pyjson::indented_ascii(&data) + "\n").map_err(|e| e.to_string())
 }
 
+/// Sets or clears a boolean flag on a session (`pinned`, `archived`). Archiving also drops the pin, as the
+/// browser workbench does: an archived session is out of every list, pins included.
+#[cfg(feature = "gui")]
+pub fn set_flag(d: &Path, name: &str, on: bool) -> Result<(), String> {
+    let path = d.join("session.json");
+    let mut data = read_json(&path)
+        .and_then(|v| v.as_object().cloned())
+        .ok_or_else(|| format!("{} cannot be read", path.display()))?;
+    if on {
+        data.insert(name.to_string(), json!(true));
+    } else {
+        data.shift_remove(name);
+    }
+    if name == "archived" && on {
+        data.shift_remove("pinned");
+    }
+    crate::home::atomic_write_json(&path, &Value::Object(data)).map_err(|e| e.to_string())
+}
+
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {

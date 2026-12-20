@@ -73,6 +73,7 @@ pub(super) struct SessionRow {
     pub project: Option<PathBuf>,
     pub asked: f64,
     pub pinned: bool,
+    pub archived: bool,
     pub busy: bool,
     pub status: String,
 }
@@ -83,19 +84,19 @@ fn scan_sessions() -> Vec<SessionRow> {
         if !info.interactive() {
             continue;
         }
-        if crate::config::truthy(info.data.get("archived").unwrap_or(&Value::Null)) {
-            continue;
-        }
         if info.turns == 0 && !info.has_messages {
             continue;
         }
+        let archived = crate::config::truthy(info.data.get("archived").unwrap_or(&Value::Null));
+        // A `"project": null` in session.json must not hide `cwd`: the session still belongs to its folder.
         let project = info
             .data
             .get("project")
-            .or_else(|| info.data.get("cwd"))
             .and_then(Value::as_str)
             .filter(|p| !p.is_empty())
-            .map(PathBuf::from);
+            .or_else(|| info.data.get("cwd").and_then(Value::as_str))
+            .filter(|p| !p.is_empty())
+            .map(|p| PathBuf::from(p.strip_prefix("\\\\?\\").unwrap_or(p)));
         let title = if info.title.trim().is_empty() {
             "New conversation".to_string()
         } else {
@@ -129,13 +130,15 @@ fn scan_sessions() -> Vec<SessionRow> {
             project,
             asked: info.asked,
             pinned,
+            archived,
             busy,
             status,
         });
     }
     rows.sort_by(|a, b| {
-        b.pinned
-            .cmp(&a.pinned)
+        a.archived
+            .cmp(&b.archived)
+            .then_with(|| b.pinned.cmp(&a.pinned))
             .then_with(|| b.asked.total_cmp(&a.asked))
     });
     rows
@@ -198,7 +201,10 @@ pub struct AppState {
     message_limit: usize,
     timeline_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, f32>>>,
     timeline_hover: Option<usize>,
-    pending_scroll_message: Option<usize>,
+    /// Shared so the prepaint listener can clear it without updating the entity (which would
+    /// schedule another frame from inside prepaint).
+    pending_scroll_message: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+    scroll_to_bottom_pending: bool,
     composer: Entity<TextInputState>,
     composer_expanded: bool,
     restore_draft: Option<String>,
@@ -262,6 +268,7 @@ pub struct AppState {
     file_suggest_open: bool,
     file_suggest_index: usize,
     delete_confirm: bool,
+    show_archived: bool,
     context: String,
     session_title: String,
     lang: Lang,
@@ -327,7 +334,8 @@ impl AppState {
                 std::collections::HashMap::new(),
             )),
             timeline_hover: None,
-            pending_scroll_message: None,
+            pending_scroll_message: std::rc::Rc::new(std::cell::Cell::new(None)),
+            scroll_to_bottom_pending: true,
             composer,
             composer_expanded: false,
             restore_draft: None,
@@ -396,6 +404,7 @@ impl AppState {
             file_suggest_open: false,
             file_suggest_index: 0,
             delete_confirm: false,
+            show_archived: false,
             context: String::new(),
             session_title: "handfree".into(),
             lang: setting_lang(&crate::settings::load_settings()),
@@ -484,7 +493,8 @@ impl AppState {
         }
         match session::create(&self.cwd, true, &Map::new(), self.trusted()) {
             Ok(path) => {
-                self.current = Some(path.clone());
+                self.current = None;
+                self.loading_history = false;
                 self.expanded.clear();
                 self.open_session(&path);
             }
@@ -742,7 +752,7 @@ impl AppState {
                 }
                 self.request_meta();
                 if !busy {
-                    self.chat_scroll.scroll_to_bottom();
+                    self.follow_bottom();
                 }
                 true
             }
@@ -756,7 +766,7 @@ impl AppState {
     }
 
     /// Built-in slash commands handled by the window itself, with the one-line help shown under "/".
-    pub(super) const GUI_COMMANDS: [(&'static str, &'static str); 17] = [
+    pub(super) const GUI_COMMANDS: [(&'static str, &'static str); 19] = [
         ("new", "start a new conversation in this folder"),
         ("model", "switch the model"),
         ("effort", "reasoning effort among those the model takes"),
@@ -776,11 +786,13 @@ impl AppState {
         ("mcp", "list MCP servers"),
         ("skills", "list the skills this folder has"),
         ("settings", "open these settings"),
+        ("pin", "pin or unpin this conversation"),
+        ("archive", "archive or unarchive this conversation"),
         ("help", "keys and commands"),
     ];
-    const GUI_COMMAND_NAMES: [&'static str; 17] = [
+    const GUI_COMMAND_NAMES: [&'static str; 19] = [
         "new", "model", "effort", "status", "context", "rename", "fork", "export", "undo", "copy",
-        "stop", "theme", "folder", "mcp", "skills", "settings", "help",
+        "stop", "theme", "folder", "mcp", "skills", "settings", "pin", "archive", "help",
     ];
 
     /// Every slash command the composer offers: the window's own first, then the message commands (built-in
@@ -809,6 +821,24 @@ impl AppState {
             this.push_system(text);
         };
         match name {
+            "pin" => {
+                let pinned = self
+                    .sessions
+                    .iter()
+                    .find(|row| self.current.as_deref() == Some(row.path.as_path()))
+                    .is_some_and(|row| row.pinned);
+                self.set_current_flag("pinned", !pinned);
+                true
+            }
+            "archive" => {
+                let archived = self
+                    .sessions
+                    .iter()
+                    .find(|row| self.current.as_deref() == Some(row.path.as_path()))
+                    .is_some_and(|row| row.archived);
+                self.set_current_flag("archived", !archived);
+                true
+            }
             "help" => {
                 let mut lines = vec!["Keys and commands:".to_string()];
                 for (command, about) in Self::GUI_COMMANDS {
@@ -1254,8 +1284,14 @@ impl AppState {
         }
         let had_events = !events.is_empty();
         let mut changed = had_events;
+        // Streaming content only follows the bottom while the person was already there: scrolled up
+        // to read earlier messages, the view stays put as new text arrives.
+        let was_at_bottom = self.chat_near_bottom();
         for event in events {
             self.apply_event(event);
+        }
+        if had_events && was_at_bottom && self.view == View::Chat {
+            self.follow_bottom();
         }
         if let Some(draft) = self.restore_draft.take() {
             let current = self.composer.read(cx).text().to_string();
@@ -1303,20 +1339,34 @@ impl AppState {
         }
         if self
             .last_sessions_scan
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(20))
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(45))
         {
             self.request_sessions();
         }
         if self
             .history_refresh_at
-            .is_none_or(|at| at.elapsed() >= Duration::from_millis(800))
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(1200))
         {
             self.request_history_check();
         }
-        if changed {
+        if self.scroll_to_bottom_pending {
+            self.scroll_to_bottom_pending = false;
             self.chat_scroll.scroll_to_bottom();
         }
         changed
+    }
+
+    /// Asks the chat to follow the newest message on the next pump tick, instead of jumping down on every
+    /// metadata or session refresh (which is what made a scrolled-up view spring back).
+    fn follow_bottom(&mut self) {
+        self.scroll_to_bottom_pending = true;
+    }
+
+    /// Whether the chat is at (or very near) its bottom, where a newly arrived message should follow.
+    fn chat_near_bottom(&self) -> bool {
+        let offset = f32::from(self.chat_scroll.offset().y);
+        let max = f32::from(self.chat_scroll.max_offset().y).abs();
+        max <= 1.0 || offset <= -max + 48.0
     }
 
     /// Another interface (the terminal, the browser) may write to the open conversation: when the journal or the
@@ -1677,6 +1727,33 @@ impl AppState {
         }
     }
 
+    /// Pins, unpins, archives or unarchives the open conversation (the same flags the browser workbench
+    /// writes to `session.json`).
+    fn set_current_flag(&mut self, name: &str, on: bool) {
+        let Some(dir) = self.current.clone() else {
+            return;
+        };
+        match session::set_flag(&dir, name, on) {
+            Ok(()) => {
+                self.status = match (name, on) {
+                    ("pinned", true) => self.tr("Pinned to the top", "已置顶").to_string(),
+                    ("pinned", false) => self.tr("Unpinned", "已取消置顶").to_string(),
+                    ("archived", true) => self
+                        .tr(
+                            "Archived · hidden from the list (see Archived conversations)",
+                            "已归档 · 已从列表隐藏（见“已归档会话”）",
+                        )
+                        .to_string(),
+                    _ => self.tr("Unarchived", "已取消归档").to_string(),
+                };
+                self.request_sessions();
+            }
+            Err(error) => {
+                self.status = format!("Could not update the session: {error}");
+            }
+        }
+    }
+
     fn rename_session(&mut self, title: &str) {
         let title = title.trim();
         if title.is_empty() {
@@ -1909,7 +1986,7 @@ impl AppState {
                     if rebuilt != self.messages {
                         self.messages = rebuilt;
                         self.md_cache.clear();
-                        self.chat_scroll.scroll_to_bottom();
+                        self.follow_bottom();
                     }
                 }
                 let done = event["done"].as_bool().unwrap_or(true);
@@ -2016,7 +2093,7 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
                 };
                 if let Some(output) = record["output"].as_str().filter(|o| !o.trim().is_empty()) {
                     text.push('\n');
-                    text.push_str(output.trim_end());
+                    text.push_str(&truncate_body(output.trim_end(), 2000));
                 }
                 if record["done"].as_bool() == Some(true) {
                     let ok = record["ok"].as_bool().unwrap_or(true);
@@ -2026,7 +2103,7 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
                 messages.push(ChatMessage {
                     role: Role::Tool,
                     text,
-                    at: 0.0,
+                    at: record["at"].as_f64().unwrap_or(0.0),
                 });
                 continue;
             }
@@ -2053,10 +2130,11 @@ fn history_messages(records: Vec<Value>) -> Vec<ChatMessage> {
             last.text.push_str(text);
             continue;
         }
+        let at = record["at"].as_f64().unwrap_or(0.0);
         messages.push(ChatMessage {
             role,
             text: text.to_string(),
-            at: 0.0,
+            at,
         });
     }
     messages
@@ -2131,9 +2209,10 @@ impl Render for AppState {
         let filtered: Vec<SessionRow> = self
             .sessions
             .iter()
-            .filter(|row| matches_needle(row))
+            .filter(|row| matches_needle(row) && (self.show_archived || !row.archived))
             .cloned()
             .collect();
+        let archived_count = self.sessions.iter().filter(|row| row.archived).count();
         let activity_count = self
             .sessions
             .iter()
@@ -2218,15 +2297,31 @@ impl Render for AppState {
                     format!("{}  ·  {age}", truncate_title(&row.title, 30))
                 };
                 let mut item = NavItem::item(NAV_SESSION_BASE + index, Some("Message"), label);
-                if row.busy || row.status == "running" {
-                    item.icon = Some(SharedString::from("CheckMark"));
+                if row.archived {
+                    item.icon = Some(SharedString::from("archive"));
+                    item.tooltip = Some(self.tr(
+                        "Archived · hidden from the list unless archived sessions are shown",
+                        "已归档 · 未显示归档会话时不在列表中",
+                    ));
+                } else if row.busy || row.status == "running" {
+                    // Running: a green activity glyph with a hint, not a check mark (which reads as "done").
+                    item.icon = Some(SharedString::from("Sync"));
                     item.icon_color = Some(colors.info_success.icon_fg);
+                    item.tooltip = Some(self.tr(
+                        "Running now · a turn is in progress",
+                        "正在运行 · 有回合正在进行",
+                    ));
                 } else if row.status == "error" {
                     item.icon = Some(SharedString::from("Warning"));
                     item.icon_color = Some(colors.info_error.icon_fg);
+                    item.tooltip = Some(self.tr("Last turn failed", "上一回合失败"));
                 } else if !row.status.is_empty() {
                     item.icon = Some(SharedString::from("Warning"));
                     item.icon_color = Some(colors.info_warning.icon_fg);
+                    item.tooltip = Some(self.tr("Last turn was interrupted", "上一回合被中断"));
+                } else if row.pinned {
+                    item.icon = Some(SharedString::from("Pin"));
+                    item.icon_color = Some(colors.text_secondary);
                 }
                 items.push(item);
             };
@@ -2328,16 +2423,24 @@ impl Render for AppState {
                                 format!("{}  ·  {age}", truncate_title(&row.title, 28))
                             };
                             let mut child = NavItem::child(NAV_SESSION_BASE + index, label);
-                            if row.busy || row.status == "running" {
-                                child.icon = Some(SharedString::from("CheckMark"));
+                            if row.archived {
+                                child.icon = Some(SharedString::from("archive"));
+                            } else if row.busy || row.status == "running" {
+                                child.icon = Some(SharedString::from("Sync"));
                                 child.icon_color = Some(colors.info_success.icon_fg);
+                                child.tooltip = Some(self.tr(
+                                    "Running now · a turn is in progress",
+                                    "正在运行 · 有回合正在进行",
+                                ));
+                            } else if row.status == "error" {
+                                child.icon = Some(SharedString::from("Warning"));
+                                child.icon_color = Some(colors.info_error.icon_fg);
+                                child.tooltip = Some(self.tr("Last turn failed", "上一回合失败"));
                             } else if !row.status.is_empty() {
                                 child.icon = Some(SharedString::from("Warning"));
-                                child.icon_color = Some(if row.status == "error" {
-                                    colors.info_error.icon_fg
-                                } else {
-                                    colors.info_warning.icon_fg
-                                });
+                                child.icon_color = Some(colors.info_warning.icon_fg);
+                                child.tooltip =
+                                    Some(self.tr("Last turn was interrupted", "上一回合被中断"));
                             }
                             nav_items.push(child);
                         }
@@ -2357,6 +2460,30 @@ impl Render for AppState {
                     }
                 }
             }
+        }
+        if archived_count > 0 {
+            const NAV_ARCHIVED_TOGGLE: usize = 5008;
+            let mut toggle = NavItem::item(
+                NAV_ARCHIVED_TOGGLE,
+                Some(if self.show_archived {
+                    "Hide"
+                } else {
+                    "archive"
+                }),
+                if self.show_archived {
+                    self.tr("Hide archived", "隐藏已归档")
+                } else {
+                    SharedString::from(format!(
+                        "{} ({archived_count})",
+                        self.tr("Archived conversations", "已归档会话")
+                    ))
+                },
+            );
+            toggle.tooltip = Some(self.tr(
+                "Archived sessions are hidden from the list; show them here to unarchive or reopen",
+                "归档的会话不在列表中显示；在这里展开后可取消归档或重新打开",
+            ));
+            nav_items.push(toggle);
         }
         nav_items.push(NavItem::header(5000, self.tr("Workspace", "工作区")));
         nav_items.push(NavItem::item(
@@ -2567,6 +2694,43 @@ impl Render for AppState {
             context_chip =
                 context_chip.child(fluent_text(self.context.clone()).size(12.0).secondary());
         }
+        let current_row = self
+            .current
+            .as_ref()
+            .and_then(|path| self.sessions.iter().find(|row| row.path == *path))
+            .cloned();
+        let pinned_now = current_row.as_ref().is_some_and(|row| row.pinned);
+        let archived_now = current_row.as_ref().is_some_and(|row| row.archived);
+        let pin_view = cx.entity().clone();
+        let pin_button = icon_button("handfree-pin", if pinned_now { "Unpin" } else { "Pin" })
+            .style(ButtonStyle::Subtle)
+            .on_click(move |_, cx| {
+                pin_view.update(cx, |app, cx| {
+                    app.set_current_flag("pinned", !pinned_now);
+                    cx.notify();
+                });
+            });
+        let archive_view = cx.entity().clone();
+        let archive_button = icon_button(
+            "handfree-archive",
+            if archived_now { "Hide" } else { "archive" },
+        )
+        .style(ButtonStyle::Subtle)
+        .on_click(move |_, cx| {
+            archive_view.update(cx, |app, cx| {
+                app.set_current_flag("archived", !archived_now);
+                cx.notify();
+            });
+        });
+        let delete_view = cx.entity().clone();
+        let delete_button = icon_button("handfree-delete", "Delete")
+            .style(ButtonStyle::Subtle)
+            .on_click(move |_, cx| {
+                delete_view.update(cx, |app, cx| {
+                    app.delete_confirm = true;
+                    cx.notify();
+                });
+            });
         let page_header = div()
             .flex()
             .items_start()
@@ -2576,7 +2740,16 @@ impl Render for AppState {
             .pt(px(28.0))
             .pb(px(14.0))
             .child(header_info)
-            .child(context_chip);
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(context_chip)
+                    .child(pin_button)
+                    .child(archive_button)
+                    .child(delete_button),
+            );
 
         let show_welcome = self.messages.is_empty() && self.waiting.is_empty();
         let pick_folder_view = cx.entity().clone();
@@ -2932,8 +3105,8 @@ impl Render for AppState {
             .map(|(index, message)| (index, message.at, truncate_title(&message.text, 90)))
             .collect();
         let scroll_for_marks = self.chat_scroll.clone();
-        let pending_scroll = self.pending_scroll_message;
-        let list = list.on_children_prepainted(move |children, _window, _cx| {
+        let pending_scroll = self.pending_scroll_message.clone();
+        let list = list.on_children_prepainted(move |children, window, _cx| {
             let Some(first) = children.first() else {
                 return;
             };
@@ -2946,12 +3119,17 @@ impl Render for AppState {
                     f32::from(bounds.origin.y) - top,
                 );
             }
-            if let Some(target) = pending_scroll
+            if let Some(target) = pending_scroll.get()
                 && let Some(delta) = map.get(&target).copied()
             {
                 let max = f32::from(scroll_for_marks.max_offset().y).abs();
                 let y = (-delta + 12.0).clamp(-max, 0.0);
                 scroll_for_marks.set_offset(gpui::point(px(0.0), px(y)));
+                // The request is served once: left set, every repaint jumped back here and the view
+                // could not be scrolled or dragged at all. This frame laid its content out at the old
+                // offset, so ask for one more frame to draw the jumped position.
+                pending_scroll.set(None);
+                window.request_animation_frame();
             }
         });
         let timeline_rail: AnyElement = if timeline_marks.is_empty() {
@@ -3020,9 +3198,12 @@ impl Render for AppState {
                                     app.chat_scroll.set_offset(gpui::point(px(0.0), px(y)));
                                 }
                                 None => {
-                                    app.message_limit =
-                                        app.messages.len().saturating_sub(message_index) + 10;
-                                    app.pending_scroll_message = Some(message_index);
+                                    // The message is outside the rendered window: widen it so it is
+                                    // laid out, then jump there on the frame that draws it.
+                                    let needed =
+                                        app.messages.len().saturating_sub(message_index) + 5;
+                                    app.message_limit = app.message_limit.max(needed);
+                                    app.pending_scroll_message.set(Some(message_index));
                                 }
                             }
                             app.timeline_hover = None;
@@ -3537,6 +3718,8 @@ impl Render for AppState {
                         if !app.expanded_groups.remove(&key) {
                             app.expanded_groups.insert(key);
                         }
+                    } else if idx == 5008 {
+                        app.show_archived = !app.show_archived;
                     } else if idx == NAV_OPEN_FOLDER {
                         app.choose_folder(cx);
                     } else if idx == NAV_GROUPS_CYCLE {

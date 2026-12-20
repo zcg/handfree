@@ -235,7 +235,7 @@ impl AppState {
                 self.sync_hub();
                 self.request_meta();
                 self.request_sessions();
-                self.chat_scroll.scroll_to_bottom();
+                self.follow_bottom();
                 true
             }
             Bg::OpenFailed(path, error) => {
@@ -261,12 +261,13 @@ impl AppState {
                 if !was_loading && self.messages == rebuilt {
                     return false;
                 }
+                let was_at_bottom = self.chat_near_bottom();
                 self.messages = rebuilt;
                 self.md_cache.clear();
                 self.loading_history = false;
                 self.open_session_path = None;
-                if !was_loading {
-                    self.chat_scroll.scroll_to_bottom();
+                if !was_loading && was_at_bottom {
+                    self.follow_bottom();
                 }
                 true
             }
@@ -291,6 +292,7 @@ impl AppState {
                         project: Some(self.cwd.clone()),
                         asked: crate::home::now(),
                         pinned: false,
+                        archived: false,
                         busy: self.busy,
                         status: String::new(),
                     });
