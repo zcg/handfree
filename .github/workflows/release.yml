@@ -82,8 +82,8 @@ jobs:
           Compress-Archive -Path handfree.exe, LICENSE, LICENSE-FreeHand, NOTICE -DestinationPath $core -Force
           Compress-Archive -Path handfree-gui.exe, LICENSE, LICENSE-FreeHand, NOTICE -DestinationPath $gui -Force
           Remove-Item handfree.exe, handfree-gui.exe
-          # A newline-separated value: `path` in upload-artifact takes one path per line, not a space list.
-          "ASSETS=$core`n$gui" >> $env:GITHUB_ENV
+          "CORE_ASSET=$core" >> $env:GITHUB_ENV
+          "GUI_ASSET=$gui" >> $env:GITHUB_ENV
 
       - name: Package (macOS and Linux)
         if: runner.os != 'Windows'
@@ -99,18 +99,20 @@ jobs:
           tar czf "$core" handfree LICENSE LICENSE-FreeHand NOTICE
           tar czf "$gui" handfree-gui LICENSE LICENSE-FreeHand NOTICE
           rm handfree handfree-gui
-          # A newline-separated value: `path` in upload-artifact takes one path per line, not a space list.
-          {
-            echo "ASSETS<<__ASSETS__"
-            echo "$core"
-            echo "$gui"
-            echo "__ASSETS__"
-          } >> "$GITHUB_ENV"
+          echo "CORE_ASSET=$core" >> "$GITHUB_ENV"
+          echo "GUI_ASSET=$gui" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
-          path: ${{ env.ASSETS }}
+          name: ${{ matrix.name }}-core
+          path: ${{ env.CORE_ASSET }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}-gui
+          path: ${{ env.GUI_ASSET }}
           if-no-files-found: error
           retention-days: 7
 
