@@ -2206,10 +2206,10 @@ impl Workbench {
                             .stdin(Stdio::null())
                             .stdout(Stdio::piped())
                             .stderr(Stdio::piped());
-                        let flag = if goto { " --goto" } else { "" };
                         #[cfg(windows)]
                         {
                             use std::os::windows::process::CommandExt;
+                            let flag = if goto { " --goto" } else { "" };
                             command.raw_arg(format!(
                                 "\"{}\"{flag} \"{}\"",
                                 program.display(),
