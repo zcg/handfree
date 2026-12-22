@@ -471,9 +471,22 @@ pub fn is_private_to_current_user(path: &Path) -> bool {
 
 /// `LockFileEx` over the first byte. Without `wait` the call fails at once when another process holds the lock.
 pub fn lock_file(file: &fs::File, wait: bool) -> io::Result<bool> {
+    lock_file_kind(file, wait, true)
+}
+
+/// A shared `LockFileEx` over the first byte: other shared holders keep theirs, an exclusive one conflicts.
+pub fn lock_file_shared(file: &fs::File, wait: bool) -> io::Result<bool> {
+    lock_file_kind(file, wait, false)
+}
+
+fn lock_file_kind(file: &fs::File, wait: bool, exclusive: bool) -> io::Result<bool> {
     let handle = file.as_raw_handle() as HANDLE;
     let mut overlapped = OVERLAPPED::default();
-    let mut flags = LOCKFILE_EXCLUSIVE_LOCK;
+    let mut flags = if exclusive {
+        LOCKFILE_EXCLUSIVE_LOCK
+    } else {
+        0
+    };
     if !wait {
         flags |= LOCKFILE_FAIL_IMMEDIATELY;
     }

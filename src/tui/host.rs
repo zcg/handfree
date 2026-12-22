@@ -98,6 +98,16 @@ pub trait Host {
     }
     /// Draw the log again at a new width.
     fn reflow(&mut self, width: usize);
+    /// The user's status-line command output, shown above the footer when present.
+    fn status_line_text(&self) -> Option<String> {
+        None
+    }
+    /// Periodic refresh tick for the status-line command while the session is idle.
+    fn tick_status(&mut self) {}
+    /// `/name` of each skill, offered in the middle of a message as well as at its start.
+    fn skill_commands(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// What the agent's observer tells the session while a turn runs.
@@ -188,6 +198,11 @@ pub struct Interactive {
     /// The `/` menu's commands: built once for the session's folder and trust, not rebuilt on every read pass
     /// (scanning every skill root costs a few hundred milliseconds, and the input loop asks on every message).
     menu: Vec<(String, String)>,
+    /// User status-line command above the footer (#739); output never goes to the model.
+    status_cmd: crate::hooks::StatusLineCommand,
+    status_last_trigger: Option<std::time::Instant>,
+    /// `/name` of each skill in this session's folder, for completion inside a message.
+    skills: Vec<String>,
 }
 
 /// Neighbouring `text` delta events are joined before the Markdown stream sees them: a fast model sends many
@@ -226,6 +241,12 @@ impl Drop for TerminalGuard {
         let _ = super::restore_terminal(&mut out);
         let _ = terminal::disable_raw_mode();
         crate::platform::restore_console();
+    }
+}
+
+impl Drop for Interactive {
+    fn drop(&mut self) {
+        self.status_cmd.close();
     }
 }
 
@@ -295,7 +316,11 @@ impl Interactive {
             fresh,
             titling: false,
             menu: Vec::new(),
+            status_cmd: crate::hooks::StatusLineCommand::new(cwd),
+            status_last_trigger: None,
+            skills: Vec::new(),
         };
+        interactive.trigger_status();
         if first.is_some() && settings::credentials_problem(&interactive.agent.cfg).is_some() {
             // the message waits in the input while the person signs in first
             interactive.prefill = first.unwrap_or_default();
@@ -315,8 +340,10 @@ impl Interactive {
             .map(|(name, about)| (name.to_string(), about.to_string()))
             .collect::<Vec<_>>();
         let taken: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
+        self.skills.clear();
         for command in usercommands::available(&self.cwd, self.trusted(), &taken) {
             let about = if command.kind == usercommands::Kind::Skill {
+                self.skills.push(format!("/{}", command.name));
                 format!("{} (skill)", command.description)
             } else {
                 command.description
@@ -582,6 +609,7 @@ impl Interactive {
         );
         if queued.iter().any(|(kind, _)| kind == "turn") {
             self.turn_finished.store(false, Ordering::SeqCst);
+            self.trigger_status();
         }
         let p = self.palette();
         for (kind, data) in queued {
@@ -1211,6 +1239,13 @@ impl Interactive {
             let taken: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
             model_text = usercommands::expand(&self.cwd, &stripped, self.trusted(), &taken);
         }
+        if model_text.is_none() && !stripped.starts_with('/') {
+            let taken: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
+            let inline = usercommands::expand_inline(&self.cwd, text, self.trusted(), &taken);
+            if inline != text {
+                model_text = Some(inline);
+            }
+        }
         if model_text.is_none() && is_command_name(&cmd) {
             let near = self.menu_commands().into_iter().find(|(name, _)| {
                 name.starts_with(&cmd) || name.contains(cmd.trim_start_matches('/'))
@@ -1481,6 +1516,7 @@ impl Interactive {
                     false,
                 ) {
                     self.set_config(area, "reasoning_effort", json!(levels[i]));
+                    self.trigger_status();
                 }
             }
             "/prevent-sleep" => {
@@ -1680,6 +1716,35 @@ impl Interactive {
         None
     }
 
+    fn status_payload(&self) -> Value {
+        let cfg = &self.agent.cfg;
+        let meta = &self.agent.meta;
+        let elapsed = meta
+            .get("t0")
+            .and_then(Value::as_f64)
+            .map(|t0| ((home::now() - t0).max(0.0) * 10.0).round() / 10.0);
+        json!({
+            "session": self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            "cwd": self.cwd.display().to_string(),
+            "model": cfg.get("model"),
+            "provider": cfg.get("provider"),
+            "effort": cfg.get("reasoning_effort"),
+            "last_context_tokens": meta.get("last_context_tokens").cloned().unwrap_or(json!(0)),
+            "context_window": cfg.get("context_window"),
+            "input_tokens": meta.get("input_tokens").cloned().unwrap_or(json!(0)),
+            "output_tokens": meta.get("output_tokens").cloned().unwrap_or(json!(0)),
+            "cost_usd": meta.get("cost_usd").cloned().unwrap_or(json!(0.0)),
+            "elapsed_s": elapsed.map_or(Value::Null, |e| json!(e)),
+            "status": meta.get("status"),
+        })
+    }
+
+    fn trigger_status(&mut self) {
+        let payload = self.status_payload();
+        self.status_cmd.trigger(payload);
+        self.status_last_trigger = Some(std::time::Instant::now());
+    }
+
     fn set_config(&mut self, _area: &mut InputArea, key: &str, value: Value) {
         self.agent.cfg.set(key, value.clone());
         let path = self.dir.join("config.json");
@@ -1720,6 +1785,9 @@ impl Interactive {
         area.menu.clear();
         area.menu_closed = true;
         area.help = false;
+        // The new session replaces the log wholesale, and a picker may still be on the screen from choosing it:
+        // paint every row rather than trusting the old screen's row cache.
+        area.full_paint = true;
         area.bar_drawn = None;
         area.commands = self.menu_commands();
         Ok(())
@@ -2173,6 +2241,7 @@ impl Interactive {
             &format!("Model: {name} (from the next turn)."),
             "dim",
         );
+        self.trigger_status();
     }
 
     /// What a model row says: its note, then the context window when a catalog knows the model.
@@ -3563,6 +3632,29 @@ impl Host for Interactive {
             .map(|e| format!("Cannot prevent sleep: {e}"))
     }
 
+    fn status_line_text(&self) -> Option<String> {
+        self.status_cmd.line()
+    }
+
+    fn skill_commands(&self) -> Vec<String> {
+        self.skills.clone()
+    }
+
+    fn tick_status(&mut self) {
+        let Some(refresh) = self.status_cmd.refresh_s() else {
+            return;
+        };
+        if self.busy() {
+            return;
+        }
+        let due = self
+            .status_last_trigger
+            .is_none_or(|at| at.elapsed().as_secs_f64() >= refresh);
+        if due {
+            self.trigger_status();
+        }
+    }
+
     fn expand_pastes(&self, text: &str) -> String {
         let mut text = text.to_string();
         for (n, body) in &self.pastes {
@@ -3645,7 +3737,7 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-const COMMANDS: &[(&str, &str)] = &[
+pub(crate) const COMMANDS: &[(&str, &str)] = &[
     (
         "/status",
         "model, credentials, context and cost of this session",

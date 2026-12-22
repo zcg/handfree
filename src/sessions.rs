@@ -186,6 +186,7 @@ fn remove_session(root: &Path, dir: &Path) -> Result<(), String> {
                 .to_string(),
         );
     };
+    let _checkpoint = crate::session::lock_checkpoint(dir)?;
     crate::safepath::remove(root, dir).map_err(|e| e.to_string())
 }
 

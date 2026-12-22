@@ -226,6 +226,32 @@ pub fn inside(root: &Path, raw: &str, exists: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A path as Git tracks it: the selected path itself, including a symbolic link, whose target may be missing or
+/// outside the repository. The parent is resolved so Git cannot be pointed through a link out of the folder.
+fn git_entry(root: &Path, raw: &str) -> Result<PathBuf> {
+    let raw = if raw.is_empty() { "." } else { raw };
+    require(!raw.chars().any(|c| (c as u32) < 32), "Invalid path.")?;
+    let path = root.join(raw);
+    let outside = || WorkbenchError::new("That path is outside this working folder.", 403);
+    let rel = path.strip_prefix(root).map_err(|_| outside())?;
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(outside());
+    }
+    if path != root {
+        let parent = path.parent().unwrap_or(root);
+        if resolve_through_existing(parent) != parent {
+            return Err(WorkbenchError::new(
+                "Git does not traverse symbolic links.",
+                403,
+            ));
+        }
+    }
+    Ok(path)
+}
+
 /// `path` with its deepest existing ancestor resolved, and whatever follows it appended unchanged. A path whose
 /// last parts do not exist yet resolves as far as it can, which is what keeps `../` from surviving the root test.
 fn resolve_through_existing(path: &Path) -> PathBuf {
@@ -346,28 +372,29 @@ const GIT_ARGS: [&str; 4] = [
 const OUTPUT_MAX: usize = 1_000_000;
 
 fn run(cwd: &Path, args: &[String], timeout: u64) -> Result<String> {
-    let mut command = Command::new("git");
+    let program = args.first().map(String::as_str).unwrap_or("git");
+    let mut command = Command::new(program);
     command
-        .args(args)
+        .args(&args[1..])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("GIT_")) {
-        command.env_remove(key);
+    if program == "git" {
+        for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("GIT_")) {
+            command.env_remove(key);
+        }
+        command
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
     }
-    command
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
     crate::platform::detach_process_group(&mut command);
+    run_child(command, program, timeout)
+}
+
+fn run_child(mut command: Command, program: &str, timeout: u64) -> Result<String> {
     let mut child = command.spawn().map_err(|_| {
-        WorkbenchError::new(
-            format!(
-                "Could not start {}. Is it installed?",
-                args.first().map(String::as_str).unwrap_or("git")
-            ),
-            409,
-        )
+        WorkbenchError::new(format!("Could not start {program}. Is it installed?"), 409)
     })?;
     crate::platform::contain(&child);
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
@@ -434,13 +461,15 @@ fn run(cwd: &Path, args: &[String], timeout: u64) -> Result<String> {
 }
 
 fn git(cwd: &Path, args: &[&str], timeout: u64) -> Result<String> {
-    let mut all: Vec<String> = GIT_ARGS.iter().map(|a| a.to_string()).collect();
+    let mut all: Vec<String> = vec!["git".into()];
+    all.extend(GIT_ARGS.iter().map(|a| a.to_string()));
     all.extend(args.iter().map(|a| a.to_string()));
     run(cwd, &all, timeout)
 }
 
 fn git_owned(cwd: &Path, args: &[String], timeout: u64) -> Result<String> {
-    let mut all: Vec<String> = GIT_ARGS.iter().map(|a| a.to_string()).collect();
+    let mut all: Vec<String> = vec!["git".into()];
+    all.extend(GIT_ARGS.iter().map(|a| a.to_string()));
     all.extend(args.iter().cloned());
     run(cwd, &all, timeout)
 }
@@ -536,7 +565,8 @@ pub(crate) fn read_git(
             &discovered
         }
     };
-    let mut all: Vec<String> = GIT_ARGS.iter().map(|a| a.to_string()).collect();
+    let mut all: Vec<String> = vec!["git".into()];
+    all.extend(GIT_ARGS.iter().map(|a| a.to_string()));
     all.extend(READ_ONLY.iter().map(|a| a.to_string()));
     all.extend(no_filters(names));
     all.extend(args.iter().map(|a| a.to_string()));
@@ -1452,30 +1482,45 @@ impl Workbench {
                     .and_then(Value::as_str)
                     .filter(|p| !p.is_empty())
                     .unwrap_or(".");
-                let path = inside(&root, raw, false)?;
-                let rel = path
+                let file = git_entry(&root, raw)?;
+                let rel = file
                     .strip_prefix(&root)
-                    .unwrap_or(&path)
+                    .unwrap_or(&file)
                     .display()
                     .to_string();
                 let staged = data.get("staged").and_then(Value::as_str) == Some("1");
                 let patch = if data.get("untracked").and_then(Value::as_str) == Some("1") {
-                    let file = inside(&root, &rel, true)?;
-                    if !file.is_file()
-                        || fs::metadata(&file).map(|m| m.len()).unwrap_or(0) > 1_000_000
-                    {
-                        return Err(WorkbenchError::new(
-                            "This file is too large to show as a diff.",
-                            400,
-                        ));
-                    }
-                    match fs::read_to_string(&file) {
-                        Ok(text) => crate::export::splitlines(&text)
-                            .into_iter()
-                            .map(|l| format!("+{l}"))
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        Err(_) => "Binary file. Open the file preview instead.".to_string(),
+                    let linked = fs::symlink_metadata(&file)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if linked {
+                        let target = fs::read_link(&file).map_err(|e| {
+                            WorkbenchError::new(format!("The link could not be read ({e})."), 409)
+                        })?;
+                        format!("+{}", target.display())
+                    } else {
+                        if !file.exists() {
+                            return Err(WorkbenchError::new("That path no longer exists.", 404));
+                        }
+                        if !file.is_file()
+                            || fs::metadata(&file).map(|m| m.len()).unwrap_or(0) > 1_000_000
+                        {
+                            return Err(WorkbenchError::new(
+                                "This file is too large to show as a diff.",
+                                400,
+                            ));
+                        }
+                        match fs::read_to_string(&file) {
+                            Ok(text) => crate::export::splitlines(&text)
+                                .into_iter()
+                                .map(|l| format!("+{l}"))
+                                .collect::<Vec<_>>()
+                                .join(
+                                    "
+",
+                                ),
+                            Err(_) => "Binary file. Open the file preview instead.".to_string(),
+                        }
                     }
                 } else {
                     let mut args = vec![
@@ -2130,14 +2175,68 @@ impl Workbench {
                     true,
                 )?;
                 let line = data.get("line").and_then(Value::as_i64).unwrap_or(1);
-                let mut args = vec![editor.to_string()];
-                if target.is_file() && editor != "zed" {
-                    args.push("--goto".into());
-                    args.push(format!("{}:{}", target.display(), line.max(1)));
+                if cfg!(windows) {
+                    let program = crate::platform::which(editor).ok_or_else(|| {
+                        WorkbenchError::new(
+                            format!("The {editor} command was not found. Add it to PATH and restart Freehand."),
+                            409,
+                        )
+                    })?;
+                    let goto = target.is_file() && editor != "zed";
+                    let target_text = if goto {
+                        format!("{}:{}", target.display(), line.max(1))
+                    } else {
+                        target.display().to_string()
+                    };
+                    let ext = program
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if ext == "cmd" || ext == "bat" {
+                        if target_text.contains('%') || target_text.contains('"') {
+                            return Err(WorkbenchError::new(
+                                "This name cannot be passed to the editor on Windows. Use Copy path instead.",
+                                415,
+                            ));
+                        }
+                        let mut command = Command::new("cmd.exe");
+                        command
+                            .args(["/D", "/S", "/C"])
+                            .current_dir(&cwd)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        let flag = if goto { " --goto" } else { "" };
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            command.raw_arg(format!(
+                                "\"{}\"{flag} \"{}\"",
+                                program.display(),
+                                target_text
+                            ));
+                        }
+                        run_child(command, editor, 20)?;
+                    } else {
+                        let mut args = vec![program.display().to_string()];
+                        if goto {
+                            args.push("--goto".into());
+                            args.push(target_text);
+                        } else {
+                            args.push(target_text);
+                        }
+                        run(&cwd, &args, 20)?;
+                    }
                 } else {
-                    args.push(target.display().to_string());
+                    let mut args = vec![editor.to_string()];
+                    if target.is_file() && editor != "zed" {
+                        args.push("--goto".into());
+                        args.push(format!("{}:{}", target.display(), line.max(1)));
+                    } else {
+                        args.push(target.display().to_string());
+                    }
+                    run(&cwd, &args, 20)?;
                 }
-                run(&cwd, &args, 20)?;
                 Ok(json!({"ok": true}))
             }
             "save-as" | "promote" => {
@@ -2270,7 +2369,7 @@ impl Workbench {
                     .flatten()
                     .filter_map(Value::as_str)
                 {
-                    let full = inside(&root, p, false)?;
+                    let full = git_entry(&root, p)?;
                     paths.push(
                         full.strip_prefix(&root)
                             .unwrap_or(&full)

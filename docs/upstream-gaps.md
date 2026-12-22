@@ -1,8 +1,8 @@
 # Comparison with upstream FreeHand and other Rust ports
 
-This page records where HandFree stands against Microsoft's Python FreeHand (base 0.1.5, synced fixes through
-`5415e45` — see `CHANGELOG.md` and `PORTING.tsv`) and what was borrowed from the other Rust ports. It follows the
-shape of `freehand-for-windows`'s comparison page.
+This page records where HandFree stands against Microsoft's Python FreeHand (base 0.1.5, synced through
+`e8dfbed` — FreeHand 0.1.6 and the fixes after it; see `CHANGELOG.md` and `PORTING.tsv`) and what was borrowed from
+the other Rust ports. It follows the shape of `freehand-for-windows`'s comparison page.
 
 ## Not ported (out of scope)
 

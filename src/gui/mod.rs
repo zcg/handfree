@@ -579,15 +579,25 @@ impl AppState {
             Ok(controller) => {
                 controller.skip_watch_history();
                 let (receiver, _) = controller.listen();
-                let history = controller
-                    .page_history("")
-                    .map(|(records, _, _)| records)
-                    .unwrap_or_default();
+                let (history, said) = match controller.opening_history(true) {
+                    Some(page) => (
+                        page["history"].as_array().cloned().unwrap_or_default(),
+                        page["said"].as_str().unwrap_or_default().to_string(),
+                    ),
+                    None => (
+                        controller
+                            .page_history("")
+                            .map(|(records, _, _)| records)
+                            .unwrap_or_default(),
+                        String::new(),
+                    ),
+                };
                 workbench::Bg::Opened {
                     path,
                     controller,
                     receiver,
                     history,
+                    said,
                 }
             }
             Err(error) => workbench::Bg::OpenFailed(path, error.to_string()),
@@ -694,6 +704,17 @@ impl AppState {
             let args = split.next().unwrap_or("").trim().to_string();
             if self.run_slash_command(&name, &args, cx, &mut outgoing) {
                 return true;
+            }
+        } else {
+            // Inline skill references anywhere in the message expand like the terminal and browser composer.
+            let expanded = crate::usercommands::expand_inline(
+                &self.cwd,
+                &outgoing,
+                self.trusted(),
+                &Self::GUI_COMMAND_NAMES,
+            );
+            if expanded != outgoing {
+                outgoing = expanded;
             }
         }
         let Some(controller) = self.controller.clone() else {
@@ -1389,12 +1410,26 @@ impl AppState {
         let sender = self.bg_tx.clone();
         std::thread::spawn(move || {
             // One bounded page (420 journal lines / 512 KB), not the whole session: a large session rebuilt
-            // in full on every tick would keep hundreds of megabytes alive between updates.
-            let records = controller
-                .page_history("")
-                .map(|(records, _, _)| records)
-                .unwrap_or_default();
-            let _ = sender.send(workbench::Bg::History { path, records });
+            // in full on every tick would keep hundreds of megabytes alive between updates. The live reply, when
+            // another window is streaming it, comes with the page so reopening mid-reply shows what was written.
+            let (records, said) = match controller.opening_history(true) {
+                Some(page) => (
+                    page["history"].as_array().cloned().unwrap_or_default(),
+                    page["said"].as_str().unwrap_or_default().to_string(),
+                ),
+                None => (
+                    controller
+                        .page_history("")
+                        .map(|(records, _, _)| records)
+                        .unwrap_or_default(),
+                    String::new(),
+                ),
+            };
+            let _ = sender.send(workbench::Bg::History {
+                path,
+                records,
+                said,
+            });
         });
     }
 

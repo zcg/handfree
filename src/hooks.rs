@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const DEFAULT_TIMEOUT_S: f64 = 15.0;
@@ -247,5 +247,167 @@ mod tests {
         std::fs::write(scratch.dir.join("home/config.json"), config.to_string()).unwrap();
         let result = run_event("pre_bash", Map::new(), None, true);
         assert_eq!(result.as_deref(), Some("hook exited with status 7"));
+    }
+}
+
+// ---- personal status line above the terminal footer (#739) ------------------------------------------------- //
+
+pub const DEFAULT_FOOTER_TIMEOUT_S: f64 = 5.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusSpec {
+    pub command: String,
+    pub timeout_s: f64,
+    pub refresh_s: Option<f64>,
+}
+
+fn command_spec(raw: Option<&Value>) -> Option<StatusSpec> {
+    match raw? {
+        Value::String(s) if !s.trim().is_empty() => Some(StatusSpec {
+            command: s.trim().to_string(),
+            timeout_s: DEFAULT_FOOTER_TIMEOUT_S,
+            refresh_s: None,
+        }),
+        Value::Object(o) => {
+            let command = o.get("command")?.as_str()?.trim();
+            if command.is_empty() {
+                return None;
+            }
+            let timeout_s = o
+                .get("timeout_s")
+                .and_then(crate::config::number)
+                .map_or(DEFAULT_FOOTER_TIMEOUT_S, |t| t.clamp(0.1, MAX_TIMEOUT_S));
+            let refresh_s = o
+                .get("refresh_s")
+                .and_then(crate::config::number)
+                .filter(|v| *v > 0.0)
+                .map(|v| v.max(1.0));
+            Some(StatusSpec {
+                command: command.to_string(),
+                timeout_s,
+                refresh_s,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// User status-line command from config.json: the `status_line` object (or string), else `footer_command`.
+/// The boolean `status_line` of a session's own config is ignored here.
+pub fn status_line_command() -> Option<StatusSpec> {
+    let raw = load_settings();
+    command_spec(raw.get("status_line")).or_else(|| command_spec(raw.get("footer_command")))
+}
+
+/// Run the status-line command once and return its first stdout line on exit 0, else None.
+pub fn run_status_line_command(
+    spec: &StatusSpec,
+    payload: &Value,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    let body = (pyjson::unicode(payload) + "\n").into_bytes();
+    let hook = Hook {
+        command: spec.command.clone(),
+        timeout_s: spec.timeout_s,
+    };
+    match run(&hook, &body, cwd) {
+        Ok(Outcome::Exited {
+            code: 0, stdout, ..
+        }) => {
+            let text = String::from_utf8_lossy(&stdout).replace('\r', "");
+            let first = text.split('\n').next().unwrap_or("");
+            (!first.trim().is_empty()).then(|| first.to_string())
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct StatusState {
+    line: Option<String>,
+    refresh_s: Option<f64>,
+    pending: Option<Value>,
+    running: bool,
+    closed: bool,
+}
+
+/// Runs the user's status-line command asynchronously: never blocks typing, clears on failure, refreshes idle.
+#[derive(Clone)]
+pub struct StatusLineCommand {
+    state: Arc<Mutex<StatusState>>,
+    cwd: std::path::PathBuf,
+}
+
+impl StatusLineCommand {
+    pub fn new(cwd: &Path) -> StatusLineCommand {
+        StatusLineCommand {
+            state: Arc::new(Mutex::new(StatusState::default())),
+            cwd: cwd.to_path_buf(),
+        }
+    }
+
+    pub fn line(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .line
+            .clone()
+    }
+
+    pub fn refresh_s(&self) -> Option<f64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refresh_s
+    }
+
+    pub fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+        st.pending = None;
+    }
+
+    /// Schedule a background run (or replace the pending payload) if a status-line command is configured.
+    pub fn trigger(&self, payload: Value) {
+        let spec = status_line_command();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return;
+        }
+        st.refresh_s = spec.as_ref().and_then(|s| s.refresh_s);
+        if spec.is_none() {
+            st.line = None;
+            return;
+        }
+        st.pending = Some(payload);
+        if st.running {
+            return;
+        }
+        st.running = true;
+        drop(st);
+        let state = Arc::clone(&self.state);
+        let cwd = self.cwd.clone();
+        std::thread::spawn(move || {
+            loop {
+                let payload = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.closed {
+                        st.running = false;
+                        return;
+                    }
+                    match st.pending.take() {
+                        Some(payload) => payload,
+                        None => {
+                            st.running = false;
+                            return;
+                        }
+                    }
+                };
+                let line = status_line_command()
+                    .and_then(|spec| run_status_line_command(&spec, &payload, Some(&cwd)));
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.line = line;
+            }
+        });
     }
 }

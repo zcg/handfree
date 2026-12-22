@@ -263,17 +263,8 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, Ws
         .to_socket_addrs()
         .map_err(|e| WsError::Io(format!("could not resolve {host}: {e}")))?
         .collect();
-    let mut last = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last = Some(err),
-        }
-    }
-    Err(WsError::Io(match last {
-        Some(err) => format!("could not connect to {host}:{port}: {err}"),
-        None => format!("could not resolve {host}:{port}"),
-    }))
+    crate::net::connect_tcp(addrs, timeout)
+        .map_err(|err| WsError::Io(format!("could not connect to {host}:{port}: {err}")))
 }
 
 /// Opens a proxy tunnel with CONNECT. The tunnel starts right after the proxy's header, and the next read is the

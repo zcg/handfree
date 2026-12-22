@@ -250,7 +250,8 @@ impl Snapshots {
         };
         let resolved = proc::realpath(workdir);
         let home_dir = proc::realpath(&home::user_home());
-        let disabled = if resolved == home_dir || resolved == Path::new("/") {
+        let at_root = resolved.parent().is_none();
+        let disabled = if resolved == home_dir || at_root {
             Some(format!(
                 "undo is off when working directly in {}",
                 workdir.display()
@@ -328,6 +329,8 @@ impl Snapshots {
         if self.ignores_case() {
             command.args(["-c", "core.ignorecase=true"]);
         }
+        // Snapshot blobs must keep the original bytes, not Git for Windows' global checkout preferences.
+        command.args(["-c", "core.autocrlf=false"]);
         command
             .arg(format!("--git-dir={}", self.git_dir.display()))
             .arg(format!("--work-tree={}", self.workdir.display()))
@@ -402,8 +405,65 @@ impl Snapshots {
 
     fn save(&self, entries: &[Value]) -> Result<(), SnapshotError> {
         let text = format!("{}\n", pyjson::indented(&Value::Array(entries.to_vec())));
-        fs::write(&self.index, text)
-            .map_err(|e| SnapshotError(format!("cannot write {}: {e}", self.index.display())))
+        // Through a temporary file: an interrupted write must not leave a truncated index that reads as no
+        // checkpoints at all (which silently drops the file history of every turn).
+        let name = self
+            .index
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "snapshots.json".to_string());
+        let tmp = self
+            .index
+            .with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        let written = fs::write(&tmp, text).and_then(|_| fs::rename(&tmp, &self.index));
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(SnapshotError(format!(
+                "cannot write {}: {e}",
+                self.index.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether *commit* is still one of this session's checkpoints (an undo drops it).
+    pub fn has_checkpoint(&self, commit: &str) -> bool {
+        self.entries().iter().any(|e| e.commit == commit)
+    }
+
+    /// The message record can outlive the checkpoint after an undo. Treating an unknown commit as "restore
+    /// everything since it" would bypass the conflict check and overwrite later edits.
+    fn checkpoint_index(&self, commit: &str, entries: &[Entry]) -> Result<usize, SnapshotError> {
+        entries
+            .iter()
+            .position(|e| e.commit == commit)
+            .ok_or_else(|| {
+                SnapshotError(
+                    "That file checkpoint is no longer in this session; only the conversation can go back."
+                        .to_string(),
+                )
+            })
+    }
+
+    /// Forget one checkpoint, under the lock so a checkpoint another process adds meanwhile is not lost.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn drop_checkpoint(&self, commit: &str) -> Result<bool, SnapshotError> {
+        self.locked(|| {
+            let saved = match home::read_json(&self.index) {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
+            let before = saved.len();
+            let kept: Vec<Value> = saved
+                .into_iter()
+                .filter(|e| e.get("commit").and_then(Value::as_str) != Some(commit))
+                .collect();
+            if kept.len() == before {
+                return Ok(false);
+            }
+            self.save(&kept)?;
+            Ok(true)
+        })
     }
 
     /// The on-disk form of the session's list: every entry the file holds, with the fields this module writes
@@ -601,16 +661,20 @@ impl Snapshots {
         };
         self.consecutive_timeouts.set(0);
         self.disabled = None;
-        let mut entries = self.entry_values(&self.entries());
-        let owner = self
-            .index
-            .parent()
-            .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        entries
-            .push(json!({"commit": commit, "label": label, "time": home::now(), "owner": owner}));
-        if let Err(e) = self.save(&entries) {
+        let saved = self.locked(|| -> Result<(), SnapshotError> {
+            let mut entries = self.entry_values(&self.entries());
+            let owner = self
+                .index
+                .parent()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            entries.push(
+                json!({"commit": commit, "label": label, "time": home::now(), "owner": owner}),
+            );
+            self.save(&entries)
+        });
+        if let Err(e) = saved {
             self.disabled = Some(format!("undo is off for this session: {e}"));
             return None;
         }
@@ -968,12 +1032,12 @@ impl Snapshots {
 
     /// Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or None.
     pub fn undo(&mut self, require_end: bool, force: bool) -> Result<Undo, UndoError> {
-        let entries = self.entries();
-        let Some(last) = entries.last().cloned() else {
-            return Ok(None);
-        };
-        let kept = self.entry_values(&entries[..entries.len() - 1]);
         self.locked(|| -> Result<Undo, UndoError> {
+            let entries = self.entries();
+            let Some(last) = entries.last().cloned() else {
+                return Ok(None);
+            };
+            let kept = self.entry_values(&entries[..entries.len() - 1]);
             let planned = self.plan(std::slice::from_ref(&last))?;
             if require_end && planned.is_none() {
                 return Err(UndoError::Snapshot(SnapshotError(
@@ -995,7 +1059,7 @@ impl Snapshots {
     pub fn preview_restore_to(&self, commit: &str) -> Result<Vec<Value>, SnapshotError> {
         self.locked(|| {
             let entries = self.entries();
-            let at = entries.iter().position(|e| e.commit == commit).unwrap_or(entries.len());
+            let at = self.checkpoint_index(commit, &entries)?;
             let Some((now, steps)) = self.plan(&entries[at..])? else {
                 return Err(SnapshotError("These checkpoints have no recorded turn end. Use Git to restore reviewed files.".to_string()));
             };
@@ -1054,13 +1118,10 @@ impl Snapshots {
         require_end: bool,
         force: bool,
     ) -> Result<Vec<(String, String)>, UndoError> {
-        let entries = self.entries();
-        let at = entries
-            .iter()
-            .position(|e| e.commit == commit)
-            .unwrap_or(entries.len());
-        let kept = self.entry_values(&entries[..at]);
         self.locked(|| -> Result<Vec<(String, String)>, UndoError> {
+            let entries = self.entries();
+            let at = self.checkpoint_index(commit, &entries)?;
+            let kept = self.entry_values(&entries[..at]);
             let planned = self.plan(&entries[at..])?;
             if require_end && planned.is_none() {
                 return Err(UndoError::Snapshot(SnapshotError(
@@ -1639,6 +1700,17 @@ mod lock_tests {
         );
         assert!(!stale.exists(), "the stale lock was cleared");
         let _ = fs::remove_dir_all(workdir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_checkpoint_can_be_dropped_under_the_lock() {
+        let (_scratch, session, workdir) = scratch("drop");
+        let mut snaps = Snapshots::new(&session, &workdir);
+        let commit = snaps.checkpoint("before").expect("a checkpoint");
+        assert!(snaps.has_checkpoint(&commit));
+        assert!(snaps.drop_checkpoint(&commit).expect("drop the checkpoint"));
+        assert!(!snaps.has_checkpoint(&commit));
+        assert!(!snaps.drop_checkpoint(&commit).expect("already gone"));
     }
 
     #[test]

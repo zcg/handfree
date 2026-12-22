@@ -56,12 +56,79 @@ fn read_lossy(path: &Path) -> Option<String> {
         .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-pub fn journal(dir: &Path) -> Vec<Value> {
-    let text = read_lossy(&dir.join("log").join("journal.jsonl")).unwrap_or_default();
-    splitlines(&text)
-        .into_iter()
-        .filter_map(|l| serde_json::from_str(l).ok())
+/// Journal records separated by LF only: Unicode line separators inside a message are data, not record ends.
+fn journal_lines(dir: &Path) -> Vec<Vec<u8>> {
+    let bytes = fs::read(dir.join("log").join("journal.jsonl")).unwrap_or_default();
+    bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| line.to_vec())
         .collect()
+}
+
+pub fn journal(dir: &Path) -> Vec<Value> {
+    journal_lines(dir)
+        .into_iter()
+        .filter_map(|line| serde_json::from_slice(&line).ok())
+        .collect()
+}
+
+fn quick_kind(line: &[u8]) -> Option<&[u8]> {
+    let head = &line[..line.len().min(200)];
+    let needle = b"\"kind\"";
+    let pos = head.windows(needle.len()).position(|w| w == needle)?;
+    let mut i = pos + needle.len();
+    while i < head.len() && matches!(head[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if head.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    while i < head.len() && matches!(head[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if head.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < head.len() && head[i] != b'"' && head[i] != b'\\' {
+        i += 1;
+    }
+    (head.get(i) == Some(&b'"')).then(|| &head[start..i])
+}
+
+/// How many messages the person sent as turns, without rebuilding the conversation timeline. Huge tool/reply
+/// records are skipped without parsing when their `kind` is written up front.
+pub fn asked_count(dir: &Path) -> usize {
+    let mut count = 0usize;
+    for raw in journal_lines(dir) {
+        if let Some(kind) = quick_kind(&raw)
+            && kind != b"user"
+            && kind != b"rewind"
+        {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        match ev["kind"].as_str() {
+            Some("user") => {
+                if !truthy(&ev["context_only"]) && !truthy(&ev["queued"]) {
+                    count += 1;
+                }
+            }
+            Some("rewind") => {
+                let n = int_of(&ev["users"]).max(0) as usize;
+                if n < count {
+                    count = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 fn char_prefix(text: &str, n: usize) -> &str {

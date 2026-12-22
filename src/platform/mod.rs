@@ -668,6 +668,15 @@ pub struct FileLock {
 impl FileLock {
     /// `None` when another process holds the lock and `wait` is false.
     pub fn acquire(path: &Path, wait: bool) -> io::Result<Option<FileLock>> {
+        Self::acquire_kind(path, wait, false)
+    }
+
+    /// A shared lock: other shared holders may keep theirs, while an exclusive `acquire` waits or fails.
+    pub fn acquire_shared(path: &Path, wait: bool) -> io::Result<Option<FileLock>> {
+        Self::acquire_kind(path, wait, true)
+    }
+
+    fn acquire_kind(path: &Path, wait: bool, shared: bool) -> io::Result<Option<FileLock>> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -693,7 +702,12 @@ impl FileLock {
             }
             Err(e) => return Err(e),
         };
-        if lock_file(&file, wait)? {
+        let locked = if shared {
+            lock_file_kind(&file, wait, true)?
+        } else {
+            lock_file(&file, wait)?
+        };
+        if locked {
             Ok(Some(FileLock { file }))
         } else {
             Ok(None)
@@ -709,12 +723,14 @@ impl Drop for FileLock {
 
 #[cfg(unix)]
 fn lock_file(file: &fs::File, wait: bool) -> io::Result<bool> {
+    lock_file_kind(file, wait, false)
+}
+
+#[cfg(unix)]
+fn lock_file_kind(file: &fs::File, wait: bool, shared: bool) -> io::Result<bool> {
     use std::os::unix::io::AsRawFd;
-    let flags = if wait {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_EX | libc::LOCK_NB
-    };
+    let base = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
+    let flags = if wait { base } else { base | libc::LOCK_NB };
     if unsafe { libc::flock(file.as_raw_fd(), flags) } != 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
@@ -734,6 +750,15 @@ fn unlock_file(file: &fs::File) {
 #[cfg(windows)]
 fn lock_file(file: &fs::File, wait: bool) -> io::Result<bool> {
     win::lock_file(file, wait)
+}
+
+#[cfg(windows)]
+fn lock_file_kind(file: &fs::File, wait: bool, shared: bool) -> io::Result<bool> {
+    if shared {
+        win::lock_file_shared(file, wait)
+    } else {
+        win::lock_file(file, wait)
+    }
 }
 
 #[cfg(windows)]

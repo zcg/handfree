@@ -3,6 +3,69 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.1] - 2026-12-22
+
+Syncs official FreeHand 0.1.6 and the fixes after it through `e8dfbed` (#300, #488, #570, #739, #770, #772, #803,
+#824, #825, #833, #835, #836, #848, #851, #852, #853, #854, #856, #858, #868, #871, #885, #913, #930, #931, #932).
+
+### Added
+
+- A personal status line above the terminal footer (FreeHand #739): `status_line` (or `footer_command`) in the user's
+  `config.json` runs a shell command in the background with a JSON payload on stdin; its first stdout line keeps ANSI
+  colours, is clipped to the terminal width, refreshes after turns and `/model`/`/effort`, and optionally on idle
+  `refresh_s`. The model never sees it.
+- Complete skills anywhere in a terminal prompt (FreeHand #772): `/name` in the middle of a message offers only
+  skills, Enter/Tab inserts the name without sending, and inline references expand once each while skipping inline
+  and fenced code examples. The browser composer expands inline skills too.
+- `instruction_fallbacks` in settings (FreeHand #770): AGENTS.md stays first; a directory without it reads the first
+  configured fallback that exists (default `CLAUDE.md`; `[]` disables fallbacks).
+- Sidebar browsing and search (FreeHand #931): `GET /api/sidebar` pages conversations, a project's sessions and
+  projects with server-side filtering; the page opens paginated searchable lists without leaving the open chat and
+  restores the previous list and scroll position on Back.
+- One-connection-at-a-time model picker (FreeHand #833): the web picker has a connection switcher, browses one
+  connection at a time, and searches across connections on demand.
+
+### Changed
+
+- Initial file snapshots are taken in the background (FreeHand #835): a text-only reply finishes without waiting for
+  the checkpoint, commands still wait for it through `tools_gate`, and message records stay in order when a reply
+  finishes first.
+- User-turn counting reads journal kinds directly instead of rebuilding the timeline (FreeHand #824), and journal
+  records are separated by LF only so Unicode line separators inside a message cannot shift a rewind.
+- TCP connections share one deadline across resolved addresses and alternate address families (FreeHand #854,
+  WebSocket connector); the HTTP client's connect timeout already covers resolve + connect.
+- Windows Explorer reveal uses one `/select,"path"` argument and tolerates Explorer's exit code 1; snapshot git calls
+  force `core.autocrlf=false` and treat any drive root as root.
+
+### Fixed
+
+- Terminal pickers and the external editor no longer leave stale rows behind: anything drawn outside the row cache
+  marks the log for a full repaint, and `/resume` forces a full repaint when switching sessions.
+- Model and authentication requests refuse redirects with a clear message instead of following them (FreeHand #803).
+- `invalid_prompt` stream failures are terminal instead of retried (FreeHand #825).
+- Replayed Responses `output_item.done` events replace the item at their `output_index` instead of duplicating it,
+  in both SSE and WebSocket streams (FreeHand #570).
+- Anthropic model listing at a custom endpoint requires an explicitly selected key and never falls back to ambient
+  credentials (FreeHand #913).
+- Git stage/unstage/discard and diff operate on the selected symbolic link itself and never follow its target out of
+  the repository (FreeHand #932).
+- Checkpoint indexes are written atomically under the snapshot lock, and concurrent checkpoint updates cannot lose
+  entries (FreeHand #488). Undo/rewind/restore refuse a checkpoint that is no longer in the session (FreeHand #300).
+- Session deletion (CLI `sessions rm` and the web hub) takes the checkpoint lock and refuses with a retryable 409
+  while a background checkpoint is still writing, leaving the session open and its trace in place (FreeHand #885).
+- Reopening a conversation while a reply streams restores the complete reply from the paired journal snapshot and
+  event cursor, and SSE reconnects replace expired replay windows without losing or duplicating text (FreeHand #856).
+- Web UI fixes: refresh file changes after a quick command (#836), keep other conversations' attachments when a tab
+  saves its draft (#852), stable reading position when a streaming reply finishes (#858), preserve drafts and
+  attachments in the original conversation after a failed send (#851), search phrases across inline Markdown
+  (#853), refresh in-conversation search when switching chats (#848), unread conversations and separate running /
+  unread counts in Activity (#868), and keep timeline jumps on target as reply images load (#871).
+- Desktop window: the composer expands inline `/skill` references on send like the terminal and browser page, and
+  reopening or following a conversation mid-reply restores the partial streamed reply from the controller's
+  opening history snapshot.
+- Workbench: the shared command runner no longer hardcodes `git`, so opening a folder and launching the configured
+  editor work again; on Windows `.cmd`/`.bat` editors run through `cmd.exe` with quoted arguments.
+
 ## [0.4.0] - 2026-12-20
 
 The desktop window is now part of the release, and the first thing people notice about it is that it stays

@@ -886,6 +886,8 @@ struct Inner {
     titling: bool,
     said: String,
     said_at: usize,
+    /// Journal offset before the current model call: what `reply_written` scans for its assistant record.
+    reply_start: u64,
     /// What `submit` reported back after it tidied a stopped turn: whether part of the reply was kept.
     said_kept: bool,
     turn_tools: i64,
@@ -904,7 +906,7 @@ struct AgentCell(Mutex<Agent>);
 
 /// The folder's file snapshots. `Snapshots` keeps its bookkeeping in cells, so it is not `Send`; it is only
 /// ever touched while this controller's lock is held.
-struct SnapCell(Mutex<crate::snapshots::Snapshots>);
+struct SnapCell(std::sync::Arc<Mutex<crate::snapshots::Snapshots>>);
 
 unsafe impl Send for SnapCell {}
 unsafe impl Sync for SnapCell {}
@@ -926,9 +928,30 @@ pub struct Controller {
     tail_stop: Mutex<Option<StopFlag>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     snaps: SnapCell,
+    /// The latest background file snapshot; undo/rewind/changes wait for it before reading the index.
+    last_snap: Mutex<Option<crate::agent::ToolsGate>>,
     /// Whether the watcher includes the whole history in "external" events. The desktop window turns this
     /// off and reads a bounded page itself, so a large session is not rebuilt every watcher tick.
     watch_history: std::sync::atomic::AtomicBool,
+}
+
+fn mark_gate(gate: &crate::agent::ToolsGate) {
+    let (lock, ready) = &**gate;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    ready.notify_all();
+}
+
+fn wait_gate(gate: &crate::agent::ToolsGate) {
+    let (lock, ready) = &**gate;
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done {
+        done = ready.wait(done).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn gate_is_ready(gate: &crate::agent::ToolsGate) -> bool {
+    let (lock, _) = &**gate;
+    *lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1029,6 +1052,67 @@ impl Controller {
         self.history_index.page_sent(&self.dir, before)
     }
 
+    /// The agent appends to its items before writing the assistant record. Only the latter is visible to history.
+    fn reply_written(&self, start: u64, size: u64) -> bool {
+        if size <= start {
+            return false;
+        }
+        let Ok(mut file) = fs::File::open(self.dir.join("log").join("journal.jsonl")) else {
+            return false;
+        };
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return false;
+        }
+        let mut reader = BufReader::new(file.take(size - start));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Ok(value) = serde_json::from_str::<Value>(&line)
+                        && value["kind"] == "assistant"
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// A history page paired with the reply still streaming and the event cursor, retried across the handoff from
+    /// the live buffer to the journal so a page opening mid-reply neither loses nor duplicates text.
+    pub fn opening_history(&self, recent: bool) -> Option<Value> {
+        for _ in 0..3 {
+            let size = self.journal_size();
+            let page = if recent {
+                let (history, older, previews) = self.page_history("")?;
+                json!({"history": history, "older": older, "previews": previews})
+            } else {
+                json!({"history": history(&self.dir)})
+            };
+            let (said, start, seq) = {
+                let inner = lock(&self.inner);
+                (inner.said.clone(), inner.reply_start, inner.seq)
+            };
+            let said = if !said.is_empty() && self.reply_written(start, size) {
+                String::new()
+            } else {
+                said
+            };
+            if size == self.journal_size() {
+                let mut out = page;
+                if let Some(map) = out.as_object_mut() {
+                    map.insert("said".into(), json!(said));
+                    map.insert("seq".into(), json!(seq));
+                }
+                return Some(out);
+            }
+        }
+        None
+    }
+
     pub fn open(session_dir: &Path, cwd: &Path) -> Result<Arc<Controller>> {
         let mut agent = Agent::open(session_dir).map_err(|e| {
             ControlError::detailed("The session could not be opened.", e.to_string())
@@ -1047,9 +1131,8 @@ impl Controller {
             dir: session_dir.to_path_buf(),
             cwd: cwd.to_path_buf(),
             history_index: HistoryIndex::new(),
-            snaps: SnapCell(Mutex::new(crate::snapshots::Snapshots::new(
-                session_dir,
-                &workdir,
+            snaps: SnapCell(std::sync::Arc::new(Mutex::new(
+                crate::snapshots::Snapshots::new(session_dir, &workdir),
             ))),
             agent: AgentCell(Mutex::new(agent)),
             inbox: std::sync::Arc::new(Mutex::new(crate::agent::Inbox::new())),
@@ -1084,6 +1167,7 @@ impl Controller {
                 titling: false,
                 said: String::new(),
                 said_at: 0,
+                reply_start: 0,
                 said_kept: false,
                 turn_tools: 0,
                 interrupted_event: None,
@@ -1092,6 +1176,7 @@ impl Controller {
             }),
             tail_stop: Mutex::new(None),
             worker: Mutex::new(None),
+            last_snap: Mutex::new(None),
             watch_history: std::sync::atomic::AtomicBool::new(true),
         });
         lock(&controller.inner).journal_size = controller.journal_size();
@@ -1143,6 +1228,13 @@ impl Controller {
             inner.state.transport_notice = Some(event.clone());
         } else if matches!(kind.as_str(), "model_call" | "turn_end") {
             inner.state.transport_notice = None;
+        }
+        if kind == "text" {
+            if let Some(delta) = event["delta"].as_str() {
+                inner.said.push_str(delta);
+            }
+        } else if kind == "turn_end" {
+            inner.said.clear();
         }
         inner.seq += 1;
         let mut event = event;
@@ -1465,10 +1557,12 @@ impl Controller {
                 self.emit(json!({"type": "transport_fallback", "detail": data["detail"]}));
             }
             "model_call" => {
+                let start = self.journal_size();
                 {
                     let mut inner = lock(&self.inner);
                     inner.said.clear();
                     inner.said_at = self.agent_items();
+                    inner.reply_start = start;
                 }
                 self.emit(json!({"type": "model_call", "turn": data["turn"]}));
             }
@@ -1479,7 +1573,6 @@ impl Controller {
                 match data["event"].as_str().unwrap_or_default() {
                     "response.output_text.delta" => {
                         let delta = data["data"]["delta"].as_str().unwrap_or_default();
-                        lock(&self.inner).said.push_str(delta);
                         self.emit(json!({"type": "text", "delta": delta}));
                     }
                     "response.reasoning_summary_text.delta" => self.emit(json!({"type": "reasoning", "delta": data["data"]["delta"]})),
@@ -1714,7 +1807,7 @@ impl Controller {
             self.emit(json!({"type": "queue_changed", "state": self.state()}));
             return Ok("queued");
         }
-        self.emit(json!({"type": "user", "text": text, "images": count, "n": self.asked().len()}));
+        self.emit(json!({"type": "user", "text": text, "images": count, "n": self.asked_count()}));
         let me = Arc::clone(self);
         let handle = std::thread::spawn(move || me.work(text, images.unwrap_or_default()));
         *lock(&self.worker) = Some(handle);
@@ -1802,6 +1895,11 @@ impl Controller {
                 _ => None,
             })
             .collect()
+    }
+
+    /// How many messages the person sent as turns, without rebuilding the timeline.
+    pub fn asked_count(&self) -> usize {
+        crate::export::asked_count(&self.dir)
     }
 
     /// The next-question suggestion for a completed turn: one request at most, cached per turn.
@@ -1967,7 +2065,7 @@ impl Controller {
                     .collect();
                 let event = json!({"type": "user", "text": next_text, "images": next_images.len(),
                                    "queue_id": entry.as_ref().map(|e| e["id"].clone()).unwrap_or(Value::Null),
-                                   "pics": pics, "n": self.asked().len()});
+                                   "pics": pics, "n": self.asked_count()});
                 drop(inner);
                 self.emit(event);
                 images = next_images;
@@ -2058,6 +2156,52 @@ impl Controller {
         }
     }
 
+    /// Wait until the latest background file snapshot has finished (before reading the snapshot index).
+    fn wait_snapshot(&self) {
+        let gate = self
+            .last_snap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(gate) = gate {
+            wait_gate(&gate);
+        }
+    }
+
+    fn snapshot_commit(state: &Mutex<Option<Option<String>>>) -> Option<String> {
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .flatten()
+    }
+
+    /// A text-only reply finished before its background checkpoint: put its message record in order now (or fill
+    /// its commit in later) and record the unchanged end boundary when the commit is known.
+    fn finish_text_record(
+        &self,
+        entry: &Value,
+        slot_state: &Mutex<Option<usize>>,
+        commit_state: &Mutex<Option<Option<String>>>,
+    ) {
+        let commit = {
+            let _inner = lock(&self.inner);
+            let cs = commit_state.lock().unwrap_or_else(|e| e.into_inner());
+            if cs.is_none() {
+                let mut records = self.messages();
+                let slot = records.len();
+                *slot_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
+                records.push(entry.clone());
+                self.save_messages(&records);
+            }
+            cs.clone().flatten()
+        };
+        if let Some(commit) = commit {
+            let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = snaps.finish(&commit, &commit);
+        }
+    }
+
     /// Runs one turn; returns whether another message may follow it.
     fn turn(self: &Arc<Self>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
         let asked = text.to_string();
@@ -2070,8 +2214,15 @@ impl Controller {
         };
         let sent = home::now();
         lock(&self.inner).turn_tools = 0;
-        // The snapshot of the files is taken before the model is called: what undo and the changed-files list
-        // compare against.
+        let tools_before = self
+            .agent
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .meta
+            .get("tool_calls")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         let label: String = export::splitlines(&asked)
             .first()
             .copied()
@@ -2079,10 +2230,57 @@ impl Controller {
             .chars()
             .take(80)
             .collect();
-        let commit = self.checkpoint_unless_stopped(&label);
-        let mut record = self.messages();
-        record.push(json!({"items": at, "commit": commit, "text": asked.chars().take(4000).collect::<String>(), "time": sent}));
-        self.save_messages(&record);
+        let entry = json!({"items": at, "commit": Value::Null, "text": asked.chars().take(4000).collect::<String>(), "time": sent});
+        let slot_state = std::sync::Arc::new(Mutex::new(None::<usize>));
+        let commit_state = std::sync::Arc::new(Mutex::new(None::<Option<String>>));
+        let gate: crate::agent::ToolsGate =
+            std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let prev = self
+            .last_snap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        *self.last_snap.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        {
+            let me = Arc::clone(self);
+            let gate_thread = gate.clone();
+            let entry_thread = entry.clone();
+            let slot_thread = slot_state.clone();
+            let commit_thread = commit_state.clone();
+            std::thread::spawn(move || {
+                if let Some(prev) = prev {
+                    wait_gate(&prev);
+                }
+                // Keep deletion from moving the folder while this background checkpoint writes to it.
+                let _checkpoint = crate::session::checkpointing(&me.dir).ok();
+                let commit = me.checkpoint_unless_stopped(&label);
+                {
+                    let _inner = lock(&me.inner);
+                    let mut cs = commit_thread.lock().unwrap_or_else(|e| e.into_inner());
+                    *cs = Some(commit.clone());
+                    let mut records = me.messages();
+                    let slot = slot_thread.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        let mut row = entry_thread.clone();
+                        row["commit"] = commit.clone().map_or(Value::Null, Value::String);
+                        records.push(row);
+                        me.save_messages(&records);
+                    } else if let Some(commit) = &commit
+                        && let Some(at) = *slot
+                        && at < records.len()
+                        && records[at] == entry_thread
+                    {
+                        records[at]["commit"] = json!(commit);
+                        me.save_messages(&records);
+                    }
+                }
+                if let Some(commit) = &commit {
+                    let snaps = me.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = snaps.finish(commit, commit);
+                }
+                mark_gate(&gate_thread);
+            });
+        }
         let caps = self
             .agent
             .0
@@ -2124,6 +2322,7 @@ impl Controller {
             agent.set_inbox(self.inbox.clone());
             // Someone types into this page: a message can steer a running response.
             agent.steerable = true;
+            agent.tools_gate = Some(gate.clone());
             agent.set_observer(Box::new(move |kind, data| me.observe(kind, data)));
             // The observer runs inside `submit`, on this thread, with the agent's lock held. The guard is declared
             // after the guard around `agent`, so it is dropped before that one: the pointer never outlives it.
@@ -2156,17 +2355,31 @@ impl Controller {
             };
             let outcome = agent.submit_with_images_after_stop(&text, &parts, Some(&mut stopped));
             agent.set_observer(Box::new(|_, _| {}));
+            agent.tools_gate = None;
             outcome
         };
         match result {
             Ok(outcome) => {
-                // Listing what the turn changed needs a commit of the whole working tree, which on a large
-                // repository takes minutes; the turn is over and the answer is on screen, so it is reported
-                // afterwards rather than holding the turn (and its Stop button) open. The snapshot lock it
-                // takes is its own, and `report_changes` says nothing when it fails.
-                let me = Arc::clone(self);
-                let snap = commit.clone();
-                std::thread::spawn(move || me.report_changes(snap.as_deref()));
+                let tools_after = self
+                    .agent
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .meta
+                    .get("tool_calls")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if tools_after > tools_before {
+                    // Listing what the turn changed needs a commit of the whole working tree, which on a large
+                    // repository takes minutes; the turn is over and the answer is on screen, so it is reported
+                    // afterwards rather than holding the turn (and its Stop button) open.
+                    wait_gate(&gate);
+                    let snap = Self::snapshot_commit(&commit_state);
+                    let me = Arc::clone(self);
+                    std::thread::spawn(move || me.report_changes(snap.as_deref()));
+                } else {
+                    self.finish_text_record(&entry, &slot_state, &commit_state);
+                }
                 let elapsed = pyjson::round(home::now() - t0, 1);
                 let status = outcome.status.clone();
                 self.emit(json!({"type": "turn_end", "status": status, "summary": if status == "replied" { String::new() } else { outcome.summary.clone() }, "elapsed_s": elapsed}));
@@ -2231,29 +2444,44 @@ impl Controller {
                         "not_sent": pending, "give_back": give_back, "returned_images": returned_images, "kept": kept}),
                     );
                 }
-                // Never block stop on an unfinished snapshot: the same whole-tree commit the end of a replied
-                // turn does, on a thread of its own. Skipped when no tool ran, since then nothing changed.
-                if lock(&self.inner).turn_tools > 0 {
+                // Never block stop on an unfinished snapshot: if it finished and tools ran, report changes; a
+                // text-only reply just records its unchanged boundary.
+                let tools_after = self
+                    .agent
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .meta
+                    .get("tool_calls")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if gate_is_ready(&gate) && tools_after > tools_before {
                     let me = Arc::clone(self);
-                    let snap = commit.clone();
+                    let snap = Self::snapshot_commit(&commit_state);
                     std::thread::spawn(move || me.report_changes(snap.as_deref()));
+                } else {
+                    self.finish_text_record(&entry, &slot_state, &commit_state);
                 }
                 false
             }
             Err(Stop::Busy(message)) => {
-                self.report_changes(commit.as_deref());
+                wait_gate(&gate);
                 self.emit(json!({"type": "turn_end", "status": "error", "summary": message}));
                 false
             }
             Err(Stop::Model(err)) => {
-                self.report_changes(commit.as_deref());
+                wait_gate(&gate);
+                let snap = Self::snapshot_commit(&commit_state);
+                self.report_changes(snap.as_deref());
                 self.emit(
                     json!({"type": "turn_end", "status": "error", "summary": format!("{err}")}),
                 );
                 false
             }
             Err(Stop::NeedLogin(message)) => {
-                self.report_changes(commit.as_deref());
+                wait_gate(&gate);
+                let snap = Self::snapshot_commit(&commit_state);
+                self.report_changes(snap.as_deref());
                 self.emit(json!({"type": "turn_end", "status": "error", "summary": message}));
                 false
             }
@@ -2263,6 +2491,12 @@ impl Controller {
     /// After a turn: which files it changed, kept in the journal so the conversation shows it again later.
     fn report_changes(&self, commit: Option<&str>) {
         let Some(commit) = commit else { return };
+        // Background checkpoint work holds the session's checkpoint lock so deletion waits or refuses instead of
+        // moving the folder out from under the index write.
+        let _checkpoint = match crate::session::checkpointing(&self.dir) {
+            Ok(lock) => lock,
+            Err(_) => return,
+        };
         let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
         if snaps.disabled.is_some() {
             return;
@@ -2337,6 +2571,7 @@ impl Controller {
     /// A diff of the working directory: between two checkpoints of a turn, or (with neither) since the person's
     /// last message, which is what undo() would put back.
     pub fn changes(&self, commit: Option<&str>, to: Option<&str>) -> Result<Value> {
+        self.wait_snapshot();
         let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(off) = &snaps.disabled {
             return Ok(json!({"off": off, "files": [], "patch": "", "label": ""}));
@@ -2362,6 +2597,7 @@ impl Controller {
     /// Put the files back as they were before the person's last message; the model is told with the next one.
     pub fn undo(&self) -> Result<Value> {
         self.idle()?;
+        self.wait_snapshot();
         let mut snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(off) = &snaps.disabled {
             return Err(ControlError::new(off.clone()));
@@ -2391,6 +2627,7 @@ impl Controller {
     /// told with the next message, in the words undo uses.
     pub fn revert_files(&self, paths: &[String]) -> Result<Value> {
         self.idle()?;
+        self.wait_snapshot();
         let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(off) = &snaps.disabled {
             return Err(ControlError::new(off.clone()));
@@ -2418,6 +2655,7 @@ impl Controller {
     /// Put back the person's own changes that a forced rewind overwrote; the model is told with the next message.
     pub fn put_back(&self) -> Result<Value> {
         self.idle()?;
+        self.wait_snapshot();
         let snaps = self.snaps.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some((before, paths)) = snaps.overwritten() else {
             return Err(ControlError::new(
@@ -2483,12 +2721,23 @@ impl Controller {
 
     pub fn rewind_preview(&self, n: i64) -> Result<Value> {
         self.idle()?;
-        let shown = self.asked();
-        if n < 0 || n as usize >= shown.len() {
+        let pending = self
+            .last_snap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|gate| !gate_is_ready(gate));
+        if pending {
+            return Ok(
+                json!({"files": [], "off": "The file checkpoint is still being saved. Only the conversation will be undone."}),
+            );
+        }
+        let count = self.asked_count() as i64;
+        if n < 0 || n >= count {
             return Err(ControlError::new("There is no such message to go back to."));
         }
         let records = self.messages();
-        let at = n - (shown.len() as i64 - records.len() as i64);
+        let at = n - (count - records.len() as i64);
         let record = (at >= 0)
             .then(|| records.get(at as usize).cloned())
             .flatten();
@@ -2500,6 +2749,7 @@ impl Controller {
             .as_ref()
             .map(|r| r["commit"].as_str().unwrap_or_default().to_string())
             .filter(|c| !c.is_empty())
+            .filter(|c| snaps.has_checkpoint(c))
         else {
             return Ok(json!({"files": [], "off": "No saved file checkpoint for this message."}));
         };
@@ -2514,6 +2764,7 @@ impl Controller {
     /// restores them). The notes to the model are the terminal interface's.
     pub fn rewind(&self, n: i64, what: &str, force: bool) -> Result<Value> {
         self.idle()?;
+        self.wait_snapshot();
         let shown = self.asked();
         if n < 0 || n as usize >= shown.len() || !matches!(what, "conversation" | "code" | "both") {
             return Err(ControlError::new("There is no such message to go back to."));
@@ -2558,6 +2809,7 @@ impl Controller {
             .filter(|c| !c.is_empty());
         if let Some(commit) = &commit
             && snaps.disabled.is_none()
+            && snaps.has_checkpoint(commit)
         {
             changes = snaps.changes_since(commit).unwrap_or_default();
         }
@@ -2634,6 +2886,7 @@ impl Controller {
         if self.busy() {
             return Err(ControlError::new("This waits until the model is done."));
         }
+        self.wait_snapshot();
         let shown = self.asked();
         if n < 0 || n as usize >= shown.len() {
             return Err(ControlError::new("There is no such reply to branch from."));

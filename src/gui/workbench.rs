@@ -77,11 +77,13 @@ pub(super) enum Bg {
         controller: Arc<Controller>,
         receiver: Receiver<Value>,
         history: Vec<Value>,
+        said: String,
     },
     OpenFailed(PathBuf, String),
     History {
         path: PathBuf,
         records: Vec<Value>,
+        said: String,
     },
     Sessions(Vec<SessionRow>),
     Commands(Vec<(String, String, bool)>),
@@ -122,6 +124,7 @@ impl AppState {
                 controller,
                 receiver,
                 history,
+                said,
             } => {
                 if self.current.as_deref() != Some(path.as_path()) {
                     // A session opened while the person was leaving it: stop its watcher at once so the
@@ -130,6 +133,15 @@ impl AppState {
                     return false;
                 }
                 self.messages = history_messages(history);
+                if !said.is_empty() {
+                    self.close_streams();
+                    self.assistant_open = true;
+                    self.messages.push(ChatMessage {
+                        role: Role::Assistant,
+                        text: said,
+                        at: 0.0,
+                    });
+                }
                 self.events = Some(receiver);
                 self.busy = controller.busy();
                 self.controller = Some(controller);
@@ -155,17 +167,32 @@ impl AppState {
                 });
                 true
             }
-            Bg::History { path, records } => {
+            Bg::History {
+                path,
+                records,
+                said,
+            } => {
                 if self.current.as_deref() != Some(path.as_path()) {
                     return false;
                 }
-                let rebuilt = history_messages(records);
+                let mut rebuilt = history_messages(records);
+                if !said.is_empty() {
+                    rebuilt.push(ChatMessage {
+                        role: Role::Assistant,
+                        text: said.clone(),
+                        at: 0.0,
+                    });
+                }
                 let was_loading = self.loading_history;
                 if !was_loading && self.messages == rebuilt {
                     return false;
                 }
                 let was_at_bottom = self.chat_near_bottom();
                 self.messages = rebuilt;
+                if !said.is_empty() {
+                    self.close_streams();
+                    self.assistant_open = true;
+                }
                 self.md_cache.clear();
                 self.loading_history = false;
                 self.open_session_path = None;

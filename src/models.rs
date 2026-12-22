@@ -93,6 +93,9 @@ fn anthropic_models(key: &str, base: &str, timeout: Duration) -> Result<Vec<Valu
                 let mut limited = r.body_mut().with_config().limit(10_000_000).reader();
                 limited.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
                 let text = String::from_utf8_lossy(&bytes).into_owned();
+                if (300..400).contains(&status) {
+                    return Err(crate::providers::http::REDIRECT_ERROR.to_string());
+                }
                 if status >= 400 {
                     return Err(http_text(HttpFail::Status {
                         code: status,

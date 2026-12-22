@@ -8,6 +8,10 @@ const QUEUED_CHUNKS: usize = 4;
 /// ceiling against a broken or hostile endpoint that streams forever.
 pub const RESPONSE_MAX: u64 = 64 * 1024 * 1024;
 
+/// The message for a 3xx answer when redirects are disabled: only the configured endpoint may see the request.
+pub const REDIRECT_ERROR: &str =
+    "The API returned a redirect. Configure the final API address instead.";
+
 use super::SendError;
 use crate::cancel;
 use std::io::{BufReader, Read};
@@ -463,6 +467,13 @@ pub fn post(
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_retry_after);
+            if (300..400).contains(&status) {
+                return Err(SendError::Status {
+                    status,
+                    body: REDIRECT_ERROR.to_string(),
+                    retry_after: None,
+                });
+            }
             if status >= 400 {
                 let mut raw = Vec::new();
                 let mut limited = resp.body_mut().with_config().limit(10_000_000).reader();

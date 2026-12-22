@@ -169,6 +169,50 @@ pub fn body(req: &Request, plan: bool) -> Value {
     body
 }
 
+/// Output items of one response: a replayed `output_item.done` replaces the item at that `output_index`
+/// instead of appending a second copy, while unindexed items keep arrival order. Reset for each continuation.
+#[derive(Default)]
+struct ResponseItems {
+    items: Vec<(i64, bool, Value)>,
+}
+
+impl ResponseItems {
+    fn add(&mut self, event: &Value) {
+        let item = event["item"].clone();
+        match event.get("output_index").and_then(Value::as_i64) {
+            Some(index) => {
+                if let Some(slot) = self
+                    .items
+                    .iter_mut()
+                    .find(|(i, indexed, _)| *indexed && *i == index)
+                {
+                    slot.2 = item;
+                } else {
+                    self.items.push((index, true, item));
+                }
+            }
+            None => {
+                let position = self.items.len() as i64;
+                self.items.push((position, false, item));
+            }
+        }
+    }
+
+    fn finish(&mut self, event: &Value) -> Value {
+        let mut final_ = if event["response"].is_object() {
+            event["response"].clone()
+        } else {
+            json!({})
+        };
+        if !self.items.is_empty() {
+            let mut sorted = std::mem::take(&mut self.items);
+            sorted.sort_by_key(|(i, _, _)| *i);
+            final_["output"] = Value::Array(sorted.into_iter().map(|(_, _, it)| it).collect());
+        }
+        final_
+    }
+}
+
 /// Assembles a streamed call into the response a non-streamed call returns: output items from
 /// `response.output_item.done`, status and usage from the final `response.completed` / `response.incomplete`.
 pub fn read_stream(
@@ -176,7 +220,7 @@ pub fn read_stream(
     stall_s: f64,
     ex: &mut dyn Exchange,
 ) -> Result<Value, SendError> {
-    let mut items: Vec<(i64, Value)> = Vec::new();
+    let mut items = ResponseItems::default();
     let mut result: Option<Value> = None;
     let mut watch = sse::StallWatch::new(stall_s);
     sse::for_each(reader, Some(&mut watch), |event, data| {
@@ -194,21 +238,9 @@ pub fn read_stream(
             .to_string();
         ex.on_stream(&kind, &d)?;
         match kind.as_str() {
-            "response.output_item.done" if d["item"].is_object() => {
-                let index = d["output_index"].as_i64().unwrap_or(items.len() as i64);
-                items.push((index, d["item"].clone()));
-            }
+            "response.output_item.done" if d["item"].is_object() => items.add(&d),
             "response.completed" | "response.incomplete" => {
-                let mut fin = if d["response"].is_object() {
-                    d["response"].clone()
-                } else {
-                    json!({})
-                };
-                if !items.is_empty() {
-                    items.sort_by_key(|(i, _)| *i);
-                    fin["output"] = Value::Array(items.drain(..).map(|(_, it)| it).collect());
-                }
-                result = Some(fin);
+                result = Some(items.finish(&d));
                 return Ok(true);
             }
             "response.failed" => {
@@ -403,7 +435,7 @@ pub fn send_ws(
     let mut output: Vec<Value> = Vec::new();
     let mut consumed: Vec<String> = Vec::new();
     let mut earlier: Vec<Value> = Vec::new();
-    let mut items: Vec<(i64, Value)> = Vec::new();
+    let mut items = ResponseItems::default();
     let mut last: Option<Value> = None;
     let mut streaming = true;
     loop {
@@ -465,27 +497,14 @@ pub fn send_ws(
                     }
                 }
                 drop(st);
-                items.clear();
+                items = ResponseItems::default();
                 streaming = true;
             }
             ex.on_stream(&kind, &d)?;
             match kind.as_str() {
-                "response.output_item.done" if d["item"].is_object() => {
-                    let index = d["output_index"].as_i64().unwrap_or(items.len() as i64);
-                    items.push((index, d["item"].clone()));
-                }
+                "response.output_item.done" if d["item"].is_object() => items.add(&d),
                 "response.completed" | "response.incomplete" => {
-                    let mut fin = if d["response"].is_object() {
-                        d["response"].clone()
-                    } else {
-                        json!({})
-                    };
-                    if !items.is_empty() {
-                        let mut sorted = std::mem::take(&mut items);
-                        sorted.sort_by_key(|(i, _)| *i);
-                        fin["output"] =
-                            Value::Array(sorted.into_iter().map(|(_, it)| it).collect());
-                    }
+                    let fin = items.finish(&d);
                     if let Some(previous) = last.replace(fin) {
                         earlier.push(previous);
                     }

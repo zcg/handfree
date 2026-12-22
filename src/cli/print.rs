@@ -318,13 +318,18 @@ fn run_headless(
                 }
                 return (2, String::new());
             }
+            // A slash command that is a message (or an inline skill) is sent as the text it stands for.
+            let taken: Vec<&str> = crate::tui::host::COMMANDS.iter().map(|(n, _)| *n).collect();
+            let trusted = agent.cfg.get("project_instructions") != &Value::Bool(false);
+            let message = crate::usercommands::expand(&workdir, message, trusted, &taken)
+                .unwrap_or_else(|| message.to_string());
             let outcome = {
                 let mut stopped = |agent: &mut Agent| {
                     tidied = true;
                     agent.interrupted();
                     agent.finish("interrupted", "interrupted by the user");
                 };
-                agent.submit_with_images_after_stop(message, &[], Some(&mut stopped))
+                agent.submit_with_images_after_stop(&message, &[], Some(&mut stopped))
             };
             outcome.map(|outcome| {
                 let rc = i32::from(matches!(
@@ -478,8 +483,12 @@ pub fn run(task: String, args: RunArgs) -> i32 {
                 }
                 return 2;
             }
-            let task_md =
-                session::context_block(&cwd, trusted, cfg.text("shell")) + task.trim() + "\n";
+            let taken: Vec<&str> = crate::tui::host::COMMANDS.iter().map(|(n, _)| *n).collect();
+            let task = crate::usercommands::expand(&cwd, task.trim(), trusted, &taken)
+                .unwrap_or_else(|| task.trim().to_string());
+            let task_md = session::context_block(&cwd, trusted, cfg.text("shell"))
+                + &task
+                + &char::from(10).to_string();
             if let Err(e) = std::fs::write(d.join("task.md"), task_md) {
                 eprintln!("cannot write the task: {e}");
                 return 2;

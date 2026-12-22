@@ -526,56 +526,68 @@ pub fn run_models(args: &[String]) -> i32 {
         return 1;
     }
     let store = Store::new();
-    let listed: Result<Vec<(String, String)>, String> =
-        if name == ProviderKind::Responses.name() && gateway.is_none() && store.has_login() {
-            store
-                .access_token(false)
-                .map_err(|e| e.to_string())
-                .and_then(|token| {
-                    let models = auth::list_models(&token, &base).map_err(|e| e.to_string())?;
-                    models::refresh_models(&token, &base, name)?;
-                    Ok(models)
-                })
-        } else {
-            let key = match crate::auth::request_key(&env) {
-                Ok(key) => key,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return 1;
-                }
-            };
-            if key.is_none() && base.trim_end_matches('/') == prov.api_base().trim_end_matches('/')
-            {
-                eprintln!(
-                    "{}",
-                    settings::credentials_problem(&Config(Map::from_iter([(
-                        "provider".to_string(),
-                        json!(name)
-                    )])))
-                    .unwrap_or_else(|| format!("Set {env}."))
-                );
+    let listed: Result<Vec<(String, String)>, String> = if name == ProviderKind::Responses.name()
+        && gateway.is_none()
+        && store.has_login()
+    {
+        store
+            .access_token(false)
+            .map_err(|e| e.to_string())
+            .and_then(|token| {
+                let models = auth::list_models(&token, &base).map_err(|e| e.to_string())?;
+                models::refresh_models(&token, &base, name)?;
+                Ok(models)
+            })
+    } else {
+        let key = match crate::auth::request_key(&env) {
+            Ok(key) => key,
+            Err(e) => {
+                eprintln!("{e}");
                 return 1;
             }
-            let key = key.unwrap_or_default();
-            if name == ProviderKind::Anthropic.name() {
-                models::refresh_models(&key, &base, name).map(|models| {
-                    models
-                        .iter()
-                        .map(|m| {
-                            let slug = m["slug"].as_str().unwrap_or("").to_string();
-                            let shown = m["display_name"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(&slug)
-                                .to_string();
-                            (slug, shown)
-                        })
-                        .collect()
-                })
-            } else {
-                auth::list_models(&key, &base).map_err(|e| e.to_string())
-            }
         };
+        if key.is_none() && base.trim_end_matches('/') == prov.api_base().trim_end_matches('/') {
+            eprintln!(
+                "{}",
+                settings::credentials_problem(&Config(Map::from_iter([(
+                    "provider".to_string(),
+                    json!(name)
+                )])))
+                .unwrap_or_else(|| format!("Set {env}."))
+            );
+            return 1;
+        }
+        if name == ProviderKind::Anthropic.name() && key.is_none() {
+            // Never fall back to an ambient ANTHROPIC_API_KEY/ANTHROPIC_AUTH_TOKEN for another address.
+            if env.is_empty() {
+                eprintln!(
+                    "Name the variable that holds the key for this address (\"api_key_env\" in config.json)."
+                );
+            } else {
+                eprintln!("Set {env}.");
+            }
+            return 1;
+        }
+        let key = key.unwrap_or_default();
+        if name == ProviderKind::Anthropic.name() {
+            models::refresh_models(&key, &base, name).map(|models| {
+                models
+                    .iter()
+                    .map(|m| {
+                        let slug = m["slug"].as_str().unwrap_or("").to_string();
+                        let shown = m["display_name"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&slug)
+                            .to_string();
+                        (slug, shown)
+                    })
+                    .collect()
+            })
+        } else {
+            auth::list_models(&key, &base).map_err(|e| e.to_string())
+        }
+    };
     match listed {
         Ok(models) => {
             for (slug, shown) in models {

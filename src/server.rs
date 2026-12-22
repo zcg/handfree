@@ -623,6 +623,33 @@ fn linked_file_action(path: &Path, action: &str, browser_url: &str, editor: &str
     if cfg!(windows) && matches!(action, "open" | "browser") {
         return platform::open_with_default(&target).map_err(|_| refuse());
     }
+    if cfg!(windows) && action == "reveal" {
+        // One argument, as Explorer reads it: after "/select, " with a space it opens the Documents folder instead.
+        let mut command = std::process::Command::new("explorer.exe");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.raw_arg(format!("/select,\"{}\"", path.display()));
+        }
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().map_err(|_| refuse())?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                // Explorer hands the request to the running shell and exits with 1 whether or not it opened.
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    return Err(refuse());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => return Err(refuse()),
+            }
+        }
+    }
     let args: Vec<String> = if action == "editor" {
         vec![editor.to_string(), target]
     } else if cfg!(target_os = "macos") {
@@ -962,6 +989,88 @@ impl Hub {
         })
     }
 
+    /// Page one sidebar list independently of the polled overview. Filter before slicing, even for older titles.
+    fn sidebar(&self, query: &HashMap<String, String>) -> Api<Value> {
+        let kind = query.get("kind").map(String::as_str).unwrap_or("");
+        let needle = query
+            .get("q")
+            .cloned()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let rows: Vec<Value> = if kind == "projects" {
+            let data = Value::Object(query.iter().map(|(k, v)| (k.clone(), json!(v))).collect());
+            let location = self.location(&data)?;
+            let projects = hub_projects(
+                self.controllers(),
+                location.as_deref().unwrap_or(&self.cwd),
+                1_000_000,
+                &[],
+                None,
+            );
+            projects
+                .into_iter()
+                .map(|p| {
+                    json!({"name": p["name"], "path": p["path"], "count": p["count"],
+                           "missing": p["missing"], "archived": p["archived"]})
+                })
+                .collect()
+        } else if kind == "conversations"
+            || (kind == "sessions" && query.get("path").is_some_and(|p| !p.is_empty()))
+        {
+            let project = if kind == "sessions" {
+                query.get("path").map(String::as_str)
+            } else {
+                None
+            };
+            let mut listed: Vec<Value> = self
+                .listed_sessions()
+                .iter()
+                .filter(|s| {
+                    s.interactive()
+                        && !truthy(s.data.get("archived").unwrap_or(&Value::Null))
+                        && project_path(s) == project
+                })
+                .map(|s| self.row(s))
+                .collect();
+            listed.sort_by_key(|r| !truthy(&r["pinned"]));
+            listed
+        } else {
+            return Err(ApiError::new(400, "Choose a sidebar list."));
+        };
+        let key = if kind == "projects" { "name" } else { "title" };
+        let matches: Vec<Value> = if needle.is_empty() {
+            rows.clone()
+        } else {
+            rows.iter()
+                .filter(|r| {
+                    r[key]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&needle)
+                })
+                .cloned()
+                .collect()
+        };
+        let offset = query
+            .get("offset")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let pages = query
+            .get("pages")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let page: Vec<Value> = matches
+            .iter()
+            .skip(offset)
+            .take(pages.saturating_mul(MAX_LISTED))
+            .cloned()
+            .collect();
+        Ok(json!({"rows": page, "total": rows.len(), "matches": matches.len()}))
+    }
+
     fn overview(&self, cwd: Option<&Path>, limit: usize, every: &[Value]) -> Api<Value> {
         let found = self.listed_sessions();
         let projects = hub_projects(
@@ -1250,9 +1359,6 @@ impl Hub {
     }
 
     fn expand(&self, c: &Controller, text: &str) -> String {
-        if !text.trim_start().starts_with('/') {
-            return text.to_string();
-        }
         let project = truthy(
             &home::read_json(&c.dir.join("config.json")).unwrap_or(json!({}))["project_instructions"],
         );
@@ -1357,19 +1463,15 @@ impl Hub {
                 "Close this conversation's integrated terminals before deleting it.",
             ));
         }
+        // Move it first: another process may still be finishing a checkpoint, and a refused delete must leave
+        // the session open, its terminals alone and its trace in place.
+        crate::session::trash(&c.dir).map_err(|e| ApiError::new(409, &e))?;
         for terminal in owned {
             self.workbench.forget_terminal(&terminal.id);
         }
         c.emit(json!({"type": "deleted"})); // a page open on it elsewhere moves on, and says why
         c.close();
         lock(self.controllers()).remove(sid);
-        // Its directory is moved to trash/ under FreeHand's home, not deleted.
-        crate::session::trash(&c.dir).map_err(|e| {
-            ApiError::new(
-                409,
-                &format!("The session could not be moved to Trash ({e})."),
-            )
-        })?;
         Ok(())
     }
 
@@ -1650,6 +1752,15 @@ fn credentials() -> Vec<Value> {
                          "source": source, "detail": env, "provider": spec.provider, "primary": matches!(spec.name, "openai" | "anthropic")}));
     }
     rows
+}
+
+/// The selected folder, not the working directory; older sessions were always started in a project.
+fn project_path(s: &session::SessionInfo) -> Option<&str> {
+    match s.data.get("project") {
+        Some(Value::String(p)) => Some(p.as_str()),
+        Some(_) => None,
+        None => s.cwd(),
+    }
 }
 
 /// The sidebar's projects, each a folder with its sessions.
@@ -2290,6 +2401,7 @@ impl Server {
             ["api", "model-icons", name] if name.ends_with(".svg") => {
                 return Err(ApiError::new(404, "No such icon."));
             }
+            ["api", "sidebar"] => hub.sidebar(q)?,
             ["api", "archived"] => {
                 let project = if q.get("no_project").map(String::as_str) == Some("1") {
                     Value::Null
@@ -2343,11 +2455,14 @@ impl Server {
             }
             ["api", "sessions", sid] => {
                 let c = hub.controller(sid)?;
-                let page_mode = q.get("history").map(String::as_str);
-                let before = q.get("before").map(String::as_str).unwrap_or("");
-                if matches!(page_mode, Some("recent") | Some("sent")) {
+                let mode = q.get("history").map(String::as_str);
+                let before = if matches!(mode, Some("recent") | Some("sent")) {
+                    q.get("before").map(String::as_str).unwrap_or("")
+                } else {
+                    ""
+                };
+                if !before.is_empty() || mode == Some("sent") {
                     // A cursor is "user-index:byte-offset"; validate it before it reaches the index.
-                    let sent_only = page_mode == Some("sent");
                     let cursor_ok = before.split_once(':').is_some_and(|(a, b)| {
                         !a.is_empty()
                             && a.len() <= 12
@@ -2356,52 +2471,49 @@ impl Server {
                             && b.len() <= 20
                             && b.bytes().all(|c| c.is_ascii_digit())
                     });
-                    // Official #780: a sent-only list always uses a cursor; recent accepts no cursor.
-                    if (sent_only || !before.is_empty()) && !cursor_ok {
+                    if !cursor_ok {
                         return Err(ApiError::new(400, "Invalid history cursor."));
                     }
-                    if !before.is_empty() || sent_only {
-                        // Older pages and the sent-only list are returned without the session's state/ticket.
-                        if sent_only {
-                            let (sent, older) = c.page_sent(before).ok_or_else(|| {
+                    if mode == Some("sent") {
+                        let (sent, older) = c.page_sent(before).ok_or_else(|| {
+                            ApiError::coded(
+                                409,
+                                "Conversation changed. Reopen it to see earlier messages.",
+                                "history_changed",
+                            )
+                        })?;
+                        json!({"sent": sent, "older": older})
+                    } else {
+                        let (history, older, previews) =
+                            c.page_history(before).ok_or_else(|| {
                                 ApiError::coded(
                                     409,
                                     "Conversation changed. Reopen it to see earlier messages.",
                                     "history_changed",
                                 )
                             })?;
-                            json!({"sent": sent, "older": older})
-                        } else {
-                            let (history, older, previews) =
-                                c.page_history(before).ok_or_else(|| {
-                                    ApiError::coded(
-                                        409,
-                                        "Conversation changed. Reopen it to see earlier messages.",
-                                        "history_changed",
-                                    )
-                                })?;
-                            json!({"history": history, "older": older, "previews": previews})
-                        }
-                    } else {
-                        let (history, older, previews) = c
-                            .page_history("")
-                            .unwrap_or_else(|| (control::history(&c.dir), None, vec![]));
-                        json!({
-                            "state": c.state(),
-                            "history": history,
-                            "older": older,
-                            "previews": previews,
-                            "asset_ticket": hub.issue_ticket(&format!("/api/sessions/{sid}/"), ""),
-                            "asset_ticket_expires_in": TICKET_TTL.as_secs(),
-                        })
+                        json!({"history": history, "older": older, "previews": previews})
                     }
                 } else {
-                    json!({
-                        "state": c.state(),
-                        "history": control::history(&c.dir),
-                        "asset_ticket": hub.issue_ticket(&format!("/api/sessions/{sid}/"), ""),
-                        "asset_ticket_expires_in": TICKET_TTL.as_secs(),
-                    })
+                    let mut page = c.opening_history(mode == Some("recent")).ok_or_else(|| {
+                        ApiError::coded(
+                            409,
+                            "Conversation changed. Reopen it to see earlier messages.",
+                            "history_changed",
+                        )
+                    })?;
+                    if let Some(map) = page.as_object_mut() {
+                        map.insert("state".into(), c.state());
+                        map.insert(
+                            "asset_ticket".into(),
+                            json!(hub.issue_ticket(&format!("/api/sessions/{sid}/"), "")),
+                        );
+                        map.insert(
+                            "asset_ticket_expires_in".into(),
+                            json!(TICKET_TTL.as_secs()),
+                        );
+                    }
+                    page
                 }
             }
             [
@@ -2609,22 +2721,47 @@ impl Server {
 
     /// Server-sent events: the session's state first, then any missed buffered events (Last-Event-ID), then live.
     fn events(&self, stream: &mut TcpStream, c: &Controller, after: Option<i64>) {
-        let (inbox, hello_seq) = c.listen();
+        let (inbox, mut hello_seq) = c.listen();
         let missed = after.and_then(|a| c.replay_after(a));
+        let snapshot = if after.is_some() && missed.is_none() {
+            match c.opening_history(true) {
+                Some(snapshot) => Some(snapshot),
+                None => {
+                    let body = json!({
+                        "error": "Conversation changed. Reopen it to see new messages.",
+                        "code": "history_changed"
+                    });
+                    self.reply(stream, Response::json(&body, 409), true);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let head = "HTTP/1.1 200 OK\r\nServer: handfree\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n";
         if stream.write_all(head.as_bytes()).is_err() {
             return;
         }
-        let mut pending: Vec<Value> = vec![
-            json!({"type": "hello", "state": c.state(), "resumed": missed.is_some(), "seq": hello_seq}),
-        ];
+        let mut hello = json!({"type": "hello", "resumed": missed.is_some(), "seq": hello_seq});
+        if let Some(snapshot) = snapshot {
+            hello_seq = snapshot["seq"].as_i64().unwrap_or(hello_seq);
+            hello["snapshot"] = snapshot;
+            hello["seq"] = json!(hello_seq);
+        }
+        hello["state"] = c.state();
+        let mut pending: Vec<Value> = vec![hello];
         pending.extend(missed.unwrap_or_default());
         loop {
             let event = if !pending.is_empty() {
                 Some(pending.remove(0))
             } else {
                 match inbox.recv_timeout(PING) {
-                    Ok(event) => Some(event),
+                    Ok(event) => {
+                        if event["seq"].as_i64().unwrap_or(0) <= hello_seq {
+                            continue;
+                        }
+                        Some(event)
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -2633,7 +2770,12 @@ impl Server {
                 Some(event) => {
                     let eid = event
                         .get("seq")
-                        .map(|s| format!("id: {s}\n"))
+                        .map(|s| {
+                            format!(
+                                "id: {s}
+"
+                            )
+                        })
                         .unwrap_or_default();
                     format!("{eid}data: {}\n\n", pyjson::unicode(event))
                 }

@@ -95,6 +95,8 @@ pub fn http_agent(url: &str, timeout: Duration) -> ureq::Agent {
         .proxy(proxy)
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
+        // Only the configured endpoint may receive an API request, including its headers and body.
+        .max_redirects(0)
         .tls_config(crate::net::ureq_tls())
         .build();
     ureq::Agent::new_with_config(config)
@@ -122,6 +124,13 @@ fn read_reply(
                 .unwrap_or("")
                 .to_string();
             let body = body_text(response)?;
+            if (300..400).contains(&status) {
+                return Err(HttpFail::Status {
+                    code: status,
+                    reason,
+                    body: crate::providers::http::REDIRECT_ERROR.to_string(),
+                });
+            }
             if status >= 400 {
                 return Err(HttpFail::Status {
                     code: status,

@@ -56,6 +56,10 @@ const WHOLE_OUTPUT_BYTES: u64 = 4_000_000;
 pub const NO_RESULT: &str =
     "[harness] this tool call has no result: the agent process stopped before it returned";
 
+/// A gate set once the turn's file snapshot is taken: no bash command runs before the state it could be undone to
+/// is recorded, while a text-only reply does not have to wait for the snapshot to finish.
+pub type ToolsGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
 /// What ends a turn early.
 #[derive(Debug)]
 pub enum Stop {
@@ -202,6 +206,8 @@ pub struct Agent {
     /// Messages the person typed while the turn runs, shared with the interface, which writes them and can take one
     /// back until the model has. A text-only message may go into a running steerable response at once.
     inbox: Option<Arc<Mutex<Inbox>>>,
+    /// Set for a turn whose initial file snapshot is still being taken in the background (see Controller::turn).
+    pub tools_gate: Option<ToolsGate>,
     /// Where a steerable call leaves the function that pushes a message into the response it is streaming.
     steer_slot: providers::SteerSlot,
     /// Set by an interface someone types into: only then is the WebSocket mode worth its cost.
@@ -469,6 +475,7 @@ impl Agent {
             context_est: None,
             notes: Vec::new(),
             inbox: None,
+            tools_gate: None,
             steer_slot: providers::SteerSlot::default(),
             steerable: false,
             ws_off: false,
@@ -2364,6 +2371,23 @@ impl Agent {
     /// Checks a bash call and gathers everything it needs, before anything runs: the timeout, workdir, output file,
     /// environment, pre-command hook and commands that must never run (ones that would end this process).
     fn prepare_bash(&mut self, args: &Value, k: usize) -> PrepareBash {
+        // No command before the snapshot it could be undone to is recorded; a text-only reply never reaches here.
+        if let Some(gate) = self.tools_gate.clone() {
+            let (lock, ready) = &*gate;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                if crate::cancel::requested() {
+                    return PrepareBash::Immediate(
+                        "bash: not run — the turn was stopped before the file snapshot was ready"
+                            .into(),
+                    );
+                }
+                let (guard, _) = ready
+                    .wait_timeout(done, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner());
+                done = guard;
+            }
+        }
         let cmd = match &args["command"] {
             Value::String(s) => s.clone(),
             v if !truthy(v) => String::new(),

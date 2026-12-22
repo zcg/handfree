@@ -503,6 +503,27 @@ impl Line {
     }
 }
 
+/// The user's status line as one row: ANSI colours kept, control sequences removed, clipped to the width.
+fn status_line_row(text: &str, width: usize) -> Line {
+    let last = text.rsplit('\r').next().unwrap_or(text);
+    let parsed = parse_ansi(last);
+    let mut out = Line::new();
+    let mut left = width;
+    for (st, part) in parsed.parts {
+        if left == 0 {
+            break;
+        }
+        let shown = if style::width(&part) > left {
+            style::cells(&part, 0, left)
+        } else {
+            part.clone()
+        };
+        left = left.saturating_sub(style::width(&shown));
+        out.add(&shown, st);
+    }
+    out
+}
+
 /// What a log line's ANSI escapes say, as styled fragments; implemented by the `vte` state machine in `ansi`.
 pub fn parse_ansi(line: &str) -> Line {
     ansi::parse_line(line)
@@ -719,6 +740,9 @@ pub struct ScreenLog {
     pub marks: Vec<usize>,
     pressed: (Instant, Pos),
     copied: Option<String>,
+    /// Something drew over the screen without going through the row cache (a picker, the editor):
+    /// the next frame must paint every row, not just the ones whose bytes changed.
+    pub(crate) repaint: bool,
 }
 
 impl ScreenLog {
@@ -741,6 +765,7 @@ impl ScreenLog {
             marks: Vec::new(),
             pressed: (Instant::now(), (usize::MAX, usize::MAX)),
             copied: None,
+            repaint: false,
         }
     }
 
@@ -2081,6 +2106,8 @@ pub struct InputArea<'a> {
     pub files: FileIndex,
     /// Commands that take an argument: Enter puts them in the input with a space instead of running them.
     pub needs_arg: Vec<String>,
+    /// `/name` of each skill, offered in the middle of a message as well as at its start.
+    pub skills: Vec<String>,
     pub history: crate::inputs::ProjectHistory,
     pub log: ScreenLog,
     pub buffer: InputBuffer,
@@ -2132,6 +2159,8 @@ pub struct InputArea<'a> {
     row_cache: Vec<Vec<u8>>,
     /// Paint every row on the next frame: first frame, resize, Ctrl-L, or a scrollbar appearing or going.
     full_paint: bool,
+    /// The status-line text last drawn above the footer, so a changed line wakes the loop.
+    status_shown: Option<String>,
     /// What the key that ended the read returned.
     done: Option<Read>,
 }
@@ -2151,6 +2180,7 @@ impl<'a> InputArea<'a> {
             commands,
             files,
             needs_arg: vec!["/rename".into()],
+            skills: Vec::new(),
             history,
             log,
             buffer,
@@ -2182,6 +2212,7 @@ impl<'a> InputArea<'a> {
             probe: theme_probe::Probe::default(),
             row_cache: Vec::new(),
             full_paint: true,
+            status_shown: None,
             done: None,
         }
     }
@@ -2608,6 +2639,40 @@ impl<'a> InputArea<'a> {
             }
             _ => "",
         };
+        if word.starts_with('/') && before.len() > word.len() && !before.starts_with('!') {
+            let visible = crate::usercommands::prose(before);
+            if !visible.ends_with(word) {
+                return Vec::new();
+            }
+            // In the middle of a message only skills complete, and one already named is not offered again.
+            let prefix = &visible[..visible.len() - word.len()];
+            let named: HashSet<String> = crate::usercommands::inline_names(prefix)
+                .into_iter()
+                .map(|n| format!("/{n}"))
+                .collect();
+            let lower = word.to_lowercase();
+            let mut starts: Vec<MenuRow> = Vec::new();
+            let mut inside: Vec<MenuRow> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for c in &self.skills {
+                if named.contains(c) || !seen.insert(c.clone()) {
+                    continue;
+                }
+                let about = self
+                    .commands
+                    .iter()
+                    .find(|(name, _)| name == c)
+                    .map(|(_, about)| about.clone())
+                    .unwrap_or_default();
+                if c.starts_with(&lower) {
+                    starts.push((c.clone(), c.clone(), about));
+                } else if lower.len() > 1 && c[1..].contains(&lower[1..]) {
+                    inside.push((c.clone(), c.clone(), about));
+                }
+            }
+            starts.extend(inside);
+            return starts;
+        }
         if let Some(rest) = word.strip_prefix('@') {
             // a folder goes in without the space after it, and the menu stays open on what is inside it
             return self
@@ -2639,15 +2704,11 @@ impl<'a> InputArea<'a> {
     fn accept_menu(&mut self) -> bool {
         let insert = self.menu[self.menu_at].0.clone();
         let before = self.buffer.text[..self.buffer.cursor].to_string();
-        let token = if insert.starts_with('/') {
-            before
-        } else {
-            before
-                .split_whitespace()
-                .next_back()
-                .unwrap_or("")
-                .to_string()
-        };
+        let token = before
+            .split_whitespace()
+            .next_back()
+            .unwrap_or("")
+            .to_string();
         self.buffer.delete_before(token.len());
         self.buffer.insert(&insert);
         self.menu_closed = !insert.ends_with('/');
@@ -2792,6 +2853,7 @@ impl<'a> InputArea<'a> {
             preview(prefill)
         ));
         self.buffer.reset(prefill);
+        self.skills = self.host.skill_commands();
         // A new message starts with nothing carried over from the last one: no half-seen run, no paste's newline.
         self.reset_paste();
         self.menu_closed = false;
@@ -2802,6 +2864,7 @@ impl<'a> InputArea<'a> {
         }
         self.log.offset = 0; // back to the newest output
         self.probe_theme_now();
+        self.status_shown = self.host.status_line_text();
         if let Some(why) = draw_guarded(&mut || self.draw()) {
             self.flash(&format!("a frame could not be drawn: {why}"), 6.0);
         }
@@ -2900,14 +2963,21 @@ impl<'a> InputArea<'a> {
             drawn = printed;
             // While the model works the activity line moves on its own, so the screen is redrawn every pass; when
             // nothing is moving it is drawn only when something changed, which keeps an idle prompt cheap.
+            self.host.tick_status();
+            let status_now = self.host.status_line_text();
+            let status_moved = status_now != self.status_shown;
             let changed = moved
                 || log_moved
+                || status_moved
                 || self.slam.is_some()
                 || self.host.busy()
                 || self.finding.is_some()
                 || self.flashing();
-            if changed && let Some(why) = draw_guarded(&mut || self.draw()) {
-                self.flash(&format!("a frame could not be drawn: {why}"), 6.0);
+            if changed {
+                match draw_guarded(&mut || self.draw()) {
+                    Some(why) => self.flash(&format!("a frame could not be drawn: {why}"), 6.0),
+                    None => self.status_shown = status_now,
+                }
             }
         }
     }
@@ -3305,14 +3375,23 @@ impl<'a> InputArea<'a> {
             KeyCode::Enter if menu && !self.paste.active() => {
                 let insert = self.menu[self.menu_at].0.clone();
                 if insert.starts_with('/') {
-                    let closed = self.accept_menu();
-                    if self.needs_arg.contains(&insert) {
-                        self.buffer.insert(" ");
+                    let before = self.buffer.text[..self.buffer.cursor].to_string();
+                    let token_len = before.split_whitespace().next_back().map_or(0, str::len);
+                    let inline = before.len() > token_len;
+                    if self.needs_arg.contains(&insert) || inline {
+                        self.accept_menu();
+                        let after = self.buffer.text[self.buffer.cursor..].chars().next();
+                        if !after.is_some_and(char::is_whitespace) {
+                            self.buffer.insert(" ");
+                        }
                         self.text_changed();
-                    } else if closed {
-                        let sent = self.submit();
-                        self.done = Some(sent);
-                        return true;
+                    } else {
+                        let closed = self.accept_menu();
+                        if closed {
+                            let sent = self.submit();
+                            self.done = Some(sent);
+                            return true;
+                        }
                     }
                 } else {
                     self.accept_menu();
@@ -3514,6 +3593,10 @@ impl<'a> InputArea<'a> {
         let _ = enter_alternate_screen(&mut out);
         let _ = queue!(out, terminal::Clear(terminal::ClearType::All));
         let _ = out.flush();
+        // The editor ran on the main screen and the alternate screen came back blank: every row has to be
+        // written again, or the cached rows are skipped and the screen stays empty when the text did not change.
+        self.full_paint = true;
+        self.bar_drawn = None;
         match status {
             Ok(code) if code.success() => {
                 if let Ok(new) = std::fs::read_to_string(&path) {
@@ -3613,7 +3696,7 @@ impl<'a> InputArea<'a> {
         } else if self.help {
             self.help_lines().len().max(1)
         } else {
-            1
+            1 + usize::from(self.host.status_line_text().is_some())
         };
         rows
     }
@@ -4194,6 +4277,10 @@ impl<'a> InputArea<'a> {
         if self.slam.as_ref().is_some_and(|s| s.done()) {
             self.slam = None;
         }
+        if std::mem::take(&mut self.log.repaint) {
+            self.full_paint = true;
+            self.bar_drawn = None;
+        }
         let p = self.host.palette();
         let bottom = self.bottom_rows();
         let log_height = self.height.saturating_sub(bottom);
@@ -4344,6 +4431,11 @@ impl<'a> InputArea<'a> {
                 row += 1;
             }
         } else {
+            if let Some(text) = self.host.status_line_text() {
+                let line = status_line_row(&text, self.width);
+                self.emit(&mut out, row, &line);
+                row += 1;
+            }
             let line = self.footer_line();
             self.emit(&mut out, row, &line);
             row += 1;
@@ -4691,6 +4783,10 @@ fn question(
     key: &mut dyn FnMut(KeyEvent) -> bool,
     every: Duration,
 ) {
+    // The picker paints straight to the terminal, so the row cache no longer matches what is on screen. Mark the
+    // log dirty before the first draw (and on every early return): the next `frame` then repaints every row
+    // instead of skipping rows that happen to match their pre-picker bytes.
+    log.repaint = true;
     // Wait for a key before drawing: drawing first and waiting afterwards left a key that arrived during the wait
     // untouched for the whole of `every`, which at half a second is felt as the prompt hanging.
     let mut first = true;
@@ -5535,6 +5631,53 @@ mod frame_tests {
         assert!(
             !third.contains("first line of the log"),
             "first row stays skipped"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A picker (or anything else that draws over the screen without the row cache) marks the log dirty, so the
+    /// next frame writes every row again even when nothing in the log or input changed. Without this the picker
+    /// stayed on screen after Enter/Esc until unrelated output pushed it away.
+    #[test]
+    fn an_overlay_forces_every_row_to_be_repainted() {
+        let tmp = std::env::temp_dir().join(format!("handfree-repaint-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = Idle {
+            busy: false,
+            interrupted: false,
+        };
+        let mut log = ScreenLog::new();
+        log.rewrap(80);
+        log.write("first line of the log");
+        let mut area = InputArea::new(
+            &mut host,
+            Vec::new(),
+            FileIndex::new(&tmp),
+            crate::inputs::ProjectHistory::new(&tmp, &tmp),
+            log,
+        );
+        area.width = 80;
+        area.height = 24;
+        let first = String::from_utf8(area.frame()).expect("text frame");
+        assert!(first.contains("first line of the log"));
+        let second = String::from_utf8(area.frame()).expect("text frame");
+        assert!(!second.contains("first line of the log"), "idle diff");
+        // What `question` does as soon as a picker starts drawing over the screen.
+        area.log.repaint = true;
+        let third = String::from_utf8(area.frame()).expect("text frame");
+        assert!(
+            third.contains("first line of the log"),
+            "the row under the picker is painted again: {third:?}"
+        );
+        assert_eq!(
+            third.matches("\x1b[?2026h").count(),
+            1,
+            "still one synchronized update"
+        );
+        let fourth = String::from_utf8(area.frame()).expect("text frame");
+        assert!(
+            !fourth.contains("first line of the log"),
+            "the flag is consumed: idle frames diff again"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

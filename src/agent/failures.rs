@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 /// Error codes that retrying cannot fix (ChatGPT sign-in errors, quota exhaustion, bad requests).
-pub const NON_RETRYABLE_CODES: [&str; 18] = [
+pub const NON_RETRYABLE_CODES: [&str; 19] = [
     "subscription_sharing_usage_limit_exceeded",
     "subscription_sharing_user_not_eligible",
     "subscription_sharing_unsupported_capability",
@@ -25,6 +25,7 @@ pub const NON_RETRYABLE_CODES: [&str; 18] = [
     "context_length_exceeded",
     "model_not_found",
     "content_policy_violation",
+    "invalid_prompt",
 ];
 pub const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
 pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";

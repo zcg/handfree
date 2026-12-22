@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub const PROMPT: &str = include_str!("prompt.md");
 const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.\n";
-const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+const INSTRUCTION_FALLBACKS: [&str; 1] = ["CLAUDE.md"];
 pub const UNTRUSTED_HEADLESS: &str = "This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, run `freehand` here once and trust the folder.";
 
 /// A session directory: create it, find it, describe it.
@@ -580,7 +580,35 @@ pub fn fork(d: &Path) -> Result<PathBuf, String> {
     Ok(new)
 }
 
-/// AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first.
+/// The instruction file names tried in each directory: AGENTS.md first, then `instruction_fallbacks` (default
+/// CLAUDE.md; an empty list turns the fallback off). Only plain, visible file names are accepted.
+pub fn instruction_names() -> Vec<String> {
+    let settings = settings::load_settings();
+    let fallbacks: Vec<Value> = match settings.get("instruction_fallbacks") {
+        Some(Value::Array(items)) => items.clone(),
+        _ => INSTRUCTION_FALLBACKS.iter().map(|n| json!(n)).collect(),
+    };
+    let mut names = vec!["AGENTS.md".to_string()];
+    for value in fallbacks {
+        let Some(name) = value.as_str() else {
+            continue;
+        };
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+            || names.iter().any(|n| n == name)
+        {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    names
+}
+
+/// AGENTS.md (or a configured fallback) from the repository root down to cwd, outermost first.
 pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
@@ -593,13 +621,9 @@ pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
         .collect();
     dirs.retain(|p| p.starts_with(&root));
     dirs.reverse();
+    let names = instruction_names();
     dirs.iter()
-        .filter_map(|d| {
-            PROJECT_FILES
-                .iter()
-                .map(|name| d.join(name))
-                .find(|f| f.is_file())
-        })
+        .filter_map(|d| names.iter().map(|name| d.join(name)).find(|f| f.is_file()))
         .collect()
 }
 
@@ -683,6 +707,35 @@ pub const TRASHED_AT: &str = ".trashed-at";
 /// present; it is removed once the move finishes (unlike `TRASHED_AT`, which stays in the trash for `gc`).
 pub const TRASHING: &str = ".trashing";
 
+/// A shared hold on a session's checkpoint lock: background checkpoint work keeps deletion from moving the folder
+/// out from under it. Several checkpoints may hold it at once; deletion takes it exclusively.
+pub fn checkpointing(d: &Path) -> Result<crate::home::FileLock, String> {
+    fs::create_dir_all(d.join(".state"))
+        .map_err(|e| format!("cannot create {}/.state: {e}", d.display()))?;
+    let path = d.join(".state").join("checkpoint.lock");
+    match crate::home::FileLock::acquire_shared(&path, false) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => {
+            Err("A file checkpoint or deletion is in progress. Try again shortly.".to_string())
+        }
+        Err(e) => Err(format!("cannot lock {}: {e}", path.display())),
+    }
+}
+
+/// The exclusive checkpoint lock deletion takes; fails while a background checkpoint still holds it.
+pub fn lock_checkpoint(d: &Path) -> Result<crate::home::FileLock, String> {
+    fs::create_dir_all(d.join(".state"))
+        .map_err(|e| format!("cannot create {}/.state: {e}", d.display()))?;
+    let path = d.join(".state").join("checkpoint.lock");
+    match crate::home::FileLock::acquire(&path, false) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => {
+            Err("A file checkpoint or deletion is in progress. Try again shortly.".to_string())
+        }
+        Err(e) => Err(format!("cannot lock {}: {e}", path.display())),
+    }
+}
+
 /// Take a session out of every list by moving it to trash/ under FreeHand's home (as the web's delete does): not
 /// deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere.
 pub fn trash(d: &Path) -> Result<PathBuf, String> {
@@ -699,6 +752,7 @@ pub fn trash(d: &Path) -> Result<PathBuf, String> {
                 .to_string(),
         );
     };
+    let _checkpoint = lock_checkpoint(d)?;
     let name = d
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -722,6 +776,7 @@ pub fn trash(d: &Path) -> Result<PathBuf, String> {
     // the `.trashing` marker still tells a late opener that the session is leaving.
     let mut moved = fs::rename(d, &target);
     if moved.is_err() {
+        drop(_checkpoint);
         drop(_lock);
         moved = fs::rename(d, &target);
     }
