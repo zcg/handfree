@@ -19,9 +19,9 @@ use fluent_gpui_components::{
 };
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    linear_color_stop, linear_gradient, px, size,
+    IntoElement, ParentElement, QuitMode, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, linear_color_stop, linear_gradient, px, size,
 };
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -4106,7 +4106,8 @@ fn setting_motion(settings: &Map<String, Value>) -> bool {
 
 /// Opens the desktop window. The CLI's `handfree-gui` binary calls this; it returns 0 when the event loop ends.
 pub fn run() -> i32 {
-    gpui_platform::application().run(|cx: &mut App| {
+    let application = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    application.run(|cx: &mut App| {
         fluent_gpui_components::init(cx);
         let saved = crate::settings::load_settings();
         FluentTheme::set_mode(setting_theme(&saved), cx);
