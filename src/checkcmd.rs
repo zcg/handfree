@@ -84,6 +84,7 @@ fn reasoning_round_trip(
         let prompt = "You are a careful assistant.";
         let tools = json!([]);
         let session_id = home::uuid4_hex();
+        let opencode_session = providers::opencode_session_id(&session_id, home::now());
         let mut request_ends: Vec<usize> = vec![];
         let mut no_stream_options = false;
         let req = Request {
@@ -92,6 +93,7 @@ fn reasoning_round_trip(
             items: &items,
             tools: &tools,
             session_id: &session_id,
+            opencode_session: &opencode_session,
             request_ends: &mut request_ends,
             no_stream_options: &mut no_stream_options,
             token: Some(token),
