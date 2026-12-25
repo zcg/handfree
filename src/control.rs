@@ -3221,6 +3221,7 @@ impl Controller {
             } else if key == "progress_updates" {
                 agent.load_prompt();
             }
+            self.remember_view(&agent);
         }
         self.mine(); // a switch of API is journaled
         if matches!(key, "model" | "reasoning_effort") {
@@ -4302,6 +4303,31 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).expect("a temp session");
         root
+    }
+
+    #[test]
+    fn a_model_switch_is_visible_in_controller_state_immediately() {
+        let _home = crate::settings::test_home::scratch_home("configure-model-state");
+        let root = temp_session("configure-model-state");
+        std::fs::write(
+            root.join("config.json"),
+            json!({
+                "provider": "openai-chat",
+                "model": "old-model",
+                "api_base": "https://example.test/v1",
+                "auth": "api_key",
+                "api_key_env": "TEST_KEY"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let controller = Controller::open(&root, &root).expect("a controller");
+        assert_eq!(controller.state()["model"], json!("old-model"));
+        controller
+            .configure("model", &json!("new-model"))
+            .expect("switch the model");
+        assert_eq!(controller.state()["model"], json!("new-model"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A message queued with images while the turn runs shows a preview picture from `.state/queue/images`;

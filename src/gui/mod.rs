@@ -608,6 +608,7 @@ impl AppState {
     /// running turn holds until it ends; calling it on the UI thread freezes the window for the whole turn.
     fn request_meta(&mut self) {
         if self.meta_fetching {
+            self.meta_again = true;
             return;
         }
         if self
