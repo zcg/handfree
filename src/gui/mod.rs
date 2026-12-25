@@ -19,9 +19,9 @@ use fluent_gpui_components::{
 };
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, Focusable, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    linear_color_stop, linear_gradient, px, size,
+    IntoElement, ParentElement, QuitMode, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, linear_color_stop, linear_gradient, px, size,
 };
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -4075,7 +4075,18 @@ fn setting_backdrop(settings: &Map<String, Value>) -> Backdrop {
         .get("gui_backdrop")
         .and_then(Value::as_u64)
         .unwrap_or(1) as usize;
-    Backdrop::from_index(index)
+    supported_backdrop(Backdrop::from_index(index))
+}
+
+/// Mica and Acrylic are Windows 11 DWM materials. Requesting one elsewhere makes the window
+/// transparent with nothing behind it (on macOS the desktop shows through), so only Windows
+/// uses the saved material and every other platform paints a solid surface.
+fn supported_backdrop(backdrop: Backdrop) -> Backdrop {
+    if cfg!(target_os = "windows") {
+        backdrop.clamp_supported()
+    } else {
+        Backdrop::None
+    }
 }
 
 fn setting_accent(settings: &Map<String, Value>) -> Option<Hsla> {
@@ -4095,14 +4106,15 @@ fn setting_motion(settings: &Map<String, Value>) -> bool {
 
 /// Opens the desktop window. The CLI's `handfree-gui` binary calls this; it returns 0 when the event loop ends.
 pub fn run() -> i32 {
-    gpui_platform::application().run(|cx: &mut App| {
+    let application = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    application.run(|cx: &mut App| {
         fluent_gpui_components::init(cx);
         let saved = crate::settings::load_settings();
         FluentTheme::set_mode(setting_theme(&saved), cx);
         FluentTheme::set_accent(setting_accent(&saved), cx);
         FluentTheme::set_animations_enabled(setting_motion(&saved), cx);
         let bounds = Bounds::centered(None, size(px(1180.0), px(800.0)), cx);
-        let backdrop = setting_backdrop(&saved).clamp_supported();
+        let backdrop = setting_backdrop(&saved);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_background: backdrop.to_gpui(),
@@ -4361,7 +4373,11 @@ b"
         settings.insert("gui_accent".into(), json!(3));
         settings.insert("gui_motion".into(), json!(false));
         assert_eq!(setting_theme(&settings), ThemeMode::Light);
-        assert_eq!(setting_backdrop(&settings), Backdrop::AcrylicThin);
+        if cfg!(target_os = "windows") {
+            assert_eq!(setting_backdrop(&settings), Backdrop::AcrylicThin);
+        } else {
+            assert_eq!(setting_backdrop(&settings), Backdrop::None);
+        }
         assert_eq!(setting_accent(&settings), accent_choices()[3].1);
         assert!(!setting_motion(&settings));
         assert_eq!(theme_setting_name(ThemeMode::System), "auto");

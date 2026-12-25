@@ -1280,36 +1280,41 @@ impl AppState {
             );
         }
 
-        let backdrop_index = theme.backdrop.index();
-        let view_open = cx.entity().clone();
-        let view_pick = cx.entity().clone();
-        let backdrop_combo = combo_box(
-            "settings-backdrop",
-            vec![
-                self.tr("None (Solid)", "无（纯色）"),
+        let backdrop_index = if cfg!(target_os = "windows") {
+            theme.backdrop.index()
+        } else {
+            0
+        };
+        let mut backdrop_choices = vec![self.tr("None (Solid)", "无（纯色）")];
+        if cfg!(target_os = "windows") {
+            backdrop_choices.extend([
                 SharedString::from("Mica"),
                 SharedString::from("Mica Alt"),
                 SharedString::from("Acrylic"),
                 SharedString::from("Acrylic Thin"),
-            ],
-        )
-        .width(190.0)
-        .selected(Some(backdrop_index))
-        .open(self.backdrop_open)
-        .on_toggle(move |open, _, cx| {
-            view_open.update(cx, |app, cx| {
-                app.backdrop_open = open;
-                cx.notify();
+            ]);
+        }
+        let view_open = cx.entity().clone();
+        let view_pick = cx.entity().clone();
+        let backdrop_combo = combo_box("settings-backdrop", backdrop_choices)
+            .width(190.0)
+            .selected(Some(backdrop_index))
+            .open(self.backdrop_open)
+            .on_toggle(move |open, _, cx| {
+                view_open.update(cx, |app, cx| {
+                    app.backdrop_open = open;
+                    cx.notify();
+                });
+            })
+            .on_select(move |index, window, cx| {
+                view_pick.update(cx, |app, cx| {
+                    app.backdrop_open = false;
+                    let backdrop = supported_backdrop(Backdrop::from_index(index));
+                    FluentTheme::set_backdrop(backdrop, window, cx);
+                    let _ = crate::settings::save_setting("gui_backdrop", json!(backdrop.index()));
+                    cx.notify();
+                });
             });
-        })
-        .on_select(move |index, window, cx| {
-            view_pick.update(cx, |app, cx| {
-                app.backdrop_open = false;
-                FluentTheme::set_backdrop(Backdrop::from_index(index), window, cx);
-                let _ = crate::settings::save_setting("gui_backdrop", json!(index));
-                cx.notify();
-            });
-        });
 
         let current_language = self
             .settings
