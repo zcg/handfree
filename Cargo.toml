@@ -18,6 +18,9 @@ syntax = ["dep:syntect", "dep:two-face"]
 gui = [
     "dep:gpui",
     "dep:gpui_platform",
+    # macOS renders text through CoreText; without this feature gpui_platform falls back to
+    # NoopTextSystem and the window shows no glyphs at all.
+    "gpui_platform/font-kit",
     "dep:fluent-gpui-components",
 ]
 
