@@ -78,12 +78,16 @@ pub(super) enum Bg {
         receiver: Receiver<Value>,
         history: Vec<Value>,
         said: String,
+        seq: i64,
+        /// Whether the controller was already alive in the background (and may be running a turn).
+        reused: bool,
     },
     OpenFailed(PathBuf, String),
     History {
         path: PathBuf,
         records: Vec<Value>,
         said: String,
+        seq: i64,
     },
     Sessions(Vec<SessionRow>),
     Commands(Vec<(String, String, bool)>),
@@ -125,11 +129,28 @@ impl AppState {
                 receiver,
                 history,
                 said,
+                seq,
+                reused,
             } => {
                 if self.current.as_deref() != Some(path.as_path()) {
-                    // A session opened while the person was leaving it: stop its watcher at once so the
-                    // controller (and the transcript it parsed) is not kept alive by the thread.
-                    controller.close();
+                    if reused && !controller.closed() && controller.busy() {
+                        // A conversation taken from the background while the person left again: put it back
+                        // instead of closing it while its turn still runs.
+                        if let Some(old) = self.live.insert(
+                            path,
+                            LiveSession {
+                                controller,
+                                events: receiver,
+                                busy: true,
+                            },
+                        ) {
+                            old.controller.close();
+                        }
+                    } else {
+                        // A session opened while the person was leaving it: stop its watcher at once so the
+                        // controller (and the transcript it parsed) is not kept alive by the thread.
+                        controller.close();
+                    }
                     return false;
                 }
                 self.messages = history_messages(history);
@@ -142,7 +163,15 @@ impl AppState {
                         at: 0.0,
                     });
                 }
+                if let Some(text) = self.background_drafts.remove(&path) {
+                    let next = match self.restore_draft.take() {
+                        Some(old) if !old.trim().is_empty() => format!("{text}\n{old}"),
+                        _ => text,
+                    };
+                    self.restore_draft = Some(next);
+                }
                 self.events = Some(receiver);
+                self.event_floor = seq;
                 self.busy = controller.busy();
                 self.controller = Some(controller);
                 self.loading_history = false;
@@ -171,9 +200,17 @@ impl AppState {
                 path,
                 records,
                 said,
+                seq,
             } => {
                 if self.current.as_deref() != Some(path.as_path()) {
                     return false;
+                }
+                if seq > 0 && seq < self.event_floor {
+                    // A page taken before events already applied here: keep the newer messages.
+                    return false;
+                }
+                if seq > 0 {
+                    self.event_floor = self.event_floor.max(seq);
                 }
                 let mut rebuilt = history_messages(records);
                 if !said.is_empty() {
@@ -226,6 +263,23 @@ impl AppState {
                         busy: self.busy,
                         status: String::new(),
                     });
+                }
+                // A scan can miss the file lock a moment after a turn starts; the window's own live
+                // controllers know their conversations are still working.
+                if let Some(current) = &self.current
+                    && self.busy
+                    && let Some(row) = rows.iter_mut().find(|row| row.path == *current)
+                {
+                    row.busy = true;
+                    row.status = "running".into();
+                }
+                for row in &mut rows {
+                    if let Some(live) = self.live.get(&row.path)
+                        && live.busy
+                    {
+                        row.busy = true;
+                        row.status = "running".into();
+                    }
                 }
                 let changed = self.sessions != rows;
                 self.sessions = rows;

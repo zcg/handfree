@@ -213,6 +213,9 @@ A native Fluent Design window built with [`fluent-gpui-components`](https://gith
 on GPUI (`gpui-fast`, pinned to the same revision as the component library; both come from GitHub, so a checkout
 builds without a sibling folder). It drives the same `control::Controller` and session files as the terminal and
 page, and the two stay in step: a turn started in the terminal shows up in the window as it runs.
+Switching away from a running conversation leaves it working in the background, so several conversations can
+run at once: the sidebar shows it as running, its finished turn notifies like the open one, and switching
+back shows the reply as it streams.
 
 - `NavigationView` sidebar: brand header, New conversation, Activity (running / failed / interrupted tabs),
   **Open folder…** (native folder picker) at the top, session search (`AutoSuggestBox`), pinned conversations,

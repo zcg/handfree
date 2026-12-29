@@ -178,6 +178,15 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// A conversation left in the background while another one is open: its controller keeps running its turn and
+/// its event stream is drained on every pump tick, so the sidebar status, turn notifications and returned
+/// drafts stay current without looking at that conversation.
+struct LiveSession {
+    controller: Arc<Controller>,
+    events: Receiver<Value>,
+    busy: bool,
+}
+
 pub struct AppState {
     cwd: PathBuf,
     sessions: Vec<SessionRow>,
@@ -196,6 +205,14 @@ pub struct AppState {
     history_hashes: std::collections::HashMap<PathBuf, (u64, u64)>,
     controller: Option<Arc<Controller>>,
     events: Option<Receiver<Value>>,
+    /// Conversations switched away from whose controllers stay alive, keyed by session folder. Their turns keep
+    /// running while another conversation is open, and switching back resumes the live reply.
+    live: std::collections::HashMap<PathBuf, LiveSession>,
+    /// Texts from failed or stopped background turns that have to return to the composer when their
+    /// conversation is opened again.
+    background_drafts: std::collections::HashMap<PathBuf, String>,
+    /// Newest controller event sequence already reflected in `messages`; older events are skipped.
+    event_floor: i64,
     messages: Vec<ChatMessage>,
     md_cache: std::collections::HashMap<usize, Vec<md::Block>>,
     message_limit: usize,
@@ -234,8 +251,8 @@ pub struct AppState {
     model_tx: Sender<(Vec<String>, Option<String>)>,
     model_rx: Receiver<(Vec<String>, Option<String>)>,
     meta_fetching: bool,
-    meta_tx: Sender<Value>,
-    meta_rx: Receiver<Value>,
+    meta_tx: Sender<(PathBuf, Value)>,
+    meta_rx: Receiver<(PathBuf, Value)>,
     bg_tx: Sender<workbench::Bg>,
     bg_rx: Receiver<workbench::Bg>,
     effort: String,
@@ -302,6 +319,9 @@ impl AppState {
             history_hashes: std::collections::HashMap::new(),
             controller: None,
             events: None,
+            live: std::collections::HashMap::new(),
+            background_drafts: std::collections::HashMap::new(),
+            event_floor: 0,
             messages: Vec::new(),
             md_cache: std::collections::HashMap::new(),
             message_limit: 60,
@@ -440,12 +460,8 @@ impl AppState {
     }
 
     fn new_session(&mut self) {
-        if let Some(controller) = &self.controller
-            && controller.busy()
-        {
-            controller.interrupt();
-        }
-        self.release_controller();
+        // Leave the open conversation running in the background: starting a new one must not stop its turn.
+        self.stash_controller();
         match session::create(&self.cwd, true, &Map::new(), self.trusted()) {
             Ok(path) => {
                 self.current = None;
@@ -492,11 +508,8 @@ impl AppState {
             self.status = format!("Not a folder: {}", path.display());
             return;
         }
-        if let Some(controller) = &self.controller
-            && controller.busy()
-        {
-            controller.interrupt();
-        }
+        // The conversation left behind keeps running in the background, as when switching within a folder.
+        self.stash_controller();
         self.cwd = path;
         self.current = None;
         self.reset_workbench();
@@ -545,6 +558,37 @@ impl AppState {
         }
     }
 
+    /// Moves a working conversation to the background instead of stopping it, so another conversation can be
+    /// opened while this one keeps running its turn. An idle conversation is closed as before: nothing in it
+    /// needs to keep working, and switching back reads its saved history from disk.
+    fn stash_controller(&mut self) {
+        self.loading_history = false;
+        self.open_session_path = None;
+        let events = self.events.take();
+        let Some(controller) = self.controller.take() else {
+            return;
+        };
+        let Some(path) = self.current.clone() else {
+            controller.close();
+            return;
+        };
+        if !controller.busy() {
+            controller.close();
+            return;
+        }
+        let events = events.unwrap_or_else(|| controller.listen().0);
+        if let Some(old) = self.live.insert(
+            path,
+            LiveSession {
+                controller,
+                events,
+                busy: true,
+            },
+        ) {
+            old.controller.close();
+        }
+    }
+
     /// Opens a session: the controller starts the agent (transcript, config, provider) and is built on a
     /// background thread; the history and metadata arrive through `bg_rx` / `meta_rx`.
     fn open_session(&mut self, path: &Path) {
@@ -554,13 +598,9 @@ impl AppState {
         {
             return;
         }
-        if let Some(controller) = &self.controller
-            && controller.busy()
-        {
-            controller.interrupt();
-        }
+        // The conversation being left keeps running in the background; switching must not interrupt it.
+        self.stash_controller();
         self.current = Some(path.to_path_buf());
-        self.release_controller();
         self.loading_history = true;
         self.open_session_path = Some(path.to_path_buf());
         self.sync_hub();
@@ -569,35 +609,44 @@ impl AppState {
         self.message_limit = 80;
         self.busy = false;
         self.status.clear();
+        self.waiting.clear();
         self.expanded.clear();
         self.assistant_open = false;
         self.thought_open = false;
         self.tool_open = false;
+        self.event_floor = 0;
         let path = path.to_path_buf();
         let cwd = self.cwd.clone();
-        self.spawn_bg(move || match Controller::open(&path, &cwd) {
-            Ok(controller) => {
-                controller.skip_watch_history();
-                let (receiver, _) = controller.listen();
-                let (history, said) = match controller.opening_history(true) {
-                    Some(page) => (
-                        page["history"].as_array().cloned().unwrap_or_default(),
-                        page["said"].as_str().unwrap_or_default().to_string(),
-                    ),
-                    None => (
-                        controller
-                            .page_history("")
-                            .map(|(records, _, _)| records)
-                            .unwrap_or_default(),
-                        String::new(),
-                    ),
-                };
+        if let Some(live) = self.live.remove(&path) {
+            let controller = live.controller;
+            let receiver = live.events;
+            self.spawn_bg(move || {
+                let (history, said, seq) = opening_page(&controller);
                 workbench::Bg::Opened {
                     path,
                     controller,
                     receiver,
                     history,
                     said,
+                    seq,
+                    reused: true,
+                }
+            });
+            return;
+        }
+        self.spawn_bg(move || match Controller::open(&path, &cwd) {
+            Ok(controller) => {
+                controller.skip_watch_history();
+                let (receiver, _) = controller.listen();
+                let (history, said, seq) = opening_page(&controller);
+                workbench::Bg::Opened {
+                    path,
+                    controller,
+                    receiver,
+                    history,
+                    said,
+                    seq,
+                    reused: false,
                 }
             }
             Err(error) => workbench::Bg::OpenFailed(path, error.to_string()),
@@ -623,8 +672,9 @@ impl AppState {
         self.meta_fetching = true;
         self.meta_last = Some(std::time::Instant::now());
         let sender = self.meta_tx.clone();
+        let path = controller.dir.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(controller.state());
+            let _ = sender.send((path, controller.state()));
         });
     }
 
@@ -1194,6 +1244,11 @@ impl AppState {
     /// Says a turn is done: a system notification or a bell, when the person is in another window and the
     /// `notify` setting allows it. `"off"` silences both; `"bell"` only beeps; anything else notifies.
     fn notify_turn_end(&mut self) {
+        let title = self.session_title.clone();
+        self.notify_done(&title);
+    }
+
+    fn notify_done(&self, session_title: &str) {
         if self.window_active || crate::platform::notify::foreground_owned() {
             return;
         }
@@ -1209,10 +1264,10 @@ impl AppState {
             crate::platform::notify::beep();
             return;
         }
-        let title = if self.session_title.is_empty() || self.session_title == "New conversation" {
+        let title = if session_title.is_empty() || session_title == "New conversation" {
             "Freehand".to_string()
         } else {
-            self.session_title.clone()
+            session_title.to_string()
         };
         let body = self.tr("The model is done.", "模型已完成回复。");
         crate::platform::notify::notify(&title, &body);
@@ -1266,6 +1321,31 @@ impl AppState {
 
     /// Drains controller events into the message list; true when anything changed.
     fn pump(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        while let Ok((choices, error)) = self.model_rx.try_recv() {
+            self.model_fetching = false;
+            if !choices.is_empty() {
+                self.model_options = choices;
+            }
+            if let Some(error) = error {
+                self.status = format!("Models: {error}");
+            }
+            changed = true;
+        }
+        while let Ok((path, state)) = self.meta_rx.try_recv() {
+            self.meta_fetching = false;
+            if self.current.as_deref() == Some(path.as_path()) {
+                self.apply_state(&state);
+                changed = true;
+            }
+        }
+        // Background results go first: a freshly opened page sets the event cursor and message list that the
+        // events drained immediately after it must build on.
+        while let Ok(item) = self.bg_rx.try_recv() {
+            if self.apply_bg(item) {
+                changed = true;
+            }
+        }
         let mut events = Vec::new();
         if let Some(receiver) = &self.events {
             while let Ok(event) = receiver.try_recv() {
@@ -1273,7 +1353,7 @@ impl AppState {
             }
         }
         let had_events = !events.is_empty();
-        let mut changed = had_events;
+        changed |= had_events;
         // Streaming content only follows the bottom while the person was already there: scrolled up
         // to read earlier messages, the view stays put as new text arrives.
         let was_at_bottom = self.chat_near_bottom();
@@ -1282,6 +1362,17 @@ impl AppState {
         }
         if had_events && was_at_bottom && self.view == View::Chat {
             self.follow_bottom();
+        }
+        if had_events || self.meta_again {
+            self.meta_again = false;
+            self.request_meta();
+        }
+        while let Ok(message) = self.settings.rx.try_recv() {
+            self.apply_settings_msg(message, cx);
+            changed = true;
+        }
+        if self.drain_background() {
+            changed = true;
         }
         if let Some(draft) = self.restore_draft.take() {
             let current = self.composer.read(cx).text().to_string();
@@ -1295,33 +1386,6 @@ impl AppState {
             };
             self.composer
                 .update(cx, |state, cx| state.set_text(next, cx));
-        }
-        while let Ok((choices, error)) = self.model_rx.try_recv() {
-            self.model_fetching = false;
-            if !choices.is_empty() {
-                self.model_options = choices;
-            }
-            if let Some(error) = error {
-                self.status = format!("Models: {error}");
-            }
-            changed = true;
-        }
-        while let Ok(state) = self.meta_rx.try_recv() {
-            self.meta_fetching = false;
-            self.apply_state(&state);
-            changed = true;
-        }
-        if had_events || self.meta_again {
-            self.meta_again = false;
-            self.request_meta();
-        }
-        while let Ok(item) = self.bg_rx.try_recv() {
-            if self.apply_bg(item) {
-                changed = true;
-            }
-        }
-        while let Ok(message) = self.settings.rx.try_recv() {
-            self.apply_settings_msg(message, cx);
             changed = true;
         }
         if self
@@ -1341,6 +1405,108 @@ impl AppState {
             self.chat_scroll.scroll_to_bottom();
         }
         changed
+    }
+
+    /// Drains the event streams of conversations left in the background. Their turns keep running in their
+    /// controllers; this tracks only what the window shows about them: busy state for the sidebar, texts from
+    /// failed or stopped turns that go back to the composer, and the finished-turn notification.
+    fn drain_background(&mut self) -> bool {
+        let paths: Vec<PathBuf> = self.live.keys().cloned().collect();
+        let mut changed = false;
+        let mut refresh_sessions = false;
+        let mut finished: Vec<PathBuf> = Vec::new();
+        let mut done: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            let Some(live) = self.live.get_mut(&path) else {
+                continue;
+            };
+            let mut started = false;
+            let mut ended = false;
+            let mut title_changed = false;
+            while let Ok(event) = live.events.try_recv() {
+                match event["type"].as_str().unwrap_or_default() {
+                    "user" => {
+                        live.busy = true;
+                        started = true;
+                    }
+                    "turn_end" => {
+                        live.busy = false;
+                        ended = true;
+                        let status = event["status"].as_str().unwrap_or("replied");
+                        if matches!(status, "replied" | "done") {
+                            finished.push(path.clone());
+                        }
+                    }
+                    "idle" => {
+                        // The controller's work loop is over: no queued follow-up will start, so this
+                        // conversation no longer needs a live controller in the background.
+                        live.busy = false;
+                        ended = true;
+                        done.push(path.clone());
+                    }
+                    "title" => title_changed = true,
+                    "returned" | "unsent" => {
+                        let texts: Vec<String> = event["texts"]
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !texts.is_empty() {
+                            let entry = self.background_drafts.entry(path.clone()).or_default();
+                            if !entry.is_empty() {
+                                entry.push('\n');
+                            }
+                            entry.push_str(&texts.join("\n"));
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if started || ended {
+                let busy = live.busy;
+                self.set_session_busy(&path, busy);
+                refresh_sessions = true;
+                changed = true;
+            }
+            if title_changed {
+                refresh_sessions = true;
+            }
+        }
+        for path in done {
+            if let Some(live) = self.live.remove(&path) {
+                live.controller.close();
+                changed = true;
+            }
+        }
+        if refresh_sessions {
+            self.request_sessions();
+        }
+        for path in finished {
+            let title = session::info(&path)
+                .map(|info| info.title)
+                .unwrap_or_default();
+            self.notify_done(&title);
+        }
+        changed
+    }
+
+    fn set_session_busy(&mut self, path: &Path, busy: bool) {
+        for row in &mut self.sessions {
+            if row.path == path {
+                row.busy = busy;
+                if busy {
+                    row.status = "running".into();
+                } else if row.status == "running" {
+                    row.status.clear();
+                }
+            }
+        }
     }
 
     /// Asks the chat to follow the newest message on the next pump tick, instead of jumping down on every
@@ -1412,23 +1578,12 @@ impl AppState {
             // One bounded page (420 journal lines / 512 KB), not the whole session: a large session rebuilt
             // in full on every tick would keep hundreds of megabytes alive between updates. The live reply, when
             // another window is streaming it, comes with the page so reopening mid-reply shows what was written.
-            let (records, said) = match controller.opening_history(true) {
-                Some(page) => (
-                    page["history"].as_array().cloned().unwrap_or_default(),
-                    page["said"].as_str().unwrap_or_default().to_string(),
-                ),
-                None => (
-                    controller
-                        .page_history("")
-                        .map(|(records, _, _)| records)
-                        .unwrap_or_default(),
-                    String::new(),
-                ),
-            };
+            let (records, said, seq) = opening_page(&controller);
             let _ = sender.send(workbench::Bg::History {
                 path,
                 records,
                 said,
+                seq,
             });
         });
     }
@@ -1797,6 +1952,11 @@ impl AppState {
 
     fn delete_session(&mut self) {
         if let Some(controller) = &self.controller {
+            let dir = controller.dir.clone();
+            if let Some(live) = self.live.remove(&dir) {
+                live.controller.close();
+            }
+            self.background_drafts.remove(&dir);
             match session::trash(&controller.dir) {
                 Ok(_) => {
                     self.release_controller();
@@ -1833,6 +1993,14 @@ impl AppState {
 
     fn apply_event(&mut self, event: Value) {
         let kind = event["type"].as_str().unwrap_or_default();
+        if let Some(seq) = event["seq"].as_i64() {
+            // Returned follow-ups exist only as events, never in the history page, so they must still be
+            // restored even when the page was taken after them.
+            if seq <= self.event_floor && !matches!(kind, "returned" | "unsent") {
+                return;
+            }
+            self.event_floor = self.event_floor.max(seq);
+        }
         match kind {
             "user" => {
                 let text = event["text"].as_str().unwrap_or_default().to_string();
@@ -2072,6 +2240,26 @@ impl AppState {
             }
             _ => {}
         }
+    }
+}
+
+/// The newest history page paired with the reply still streaming and the controller event cursor that goes with
+/// it. Events at or below that cursor are already part of the page and must not be applied again.
+fn opening_page(controller: &Controller) -> (Vec<Value>, String, i64) {
+    match controller.opening_history(true) {
+        Some(page) => (
+            page["history"].as_array().cloned().unwrap_or_default(),
+            page["said"].as_str().unwrap_or_default().to_string(),
+            page["seq"].as_i64().unwrap_or(0),
+        ),
+        None => (
+            controller
+                .page_history("")
+                .map(|(records, _, _)| records)
+                .unwrap_or_default(),
+            String::new(),
+            0,
+        ),
     }
 }
 
