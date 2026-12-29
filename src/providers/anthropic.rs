@@ -668,6 +668,7 @@ pub fn keepalive(
     cfg: &crate::config::Config,
     token: &str,
     wire: &Value,
+    opencode_session: &str,
 ) -> Result<Value, SendError> {
     let mut body = wire.clone();
     if let Some(map) = body.as_object_mut() {
@@ -676,12 +677,13 @@ pub fn keepalive(
     }
     let base = cfg.text_or("api_base", "https://api.anthropic.com");
     let url = format!("{}/v1/messages?beta=true", base.trim_end_matches('/'));
-    let headers = vec![
+    let mut headers = vec![
         ("Content-Type".to_string(), "application/json".to_string()),
         ("Accept".into(), "application/json".into()),
         ("x-api-key".into(), token.to_string()),
         ("anthropic-version".into(), VERSION.into()),
     ];
+    super::push_opencode_session_header(&mut headers, &base, opencode_session);
     let timeout = response_timeout(cfg).min(30.0);
     let mut resp = http::post(&url, &headers, pyjson::default(&body).as_bytes(), timeout)?;
     let text = http::read_all(&mut resp)?;
@@ -727,12 +729,13 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
     wire["stream"] = json!(true);
     let base = cfg.text_or("api_base", "https://api.anthropic.com");
     let url = format!("{}/v1/messages?beta=true", base.trim_end_matches('/'));
-    let headers = vec![
+    let mut headers = vec![
         ("Content-Type".to_string(), "application/json".to_string()),
         ("Accept".into(), "application/json".into()),
         ("x-api-key".into(), token.to_string()),
         ("anthropic-version".into(), VERSION.into()),
     ];
+    super::push_opencode_session_header(&mut headers, &base, req.opencode_session);
     let started = std::time::Instant::now(); // generation time counts against the cache lifetime
     let mut resp = match http::post(
         &url,

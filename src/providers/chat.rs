@@ -970,6 +970,7 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
             crate::home::dashed_uuid(req.session_id),
         ));
     }
+    super::push_opencode_session_header(&mut headers, &api_base, req.opencode_session);
     let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
     let (out, assembled) = match post_once(&req, &url, &headers, ex) {
         Err(SendError::Status {

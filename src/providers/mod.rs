@@ -15,6 +15,7 @@ pub mod ws;
 
 use crate::config::Config;
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
 pub const IMAGE_REMOVED: &str =
     "[harness] an attached image was removed because the API rejected it as invalid image data]";
@@ -268,6 +269,49 @@ impl SendError {
     }
 }
 
+/// OpenCode's per-conversation header (`x-opencode-session`): OpenCode Go requires a stable ID on
+/// every inference request, and Console uses it for prompt caching.
+pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+const OPENCODE_BASE62: &[u8; 62] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Whether `api_base` points at OpenCode's inference gateway (`opencode.ai` or a subdomain).
+pub fn is_opencode_endpoint(api_base: &str) -> bool {
+    let host = http::host_of(api_base);
+    host == "opencode.ai" || host.ends_with(".opencode.ai")
+}
+
+/// A stable OpenCode session ID for a handfree session, in the shape OpenCode itself emits:
+/// `ses_` + 12 lowercase hex chars of the inverted 48-bit time/counter + 14 base62 chars.
+/// Derived from the handfree session's ID and creation time, so every request and every
+/// process for the same conversation sends the same ID.
+pub fn opencode_session_id(session_id: &str, started: f64) -> String {
+    let ms = (started.max(0.0) * 1000.0) as u64;
+    let current = (ms << 12).wrapping_add(1) & 0xffff_ffff_ffff;
+    let time = format!("{:012x}", !current & 0xffff_ffff_ffff);
+    let digest = Sha256::digest(format!("opencode-session:{session_id}").as_bytes());
+    let mut random = String::with_capacity(14);
+    for byte in digest.iter().take(14) {
+        random.push(OPENCODE_BASE62[(*byte % 62) as usize] as char);
+    }
+    format!("ses_{time}{random}")
+}
+
+/// Adds `x-opencode-session` when the request goes to OpenCode; other services never see it.
+pub fn push_opencode_session_header(
+    headers: &mut Vec<(String, String)>,
+    api_base: &str,
+    opencode_session: &str,
+) {
+    if is_opencode_endpoint(api_base) && !opencode_session.is_empty() {
+        headers.push((
+            OPENCODE_SESSION_HEADER.to_string(),
+            opencode_session.to_string(),
+        ));
+    }
+}
+
 /// What a provider needs from the session to send one request, and where it reports back.
 pub struct Request<'a> {
     pub cfg: &'a Config,
@@ -275,6 +319,9 @@ pub struct Request<'a> {
     pub items: &'a [Value],
     pub tools: &'a Value,
     pub session_id: &'a str,
+    /// Stable OpenCode session ID (`opencode_session_id`): sent to OpenCode endpoints as
+    /// `x-opencode-session`.
+    pub opencode_session: &'a str,
     /// Message counts of the last requests (Claude prompt-cache breakpoints).
     pub request_ends: &'a mut Vec<usize>,
     /// The service rejected `stream_options` (Chat Completions): leave it out for the rest of the session.
@@ -481,6 +528,55 @@ mod tests {
             vec![json!({"role": "user", "content": [{"type": "input_image", "image_url": "x"}]})];
         assert_eq!(ProviderKind::Responses.strip_images(&mut items), 1);
         assert_eq!(items[0]["content"][0]["text"], IMAGE_REMOVED);
+    }
+
+    #[test]
+    fn opencode_session_ids_have_opencodes_shape_and_are_stable() {
+        let session = "0123456789abcdef0123456789abcdef";
+        let started = 1_798_000_000.25;
+        let id = opencode_session_id(session, started);
+        assert_eq!(id, opencode_session_id(session, started));
+        assert_ne!(id, opencode_session_id("different", started));
+        assert_ne!(id, opencode_session_id(session, started + 1.0));
+        assert_eq!(id.len(), 30);
+        assert!(id.starts_with("ses_"));
+        let body = &id[4..];
+        assert!(
+            body[..12]
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        );
+        assert!(body[12..].chars().all(|c| c.is_ascii_alphanumeric()));
+        let ms = (started * 1000.0) as u64;
+        let current = ((ms << 12) | 1) & 0xffff_ffff_ffff;
+        assert_eq!(&body[..12], format!("{:012x}", !current & 0xffff_ffff_ffff));
+    }
+
+    #[test]
+    fn opencode_session_header_goes_only_to_opencode() {
+        for base in [
+            "https://opencode.ai/inference/go/openai/v1",
+            "https://opencode.ai/zen/go/v1",
+            "https://api.opencode.ai/v1",
+        ] {
+            assert!(is_opencode_endpoint(base), "{base}");
+            let mut headers = Vec::new();
+            push_opencode_session_header(&mut headers, base, "ses_test");
+            assert_eq!(
+                headers,
+                vec![("x-opencode-session".to_string(), "ses_test".to_string())]
+            );
+        }
+        for base in [
+            "https://notopencode.ai/v1",
+            "https://api.openai.com/v1",
+            "http://127.0.0.1:11434/v1",
+        ] {
+            assert!(!is_opencode_endpoint(base), "{base}");
+            let mut headers = Vec::new();
+            push_opencode_session_header(&mut headers, base, "ses_test");
+            assert!(headers.is_empty());
+        }
     }
 
     #[test]

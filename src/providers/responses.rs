@@ -309,10 +309,9 @@ pub fn request_parts(req: &Request, chatgpt: bool) -> (String, Vec<(String, Stri
             crate::home::dashed_uuid(req.session_id),
         ));
     }
-    let url = format!(
-        "{}/responses",
-        cfg.text_or("api_base", "").trim_end_matches('/')
-    );
+    let base = cfg.text_or("api_base", "");
+    super::push_opencode_session_header(&mut headers, &base, req.opencode_session);
+    let url = format!("{}/responses", base.trim_end_matches('/'));
     (url, headers, body)
 }
 
@@ -600,6 +599,34 @@ mod tests {
         fn cancelled(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn opencode_responses_requests_carry_the_opencode_session_header() {
+        let mut cfg = Config::defaults();
+        cfg.set(
+            "api_base",
+            json!("https://opencode.ai/inference/go/openai/v1"),
+        );
+        let tools = json!([]);
+        let items = vec![json!({"type": "message", "role": "user", "content": []})];
+        let mut request_ends = Vec::new();
+        let mut no_stream_options = false;
+        let req = Request {
+            cfg: &cfg,
+            prompt: "p",
+            items: &items,
+            tools: &tools,
+            session_id: "0123456789abcdef0123456789abcdef",
+            opencode_session: "ses_stable",
+            request_ends: &mut request_ends,
+            no_stream_options: &mut no_stream_options,
+            token: None,
+            chatgpt: false,
+            keepalive: false,
+        };
+        let (_, headers, _) = request_parts(&req, false);
+        assert!(headers.contains(&("x-opencode-session".to_string(), "ses_stable".to_string())));
     }
 
     #[test]

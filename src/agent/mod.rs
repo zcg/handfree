@@ -1181,6 +1181,8 @@ impl Agent {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let session_started = self.meta.get("t0").and_then(number).unwrap_or_else(now);
+        let opencode_session = providers::opencode_session_id(&session_id, session_started);
         let result = match self.summary_request.as_mut() {
             Some(s) => {
                 let keepalive = truthy(s.cfg.get("cache_keepalive_s")) && !self.keepalive_off;
@@ -1190,6 +1192,7 @@ impl Agent {
                     items: &s.items,
                     tools: &json!([]),
                     session_id: &session_id,
+                    opencode_session: &opencode_session,
                     request_ends: &mut s.request_ends,
                     no_stream_options: &mut self.no_stream_options,
                     token,
@@ -1198,7 +1201,7 @@ impl Agent {
                 };
                 providers::send(self.provider, req, &mut self.wire)
             }
-            None => self.send_main(token, chatgpt, &tools, &session_id),
+            None => self.send_main(token, chatgpt, &tools, &session_id, &opencode_session),
         };
         let latency = pyjson::round(now() - t1, 3);
         match result {
@@ -1262,6 +1265,7 @@ impl Agent {
         chatgpt: bool,
         tools: &Value,
         session_id: &str,
+        opencode_session: &str,
     ) -> Result<Value, SendError> {
         if self.can_steer() {
             let keepalive = truthy(self.cfg.get("cache_keepalive_s")) && !self.keepalive_off;
@@ -1272,6 +1276,7 @@ impl Agent {
                     items: &self.items,
                     tools,
                     session_id,
+                    opencode_session,
                     request_ends: &mut self.request_ends,
                     no_stream_options: &mut self.no_stream_options,
                     token,
@@ -1300,6 +1305,7 @@ impl Agent {
             items: &self.items,
             tools,
             session_id,
+            opencode_session,
             request_ends: &mut self.request_ends,
             no_stream_options: &mut self.no_stream_options,
             token,
@@ -2715,10 +2721,23 @@ impl Agent {
             }
         };
         let cfg = self.cfg.clone();
+        let session_id = self
+            .meta
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let session_started = self.meta.get("t0").and_then(number).unwrap_or_else(now);
+        let opencode_session = providers::opencode_session_id(&session_id, session_started);
         let (tx, rx) = std::sync::mpsc::channel();
         self.wire.cache_t0 = Some(Instant::now());
         std::thread::spawn(move || {
-            let _ = tx.send(providers::anthropic::keepalive(&cfg, &token, &wire));
+            let _ = tx.send(providers::anthropic::keepalive(
+                &cfg,
+                &token,
+                &wire,
+                &opencode_session,
+            ));
         });
         Some(RefreshFlight { rx })
     }
