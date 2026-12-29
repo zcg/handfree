@@ -992,10 +992,12 @@ pub fn save_session_setting(
     {
         return Ok(());
     }
-    if config.get("gateway") != data.get("gateway") {
+    let gateway = config.get("gateway").filter(|v| truthy(v));
+    let active_gateway = data.get("gateway").filter(|v| truthy(v));
+    if gateway != active_gateway {
         return Ok(());
     }
-    if !config.get("gateway").is_some_and(truthy) {
+    if gateway.is_none() {
         let same = match (
             crate::connections::identity(config),
             crate::connections::identity(&data),
@@ -1147,5 +1149,49 @@ mod tests {
         assert!(t.ends_with("word…"));
         assert!(t.chars().count() <= 80);
         assert_eq!(clip_title("short", 80), "short");
+    }
+
+    #[test]
+    fn a_model_choice_is_saved_when_settings_have_no_gateway_key() {
+        let _home = crate::settings::test_home::scratch_home("model-default-no-gateway");
+        let settings = json!({
+            "active_connection": "conn1",
+            "connections": {
+                "conn1": {
+                    "name": "Test",
+                    "config": {
+                        "provider": "openai-chat",
+                        "model": "old-model",
+                        "api_base": "https://example.test/v1",
+                        "api_key_env": "TEST_KEY"
+                    }
+                }
+            },
+            "provider": "openai-chat",
+            "model": "old-model",
+            "api_base": "https://example.test/v1",
+            "api_key_env": "TEST_KEY"
+        });
+        settings::write_settings(settings.as_object().unwrap()).unwrap();
+        let session_config = json!({
+            "provider": "openai-chat",
+            "model": "old-model",
+            "api_base": "https://example.test/v1",
+            "api_key_env": "TEST_KEY",
+            "connection_id": "conn1",
+            "gateway": null
+        });
+        save_session_setting(
+            session_config.as_object().unwrap(),
+            "model",
+            json!("new-model"),
+        )
+        .unwrap();
+        let saved = settings::read_settings().unwrap();
+        assert_eq!(saved["model"], json!("new-model"));
+        assert_eq!(
+            saved["connections"]["conn1"]["config"]["model"],
+            json!("new-model")
+        );
     }
 }

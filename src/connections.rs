@@ -614,10 +614,12 @@ pub fn saved_models(cfg: &Map<String, Value>) -> Option<Vec<String>> {
         return None;
     }
     let config = profile.get("config")?.as_object()?;
-    if cfg.get("gateway") != config.get("gateway") {
+    let gateway = cfg.get("gateway").filter(|v| truthy(v));
+    let profile_gateway = config.get("gateway").filter(|v| truthy(v));
+    if gateway != profile_gateway {
         return None;
     }
-    if !cfg.get("gateway").is_some_and(truthy) && identity(cfg).ok()? != identity(config).ok()? {
+    if gateway.is_none() && identity(cfg).ok()? != identity(config).ok()? {
         return None;
     }
     Some(
@@ -1002,4 +1004,41 @@ pub fn mutate(request: &Map<String, Value>) -> Result<Mutation, WorkbenchError> 
         id: cid.unwrap_or_default(),
         check_required,
     })
+}
+
+#[cfg(test)]
+mod saved_models_tests {
+    use super::*;
+    use crate::settings::test_home::scratch_home;
+
+    #[test]
+    fn saved_models_accept_a_missing_gateway_key() {
+        let _home = scratch_home("saved-models-no-gateway");
+        let settings = json!({
+            "active_connection": "conn1",
+            "connections": {
+                "conn1": {
+                    "name": "Test",
+                    "config": {
+                        "provider": "openai-chat",
+                        "api_base": "https://example.test/v1",
+                        "api_key_env": "TEST_KEY"
+                    },
+                    "models": ["model-a", "model-b"]
+                }
+            }
+        });
+        settings::write_settings(settings.as_object().unwrap()).unwrap();
+        let cfg = json!({
+            "provider": "openai-chat",
+            "api_base": "https://example.test/v1",
+            "api_key_env": "TEST_KEY",
+            "connection_id": "conn1",
+            "gateway": null
+        });
+        assert_eq!(
+            saved_models(cfg.as_object().unwrap()),
+            Some(vec!["model-a".to_string(), "model-b".to_string()])
+        );
+    }
 }
