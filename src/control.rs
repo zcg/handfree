@@ -708,13 +708,20 @@ pub fn model_efforts(cfg: &Config, model: Option<&str>) -> Vec<String> {
         crate::modelmetadata::clean_efforts(cache.get("efforts").unwrap_or(&Value::Null)),
         crate::modelmetadata::bundled_efforts().clone(),
     ];
-    match crate::modelmetadata::efforts(&tables, cfg.get("api_base"), &name) {
-        Some(found) => found,
-        None => crate::modelmetadata::DEFAULT_EFFORTS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+    let mut levels: Vec<String> =
+        match crate::modelmetadata::efforts(&tables, cfg.get("api_base"), &name) {
+            Some(found) => found,
+            None => crate::modelmetadata::DEFAULT_EFFORTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
+    let mut probe = cfg.clone();
+    probe.set("model", json!(name));
+    if crate::agent::supports_persistent(&probe) && !levels.iter().any(|e| e == "persistent") {
+        levels.push("persistent".into());
     }
+    levels
 }
 
 /// What a model switch changes besides the model: only explicitly configured per-model options override the
@@ -775,11 +782,18 @@ fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value>
         }
     }
     let cfg = Config(config.clone());
-    let effort = changed
+    let effort_value = changed
         .get("reasoning_effort")
         .cloned()
         .or_else(|| config.get("reasoning_effort").cloned())
         .unwrap_or_else(|| json!("high"));
+    if effort_value.as_str() == Some("persistent")
+        && config.get("model").and_then(Value::as_str) == Some(model)
+    {
+        // Reopening the same configuration must not silently downgrade Persistent.
+        return changed;
+    }
+    let effort = effort_value;
     let fitted = fit_effort(
         effort.as_str().unwrap_or("high"),
         &model_efforts(&cfg, Some(model)),
@@ -796,12 +810,18 @@ fn fit_effort(effort: &str, efforts: &[String]) -> String {
         return effort.to_string();
     }
     let at = LEVELS.iter().position(|l| *l == effort).unwrap_or(3);
-    let choices: Vec<&String> = efforts.iter().filter(|e| e.as_str() != "none").collect();
-    let choices = if choices.is_empty() {
-        efforts.iter().collect::<Vec<_>>()
-    } else {
-        choices
-    };
+    // A long-running mode is never a nearby level of fixed effort.
+    let choices: Vec<&String> = efforts
+        .iter()
+        .filter(|e| !matches!(e.as_str(), "none" | "persistent"))
+        .collect();
+    if choices.is_empty() {
+        return if efforts.iter().any(|e| e == "none") {
+            "none".to_string()
+        } else {
+            effort.to_string()
+        };
+    }
     let rank = |e: &str| LEVELS.iter().position(|l| *l == e).unwrap_or(0);
     choices
         .into_iter()
@@ -922,6 +942,8 @@ pub struct Controller {
     agent: AgentCell,
     /// Messages typed while a turn runs, shared with the agent (which may steer the running response).
     inbox: std::sync::Arc<Mutex<crate::agent::Inbox>>,
+    /// Questions the model asks the person (`request_user_input`).
+    questions: std::sync::Arc<crate::questions::Questions>,
     /// The next-question suggestion: one paid request per completed turn, cached.
     suggestions: crate::suggestions::Suggestions,
     inner: Mutex<Inner>,
@@ -1113,7 +1135,17 @@ impl Controller {
         None
     }
 
+    #[allow(dead_code)]
     pub fn open(session_dir: &Path, cwd: &Path) -> Result<Arc<Controller>> {
+        Self::open_with_questions(session_dir, cwd, false)
+    }
+
+    /// Open a session controller; `user_input` installs the interactive `request_user_input` tool.
+    pub fn open_with_questions(
+        session_dir: &Path,
+        cwd: &Path,
+        user_input: bool,
+    ) -> Result<Arc<Controller>> {
         let mut agent = Agent::open(session_dir).map_err(|e| {
             ControlError::detailed("The session could not be opened.", e.to_string())
         })?;
@@ -1121,6 +1153,35 @@ impl Controller {
         let resumed = agent.start().map_err(ControlError::new)?;
         let fresh = !resumed || agent.items.is_empty();
         agent.hooks = Some(SessionHooks::attach(session_dir, cwd));
+        let inbox = std::sync::Arc::new(Mutex::new(crate::agent::Inbox::new()));
+        let weak: std::sync::Arc<std::sync::OnceLock<std::sync::Weak<Controller>>> =
+            std::sync::Arc::new(std::sync::OnceLock::new());
+        let changed = {
+            let weak = std::sync::Arc::clone(&weak);
+            Some(std::sync::Arc::new(move || {
+                if let Some(c) = weak.get().and_then(|w| w.upgrade()) {
+                    let questions = c.questions.snapshot();
+                    c.emit(json!({"type": "questions_changed", "questions": questions}));
+                }
+            }) as crate::questions::Changed)
+        };
+        let send = if user_input {
+            let inbox = std::sync::Arc::clone(&inbox);
+            Some(std::sync::Arc::new(move |text: String| {
+                inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_quiet(text);
+                Ok(())
+            }) as crate::questions::SendText)
+        } else {
+            None
+        };
+        let questions = crate::questions::Questions::new(changed, send);
+        if user_input {
+            agent.user_input = Some(std::sync::Arc::clone(&questions));
+            agent.load_prompt();
+        }
         // The folder the commands run in, which is what the snapshots are of.
         let workdir = agent
             .cfg
@@ -1135,7 +1196,8 @@ impl Controller {
                 crate::snapshots::Snapshots::new(session_dir, &workdir),
             ))),
             agent: AgentCell(Mutex::new(agent)),
-            inbox: std::sync::Arc::new(Mutex::new(crate::agent::Inbox::new())),
+            inbox,
+            questions,
             suggestions: crate::suggestions::Suggestions::new(
                 session_dir.join(".state").join("suggestion.json"),
             ),
@@ -1185,6 +1247,7 @@ impl Controller {
         // The watcher holds a weak reference: while any interface (or a turn) keeps the controller, the
         // thread follows the session; once the last strong reference goes, it stops by itself instead of
         // keeping the parsed transcript and agent state alive for the rest of the process.
+        let _ = weak.set(Arc::downgrade(&controller));
         let watcher = Arc::downgrade(&controller);
         std::thread::spawn(move || watch(watcher));
         Ok(controller)
@@ -1406,6 +1469,7 @@ impl Controller {
             "compaction": cfg.get("compaction"),
             "progress_updates": cfg.get("progress_updates") == &Value::Bool(true),
             "next_question": cfg.get("next_question") == &Value::Bool(true),
+            "request_user_input": cfg.flag("request_user_input", true),
             "suggestion_turn": state.suggestion_turn.clone().map(Value::String).unwrap_or(Value::Null),
             "provider": cfg.text_or("provider", "openai-responses"),
             "models_scope": models_scope(&cfg),
@@ -1423,7 +1487,21 @@ impl Controller {
             "items": items,
             "undo_off": undo_off,
             "queued": state.queued, "queued_messages": state.waiting, "pending": state.pending,
+            "questions": self.questions.snapshot(),
         })
+    }
+
+    pub fn answer_questions(
+        &self,
+        request_id: &str,
+        answers: Option<Vec<String>>,
+    ) -> Result<Value> {
+        if lock(&self.inner).state.stopping {
+            return Err(ControlError::new("This turn is stopping."));
+        }
+        self.questions
+            .answer(request_id, answers)
+            .map_err(ControlError::new)
     }
 
     fn account(&self, cfg: &Config, auth_kind: &str) -> String {
@@ -1593,6 +1671,19 @@ impl Controller {
                     stop.1.notify_all();
                 }
                 let result = data["result"].as_str().map(str::to_string).unwrap_or_else(|| export::pystr(&data["result"]));
+                if data["name"] == "request_user_input" {
+                    let (label, detail) = crate::questions::receipt(&result);
+                    let output = if detail.is_empty() { label } else { format!("{label} · {detail}") };
+                    let answers: Vec<Value> = crate::questions::answered(&result)
+                        .into_iter()
+                        .map(|(q, a)| json!({"question": q, "answer": a}))
+                        .collect();
+                    self.emit(json!({
+                        "type": "tool_end", "name": data["name"], "output": output, "ok": true, "status": "",
+                        "answers": answers, "request": crate::questions::pending_id(&result),
+                    }));
+                    return;
+                }
                 let (output, ok, status) = if data["name"] == "bash" { bash_parts(&result) } else { (result, true, String::new()) };
                 self.emit(json!({"type": "tool_end", "name": data["name"], "output": clip(&output, OUTPUT_MAX), "ok": ok, "status": status}));
             }
@@ -2074,6 +2165,8 @@ impl Controller {
                 break;
             }
         }
+        self.questions.finish_turn(true);
+        self.questions.clear();
         if let Some(stop) = lock(&self.tail_stop).take() {
             *lock(&stop.0) = true;
             stop.1.notify_all();
@@ -2854,7 +2947,7 @@ impl Controller {
             if let Some(cut) = cut {
                 {
                     let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
-                    agent.items.truncate(cut);
+                    agent.cut_items(cut);
                     agent.save_transcript(true);
                     agent.journal("rewind", json!({"users": n}));
                     agent.save_meta();
@@ -2951,10 +3044,7 @@ impl Controller {
             }
         }
         let _ = fs::create_dir_all(new.join("log"));
-        let journal = self.dir.join("log").join("journal.jsonl");
-        if journal.exists() {
-            let _ = fs::copy(&journal, new.join("log").join("journal.jsonl"));
-        }
+        session::copy_journal(&self.dir, &new);
         if (n + 1) < shown.len() as i64 {
             // What came after, taken back as a rewind takes it back.
             let turn = self
@@ -3155,7 +3245,10 @@ impl Controller {
                 }));
             }
         }
-        if matches!(key, "progress_updates" | "next_question") {
+        if matches!(
+            key,
+            "progress_updates" | "next_question" | "request_user_input"
+        ) {
             if !value.is_boolean() {
                 return Err(ControlError::new(format!("{key} must be true or false.")));
             }
@@ -3218,7 +3311,7 @@ impl Controller {
             if key == "model" {
                 agent.announce_model_change(&previous);
                 agent.load_prompt();
-            } else if key == "progress_updates" {
+            } else if matches!(key, "progress_updates" | "request_user_input") {
                 agent.load_prompt();
             }
             self.remember_view(&agent);

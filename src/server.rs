@@ -55,7 +55,7 @@ macro_rules! page {
     };
 }
 
-const PAGE_FILES: [(&str, &str, &[u8]); 24] = [
+const PAGE_FILES: [(&str, &str, &[u8]); 38] = [
     page!("index.html", "html"),
     page!("auth.js", "js"),
     page!("app.js", "js"),
@@ -64,6 +64,20 @@ const PAGE_FILES: [(&str, &str, &[u8]); 24] = [
     page!("file-icons.css", "css"),
     page!("file-icons.js", "js"),
     page!("i18n.js", "js"),
+    page!("locale-de.js", "js"),
+    page!("locale-es.js", "js"),
+    page!("locale-fr.js", "js"),
+    page!("locale-id.js", "js"),
+    page!("locale-it.js", "js"),
+    page!("locale-ja.js", "js"),
+    page!("locale-ko.js", "js"),
+    page!("locale-pl.js", "js"),
+    page!("locale-pt-BR.js", "js"),
+    page!("locale-ru.js", "js"),
+    page!("locale-tr.js", "js"),
+    page!("locale-uk.js", "js"),
+    page!("locale-vi.js", "js"),
+    page!("locale-zh-TW.js", "js"),
     page!("logo-on-dark.svg", "svg"),
     page!("logo-on-light.svg", "svg"),
     page!("md.js", "js"),
@@ -163,7 +177,9 @@ fn setting_choices(key: &str) -> Option<Vec<Value>> {
         "show_thinking" => &[Value::Null, json!("titles"), json!("full"), json!("off")],
         "web_theme" => &[Value::Null, json!("system"), json!("light"), json!("dark")],
         "notify" => &[Value::Null, json!("bell"), json!("system"), json!("off")],
-        "progress_updates" | "next_question" => &[Value::Null, json!(false), json!(true)],
+        "progress_updates" | "next_question" | "request_user_input" => {
+            &[Value::Null, json!(false), json!(true)]
+        }
         _ => return None,
     };
     Some(choices.to_vec())
@@ -933,7 +949,7 @@ impl Hub {
             .and_then(|s| s.cwd().map(PathBuf::from))
             .unwrap_or_else(|| self.cwd.clone());
         // The map is not held while a session is opened: that reads its files and starts its watcher.
-        let controller = Controller::open(&d, &cwd)?;
+        let controller = Controller::open_with_questions(&d, &cwd, true)?;
         let mut controllers = lock(self.controllers());
         // Another request may have opened it in the meantime: one controller per session.
         if let Some(found) = controllers.get(sid) {
@@ -1436,7 +1452,7 @@ impl Hub {
             .cwd()
             .map(PathBuf::from)
             .unwrap_or_else(|| self.cwd.clone());
-        let controller = Controller::open(&d, &cwd)?;
+        let controller = Controller::open_with_questions(&d, &cwd, true)?;
         lock(self.controllers()).insert(
             d.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -1718,13 +1734,14 @@ impl Hub {
     }
 }
 
-fn setting_keys() -> [&'static str; 5] {
+fn setting_keys() -> [&'static str; 6] {
     [
         "show_thinking",
         "web_theme",
         "notify",
         "progress_updates",
         "next_question",
+        "request_user_input",
     ]
 }
 
@@ -2858,8 +2875,10 @@ impl Server {
                 let allowed = setting_choices(&key).is_some_and(|c| {
                     c.iter().any(|v| {
                         v == &value
-                            && !(matches!(key.as_str(), "progress_updates" | "next_question")
-                                && !value.is_null()
+                            && !(matches!(
+                                key.as_str(),
+                                "progress_updates" | "next_question" | "request_user_input"
+                            ) && !value.is_null()
                                 && !value.is_boolean())
                     })
                 });
@@ -3136,6 +3155,35 @@ impl Server {
                     }
                     "interrupt" => {
                         c.interrupt();
+                        Ok(json!({"ok": true}))
+                    }
+                    "answer" => {
+                        if !data.as_object().is_some_and(|m| m.contains_key("answers")) {
+                            return Err(ApiError::new(
+                                400,
+                                "An answer or explicit skip is required.",
+                            ));
+                        }
+                        let id = data
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let answers = match data.get("answers") {
+                            Some(Value::Null) | None => None,
+                            Some(Value::Array(list)) => {
+                                let mut out = Vec::new();
+                                for item in list {
+                                    let Some(text) = item.as_str() else {
+                                        return Err(ApiError::new(400, "Answers must be strings."));
+                                    };
+                                    out.push(text.to_string());
+                                }
+                                Some(out)
+                            }
+                            _ => return Err(ApiError::new(400, "Answers must be strings.")),
+                        };
+                        c.answer_questions(&id, answers).map_err(ApiError::from)?;
                         Ok(json!({"ok": true}))
                     }
                     "unqueue" => {
