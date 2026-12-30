@@ -308,7 +308,7 @@ fn run_headless(
                 eprintln!("{problem}");
                 return (2, String::new());
             }
-            agent.cfg.update(overrides);
+            settings::apply_run_overrides(&mut agent.cfg, overrides);
             if let Some(problem) = settings::credentials_problem(&agent.cfg) {
                 eprintln!("{problem}");
                 if as_json {

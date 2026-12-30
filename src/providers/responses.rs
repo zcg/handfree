@@ -9,6 +9,7 @@ use super::{
 };
 use crate::config::Config;
 use crate::config::truthy;
+use crate::providers::ProviderKind;
 use crate::pyjson;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -39,12 +40,16 @@ pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
             }
             Some("message") if it["role"] == "user" => kept.push(it.clone()),
             Some("message") => {
-                kept.push(json!({
+                let mut msg = json!({
                     "type": "message",
                     "role": it.get("role").cloned().unwrap_or_else(|| json!("assistant")),
                     "id": it["id"],
                     "content": it.get("content").cloned().unwrap_or_else(|| json!([])),
-                }));
+                });
+                if let Some(phase) = it["phase"].as_str().filter(|phase| !phase.is_empty()) {
+                    msg["phase"] = json!(phase);
+                }
+                kept.push(msg);
                 text.push_str(&text_of(&it["content"]));
             }
             Some("function_call") => {
@@ -72,6 +77,36 @@ pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
         calls,
         text,
     }
+}
+
+/// Drop reasoning items the API already removed from the request (prefix or organization mismatch).
+pub fn prune_transformations(
+    items: &mut Vec<Value>,
+    entries: &[Value],
+    keep_ids: Option<&HashSet<String>>,
+) -> usize {
+    let mut removed_ids: HashSet<String> = entries
+        .iter()
+        .filter(|e| {
+            e["type"] == "reasoning"
+                && e["action"] == "removed"
+                && e["id"].as_str().is_some_and(|id| !id.is_empty())
+        })
+        .filter_map(|e| e["id"].as_str().map(str::to_string))
+        .collect();
+    if let Some(keep) = keep_ids {
+        for id in keep {
+            removed_ids.remove(id);
+        }
+    }
+    if removed_ids.is_empty() {
+        return 0;
+    }
+    let before = items.len();
+    items.retain(|it| {
+        !(it["type"] == "reasoning" && it["id"].as_str().is_some_and(|id| removed_ids.contains(id)))
+    });
+    before - items.len()
 }
 
 pub fn open_calls(items: &[Value]) -> Vec<Value> {
@@ -125,10 +160,22 @@ pub fn pair_calls(items: &mut Vec<Value>, text: &str) -> usize {
 /// What of the transcript can go out. With store=false a reasoning item verifies only by its encrypted content, so
 /// one without it would fail every later request; it stays in the transcript. Output items go back without their
 /// IDs: nothing refers to them, and an upstream that pools connections rejects an ID minted on another connection.
-fn sendable(items: &[Value]) -> Vec<Value> {
+fn sendable(items: &[Value], persistent: bool) -> Vec<Value> {
+    const TIMING: [&str; 4] = [
+        "reasoning_deadline",
+        "current_time_reminder",
+        "clock_call",
+        "clock_call_output",
+    ];
     items
         .iter()
         .filter(|it| !(it["type"] == "reasoning" && !truthy(&it["encrypted_content"])))
+        .filter(|it| {
+            persistent
+                || !it["type"]
+                    .as_str()
+                    .is_some_and(|kind| TIMING.contains(&kind))
+        })
         .map(|it| {
             let mut it = it.clone();
             if matches!(
@@ -146,10 +193,36 @@ fn sendable(items: &[Value]) -> Vec<Value> {
 pub fn body(req: &Request, plan: bool) -> Value {
     let cfg = req.cfg;
     let effort = cfg.text_or("reasoning_effort", "medium");
+    let persistent = effort == "persistent";
+    let model = deployment(&cfg.model(), cfg.get("accounts"));
+    let compacting = req.tools.as_array().is_some_and(Vec::is_empty);
+    let mut items = sendable(req.items, persistent);
+    let mut instructions = req.prompt.to_string();
+    // Astra renders top-level instructions after the last cacheable message. Keep the prefix off the transcript.
+    if model == "gpt-6.3-astra"
+        && !req.prompt.is_empty()
+        && !truthy(cfg.get("gateway"))
+        && cfg
+            .text_or("api_base", ProviderKind::Responses.api_base())
+            .trim_end_matches('/')
+            == ProviderKind::Responses.api_base()
+        && !persistent
+        && !compacting
+    {
+        items.insert(
+            0,
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": req.prompt}],
+            }),
+        );
+        instructions = String::new();
+    }
     let mut body = json!({
-        "model": deployment(&cfg.model(), cfg.get("accounts")),
-        "instructions": req.prompt,
-        "input": sendable(req.items),
+        "model": model,
+        "instructions": instructions,
+        "input": items,
         "tools": req.tools,
         "parallel_tool_calls": cfg.flag("parallel_tool_calls", true),
         "reasoning": {"effort": effort},
@@ -157,7 +230,20 @@ pub fn body(req: &Request, plan: bool) -> Value {
         "include": ["reasoning.encrypted_content"],
         "stream": cfg.flag("stream", true) || plan,
     });
-    if cfg.is_set("reasoning_summary") {
+    if persistent {
+        // A separate summary request must not start its own clock. The task replays its original cutoff.
+        if compacting {
+            if let Some(obj) = body.as_object_mut() {
+                obj.shift_remove("reasoning");
+            }
+        } else {
+            body["reasoning"] = json!({"experimental": {"persistent": {"deadline": "24h"}}});
+            if let Some(list) = body["tools"].as_array_mut() {
+                list.push(json!({"type": "clock"}));
+            }
+        }
+    }
+    if cfg.is_set("reasoning_summary") && body.get("reasoning").is_some_and(Value::is_object) {
         body["reasoning"]["summary"] = cfg.get("reasoning_summary").clone();
     }
     if cfg.flag("prompt_cache_key", true) {

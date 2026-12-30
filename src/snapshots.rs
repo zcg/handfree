@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -25,7 +25,18 @@ pub const TIMEOUT_S: u64 = 30;
 /// Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
 /// into every session cost seconds before the first model call and hundreds of megabytes per session), and what
 /// can be made again. A file once left out stays out for the session, so undo never mistakes it for a new file.
-pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Total bytes one turn's changes may add to a snapshot store before the turn is refused without saving a
+/// partial checkpoint.
+pub const MAX_TURN_BYTES: u64 = 100 * 1024 * 1024;
+/// Free disk space a store should keep before it snapshots; maintenance only runs above this plus one turn.
+pub const MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
+/// Most checkpoints one session keeps in its own list; older ones are dropped from undo history.
+pub const MAX_CHECKPOINTS: usize = 100;
+/// Days after the last recorded boundary before a session's checkpoint list is considered idle and empty.
+pub const RETENTION_DAYS: i64 = 30;
+/// Partial downloads are never staged; Git would otherwise reopen a growing file after the size check.
+pub const DOWNLOAD_SUFFIXES: [&str; 3] = [".part", ".crdownload", ".download"];
 pub const ALWAYS_LEFT_OUT: [&str; 10] = [
     "node_modules/",
     ".venv/",
@@ -147,6 +158,114 @@ pub struct Entry {
 
 /// A checkpoint taken back: the checkpoint itself, and the files it changed as (path, text).
 type Undo = Option<(Entry, Vec<(String, String)>)>;
+
+/// Idle time starts at the last recorded boundary, not at session creation or an undo.
+pub fn retained(entries: Vec<Entry>) -> Vec<Entry> {
+    if entries.is_empty() {
+        return entries;
+    }
+    let last = entries
+        .iter()
+        .map(|e| e.end_time.or(Some(e.time)).unwrap_or(0.0))
+        .fold(0.0_f64, f64::max);
+    if last > 0.0 && last < home::now() - RETENTION_DAYS as f64 * 86400.0 {
+        return Vec::new();
+    }
+    let skip = entries.len().saturating_sub(MAX_CHECKPOINTS);
+    entries.into_iter().skip(skip).collect()
+}
+
+/// At most one snapshot maintenance sweep a day per home, in the background: remove stale temporary files and
+/// compact stores that have not been touched for a day. Never runs in a project repository.
+pub fn schedule_gc(git_dir: &Path) {
+    let Some(root) = git_dir.parent() else {
+        return;
+    };
+    if root.file_name().and_then(|n| n.to_str()) != Some("snapshots") {
+        return;
+    }
+    let marker = root.join(".last-maintenance");
+    if home::mtime(&marker).is_some_and(|t| t > home::now() - 86400.0) {
+        return;
+    }
+    if fs::write(&marker, b"").is_err() {
+        return;
+    }
+    let root = root.to_path_buf();
+    std::thread::spawn(move || {
+        let cutoff = home::now() - 86400.0;
+        let Ok(entries) = fs::read_dir(&root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let repo = entry.path();
+            if !repo.is_dir() {
+                continue;
+            }
+            let created = repo.join("workdir");
+            if !created.is_file() || home::mtime(&created).is_none_or(|t| t > cutoff) {
+                // Still clean stale snapshot index temporaries in an active session's store.
+                if let Ok(items) = fs::read_dir(&repo) {
+                    for item in items.flatten() {
+                        let p = item.path();
+                        if p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with('.') && n.ends_with(".tmp"))
+                            && home::mtime(&p).is_some_and(|t| t < cutoff)
+                        {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+                continue;
+            }
+            if crate::platform::which("git").is_some() && repo.join("HEAD").exists() {
+                let _ = Command::new("git")
+                    .arg(format!("--git-dir={}", repo.display()))
+                    .args(["gc", "--auto", "--quiet"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    });
+}
+
+/// Free space on the file system holding `path`, when the platform can report it.
+fn free_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        return Some(st.f_bavail as u64 * st.f_frsize as u64);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free = 0u64;
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        return (ok != 0).then_some(free);
+    }
+    #[allow(unreachable_code)]
+    None
+}
 
 /// The folder's snapshot repository, shared by every session that works in it.
 pub fn store_for(workdir: &Path) -> PathBuf {
@@ -379,7 +498,7 @@ impl Snapshots {
         let Some(Value::Array(items)) = home::read_json(&self.index) else {
             return Vec::new();
         };
-        items
+        let parsed: Vec<Entry> = items
             .iter()
             .filter_map(|item| {
                 let commit = item.get("commit")?.as_str()?.to_string();
@@ -400,11 +519,13 @@ impl Snapshots {
                     end_time: item.get("end_time").and_then(Value::as_f64),
                 })
             })
-            .collect()
+            .collect();
+        retained(parsed)
     }
 
     fn save(&self, entries: &[Value]) -> Result<(), SnapshotError> {
-        let text = format!("{}\n", pyjson::indented(&Value::Array(entries.to_vec())));
+        let keep = &entries[entries.len().saturating_sub(MAX_CHECKPOINTS)..];
+        let text = format!("{}\n", pyjson::indented(&Value::Array(keep.to_vec())));
         // Through a temporary file: an interrupted write must not leave a truncated index that reads as no
         // checkpoints at all (which silently drops the file history of every turn).
         let name = self
@@ -527,12 +648,19 @@ impl Snapshots {
                 .map_err(|e| SnapshotError(e.to_string()))?;
                 self.borrow_objects();
             }
+            if free_bytes(&self.git_dir)
+                .is_some_and(|free| free < MIN_FREE_BYTES + 2 * MAX_TURN_BYTES)
+            {
+                return Err(SnapshotError(
+                    "Not enough disk space for a file snapshot.".to_string(),
+                ));
+            }
             // A nested repository with no commit yet cannot be a gitlink, and `add -A` fails on it (which turned undo
             // off). It is skipped only until it has a commit, so the restore check still sees it then.
             let unborn: Vec<String> = self
                 .leave_out_large()?
                 .into_iter()
-                .filter(|p| !self.has_commit(p))
+                .filter(|p| !p.ends_with('/') || !self.has_commit(p))
                 .collect();
             let excluded: Vec<String> = unborn
                 .iter()
@@ -601,8 +729,15 @@ impl Snapshots {
     /// Files not in the snapshots yet that are larger than MAX_FILE_BYTES: excluded for good (see above).
     /// Returns the nested git repositories not in the snapshots yet (listed as "name/").
     fn leave_out_large(&self) -> Result<Vec<String>, SnapshotError> {
-        let listing = self.git_unlocked(&["ls-files", "--others", "--exclude-standard", "-z"])?;
-        let (mut big, mut nested) = (Vec::new(), Vec::new());
+        let listing = self.git_unlocked(&[
+            "ls-files",
+            "--modified",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])?;
+        let (mut big, mut nested, mut temporary, mut bytes) =
+            (Vec::new(), Vec::new(), Vec::new(), 0u64);
         for path in listing.split('\0') {
             if path.is_empty() {
                 continue;
@@ -611,16 +746,33 @@ impl Snapshots {
                 nested.push(path.to_string());
                 continue;
             }
-            match fs::metadata(self.workdir.join(path)) {
-                Ok(meta) if meta.len() > MAX_FILE_BYTES => big.push(path.to_string()),
-                _ => {}
+            let lower = path.to_lowercase();
+            if DOWNLOAD_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+                temporary.push(path.to_string());
+                continue;
             }
+            if let Ok(meta) = fs::symlink_metadata(self.workdir.join(path))
+                && meta.file_type().is_file()
+            {
+                if meta.len() > MAX_FILE_BYTES {
+                    big.push(path.to_string());
+                } else {
+                    bytes = bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        if bytes > MAX_TURN_BYTES {
+            return Err(SnapshotError(
+                "Changes exceed the file snapshot budget (100 MB). No partial checkpoint was saved."
+                    .to_string(),
+            ));
         }
         if !big.is_empty() {
             let text: String = big.iter().map(|p| format!("/{}\n", literal(p))).collect();
             append_text(&self.git_dir.join("info").join("exclude"), &text)?;
         }
-        Ok(nested)
+        temporary.extend(nested);
+        Ok(temporary)
     }
 
     /// Record the files as they are before a turn. Returns the commit, or None when undo is unavailable.
@@ -691,7 +843,9 @@ impl Snapshots {
             }
             let rows = self.entry_values(&entries);
             self.save(&rows)
-        })
+        })?;
+        schedule_gc(&self.git_dir);
+        Ok(())
     }
 
     /// What going back before `entries` (oldest first) does to each file they changed. The turns' own edits are

@@ -25,6 +25,33 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Where a persistent server runs: its own `cwd`, else the repository this call is in, else the folder itself.
+/// A server started as `... .` or with relative paths works on that folder, so two projects must not share it.
+fn server_folder(spec: &Value) -> String {
+    let resolve = |path: &std::path::Path| {
+        std::fs::canonicalize(path).unwrap_or_else(|_| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|here| here.join(path))
+                    .unwrap_or_else(|_| path.to_path_buf())
+            }
+        })
+    };
+    if let Some(cwd) = spec["cwd"].as_str().filter(|cwd| !cwd.is_empty()) {
+        return resolve(std::path::Path::new(cwd))
+            .to_string_lossy()
+            .into_owned();
+    }
+    let here = std::env::current_dir().unwrap_or_default();
+    crate::settings::git_root(&here)
+        .map(|root| resolve(&root))
+        .unwrap_or_else(|| resolve(&here))
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Stable address of a persistent stdio server's daemon.
 pub fn socket_path(name: &str, spec: &Value) -> SocketAddr {
     let env: BTreeMap<String, String> = spec["env"]
@@ -35,7 +62,7 @@ pub fn socket_path(name: &str, spec: &Value) -> SocketAddr {
         .collect();
     let signature = json!({
         "args": if truthy(&spec["args"]) { spec["args"].clone() } else { json!([]) },
-        "command": spec["command"], "cwd": spec["cwd"], "env": env,
+        "command": spec["command"], "cwd": server_folder(spec), "env": env,
     });
     let sig = format!("{:016x}", fnv1a(signature.to_string().as_bytes()))[..12].to_string();
     let short: String = name
@@ -133,6 +160,10 @@ fn start_lock(addr: &SocketAddr) -> Option<FileLock> {
 
 /// Keep one stdio MCP server alive behind a socket private to its owner until idle for `idle`.
 pub fn serve(name: &str, spec: &Value, idle: Duration) -> i32 {
+    // The daemon starts in the caller's folder. Only the server changes directory, even for a relative cwd.
+    let mut owned = spec.clone();
+    owned["cwd"] = json!(server_folder(spec));
+    let spec = &owned;
     let addr = socket_path(name, spec);
     // Whoever starts a daemon, the daemon itself takes the start lock and holds it until it ends. That is what
     // makes "one daemon per server" true rather than likely: two callers that both find no daemon both start one,

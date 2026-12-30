@@ -255,6 +255,19 @@ fn own_fields(obj: &Map<String, Value>, out: &mut Vec<Token>) {
     edit_tokens(obj.get("content").unwrap_or(&Value::Null), out);
 }
 
+/// A user image with optional text, independent of the journal's label limit and image deduplication.
+pub fn image_message(item: &Value) -> bool {
+    if item["role"] != "user" || !matches!(item["type"].as_str(), None | Some("message")) {
+        return false;
+    }
+    let mut parts = Vec::new();
+    edit_tokens(item.get("content").unwrap_or(&Value::Null), &mut parts);
+    parts.iter().any(|t| matches!(t, Token::Image(_)))
+        && parts
+            .iter()
+            .all(|t| matches!(t, Token::Image(_) | Token::Text(_)))
+}
+
 /// When an edit only puts images into the transcript, the way the prompt tells the model to view one, the new
 /// images' sizes; None when it changed anything else.
 pub fn viewed_images(before: &[Value], after: &[Value]) -> Option<Vec<Value>> {

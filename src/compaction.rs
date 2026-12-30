@@ -470,11 +470,13 @@ pub fn overflow(status: u16, code: Option<&str>, body: &str) -> bool {
     if re(&THROTTLE, r"(?i)rate limit|too many requests|throttl").is_match(body) {
         return false;
     }
-    status == 413
-        || code == Some("context_length_exceeded")
+    // HTTP 413 alone is a byte limit. Some services also use it for explicit prompt token limits, which the
+    // body pattern below catches; status alone is not an overflow.
+    let _ = status;
+    code == Some("context_length_exceeded")
         || re(
             &OVERFLOW,
-            r"(?is)context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|maximum context|prompt (?:is )?too long|input token count.*exceeds|maximum prompt length|exceeded model token limit|context window exceeds|reduce the length of the messages|exceeds the available context size",
+            r"(?is)context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|maximum context|prompt (?:is )?too long|input token count.*exceeds|maximum prompt length|prompt token limit exceeded|exceeded model token limit|context window exceeds|reduce the length of the messages|exceeds the available context size|exceeded the model's context size",
         )
         .is_match(body)
 }
@@ -558,7 +560,12 @@ mod tests {
             None,
             "This model's maximum context length is 8192 tokens"
         ));
-        assert!(overflow(413, None, ""));
+        assert!(!overflow(413, None, ""));
+        assert!(overflow(
+            413,
+            None,
+            "prompt is too long: 250000 tokens > 200000 maximum"
+        ));
         assert!(!overflow(429, None, "rate limit: maximum context"));
     }
 

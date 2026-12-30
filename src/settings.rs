@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
-const USER_SETTINGS: [&str; 27] = [
+const USER_SETTINGS: [&str; 28] = [
     "model",
     "reasoning_effort",
     "api_base",
@@ -33,6 +33,7 @@ const USER_SETTINGS: [&str; 27] = [
     "compaction",
     "progress_updates",
     "next_question",
+    "request_user_input",
     "send_reasoning",
     "image_max_bytes",
     "context_window",
@@ -394,6 +395,34 @@ fn default_model(kind: ProviderKind) -> Value {
         ProviderKind::Responses => json!(DEFAULT_MODEL),
         ProviderKind::Anthropic => json!("claude-opus-5-5"),
         ProviderKind::Chat => Value::Null,
+    }
+}
+
+/// Apply `--model` and `--effort` to a resumed session's config for this run. A new model brings its own
+/// context window and output limits, so the context meter and compaction follow the model in use; repeating the
+/// saved model is not a switch and keeps the session's own settings.
+pub fn apply_run_overrides(config: &mut crate::config::Config, overrides: &Map<String, Value>) {
+    if overrides.is_empty() {
+        return;
+    }
+    if let Some(model) = overrides.get("model").filter(|m| truthy(m)) {
+        let model = match model {
+            Value::String(s) => s.clone(),
+            other => crate::pyjson::default(other),
+        };
+        if model != config.model() {
+            let mut merged = config.0.clone();
+            for (k, v) in overrides {
+                merged.insert(k.clone(), v.clone());
+            }
+            for (k, v) in model_changes(&merged, &model) {
+                config.set(&k, v);
+            }
+        }
+    }
+    // Only inherited settings should be fitted to the model, not an explicit --effort.
+    for (k, v) in overrides {
+        config.set(k, v.clone());
     }
 }
 

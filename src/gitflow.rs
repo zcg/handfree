@@ -514,11 +514,21 @@ pub fn push_plan(
             .strip_prefix("refs/heads/")
             .unwrap_or(&reference)
             .to_string();
+        // A branch that tracks another name on its own remote starts tracking the one it is pushed to.
+        let merge = try_git(
+            root,
+            &["config", "--get", &format!("branch.{branch}.merge")],
+        );
+        let branch_remote = try_git(
+            root,
+            &["config", "--get", &format!("branch.{branch}.remote")],
+        );
+        let track = into == branch && merge != reference && remote == branch_remote;
         return Ok((
             branch.clone(),
             configured_remote(&remote, &remotes)?,
             into,
-            false,
+            track,
         ));
     }
     let remote = if remotes.iter().any(|r| r == "origin") {

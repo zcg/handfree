@@ -9,7 +9,7 @@ use crate::config::truthy;
 use crate::home::sha256_hex;
 use crate::pyjson;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 const REASONING_KEYS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
 const INTERLEAVED_HOSTS: [&str; 12] = [
@@ -176,8 +176,13 @@ fn starts_with_any(s: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| s.starts_with(p))
 }
 
+/// Whether `host` is `domain` itself or one of its subdomains (never a look-alike suffix such as evil-domain).
+fn domain_matches(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
 fn ends_with_any(s: &str, suffixes: &[&str]) -> bool {
-    suffixes.iter().any(|p| s.ends_with(p))
+    suffixes.iter().any(|p| domain_matches(s, p))
 }
 
 /// Model families that expect their earlier reasoning back during tool-call turns.
@@ -228,7 +233,7 @@ fn fills_empty_model(slug: &str) -> bool {
 
 /// (send earlier reasoning, fill an empty reasoning_content on tool-call turns).
 fn sends_reasoning(setting: &Value, host: &str, slug: &str, items: &[Value]) -> (bool, bool) {
-    let interleaved = INTERLEAVED_HOSTS.iter().any(|h| host.ends_with(h))
+    let interleaved = INTERLEAVED_HOSTS.iter().any(|h| domain_matches(host, h))
         || interleaved_model(slug)
         || items.iter().any(|i| truthy(&i["reasoning_details"]));
     let fill_empty = ends_with_any(
@@ -254,7 +259,10 @@ fn sends_reasoning(setting: &Value, host: &str, slug: &str, items: &[Value]) -> 
         }
         _ => {}
     }
-    (interleaved || host.contains("openrouter.ai"), fill_empty)
+    (
+        interleaved || domain_matches(host, "openrouter.ai"),
+        fill_empty,
+    )
 }
 
 /// The provider's field names for a reasoning effort, without changing the level. `request_extra` overrides them.
@@ -267,10 +275,10 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
         other => pyjson::default(other),
     };
     let off = eff == "none" || eff == "off";
-    if host.contains("openrouter.ai") {
+    if domain_matches(host, "openrouter.ai") {
         return json!({"reasoning": {"effort": if off { "none" } else { eff.as_str() }}});
     }
-    if host.ends_with("deepseek.com")
+    if domain_matches(host, "deepseek.com")
         || starts_with_any(slug, &["deepseek-reasoner", "deepseek-v3.2", "deepseek-v4"])
     {
         if off {
@@ -333,7 +341,7 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
         }
         return out;
     }
-    if host.ends_with("mistral.ai")
+    if domain_matches(host, "mistral.ai")
         || starts_with_any(
             slug,
             &["mistral-large-4", "mistral-medium-26", "mistral-medium-3"],
@@ -351,7 +359,7 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
         }
         return json!({});
     }
-    if host.ends_with("groq.com") && starts_with_any(slug, &["gpt-oss", "qwen3"]) {
+    if domain_matches(host, "groq.com") && starts_with_any(slug, &["gpt-oss", "qwen3"]) {
         if off {
             return if slug.starts_with("qwen3") {
                 json!({"reasoning_effort": "none"})
@@ -361,7 +369,7 @@ fn effort_fields(effort: &Value, host: &str, slug: &str) -> Value {
         }
         return json!({"reasoning_effort": eff});
     }
-    let google = host.contains("generativelanguage.googleapis.com");
+    let google = domain_matches(host, "generativelanguage.googleapis.com");
     if google
         || starts_with_any(
             slug,
@@ -580,7 +588,7 @@ pub fn body(req: &Request) -> Value {
         .cloned()
         .unwrap_or_else(|| json!("auto"));
     let (send_reasoning, fill_empty) = sends_reasoning(&setting, &host, &slug, req.items);
-    let mistral = host.ends_with("mistral.ai") || starts_with_any(&slug, &MISTRAL_MODELS);
+    let mistral = domain_matches(&host, "mistral.ai") || starts_with_any(&slug, &MISTRAL_MODELS);
     let mut id_map = HashMap::new();
     let mut messages: Vec<Value> = vec![json!({"role": "system", "content": req.prompt})];
     let items = normalize_parts(req.items);
@@ -639,7 +647,8 @@ pub fn body(req: &Request) -> Value {
             messages.push(it.clone());
         }
     }
-    if host.contains("openrouter.ai") && (raw.contains("anthropic/") || slug.starts_with("claude-"))
+    if domain_matches(&host, "openrouter.ai")
+        && (raw.contains("anthropic/") || slug.starts_with("claude-"))
     {
         mark_anthropic_cache(&mut messages);
     }
@@ -694,6 +703,15 @@ fn usage(u: &Value) -> Value {
     if let Some(cost) = u["cost"].as_f64() {
         out["cost_usd"] = json!(cost);
     }
+    if u["is_byok"] == true {
+        let upstream = u["cost_details"]["upstream_inference_cost"].as_f64();
+        out["byok_cost_usd"] = match upstream {
+            Some(upstream) if upstream.is_finite() && upstream >= 0.0 => {
+                json!(out["cost_usd"].as_f64().unwrap_or(0.0) + upstream)
+            }
+            _ => Value::Null,
+        };
+    }
     out
 }
 
@@ -715,7 +733,7 @@ fn normalized(
     })
 }
 
-fn from_json(data: &Value) -> Value {
+fn from_json(data: &Value, used: &HashSet<String>) -> Value {
     let choice = data["choices"].get(0).cloned().unwrap_or_else(|| json!({}));
     let msg = &choice["message"];
     let content = if truthy(&msg["content"]) {
@@ -725,7 +743,9 @@ fn from_json(data: &Value) -> Value {
     };
     let mut out = json!({"role": "assistant", "content": content});
     if truthy(&msg["tool_calls"]) {
-        out["tool_calls"] = msg["tool_calls"].clone();
+        let mut calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        fill_chat_call_ids(&mut calls, used);
+        out["tool_calls"] = Value::Array(calls);
     }
     if truthy(&msg["reasoning_content"]) || truthy(&msg["reasoning"]) {
         out["reasoning_content"] = if truthy(&msg["reasoning_content"]) {
@@ -776,10 +796,242 @@ fn merge_stream_list(acc: &mut Vec<Value>, incoming: &Value) {
     }
 }
 
+/// Tool-call IDs already in the transcript, so synthetic fallback IDs never collide across turns.
+fn used_call_ids(items: &[Value]) -> HashSet<String> {
+    let mut used = HashSet::new();
+    for item in items {
+        if item["role"] != "assistant" {
+            continue;
+        }
+        for call in item["tool_calls"].as_array().into_iter().flatten() {
+            if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
+                used.insert(id.to_string());
+            }
+        }
+    }
+    used
+}
+
+fn fill_chat_call_ids(calls: &mut [Value], used: &HashSet<String>) {
+    let mut seen: HashSet<String> = used.clone();
+    for call in calls.iter() {
+        if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
+            seen.insert(id.to_string());
+        }
+    }
+    for (n, call) in calls.iter_mut().enumerate() {
+        let has_id = call["id"].as_str().is_some_and(|id| !id.is_empty());
+        if !has_id {
+            let mut k = n;
+            while seen.contains(&format!("call_{k}")) {
+                k += 1;
+            }
+            let id = format!("call_{k}");
+            seen.insert(id.clone());
+            call["id"] = json!(id);
+        }
+    }
+}
+
+/// Assemble streamed Chat Completions tool_calls deltas when `index` is omitted, null, or reused.
+#[derive(Default)]
+struct ChatCallAssembler {
+    slots: Vec<((i64, usize), Value)>,
+    by_index: HashMap<i64, usize>,
+    by_id: HashMap<String, usize>,
+    reused: HashSet<i64>,
+    last: Option<usize>,
+}
+
+impl ChatCallAssembler {
+    fn parse_index(raw: &Value) -> Option<i64> {
+        match raw {
+            Value::Bool(_) | Value::Null => None,
+            Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+
+    fn complete_json(text: &str) -> bool {
+        !text.trim().is_empty() && serde_json::from_str::<Value>(text).is_ok()
+    }
+
+    fn new_slot(&mut self, idx: Option<i64>, tc_id: Option<&str>) -> usize {
+        let next_idx = match idx {
+            Some(idx) => idx,
+            None => self
+                .slots
+                .iter()
+                .map(|((idx, _), _)| *idx)
+                .max()
+                .map_or(0, |m| m + 1),
+        };
+        let order = self.slots.len();
+        let slot =
+            json!({"id": null, "type": "function", "function": {"name": "", "arguments": ""}});
+        self.slots.push(((next_idx, order), slot));
+        let at = self.slots.len() - 1;
+        if let Some(idx) = idx {
+            self.by_index.insert(idx, at);
+        }
+        if let Some(id) = tc_id {
+            self.by_id.insert(id.to_string(), at);
+        }
+        at
+    }
+
+    fn pick_slot(
+        &mut self,
+        idx: Option<i64>,
+        tc_id: Option<&str>,
+        fn_name: &str,
+    ) -> Result<usize, SendError> {
+        // A continuation without an ID must not complete a different parallel command by accident.
+        if tc_id.is_none()
+            && self.slots.len() > 1
+            && (idx.is_none() || idx.is_some_and(|i| self.reused.contains(&i)))
+        {
+            let pending: Vec<usize> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, ((index, _), slot))| {
+                    (idx.is_none() || Some(*index) == idx)
+                        && !Self::complete_json(
+                            slot["function"]["arguments"].as_str().unwrap_or_default(),
+                        )
+                })
+                .map(|(at, _)| at)
+                .collect();
+            if pending.len() > 1 {
+                return Err(SendError::Interrupted(
+                    "ambiguous tool-call continuation without a unique index or ID".into(),
+                ));
+            }
+            if let Some(&at) = pending.first() {
+                return Ok(at);
+            }
+        }
+        if let Some(idx) = idx {
+            if let Some(&existing) = self.by_index.get(&idx) {
+                if let Some(id) = tc_id {
+                    let old_id = self.slots[existing].1["id"].as_str().unwrap_or_default();
+                    if !old_id.is_empty() && old_id != id {
+                        self.reused.insert(idx);
+                        let slot = match self.by_id.get(id).copied() {
+                            Some(found) => found,
+                            None => self.new_slot(Some(idx), Some(id)),
+                        };
+                        self.by_index.insert(idx, slot);
+                        return Ok(slot);
+                    }
+                    self.by_id.insert(id.to_string(), existing);
+                }
+                return Ok(existing);
+            }
+            if let Some(id) = tc_id
+                && let Some(&slot) = self.by_id.get(id)
+            {
+                self.by_index.insert(idx, slot);
+                return Ok(slot);
+            }
+            return Ok(self.new_slot(Some(idx), tc_id));
+        }
+        if let Some(id) = tc_id {
+            if let Some(&slot) = self.by_id.get(id) {
+                return Ok(slot);
+            }
+            if let Some(last) = self.last
+                && self.slots[last].1["id"].is_null()
+                && fn_name.is_empty()
+            {
+                self.by_id.insert(id.to_string(), last);
+                return Ok(last);
+            }
+            return Ok(self.new_slot(None, Some(id)));
+        }
+        if let Some(last) = self.last {
+            // Start a new slot only when an unindexed, un-ID'd delta starts a new call after complete JSON args.
+            let old_name = self.slots[last].1["function"]["name"]
+                .as_str()
+                .unwrap_or_default();
+            let old_args = self.slots[last].1["function"]["arguments"]
+                .as_str()
+                .unwrap_or_default();
+            if !fn_name.is_empty() && !old_name.is_empty() && Self::complete_json(old_args) {
+                return Ok(self.new_slot(None, None));
+            }
+            return Ok(last);
+        }
+        Ok(self.new_slot(None, None))
+    }
+
+    fn add(&mut self, tc: &Value) -> Result<(), SendError> {
+        let idx = Self::parse_index(&tc["index"]);
+        let tc_id = tc["id"].as_str().filter(|id| !id.is_empty());
+        let fn_obj = tc["function"].as_object();
+        let fn_name = fn_obj
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let fn_args = fn_obj
+            .and_then(|f| f.get("arguments"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let slot = self.pick_slot(idx, tc_id, fn_name)?;
+        self.last = Some(slot);
+        if let Some(id) = tc_id {
+            self.slots[slot].1["id"] = json!(id);
+        }
+        {
+            let obj = &mut self.slots[slot].1;
+            let name = format!(
+                "{}{}",
+                obj["function"]["name"].as_str().unwrap_or_default(),
+                fn_name
+            );
+            let arguments = format!(
+                "{}{}",
+                obj["function"]["arguments"].as_str().unwrap_or_default(),
+                fn_args
+            );
+            obj["function"]["name"] = json!(name);
+            obj["function"]["arguments"] = json!(arguments);
+        }
+        // Keep vendor tool-call fields (e.g. Gemini `extra_content.google.thought_signature`).
+        for (k, v) in tc.as_object().into_iter().flatten() {
+            if matches!(k.as_str(), "index" | "id" | "type" | "function") || v.is_null() {
+                continue;
+            }
+            let slot_obj = &mut self.slots[slot].1;
+            match (v, slot_obj.get(k.as_str())) {
+                (Value::Object(new), Some(Value::Object(old))) => {
+                    let mut merged = old.clone();
+                    for (nk, nv) in new {
+                        merged.insert(nk.clone(), nv.clone());
+                    }
+                    slot_obj[k.as_str()] = Value::Object(merged);
+                }
+                _ => slot_obj[k.as_str()] = v.clone(),
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, used: &HashSet<String>) -> Vec<Value> {
+        self.slots.sort_by_key(|(key, _)| *key);
+        let mut calls: Vec<Value> = self.slots.into_iter().map(|(_, call)| call).collect();
+        fill_chat_call_ids(&mut calls, used);
+        calls
+    }
+}
+
 fn read_stream(
     reader: impl std::io::BufRead,
     stall_s: f64,
     ex: &mut dyn Exchange,
+    used_ids: &HashSet<String>,
 ) -> Result<Value, SendError> {
     let mut watch = sse::StallWatch::new(stall_s);
     let mut content = String::new();
@@ -787,7 +1039,7 @@ fn read_stream(
     let mut model = Value::Null;
     let mut finish: Option<String> = None;
     let mut reasoning_details: Vec<Value> = Vec::new();
-    let mut calls: BTreeMap<i64, Value> = BTreeMap::new();
+    let mut calls = ChatCallAssembler::default();
     let mut usage_raw = json!({});
     let mut done = false;
     let mut started_reasoning = false;
@@ -849,38 +1101,7 @@ fn read_stream(
                 ex.on_stream("response.output_text.delta", &json!({"delta": text}))?;
             }
             for tc in delta["tool_calls"].as_array().cloned().unwrap_or_default() {
-                let index = tc["index"].as_i64().unwrap_or(calls.len() as i64);
-                let slot = calls
-                    .entry(index)
-                    .or_insert_with(|| json!({"id": null, "type": "function", "function": {"name": "", "arguments": ""}}));
-                if truthy(&tc["id"]) {
-                    slot["id"] = tc["id"].clone();
-                }
-                for key in ["name", "arguments"] {
-                    if let Some(piece) = tc["function"][key].as_str() {
-                        let before = slot["function"][key]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_string();
-                        slot["function"][key] = json!(before + piece);
-                    }
-                }
-                // Vendor tool-call fields are kept (Gemini's `extra_content.google.thought_signature`).
-                for (k, v) in tc.as_object().into_iter().flatten() {
-                    if matches!(k.as_str(), "index" | "id" | "type" | "function") || v.is_null() {
-                        continue;
-                    }
-                    match (v, slot.get(k.as_str())) {
-                        (Value::Object(new), Some(Value::Object(old))) => {
-                            let mut merged = old.clone();
-                            for (nk, nv) in new {
-                                merged.insert(nk.clone(), nv.clone());
-                            }
-                            slot[k.as_str()] = Value::Object(merged);
-                        }
-                        _ => slot[k.as_str()] = v.clone(),
-                    }
-                }
+                calls.add(&tc)?;
             }
             if let Some(f) = choice["finish_reason"].as_str().filter(|f| !f.is_empty()) {
                 finish = Some(f.to_string());
@@ -898,18 +1119,9 @@ fn read_stream(
     }
     ex.on_stream("response.output_item.done", &json!({}))?;
     ex.on_stream("response.completed", &json!({}))?;
-    let mut msg = json!({"role": "assistant", "content": if !content.is_empty() { json!(content) } else if calls.is_empty() { Value::Null } else { json!("") }});
-    if !calls.is_empty() {
-        let list: Vec<Value> = calls
-            .into_values()
-            .enumerate()
-            .map(|(n, mut c)| {
-                if !truthy(&c["id"]) {
-                    c["id"] = json!(format!("call_{n}"));
-                }
-                c
-            })
-            .collect();
+    let mut msg = json!({"role": "assistant", "content": if !content.is_empty() { json!(content) } else if calls.slots.is_empty() { Value::Null } else { json!("") }});
+    let list = calls.finish(used_ids);
+    if !list.is_empty() {
         msg["tool_calls"] = Value::Array(list);
     }
     if !reasoning.is_empty() {
@@ -943,9 +1155,10 @@ fn post_once(
     )?;
     let streamed = truthy(&body["stream"]);
     let mut assembled = false;
+    let used_ids = used_call_ids(req.items);
     let out = read_reply(resp, streamed, |r| {
         assembled = true;
-        read_stream(&mut r.body, stall_timeout(req.cfg), ex)
+        read_stream(&mut r.body, stall_timeout(req.cfg), ex, &used_ids)
     })?;
     Ok((out, assembled))
 }
@@ -964,7 +1177,7 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
     if let Some(token) = req.token {
         headers.push(("Authorization".into(), format!("Bearer {token}")));
     }
-    if http::host_of(&api_base).contains("openrouter.ai") {
+    if domain_matches(&http::host_of(&api_base), "openrouter.ai") {
         headers.push((
             "x-session-id".into(),
             crate::home::dashed_uuid(req.session_id),
@@ -992,7 +1205,7 @@ pub fn send(req: Request, ex: &mut dyn Exchange) -> Result<Value, SendError> {
         let choice = &d["choices"][0];
         truthy(&d["choices"]) && choice["message"].is_object() && !choice["finish_reason"].is_null()
     })?;
-    Ok(from_json(&data))
+    Ok(from_json(&data, &used_call_ids(req.items)))
 }
 
 #[cfg(test)]

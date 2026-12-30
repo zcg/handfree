@@ -187,7 +187,8 @@ pub fn run_event(
     None
 }
 
-/// The session's hooks for its bash commands, and the session-start event.
+/// The session's hooks for its bash commands, and the session-start/end events.
+#[derive(Clone)]
 pub struct SessionHooks {
     pub session: String,
     pub cwd: std::path::PathBuf,
@@ -202,8 +203,21 @@ impl SessionHooks {
                 .unwrap_or_default(),
             cwd: cwd.to_path_buf(),
         };
-        run_event("on_session_start", hooks.payload(&[]), Some(cwd), false);
+        hooks.start();
         hooks
+    }
+
+    pub fn start(&self) {
+        run_event(
+            "on_session_start",
+            self.payload(&[]),
+            Some(&self.cwd),
+            false,
+        );
+    }
+
+    pub fn end(&self) {
+        run_event("on_session_end", self.payload(&[]), Some(&self.cwd), false);
     }
 
     fn payload(&self, extra: &[(&str, Value)]) -> Map<String, Value> {
@@ -232,21 +246,6 @@ impl SessionHooks {
             ("duration_s", json!(pyjson::round(duration_s, 3))),
         ];
         run_event("post_bash", self.payload(&extra), Some(&self.cwd), false);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::settings::test_home::scratch_home;
-
-    #[test]
-    fn a_blocking_hook_runs_and_reports_its_exit_status() {
-        let scratch = scratch_home("hook-exit");
-        let config = json!({"hooks": {"pre_bash": [{"command": "exit 7"}]}});
-        std::fs::write(scratch.dir.join("home/config.json"), config.to_string()).unwrap();
-        let result = run_event("pre_bash", Map::new(), None, true);
-        assert_eq!(result.as_deref(), Some("hook exited with status 7"));
     }
 }
 
@@ -409,5 +408,20 @@ impl StatusLineCommand {
                 st.line = line;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::test_home::scratch_home;
+
+    #[test]
+    fn a_blocking_hook_runs_and_reports_its_exit_status() {
+        let scratch = scratch_home("hook-exit");
+        let config = json!({"hooks": {"pre_bash": [{"command": "exit 7"}]}});
+        std::fs::write(scratch.dir.join("home/config.json"), config.to_string()).unwrap();
+        let result = run_event("pre_bash", Map::new(), None, true);
+        assert_eq!(result.as_deref(), Some("hook exited with status 7"));
     }
 }

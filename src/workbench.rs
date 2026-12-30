@@ -751,11 +751,16 @@ pub(crate) fn push_target(root: &Path, branch: &str) -> Option<(String, String)>
         remote = upstream_remote.clone();
     }
     let merge = config(&format!("branch.{branch}.merge"));
-    let reference = if remote == upstream_remote && merge.starts_with("refs/heads/") {
-        merge
-    } else {
-        format!("refs/heads/{branch}")
-    };
+    let own = format!("refs/heads/{branch}");
+    let tracked = remote == upstream_remote && merge.starts_with("refs/heads/");
+    let push_default = config("push.default");
+    // A branch started from origin/main tracks main, and must not be pushed onto it.
+    let reference =
+        if tracked && (merge == own || matches!(push_default.as_str(), "upstream" | "tracking")) {
+            merge
+        } else {
+            own
+        };
     Some((remote, reference))
 }
 

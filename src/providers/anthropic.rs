@@ -226,7 +226,10 @@ pub fn digest(resp: &Value, keep_reasoning: bool) -> Digest {
         .filter(|b| b["type"] == "text")
         .map(|b| b["text"].as_str().unwrap_or_default())
         .collect();
-    let cut = matches!(resp["stop_reason"].as_str(), Some("max_tokens" | "refusal"));
+    let cut = matches!(
+        resp["stop_reason"].as_str(),
+        Some("max_tokens" | "refusal" | "model_context_window_exceeded")
+    );
     let calls = blocks
         .iter()
         .filter(|b| b["type"] == "tool_use")

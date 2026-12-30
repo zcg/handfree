@@ -5,6 +5,7 @@
 
 use crate::config::{Config, number};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const LONG_CONTEXT_ABOVE: f64 = 272_000.0;
 
@@ -197,12 +198,26 @@ pub fn cached_pricing(model: &str) -> Option<Value> {
 
 /// The rates for a session: its own `pricing_per_token`, else the table, else models.json.
 pub fn rates_for(cfg: &Config) -> Option<Value> {
+    rates_for_lookup(cfg, true, false)
+}
+
+/// Rates for one call. `table` false means a reported bring-your-own-key total is used instead of the table;
+/// `byok` allows OpenRouter's dotted Claude names to match the table's dashed ones.
+pub fn rates_for_lookup(cfg: &Config, table: bool, byok: bool) -> Option<Value> {
     let configured = cfg.get("pricing_per_token");
     if crate::config::truthy(configured) {
         return Some(configured.clone());
     }
+    if !table {
+        return None;
+    }
     let model = cfg.model();
-    builtin(&base_model(&model)).or_else(|| cached_pricing(&model))
+    let base = base_model(&model);
+    let mut found = builtin(&base);
+    if found.is_none() && byok && base.starts_with("claude-") && base.contains('.') {
+        found = builtin(&base.replace('.', "-"));
+    }
+    found.or_else(|| cached_pricing(&model))
 }
 
 /// The rates that apply to a call of `input` tokens: the long-context rates when the model has them and the call
@@ -240,6 +255,49 @@ pub fn cost(pricing: &Value, input: i64, cached: i64, written: i64, output: i64)
         + cached as f64 * r("cached_input")
         + written as f64 * write_rate
         + output as f64 * r("output")
+}
+
+/// Reference prices, not a connection's negotiated rate: [input, cached read, cache write, output] per million
+/// tokens as formatted strings, read once from the table or the synced catalog.
+pub fn standard_prices(models: &[String]) -> HashMap<String, [String; 4]> {
+    let catalog = crate::settings::models_cache();
+    let fields = ["input", "cached_input", "cache_write", "output"];
+    let amount = |value: &Value| -> String {
+        match value.as_f64() {
+            Some(value) if value.is_finite() && (0.0..1e300).contains(&value) => {
+                format!("${}", crate::pyjson::fmt_g(value * 1e6))
+            }
+            _ => "—".into(),
+        }
+    };
+    let mut out = HashMap::new();
+    for model in models {
+        let base = base_model(model);
+        let mut rate = builtin(&base);
+        if rate.is_none()
+            && let Some(entries) = catalog.get("models").and_then(Value::as_object)
+        {
+            for key in [model.clone(), base.clone(), base.to_lowercase()] {
+                if let Some(pricing) = entries
+                    .get(&key)
+                    .and_then(|e| e.get("pricing"))
+                    .filter(|p| p.is_object())
+                {
+                    rate = Some(pricing.clone());
+                    break;
+                }
+            }
+        }
+        if let Some(rate) = rate {
+            out.insert(model.clone(), fields.map(|field| amount(&rate[field])));
+        }
+    }
+    out
+}
+
+pub fn price_hint(prices: &[String; 4]) -> String {
+    let [input, read, write, output] = prices;
+    format!("in {input}  read {read}  write {write}  out {output}")
 }
 
 /// What `handfree stats` estimates a model's tokens cost, as FreeHand's stats.py does: the table (by the exact name,

@@ -9,7 +9,7 @@ use crate::account;
 use crate::providers::NAMES as PROVIDERS;
 
 pub const VERSION: &str = crate::agent::VERSION;
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "persistent"];
 const USAGE: &str = "usage: handfree [-p TASK] [--json] [-c | --resume [SESSION]] [--fork] [--model MODEL] [--effort LEVEL]
                  [--provider {openai-responses,anthropic,openai-chat}] [--api-base URL] [--api-key-env NAME]
 
@@ -22,7 +22,8 @@ A Rust port of the FreeHand agent harness. Sessions live in $FREEHAND_HOME (defa
   --resume [SESSION]     continue a session by ID (a unique prefix); without an ID, like --continue
   --fork                 with --resume or -c: go on in a copy of the session, leaving it as it was
   --model MODEL          model for this session
-  --effort LEVEL         reasoning effort: low, medium, high, xhigh or max
+  --effort LEVEL         reasoning effort: low, medium, high, xhigh, max or persistent
+                         (persistent: up to 24h, potentially higher cost, on supported models only)
   --provider NAME        the model API: openai-responses (default), anthropic or openai-chat (needs --api-base)
   --api-base URL         API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat
   --api-key-env NAME     environment variable that holds the API key

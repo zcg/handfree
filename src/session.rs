@@ -506,6 +506,38 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `src`'s journal into `new`, whole lines only and written in one step: another process may be appending to it,
+/// and a trailing line caught mid-write would otherwise join the next record written here onto itself.
+pub fn copy_journal(src: &Path, new: &Path) {
+    let Ok(data) = fs::read(src.join("log/journal.jsonl")) else {
+        return;
+    };
+    let end = data
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map(|at| at + 1)
+        .unwrap_or(0);
+    if end == 0 {
+        return;
+    }
+    let target = new.join("log/journal.jsonl");
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = target.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("journal.jsonl"),
+        std::process::id(),
+        &crate::home::uuid4_hex()[..6]
+    ));
+    if fs::write(&tmp, &data[..end]).is_ok() {
+        let _ = fs::rename(&tmp, &target);
+    }
+}
+
 /// A new session in `d`'s folder holding its conversation, journal, message records, images and file snapshots,
 /// titled "… (branch)". `d` is left as it is (`--resume ID --fork`).
 pub fn fork(d: &Path) -> Result<PathBuf, String> {
@@ -542,9 +574,7 @@ pub fn fork(d: &Path) -> Result<PathBuf, String> {
         }
     }
     fs::create_dir_all(new.join("log")).map_err(io)?;
-    if d.join("log/journal.jsonl").exists() {
-        fs::copy(d.join("log/journal.jsonl"), new.join("log/journal.jsonl")).map_err(io)?;
-    }
+    copy_journal(d, &new);
     let meta = read_json(&d.join(".state/meta.json"))
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));

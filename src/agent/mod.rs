@@ -33,6 +33,7 @@ use crate::shellenv;
 use failures::{ModelError, USAGE_LIMIT_CODE, error_detail, failure_text, image_input_error};
 pub use inbox::Inbox;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -197,8 +198,12 @@ pub struct Agent {
     transcript_sha: String,
     saved_len: usize,
     saved_bytes: usize,
+    /// `saved_len` when this model call began: a mid-turn edit's tail starts here.
+    step_len: Option<usize>,
     /// An edited transcript the API has not yet accepted.
     edited_pending: bool,
+    /// Current-turn items outside the provisional edit, restored if the API rejects the edit.
+    edit_tail: Vec<Value>,
     /// The estimated context after an edit, until a request reports usage.
     context_est: Option<i64>,
     /// Harness notes queued for the next turn.
@@ -208,6 +213,8 @@ pub struct Agent {
     inbox: Option<Arc<Mutex<Inbox>>>,
     /// Set for a turn whose initial file snapshot is still being taken in the background (see Controller::turn).
     pub tools_gate: Option<ToolsGate>,
+    /// Installed by an interface that can ask the person questions (`request_user_input`).
+    pub user_input: Option<std::sync::Arc<crate::questions::Questions>>,
     /// Where a steerable call leaves the function that pushes a message into the response it is streaming.
     steer_slot: providers::SteerSlot,
     /// Set by an interface someone types into: only then is the WebSocket mode worth its cost.
@@ -422,6 +429,36 @@ pub fn signs_with_chatgpt(cfg: &Config) -> bool {
     auth::Store::new().has_login()
 }
 
+/// Models that take the Responses API's native Persistent reasoning mode.
+pub const PERSISTENT_MODELS: [&str; 1] = ["gpt-6.3-astra"];
+pub const PERSISTENT_UNAVAILABLE: &str =
+    "Persistent requires a supported model and an OpenAI Responses API key.";
+pub const DEADLINE_EXPIRED: &str = "The Persistent reasoning deadline expired.";
+
+/// Native Persistent reasoning is available for GPT-6.3 Astra on OpenAI's own Responses API with an API key,
+/// never through a gateway or a ChatGPT plan sign-in.
+pub fn supports_persistent(cfg: &Config) -> bool {
+    let api = ProviderKind::Responses;
+    ProviderKind::of(cfg).ok() == Some(api)
+        && PERSISTENT_MODELS.contains(&cfg.model().as_str())
+        && !truthy(cfg.get("gateway"))
+        && cfg
+            .text_or("api_base", api.api_base())
+            .trim_end_matches('/')
+            == api.api_base()
+        && matches!(cfg.text_or("auth", "auto").as_str(), "auto" | "api_key")
+        && !signs_with_chatgpt(cfg)
+}
+
+/// The newest deadline item in a transcript, if any.
+pub fn latest_deadline(items: &[Value]) -> Option<Value> {
+    items
+        .iter()
+        .rev()
+        .find(|it| it["type"] == "reasoning_deadline" && truthy(&it["deadline"]))
+        .cloned()
+}
+
 /// The token a model list asks with, without a refresh: the ChatGPT sign-in where the plan signs this config,
 /// else its key. Mirrors `Agent::credentials`, which is what the next request uses.
 pub fn list_token_for(cfg: &Config) -> Result<Option<String>, String> {
@@ -471,11 +508,14 @@ impl Agent {
             transcript_sha: String::new(),
             saved_len: 0,
             saved_bytes: 0,
+            step_len: None,
             edited_pending: false,
+            edit_tail: Vec::new(),
             context_est: None,
             notes: Vec::new(),
             inbox: None,
             tools_gate: None,
+            user_input: None,
             steer_slot: providers::SteerSlot::default(),
             steerable: false,
             ws_off: false,
@@ -509,8 +549,18 @@ impl Agent {
         self.wire.observer = Some(observer);
     }
 
+    fn user_input_enabled(&self) -> bool {
+        self.user_input.is_some() && self.cfg.flag("request_user_input", true)
+    }
+
     pub fn tools(&self) -> Value {
-        transcript::tool_specs(&self.user, self.cfg.text("shell"))
+        let mut tools = transcript::tool_specs(&self.user, self.cfg.text("shell"));
+        if self.user_input_enabled()
+            && let Some(list) = tools.as_array_mut()
+        {
+            list.push(crate::questions::spec());
+        }
+        tools
     }
 
     fn turn(&self) -> i64 {
@@ -573,17 +623,40 @@ impl Agent {
     /// Interactive, between turns: something the person shares without asking for a turn (`!command`'s output).
     /// Returns `Stop::Busy` while another process runs a turn of this session: its transcript is not this one's to
     /// write now.
+    /// Append a user message; if the transcript is under a provisional edit, also keep it in the tail that a
+    /// rejected edit puts back.
+    fn append_user(&mut self, message: Value) -> Value {
+        self.items.push(message.clone());
+        if self.edited_pending {
+            self.edit_tail.push(message.clone());
+        }
+        message
+    }
+
+    /// Drop the items from `cut` on, also from what a rejected edit would put back.
+    pub fn cut_items(&mut self, cut: usize) {
+        for item in self.items[cut..].iter().rev() {
+            if self.edit_tail.last() == Some(item) {
+                self.edit_tail.pop();
+            }
+        }
+        self.items.truncate(cut);
+    }
+
     pub fn add_user_context(&mut self, text: &str) -> Result<(), Stop> {
         // Unlocked, this save could land inside another process's turn and replace what that turn had written.
         let _lock = self.session_lock().map_err(Stop::Busy)?;
         self.sync();
         self.load_transcript_if_edited("between turns");
-        self.items.push(
-            self.provider
-                .user(vec![json!({"type": "input_text", "text": text})]),
-        );
+        let message = self
+            .provider
+            .user(vec![json!({"type": "input_text", "text": text})]);
+        self.append_user(message);
         self.journal("user", json!({"text": text, "context_only": true}));
         self.save_transcript(true);
+        if self.edited_pending {
+            self.save_meta();
+        }
         Ok(())
     }
 
@@ -623,7 +696,7 @@ impl Agent {
                 parts.push(caps.image_part(data, path.as_deref()));
             }
             let message = self.provider.user(parts);
-            self.items.push(message.clone());
+            self.append_user(message.clone());
             delivered.push(message);
             self.journal(
                 "user",
@@ -632,6 +705,9 @@ impl Agent {
             self.observe("delivered", json!({"text": text, "images": images.len()}));
         }
         self.save_transcript(true);
+        if self.edited_pending {
+            self.save_meta();
+        }
         delivered
     }
 
@@ -696,6 +772,11 @@ impl Agent {
             )
             .replace("{image_part}", self.provider.image_part())
             .replace("{shell}", &shell);
+        if self.user_input_enabled() {
+            self.prompt = self
+                .prompt
+                .replace("Tool: bash.", "Tools: bash, request_user_input.");
+        }
         if self.cfg.get("progress_updates") == &Value::Bool(true) {
             self.prompt.push_str(progress::PROMPT);
         }
@@ -813,6 +894,12 @@ impl Agent {
     pub fn save_transcript(&mut self, good: bool) {
         self.meta
             .insert("transcript_edit_pending".into(), json!(self.edited_pending));
+        if self.edited_pending && !self.edit_tail.is_empty() {
+            self.meta
+                .insert("transcript_edit_tail".into(), json!(self.edit_tail));
+        } else {
+            self.meta.remove("transcript_edit_tail");
+        }
         let path = self.h.join("transcript.json");
         let raw = match write_json(&path, &json!({"items": self.items})) {
             Ok(raw) => raw,
@@ -833,6 +920,16 @@ impl Agent {
         }
     }
 
+    /// Write the calls and each tool result to transcript.json before the next step runs. A process killed
+    /// mid-turn then resumes knowing which calls ran; calls still without a result get one from repair_tool_pairs.
+    /// good=false keeps this unaccepted state out of transcript.last_good.json.
+    fn save_mid_turn(&mut self) {
+        self.load_transcript_if_edited("mid-turn");
+        self.save_transcript(false);
+        // A stale transcript hash makes our own checkpoint look like an offline edit on resume.
+        self.save_meta();
+    }
+
     /// Adopts an edited transcript.json. Items appended since the file was written (this turn's output, when the
     /// edit happened mid-turn through bash) are kept after the edited items.
     pub fn load_transcript_if_edited(&mut self, when: &str) {
@@ -843,9 +940,14 @@ impl Agent {
         if sha == self.transcript_sha {
             return;
         }
-        let tail: Vec<Value> = self
+        let start = if when == "mid-turn" {
+            self.step_len.unwrap_or(self.saved_len)
+        } else {
+            self.saved_len
+        };
+        let mut tail: Vec<Value> = self
             .items
-            .get(self.saved_len..)
+            .get(start..)
             .map(<[Value]>::to_vec)
             .unwrap_or_default();
         let parsed = String::from_utf8(raw.clone())
@@ -871,15 +973,43 @@ impl Agent {
             }
         };
         let before = self.saved_len.min(self.items.len());
+        let bytes_before = self.saved_bytes;
         let old: Vec<Value> = self.items[..before].to_vec();
+        let viewed = if when != "between turns" {
+            transcript::viewed_images(&old, &items)
+        } else {
+            None
+        };
+        let extra: Vec<Value> = items
+            .get(before..)
+            .map(<[Value]>::to_vec)
+            .unwrap_or_default();
+        let append_view = when == "mid-turn"
+            && !extra.is_empty()
+            && items.get(..before) == Some(old.as_slice())
+            && extra.iter().all(transcript::image_message);
         let turn = self.turn();
         self.wire.trace.edit(turn, when, &old, &items);
+        if !self.edited_pending {
+            // Rejection discards the entire edit, including calls the editor kept. Only deduplicate the live view.
+            self.edit_tail = tail.clone();
+        }
+        tail.retain(|item| !items.contains(item));
         let after_len = items.len();
-        self.items = items.iter().cloned().chain(tail.iter().cloned()).collect();
+        self.items = if append_view {
+            self.items.iter().chain(extra.iter()).cloned().collect()
+        } else {
+            items.iter().chain(tail.iter()).cloned().collect()
+        };
         self.transcript_sha = sha;
+        if !append_view {
+            // What the file now holds, so a second edit before the next save takes only items added after it.
+            self.saved_len = after_len;
+            self.saved_bytes = raw.len();
+        }
         self.edited_pending = true;
         add_int(&mut self.meta, "transcript_edits", 1);
-        let kept = if tail.is_empty() {
+        let kept = if tail.is_empty() || append_view {
             String::new()
         } else {
             format!(
@@ -896,21 +1026,16 @@ impl Agent {
             .unwrap_or_else(|| self.meta.get("last_context_tokens").map_or(0, int));
         let (t1, i0, i1) = transcript::estimate_tokens(t0, &old, &items);
         self.context_est = t1;
-        let viewed = if when != "between turns" {
-            transcript::viewed_images(&old, &items)
-        } else {
-            None
-        };
         let t0v = if t0 != 0 { json!(t0) } else { Value::Null };
         self.journal(
             "transcript_edit",
             json!({"when": when, "items_before": before, "items_after": after_len, "tail": tail.len(),
-                   "bytes_before": self.saved_bytes, "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1,
+                   "bytes_before": bytes_before, "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1,
                    "images_before": i0, "images_after": i1, "viewed": viewed}),
         );
         self.observe(
             "transcript_edit",
-            json!({"when": when, "before": before, "after": after_len, "bytes_before": self.saved_bytes,
+            json!({"when": when, "before": before, "after": after_len, "bytes_before": bytes_before,
                    "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1, "images_before": i0,
                    "images_after": i1, "viewed": viewed}),
         );
@@ -1014,6 +1139,15 @@ impl Agent {
         }
         self.wire.turn = self.turn();
         self.edited_pending = self.meta.get("transcript_edit_pending").is_some_and(truthy);
+        self.edit_tail = if self.edited_pending {
+            self.meta
+                .get("transcript_edit_tail")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let p = self.h.join("transcript.json");
         let parse_items = |raw: &[u8]| -> Option<Vec<Value>> {
             let data: Value = serde_json::from_slice(raw).ok()?;
@@ -1025,12 +1159,32 @@ impl Agent {
             let list = items.as_array()?;
             list.iter().all(Value::is_object).then(|| list.clone())
         };
+        let last_good_path = self.state_dir.join("transcript.last_good.json");
         let last_good = || -> Option<Vec<Value>> {
-            let raw = fs::read(self.state_dir.join("transcript.last_good.json")).ok()?;
+            let raw = fs::read(&last_good_path).ok()?;
             parse_items(&raw)
         };
         let mut loaded_items = 0usize;
-        match fs::read(&p) {
+        // An offline edit leaves the counters behind. Start from the last accepted context so the usual
+        // between-turn edit path can validate the change and keep the new user message on rejection.
+        let saved_sha = file_meta
+            .get("transcript_sha")
+            .and_then(Value::as_str)
+            .filter(|sha| !sha.is_empty())
+            .map(str::to_string);
+        let mut chosen = fs::read(&p);
+        let mut chosen_sha: Option<String> = None;
+        if let (Ok(raw), Some(saved)) = (&chosen, saved_sha.as_deref()) {
+            let raw_sha = sha256_hex(raw);
+            if saved != raw_sha
+                && let Ok(good_raw) = fs::read(&last_good_path)
+            {
+                chosen_sha = Some(sha256_hex(&good_raw));
+                chosen = Ok(good_raw);
+            }
+        }
+        let chosen_bytes = chosen.as_ref().map(Vec::len).unwrap_or(0);
+        match chosen {
             Ok(raw) => match parse_items(&raw) {
                 // Without metadata, a valid but empty transcript may be what an old bug left behind. The last
                 // good copy is the only other witness; use it rather than treat the conversation as gone.
@@ -1042,7 +1196,7 @@ impl Agent {
                 Some(items) => {
                     loaded_items = items.len();
                     self.items = items;
-                    self.transcript_sha = sha256_hex(&raw);
+                    self.transcript_sha = chosen_sha.unwrap_or_else(|| sha256_hex(&raw));
                 }
                 None => match last_good() {
                     Some(items) => {
@@ -1067,6 +1221,7 @@ impl Agent {
             Err(_) => {}
         }
         self.saved_len = self.items.len();
+        self.saved_bytes = chosen_bytes;
         // A resumed history with no cost counter is not free history. Missing spend is unknown, so a budget
         // must not be enforced from zero (FreeHand #676/#675).
         if !self.items.is_empty() && !file_has_cost {
@@ -1358,7 +1513,10 @@ impl Agent {
                     retry_after,
                 }) if status >= 500 => {
                     let err = ModelError::new(status, body.clone());
-                    if failures::non_retryable(err.code.as_deref()) || attempt == limit {
+                    if failures::non_retryable(err.code.as_deref())
+                        || compaction::overflow(status, err.code.as_deref(), &body)
+                        || attempt == limit
+                    {
                         return Ok(Err(SendError::Status {
                             status,
                             body,
@@ -1450,6 +1608,10 @@ impl Agent {
 
     /// One model call with every retry the failure allows; the normalized response, or why there is none.
     pub fn call_model(&mut self) -> Result<Value, Stop> {
+        let persistent = self.cfg.text("reasoning_effort") == Some("persistent");
+        if persistent && !supports_persistent(&self.cfg) {
+            return Err(Stop::Model(ModelError::new(0, PERSISTENT_UNAVAILABLE)));
+        }
         let (mut refreshed, mut force_refresh) = (false, false);
         let (mut unreadable, mut retries, mut connection_retries) = (0, 0u32, 0u32);
         let limit = self.retry_limit("stream_max_retries", 5);
@@ -1481,6 +1643,9 @@ impl Agent {
                     continue;
                 }
             };
+            if persistent && kind != "api_key" {
+                return Err(Stop::Model(ModelError::new(0, PERSISTENT_UNAVAILABLE)));
+            }
             force_refresh = false;
             self.meta.insert("auth".into(), json!(kind));
             let (mut retry_after, mut status, mut detail): (Option<f64>, Option<u16>, String) =
@@ -1512,7 +1677,9 @@ impl Agent {
                         force_refresh = true;
                         continue;
                     }
-                    if failures::non_retryable(err.code.as_deref()) {
+                    if failures::non_retryable(err.code.as_deref())
+                        || compaction::overflow(code, err.code.as_deref(), &body)
+                    {
                         return Err(err.into());
                     }
                     // HTTP 5xx has already used its request retries; only server advice permits another batch.
@@ -1545,7 +1712,10 @@ impl Agent {
                         },
                         body.clone(),
                     );
-                    if failures::non_retryable(code.as_deref()) || image_input_error(&body) {
+                    if failures::non_retryable(code.as_deref())
+                        || image_input_error(&body)
+                        || compaction::overflow(err.status, code.as_deref(), &body)
+                    {
                         return Err(err.into());
                     }
                     if matches!(
@@ -1683,9 +1853,18 @@ impl Agent {
         let out = int(&u["output_tokens"]);
         let reasoning = int(&u["output_tokens_details"]["reasoning_tokens"]);
         let priced = self.cfg.model();
-        let (cost, has_cost) = match pricing::rates_for(&self.cfg) {
+        // OpenRouter reports a bring-your-own-key total separately (`byok_cost_usd` = router fee + upstream cost);
+        // it beats the price table unless the session configured its own price.
+        let byok = u.get("byok_cost_usd").is_some();
+        let reported_cost = if byok {
+            u["byok_cost_usd"].as_f64()
+        } else {
+            u["cost_usd"].as_f64()
+        };
+        let table = !byok || reported_cost.is_none();
+        let (cost, has_cost) = match pricing::rates_for_lookup(&self.cfg, table, byok) {
             Some(rates) => (pricing::cost(&rates, inp, cached, written, out), true),
-            None => match u["cost_usd"].as_f64() {
+            None => match reported_cost {
                 Some(reported) => (reported, true),
                 None => {
                     self.meta.insert("cost_known".into(), json!(false));
@@ -1821,6 +2000,11 @@ impl Agent {
             return Err(Stop::Cancelled);
         }
         let original = self.items.clone();
+        let deadline = if self.cfg.text("reasoning_effort") == Some("persistent") {
+            latest_deadline(&original)
+        } else {
+            None
+        };
         let original_cfg = self.cfg.clone();
         let last_context = self
             .meta
@@ -1876,6 +2060,11 @@ impl Agent {
             self.provider.strip_reasoning(&mut kept);
         }
         let mut replacement = vec![self.provider.user_text(&text)];
+        if let Some(deadline) = deadline
+            && !kept.contains(&deadline)
+        {
+            replacement.push(deadline);
+        }
         replacement.extend(kept);
         if summary.is_empty()
             || compaction::estimate_items(&replacement) >= compaction::estimate_items(&original)
@@ -2136,6 +2325,23 @@ impl Agent {
                         immediate = Some(format!("bash: not run — {why}"));
                     }
                 }
+            } else if name == "request_user_input" && self.user_input_enabled() {
+                let Some(questions) = self.user_input.clone() else {
+                    unreachable!("enabled implies installed");
+                };
+                let cancelled = || cancel::requested();
+                match questions.ask(&args, &cancelled) {
+                    Ok(text) => {
+                        self.journal("tool_result", json!({"tool": name, "result": text}));
+                        immediate = Some(text);
+                    }
+                    Err(e) if e == "cancelled" => {
+                        immediate = Some("[cancelled]".into());
+                    }
+                    Err(e) => {
+                        immediate = Some(format!("{name}: the tool call failed (ValueError: {e})"));
+                    }
+                }
             } else {
                 immediate = Some(format!("unknown tool {name}"));
             }
@@ -2365,7 +2571,11 @@ impl Agent {
                 String::new()
             };
             let item = self.provider.tool_result(&call.call_id, &result);
-            self.items.push(item);
+            self.items.push(item.clone());
+            if self.edited_pending {
+                self.edit_tail.push(item);
+            }
+            self.save_mid_turn();
             self.observe(
                 "tool_end",
                 json!({"name": call.name, "args": call.args, "result": result}),
@@ -2907,6 +3117,7 @@ impl Agent {
             let task = fs::read_to_string(self.h.join("task.md"))
                 .unwrap_or_else(|_| "No task given.".into());
             self.items = vec![self.provider.user_text(&task)];
+            self.journal("user", json!({"text": task}));
             self.save_transcript(true);
             let line = format!(
                 "start: model={} effort={} api={}",
@@ -2967,10 +3178,14 @@ impl Agent {
         self.flush_notes();
         let mut parts = vec![json!({"type": "input_text", "text": text})];
         parts.extend_from_slice(images);
-        self.items.push(self.provider.user(parts));
+        let message = self.provider.user(parts);
+        self.append_user(message);
         self.journal("user", json!({"text": text, "images": images.len()}));
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true);
+        if self.edited_pending {
+            self.save_meta();
+        }
         let outcome = match self.run_turn(true) {
             Ok(outcome) => outcome,
             Err(Stop::Cancelled) => {
@@ -3088,7 +3303,10 @@ impl Agent {
             let result = self
                 .provider
                 .tool_result(&call_id, "[interrupted by the user before this finished]");
-            self.items.push(result);
+            self.items.push(result.clone());
+            if self.edited_pending {
+                self.edit_tail.push(result);
+            }
         }
         self.notes
             .push("[harness] the user interrupted your previous turn.".into());
@@ -3151,6 +3369,9 @@ impl Agent {
     ) -> Outcome {
         self.items = items;
         self.edited_pending = edited;
+        if !self.edited_pending {
+            self.edit_tail.clear();
+        }
         self.context_est = Some(self.context_tokens());
         self.journal(
             "transcript_revert",
@@ -3174,6 +3395,26 @@ impl Agent {
     ) -> Result<Option<Outcome>, Stop> {
         let body = err.body.clone();
         let clipped = |n: usize| body.chars().take(n).collect::<String>();
+        if self.cfg.text("reasoning_effort") == Some("persistent") {
+            if err.code.as_deref() == Some("reasoning_deadline_exceeded") {
+                return Ok(Some(Outcome::new("error", DEADLINE_EXPIRED)));
+            }
+            if matches!(err.status, 200 | 400 | 422) {
+                let low = body.to_lowercase();
+                if low.contains("persistent")
+                    || low.contains("clock")
+                    || low.contains("reasoning_deadline")
+                {
+                    return Ok(Some(Outcome::new(
+                        "error",
+                        format!(
+                            "Persistent reasoning was rejected: {}",
+                            self.failure_text(&err)
+                        ),
+                    )));
+                }
+            }
+        }
         // An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
         if err.status == 400 && failures::effort_rejected(&body) {
             return Ok(Some(Outcome::new("error", self.failure_text(&err))));
@@ -3191,6 +3432,9 @@ impl Agent {
                 }
             }
             return Ok(Some(self.context_full()));
+        }
+        if err.status == 413 {
+            return Ok(Some(Outcome::new("error", self.failure_text(&err))));
         }
         if failures::rejects_transcript_edit(&err)
             && let Some((items, edited)) = rollback.take()
@@ -3211,6 +3455,7 @@ impl Agent {
                 .and_then(|g| g["items"].as_array().cloned())
                 .unwrap_or_default();
             self.items = good;
+            self.items.append(&mut self.edit_tail);
             let reason = if matches!(err.status, 400 | 422) {
                 format!("HTTP {}", err.status)
             } else {
@@ -3282,6 +3527,15 @@ impl Agent {
     /// Calls the model and runs its tools until the turn ends: a reply without a tool call (status "done" headless,
     /// "replied" interactive) or a stop condition.
     pub fn run_turn(&mut self, interactive: bool) -> Result<Outcome, Stop> {
+        let persistent = self.cfg.text("reasoning_effort") == Some("persistent");
+        if persistent && !supports_persistent(&self.cfg) {
+            return Ok(Outcome::new("error", PERSISTENT_UNAVAILABLE));
+        }
+        let mut deadline = if persistent && !interactive {
+            latest_deadline(&self.items)
+        } else {
+            None
+        };
         let mut empty_replies = 0;
         let mut progress =
             (self.cfg.get("progress_updates") == &Value::Bool(true)).then(progress::Reminder::new);
@@ -3311,6 +3565,12 @@ impl Agent {
                 return Err(Stop::Cancelled);
             }
             self.load_transcript_if_edited("before the call");
+            if deadline.is_some() && latest_deadline(&self.items) != deadline {
+                return Ok(Outcome::new(
+                    "error",
+                    "The edited transcript changed the Persistent deadline. Restore it to continue.",
+                ));
+            }
             self.flush_notes();
             // What the person typed while the turn ran goes in before this step, as FreeHand's inbox does: the
             // message is part of this turn, journaled as queued so the export can say so.
@@ -3342,6 +3602,7 @@ impl Agent {
                 "model_call",
                 json!({"turn": turn, "items": self.items.len()}),
             );
+            self.step_len = Some(self.saved_len); // a mid-turn edit keeps the items added from here on
             let checkpoint = compaction::settings(&self.cfg)
                 .enabled
                 .then(|| compaction::usage_checkpoint(&self.items, self.request_fingerprint()));
@@ -3356,6 +3617,7 @@ impl Agent {
                 Err(Stop::Cancelled) => return Err(Stop::Cancelled),
             };
             self.edited_pending = false;
+            self.edit_tail.clear();
             self.account(&resp);
             // A chain of steered responses counts each earlier response's use too.
             for earlier in resp["_earlier"].as_array().cloned().unwrap_or_default() {
@@ -3368,7 +3630,6 @@ impl Agent {
                     .collect();
                 self.steered(&texts);
             }
-            rollback = None;
             if let Some(mut checkpoint) = checkpoint {
                 checkpoint["tokens"] = self
                     .meta
@@ -3382,14 +3643,68 @@ impl Agent {
                 self.save_meta();
                 return Ok(Outcome::new("stopped_refusal", refused));
             }
-            let keep = self.cfg.flag("keep_reasoning_items", true);
+            if providers::context_exhausted(&resp) {
+                // A paid, accepted input, but no usable assistant output. Never replay or run a partial call.
+                let keep = persistent || self.cfg.flag("keep_reasoning_items", true);
+                let digest = self.provider.digest(&resp, keep);
+                self.items.extend(digest.items.into_iter().filter(|it| {
+                    it["role"] == "user" || (persistent && it["type"] == "reasoning_deadline")
+                }));
+                self.save_transcript(true);
+                self.save_meta();
+                if rollback.is_none() {
+                    // Roll back a rejected summary to the accepted input, including mid-turn messages.
+                    let before_items = self.items.clone();
+                    let before_edited = self.edited_pending;
+                    if self.compact_context(true)? {
+                        rollback = Some((before_items, before_edited));
+                        continue;
+                    }
+                }
+                return Ok(self.context_full());
+            }
+            if persistent && resp["incomplete_details"]["reason"] == "reasoning_deadline_exceeded" {
+                return Ok(Outcome::new("error", DEADLINE_EXPIRED));
+            }
+            rollback = None;
+            let keep = persistent || self.cfg.flag("keep_reasoning_items", true);
             let digest = self.provider.digest(&resp, keep);
+            if persistent {
+                if let Some(found) = latest_deadline(&digest.items) {
+                    deadline = Some(found);
+                }
+                if deadline.is_none() {
+                    return Ok(Outcome::new(
+                        "error",
+                        "No Persistent deadline returned. Check whether this connection supports it.",
+                    ));
+                }
+            }
+            let transformations = resp["input_transformations"].clone();
+            if truthy(&transformations) {
+                self.journal("input_transformations", json!({"entries": transformations}));
+            }
+            let entries = transformations.as_array().cloned().unwrap_or_default();
             let incomplete = resp["status"] == "incomplete";
             if digest.calls.is_empty() && digest.text.trim().is_empty() && !incomplete {
                 // A completed request can still hold no answer. Retry without adding empty assistant turns or notes.
                 empty_replies += 1;
-                self.items
-                    .extend(digest.items.into_iter().filter(|it| it["role"] == "user"));
+                let kept_new: Vec<Value> = digest
+                    .items
+                    .into_iter()
+                    .filter(|it| persistent || it["role"] == "user")
+                    .collect();
+                let keep_ids: HashSet<String> = kept_new
+                    .iter()
+                    .filter(|it| it["type"] == "reasoning")
+                    .filter_map(|it| it["id"].as_str().map(str::to_string))
+                    .collect();
+                self.items.extend(kept_new);
+                if !entries.is_empty() {
+                    // The retry must honor input removals, but not drop what this response added.
+                    self.provider
+                        .prune_transformations(&mut self.items, &entries, Some(&keep_ids));
+                }
                 self.save_transcript(true);
                 self.save_meta();
                 if empty_replies >= 3 {
@@ -3416,6 +3731,12 @@ impl Agent {
             if let Some(p) = progress.as_mut() {
                 p.observe(&digest.text);
             }
+            let new_reasoning_ids: HashSet<String> = digest
+                .items
+                .iter()
+                .filter(|it| it["type"] == "reasoning")
+                .filter_map(|it| it["id"].as_str().map(str::to_string))
+                .collect();
             self.items.extend(digest.items);
             if incomplete {
                 self.notes.push(format!(
@@ -3426,11 +3747,8 @@ impl Agent {
             if !digest.text.is_empty() {
                 self.journal("assistant", json!({"text": digest.text}));
             }
-            if truthy(&resp["input_transformations"]) {
-                self.journal(
-                    "input_transformations",
-                    json!({"entries": resp["input_transformations"]}),
-                );
+            if !digest.calls.is_empty() {
+                self.save_mid_turn(); // the calls are on disk before any of them runs
             }
             let calls = digest.calls.len();
             let concurrency = if self.cfg.flag("parallel_tool_calls", true) {
@@ -3516,13 +3834,42 @@ impl Agent {
                                     text
                                 }
                             }
+                        } else if name == "request_user_input" && self.user_input_enabled() {
+                            let Some(questions) = self.user_input.clone() else {
+                                unreachable!("enabled implies installed");
+                            };
+                            let cancelled = || cancel::requested();
+                            match questions.ask(&args, &cancelled) {
+                                Ok(text) => {
+                                    self.journal(
+                                        "tool_result",
+                                        json!({"tool": name, "result": text}),
+                                    );
+                                    text
+                                }
+                                Err(e) if e == "cancelled" => return Err(Stop::Cancelled),
+                                Err(e) => {
+                                    let text =
+                                        format!("{name}: the tool call failed (ValueError: {e})");
+                                    let clipped: String = text.chars().take(3000).collect();
+                                    self.journal(
+                                        "tool_error",
+                                        json!({"tool": call.name, "error": clipped}),
+                                    );
+                                    text
+                                }
+                            }
                         } else {
                             format!("unknown tool {name}")
                         });
                     }
                     let result = result.unwrap_or_default();
                     let item = self.provider.tool_result(&call.call_id, &result);
-                    self.items.push(item);
+                    self.items.push(item.clone());
+                    if self.edited_pending {
+                        self.edit_tail.push(item);
+                    }
+                    self.save_mid_turn(); // and the result, before the next step or a crash
                     self.observe(
                         "tool_end",
                         json!({"name": call.name, "args": args, "result": result}),
@@ -3530,6 +3877,13 @@ impl Agent {
                 }
             }
             self.load_transcript_if_edited("mid-turn");
+            if !entries.is_empty() {
+                self.provider.prune_transformations(
+                    &mut self.items,
+                    &entries,
+                    Some(&new_reasoning_ids),
+                );
+            }
             self.flush_notes();
             if self.cfg.flag("status_line", true) {
                 let line = self.status_line();

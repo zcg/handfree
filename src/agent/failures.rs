@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 /// Error codes that retrying cannot fix (ChatGPT sign-in errors, quota exhaustion, bad requests).
-pub const NON_RETRYABLE_CODES: [&str; 19] = [
+pub const NON_RETRYABLE_CODES: [&str; 21] = [
     "subscription_sharing_usage_limit_exceeded",
     "subscription_sharing_user_not_eligible",
     "subscription_sharing_unsupported_capability",
@@ -15,6 +15,7 @@ pub const NON_RETRYABLE_CODES: [&str; 19] = [
     "chatpass_v2_scope_not_authorized",
     "chatpass_v2_invalid_authorization_context",
     "insufficient_quota",
+    "credit_balance_exhausted",
     "quota_exceeded",
     "usage_limit_reached",
     "billing_hard_limit_reached",
@@ -26,6 +27,7 @@ pub const NON_RETRYABLE_CODES: [&str; 19] = [
     "model_not_found",
     "content_policy_violation",
     "invalid_prompt",
+    "reasoning_deadline_exceeded",
 ];
 pub const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
 pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
@@ -285,14 +287,21 @@ pub fn failure_text(
             };
             format!("{host} did not accept the {what} (HTTP 401): {detail} {fix}")
         }
-        _ if status == 402 || err.code.as_deref() == Some("insufficient_quota") => {
+        _ if status == 402
+            || matches!(
+                err.code.as_deref(),
+                Some("insufficient_quota" | "credit_balance_exhausted")
+            ) =>
+        {
             format!("{host} says the account has no credit or quota left (HTTP {status}): {detail}")
         }
         403 => format!("{host} refused the request (HTTP 403): {detail}"),
         404 => format!(
             "{host} does not know the model {model} or the address (HTTP 404): {detail} Pick another model with /model, or check api_base."
         ),
-        413 => format!("The request is too large for {host} (HTTP 413): {detail}"),
+        413 => format!(
+            "The request is too large for {host} (HTTP 413): {detail} Earlier images count toward the size limit. Try fewer or smaller attachments, or start a new conversation."
+        ),
         429 => {
             format!("{host} is limiting requests from this account (HTTP 429){retried}: {detail}")
         }

@@ -16,6 +16,7 @@ pub mod ws;
 use crate::config::Config;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
+use std::collections::HashSet;
 
 pub const IMAGE_REMOVED: &str =
     "[harness] an attached image was removed because the API rejected it as invalid image data]";
@@ -139,6 +140,19 @@ impl ProviderKind {
     }
 
     /// Call IDs that have no result yet.
+    pub fn prune_transformations(
+        self,
+        items: &mut Vec<Value>,
+        entries: &[Value],
+        keep_ids: Option<&HashSet<String>>,
+    ) -> usize {
+        match self {
+            ProviderKind::Responses => responses::prune_transformations(items, entries, keep_ids),
+            // Anthropic's digest handles its thinking blocks; the chat provider has no such removal notices.
+            _ => 0,
+        }
+    }
+
     pub fn open_calls(self, items: &[Value]) -> Vec<Value> {
         match self {
             ProviderKind::Responses => responses::open_calls(items),
@@ -339,6 +353,18 @@ pub struct Request<'a> {
 pub type SteerSlot = std::sync::Arc<std::sync::Mutex<Option<ws::SteerFn>>>;
 
 /// The agent's side of a request in flight.
+/// A full input window cannot be fixed by continuing an answer as for max_tokens.
+pub fn context_exhausted(resp: &Value) -> bool {
+    let reason = resp["incomplete_details"]["reason"]
+        .as_str()
+        .unwrap_or_default();
+    resp["status"] == "incomplete"
+        && matches!(
+            reason,
+            "model_context_window_exceeded" | "context_window_exceeded" | "context_length_exceeded"
+        )
+}
+
 pub trait Exchange {
     /// The request exactly as it is about to go out; `key` names its item list.
     fn sending(&mut self, body: &Value, key: &str, cache_points: Option<&[usize]>);
