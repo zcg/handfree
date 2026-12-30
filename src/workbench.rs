@@ -1874,6 +1874,13 @@ impl Workbench {
                 // restore, and the gc timestamp).
                 let _ = fs::remove_file(target.join(crate::session::TRASHING));
                 let _ = fs::remove_file(target.join(crate::session::TRASHED_AT));
+                // A restored conversation is kept in the sidebar even if the recent-conversations limit would
+                // otherwise move its older timestamp straight back to Trash.
+                let session_json = target.join("session.json");
+                if let Some(Value::Object(mut data)) = read_json(&session_json) {
+                    data.insert("keep_in_sidebar".into(), json!(true));
+                    let _ = atomic_write_json(&session_json, &Value::Object(data));
+                }
                 return Ok(json!({"id": name}));
             }
             "cleanup" => {

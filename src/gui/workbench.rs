@@ -262,6 +262,7 @@ impl AppState {
                         archived: false,
                         busy: self.busy,
                         status: String::new(),
+                        keep: true,
                     });
                 }
                 // A scan can miss the file lock a moment after a turn starts; the window's own live
@@ -283,6 +284,7 @@ impl AppState {
                 }
                 let changed = self.sessions != rows;
                 self.sessions = rows;
+                self.settings.trash_loaded = false;
                 changed
             }
             Bg::Files(files) => {

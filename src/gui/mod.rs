@@ -73,9 +73,11 @@ pub(super) struct SessionRow {
     pub archived: bool,
     pub busy: bool,
     pub status: String,
+    /// Restored from Trash: never auto-moved back out of the sidebar by the recent-conversations limit.
+    pub keep: bool,
 }
 
-fn scan_sessions() -> Vec<SessionRow> {
+fn scan_sessions(limit: usize, protect: &std::collections::HashSet<PathBuf>) -> Vec<SessionRow> {
     let mut rows: Vec<SessionRow> = Vec::new();
     for info in session::all_sessions() {
         if !info.interactive() {
@@ -100,6 +102,7 @@ fn scan_sessions() -> Vec<SessionRow> {
             info.title.clone()
         };
         let pinned = crate::config::truthy(info.data.get("pinned").unwrap_or(&Value::Null));
+        let keep = crate::config::truthy(info.data.get("keep_in_sidebar").unwrap_or(&Value::Null));
         let busy = crate::workbench::locked(&info.path);
         let ended = std::fs::read_to_string(info.path.join(".state").join("workbench.json"))
             .ok()
@@ -130,6 +133,7 @@ fn scan_sessions() -> Vec<SessionRow> {
             archived,
             busy,
             status,
+            keep,
         });
     }
     rows.sort_by(|a, b| {
@@ -138,6 +142,35 @@ fn scan_sessions() -> Vec<SessionRow> {
             .then_with(|| b.pinned.cmp(&a.pinned))
             .then_with(|| b.asked.total_cmp(&a.asked))
     });
+    if limit > 0 {
+        // Keep the newest `limit` ordinary conversations per project (and per loose group); older ones are moved
+        // to Trash, where they stay restorable. Pinned, active, restored and currently-open sessions are kept.
+        let mut groups: std::collections::HashMap<Option<PathBuf>, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row.archived || row.pinned || row.busy || row.keep || protect.contains(&row.path) {
+                continue;
+            }
+            groups.entry(row.project.clone()).or_default().push(index);
+        }
+        let mut removed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for mut indices in groups.into_values() {
+            indices.sort_by(|a, b| rows[*b].asked.total_cmp(&rows[*a].asked));
+            for index in indices.into_iter().skip(limit) {
+                if crate::session::trash(&rows[index].path).is_ok() {
+                    removed.insert(index);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            rows = rows
+                .into_iter()
+                .enumerate()
+                .filter(|(index, _)| !removed.contains(index))
+                .map(|(_, row)| row)
+                .collect();
+        }
+    }
     rows
 }
 
@@ -192,11 +225,8 @@ pub struct AppState {
     sessions: Vec<SessionRow>,
     sessions_fetching: bool,
     last_sessions_scan: Option<std::time::Instant>,
-    expanded_groups: std::collections::HashSet<String>,
-    /// Groups whose "Show more" was clicked: shows every session of the group in half-open mode.
-    /// Kept apart from `expanded_groups`, which says whether a group is open at all.
-    expanded_more: std::collections::HashSet<String>,
-    groups_mode: u8,
+    /// Projects the person collapsed by clicking their header; every group starts expanded.
+    collapsed_groups: std::collections::HashSet<String>,
     waiting: Vec<(String, String)>,
     current: Option<PathBuf>,
     open_session_path: Option<PathBuf>,
@@ -308,9 +338,7 @@ impl AppState {
             sessions: Vec::new(),
             sessions_fetching: false,
             last_sessions_scan: None,
-            expanded_groups: std::collections::HashSet::new(),
-            expanded_more: std::collections::HashSet::new(),
-            groups_mode: 0,
+            collapsed_groups: std::collections::HashSet::new(),
             waiting: Vec::new(),
             current: None,
             open_session_path: None,
@@ -352,7 +380,7 @@ impl AppState {
             provider: String::new(),
             _subscriptions: vec![search_subscription, composer_subscription],
             busy: false,
-            status: String::new(),
+            status: crate::updates::notice().unwrap_or_default(),
             model: String::new(),
             model_options: Vec::new(),
             model_open: false,
@@ -456,7 +484,18 @@ impl AppState {
         }
         self.sessions_fetching = true;
         self.last_sessions_scan = Some(std::time::Instant::now());
-        self.spawn_bg(|| workbench::Bg::Sessions(scan_sessions()));
+        let limit = crate::settings::load_settings()
+            .get("sidebar_recent")
+            .and_then(Value::as_u64)
+            .unwrap_or(10) as usize;
+        let mut protect: std::collections::HashSet<PathBuf> = self.live.keys().cloned().collect();
+        if let Some(current) = &self.current {
+            protect.insert(current.clone());
+        }
+        self.spawn_bg(move || {
+            let rows = scan_sessions(limit, &protect);
+            workbench::Bg::Sessions(rows)
+        });
     }
 
     fn new_session(&mut self) {
@@ -2426,9 +2465,7 @@ impl Render for AppState {
 
         const NAV_SETTINGS: usize = 6000;
         const NAV_OPEN_FOLDER: usize = 5006;
-        const NAV_MORE_BASE: usize = 8000;
         const NAV_GROUP_BASE: usize = 9000;
-        const NAV_GROUPS_CYCLE: usize = 5007;
 
         let mut nav_items: Vec<NavItem> = Vec::new();
         nav_items.push(NavItem::item(
@@ -2450,23 +2487,9 @@ impl Render for AppState {
             Some("NewFolder"),
             self.tr("Open folder…", "打开文件夹…"),
         ));
-        nav_items.push(NavItem::item(
-            NAV_GROUPS_CYCLE,
-            Some("View"),
-            format!(
-                "{}: {}",
-                self.tr("Groups", "分组"),
-                match self.groups_mode {
-                    0 => self.tr("all collapsed", "全部收拢"),
-                    2 => self.tr("all expanded", "全部展开"),
-                    _ => self.tr("half open", "半展开"),
-                }
-            ),
-        ));
 
         let mut session_paths: Vec<PathBuf> = Vec::new();
         let mut session_projects: Vec<Option<PathBuf>> = Vec::new();
-        let mut more_keys: Vec<String> = Vec::new();
         let mut project_keys: Vec<String> = Vec::new();
         let mut header_id = 1000usize;
         {
@@ -2542,32 +2565,16 @@ impl Render for AppState {
                     groups.push((project.clone(), vec![row.clone()]));
                 }
             }
-            let mode = self.groups_mode;
             if !loose.is_empty() || groups.is_empty() {
                 nav_items.push(NavItem::header(header_id, self.tr("Conversations", "会话")));
                 header_id += 1;
-                let expanded = mode == 2 || self.expanded_more.contains("loose");
-                let shown = if expanded {
-                    loose.len()
-                } else {
-                    loose.len().min(4)
-                };
-                for row in loose.iter().take(shown) {
+                for row in &loose {
                     push_session(
                         &mut nav_items,
                         &mut session_paths,
                         &mut session_projects,
                         row,
                     );
-                }
-                if loose.len() > shown {
-                    let id = NAV_MORE_BASE + more_keys.len();
-                    more_keys.push("loose".to_string());
-                    nav_items.push(NavItem::item(
-                        id,
-                        Some("ChevronDown"),
-                        format!("{} {}", self.tr("Show more", "再显示"), loose.len() - shown),
-                    ));
                 }
             }
             if !groups.is_empty() {
@@ -2578,11 +2585,8 @@ impl Render for AppState {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| project.display().to_string());
                     let key = project.to_string_lossy().to_string();
-                    let expanded = match mode {
-                        0 => false,
-                        2 => true,
-                        _ => self.expanded_groups.contains(&key),
-                    };
+                    // All projects start expanded; clicking a project header collapses or reopens it.
+                    let expanded = !self.collapsed_groups.contains(&key);
                     let id = NAV_GROUP_BASE + project_keys.len();
                     project_keys.push(key.clone());
                     let mut group = NavItem::item(
@@ -2594,12 +2598,7 @@ impl Render for AppState {
                     group.expanded = expanded;
                     nav_items.push(group);
                     if expanded {
-                        let shown = if mode == 2 || self.expanded_more.contains(&key) {
-                            rows.len()
-                        } else {
-                            rows.len().min(5)
-                        };
-                        for row in rows.iter().take(shown) {
+                        for row in rows.iter() {
                             let index = session_paths.len();
                             session_paths.push(row.path.clone());
                             session_projects.push(row.project.clone());
@@ -2630,19 +2629,6 @@ impl Render for AppState {
                                     Some(self.tr("Last turn was interrupted", "上一回合被中断"));
                             }
                             nav_items.push(child);
-                        }
-                        if rows.len() > shown {
-                            let more = NAV_MORE_BASE + more_keys.len();
-                            more_keys.push(key);
-                            nav_items.push(NavItem::item(
-                                more,
-                                Some("ChevronDown"),
-                                format!(
-                                    "{} {}",
-                                    self.tr("Show more", "再显示"),
-                                    rows.len() - shown
-                                ),
-                            ));
                         }
                     }
                 }
@@ -3882,7 +3868,6 @@ impl Render for AppState {
         let nav_view = cx.entity().clone();
         let session_paths_select = session_paths.clone();
         let session_projects_select = session_projects.clone();
-        let more_keys_select = more_keys.clone();
         let project_keys_select = project_keys.clone();
         let shell = navigation_view("handfree-nav", nav_items, selected_idx)
             .mode(NavPaneMode::Auto)
@@ -3908,40 +3893,16 @@ impl Render for AppState {
                         app.view = View::Chat;
                         app.history_refresh_at = None;
                         app.open_session_in(&path, project.as_deref());
-                    } else if idx >= NAV_MORE_BASE && idx < NAV_MORE_BASE + more_keys_select.len() {
-                        // Shows the rest of the group; it must not touch `expanded_groups`, which is
-                        // what keeps the group itself open.
-                        let key = more_keys_select[idx - NAV_MORE_BASE].clone();
-                        app.expanded_more.insert(key);
                     } else if idx == 5008 {
                         app.show_archived = !app.show_archived;
                     } else if idx == NAV_OPEN_FOLDER {
                         app.choose_folder(cx);
-                    } else if idx == NAV_GROUPS_CYCLE {
-                        app.groups_mode = (app.groups_mode + 1) % 3;
-                        app.expanded_more.clear();
-                        if app.groups_mode != 1 {
-                            app.expanded_groups.clear();
-                        }
                     } else if idx >= NAV_GROUP_BASE
                         && idx < NAV_GROUP_BASE + project_keys_select.len()
                     {
                         let key = project_keys_select[idx - NAV_GROUP_BASE].clone();
-                        if app.groups_mode == 2 {
-                            // From all-expanded, closing one group keeps the others open.
-                            app.groups_mode = 1;
-                            app.expanded_groups.clear();
-                            for other in &project_keys_select {
-                                if other != &key {
-                                    app.expanded_groups.insert(other.clone());
-                                }
-                            }
-                        } else if app.groups_mode == 0 {
-                            app.groups_mode = 1;
-                            app.expanded_groups.clear();
-                            app.expanded_groups.insert(key);
-                        } else if !app.expanded_groups.remove(&key) {
-                            app.expanded_groups.insert(key);
+                        if !app.collapsed_groups.remove(&key) {
+                            app.collapsed_groups.insert(key);
                         }
                     } else if idx == NAV_SETTINGS {
                         app.open_settings(None, cx);
@@ -4295,6 +4256,8 @@ fn setting_motion(settings: &Map<String, Value>) -> bool {
 
 /// Opens the desktop window. The CLI's `handfree-gui` binary calls this; it returns 0 when the event loop ends.
 pub fn run() -> i32 {
+    crate::platform::notify::register_identity();
+    crate::updates::check_later();
     let application = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
     application.run(|cx: &mut App| {
         fluent_gpui_components::init(cx);

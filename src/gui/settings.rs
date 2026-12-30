@@ -275,6 +275,7 @@ pub(super) struct SettingsState {
     pub compact_recent: Entity<TextInputState>,
     pub compact_notice: String,
     pub editor_open: bool,
+    pub sidebar_recent_open: bool,
     pub provider_open: bool,
 }
 
@@ -348,6 +349,7 @@ impl SettingsState {
             compact_recent: field(cx, num(compaction.get("keep_recent_tokens"))),
             compact_notice: String::new(),
             editor_open: false,
+            sidebar_recent_open: false,
             provider_open: false,
         }
     }
@@ -1107,6 +1109,47 @@ impl AppState {
                 });
             });
 
+        let recent_values = [0usize, 5, 10, 20, 30, 50];
+        let recent_labels = ["All conversations", "5", "10", "20", "30", "50"];
+        let current_recent = self
+            .settings
+            .values
+            .get("sidebar_recent")
+            .and_then(Value::as_u64)
+            .unwrap_or(10) as usize;
+        let recent_index = recent_values
+            .iter()
+            .position(|n| *n == current_recent)
+            .unwrap_or(2);
+        let view_open = cx.entity().clone();
+        let view_pick = cx.entity().clone();
+        let recent_combo = combo_box(
+            "settings-sidebar-recent",
+            recent_labels
+                .iter()
+                .map(|label| SharedString::from(*label))
+                .collect::<Vec<_>>(),
+        )
+        .width(170.0)
+        .selected(Some(recent_index))
+        .open(self.settings.sidebar_recent_open)
+        .on_toggle(move |open, _, cx| {
+            view_open.update(cx, |app, cx| {
+                app.settings.sidebar_recent_open = open;
+                cx.notify();
+            });
+        })
+        .on_select(move |index, _, cx| {
+            view_pick.update(cx, |app, cx| {
+                app.settings.sidebar_recent_open = false;
+                if let Some(choice) = recent_values.get(index) {
+                    app.save_setting_value("sidebar_recent", json!(*choice));
+                    app.request_sessions();
+                }
+                cx.notify();
+            });
+        });
+
         let editors = ["code", "cursor", "windsurf", "zed"];
         let editor_labels = ["VS Code", "Cursor", "Windsurf", "Zed"];
         let current_editor = self
@@ -1190,6 +1233,15 @@ impl AppState {
                     "回复后显示一条下一问建议。按 Tab 或点击采用，不会自动发送。",
                 ),
                 next_toggle,
+                colors,
+            ))
+            .child(row_card(
+                &self.tr("Recent conversations", "最近会话"),
+                &self.tr(
+                    "Keep the newest N conversations per project in the sidebar; older ones move to Trash, where they can be restored. All conversations disables the limit.",
+                    "每个项目侧栏只显示最新的 N 个会话，更早的会移入废纸篓（可恢复）。选择“全部”则不限制。",
+                ),
+                recent_combo,
                 colors,
             ))
             .child(row_card(
