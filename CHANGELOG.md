@@ -45,8 +45,12 @@ fixes the terminal issues reported from daily use.
 - Daily update notice in the terminal and desktop status (`handfree <version> is available: handfree update`), stored
   in `update.json`, at most one check a day; `update_check: false` or `FREEHAND_NO_UPDATE_CHECK=1` turns it off.
 - Windows terminal no longer registers a taskbar AppUserModelID or shows the tray balloon notification (which left a
-  transparent, unclickable tray icon); it rings the system bell like FreeHand. The GUI notifier now creates its
+  transparent, unclickable tray icon). Terminal turn notifications follow Codex/Grok: OSC 9 on iTerm2, WezTerm, Warp
+  and Rex, OSC 99 on Kitty, OSC 777 on Ghostty/VTE-family terminals, BEL elsewhere, with tmux DCS passthrough;
+  `notify` also accepts `osc9`, `osc777`, `osc99` or `bell` to force a protocol. The GUI notifier now creates its
   hidden tool window and tray icon only while showing a balloon and removes it afterwards.
+- Additional folders for `@` file completion: `/add-dir` and `/remove-dir` save per-project folders, and the terminal
+  index searches them without changing the working directory.
 
 ### Changed
 

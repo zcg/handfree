@@ -5,7 +5,7 @@ use crate::export;
 use crate::platform;
 use base64::Engine;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -291,11 +291,17 @@ pub fn image_part(data: &[u8]) -> Option<Value> {
 /// otherwise a walk that skips hidden and dependency directories. Refreshed at most every 15 seconds.
 pub struct FileIndex {
     pub root: PathBuf,
+    pub project: Option<PathBuf>,
     pub files: Vec<String>,
     pub dirs: Vec<String>,
+    /// The searchable name of each displayed entry when it differs (files in an additional folder).
+    search_names: HashMap<String, String>,
+    roots: Vec<PathBuf>,
     /// The same entries lowercased once per refresh, so a keystroke does not lowercase twenty thousand paths.
     lower: Vec<String>,
     dirs_lower: Vec<String>,
+    search_lower: Vec<String>,
+    search_dirs_lower: Vec<String>,
     loaded: Option<Instant>,
 }
 
@@ -303,42 +309,116 @@ impl FileIndex {
     pub fn new(root: &Path) -> FileIndex {
         FileIndex {
             root: root.to_path_buf(),
+            project: None,
             files: Vec::new(),
             dirs: Vec::new(),
+            search_names: HashMap::new(),
+            roots: Vec::new(),
             lower: Vec::new(),
             dirs_lower: Vec::new(),
+            search_lower: Vec::new(),
+            search_dirs_lower: Vec::new(),
             loaded: None,
         }
     }
 
-    /// Refreshes the index when it is stale; the files are then borrowed, never copied for a keystroke.
-    fn refresh(&mut self) {
-        if self
-            .loaded
-            .is_none_or(|at| at.elapsed() > Duration::from_secs(15))
-        {
-            self.files = self.scan();
-            self.lower = self.files.iter().map(|f| f.to_lowercase()).collect();
-            // the folders the files are in, as "src/" ("look at @src/" is asked as often as about one file)
-            let mut set: HashSet<String> = HashSet::new();
-            for file in &self.files {
-                let parts: Vec<&str> = file.split('/').collect();
-                for i in 1..parts.len() {
-                    set.insert(format!("{}/", parts[..i].join("/")));
-                }
-            }
-            let mut dirs: Vec<String> = set.into_iter().collect();
-            dirs.sort();
-            self.dirs_lower = dirs
-                .iter()
-                .map(|d| d.trim_end_matches('/').to_lowercase())
-                .collect();
-            self.dirs = dirs;
-            self.loaded = Some(Instant::now());
-        }
+    /// Search the project's additional folders after `root` (the working folder).
+    pub fn with_project(mut self, project: Option<&Path>) -> FileIndex {
+        self.project = project.map(Path::to_path_buf);
+        self
     }
 
-    fn scan(&self) -> Vec<String> {
+    /// Refreshes the index when it is stale or the project's additional folders changed.
+    fn refresh(&mut self) {
+        let roots = crate::session::file_search_roots(&self.root, self.project.as_deref());
+        if self
+            .loaded
+            .is_some_and(|at| at.elapsed() <= Duration::from_secs(15))
+            && roots == self.roots
+        {
+            return;
+        }
+        let mut files: Vec<String> = Vec::new();
+        let mut dirs: Vec<String> = Vec::new();
+        let mut search_names: HashMap<String, String> = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let posix = |p: &Path| p.to_string_lossy().replace(char::from(92), "/");
+        for root in &roots {
+            let added = root != &self.root;
+            let prefix = if added {
+                format!(
+                    "{}/",
+                    root.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )
+            } else {
+                String::new()
+            };
+            for name in Self::scan(root) {
+                let path = root.join(&name);
+                let shown = if added { posix(&path) } else { name.clone() };
+                if seen.insert(shown.clone()) {
+                    search_names.insert(shown.clone(), format!("{prefix}{name}"));
+                    files.push(shown);
+                }
+                let mut parent = String::new();
+                for part in name.split('/').take(name.matches('/').count()) {
+                    if !parent.is_empty() {
+                        parent.push('/');
+                    }
+                    parent.push_str(part);
+                    let folder = root.join(&parent);
+                    let shown = if added {
+                        format!("{}/", posix(&folder))
+                    } else {
+                        format!("{parent}/")
+                    };
+                    if seen.insert(shown.clone()) {
+                        search_names.insert(shown.clone(), format!("{prefix}{parent}/"));
+                        dirs.push(shown);
+                    }
+                }
+            }
+            if added {
+                let shown = format!("{}/", posix(root).trim_end_matches('/'));
+                if seen.insert(shown.clone()) {
+                    search_names.insert(shown.clone(), prefix);
+                    dirs.push(shown);
+                }
+            }
+        }
+        dirs.sort();
+        self.files = files;
+        self.dirs = dirs;
+        self.search_names = search_names;
+        self.lower = self.files.iter().map(|f| f.to_lowercase()).collect();
+        self.dirs_lower = self
+            .dirs
+            .iter()
+            .map(|d| d.trim_end_matches('/').to_lowercase())
+            .collect();
+        self.search_lower = self
+            .files
+            .iter()
+            .map(|f| self.search_names.get(f).unwrap_or(f).to_lowercase())
+            .collect();
+        self.search_dirs_lower = self
+            .dirs
+            .iter()
+            .map(|d| {
+                self.search_names
+                    .get(d)
+                    .unwrap_or(d)
+                    .trim_end_matches('/')
+                    .to_lowercase()
+            })
+            .collect();
+        self.roots = roots;
+        self.loaded = Some(Instant::now());
+    }
+
+    fn scan(root: &Path) -> Vec<String> {
         // NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
         let mut command = Command::new("git");
         command
@@ -350,7 +430,7 @@ impl FileIndex {
                 "-co",
                 "--exclude-standard",
             ])
-            .current_dir(&self.root)
+            .current_dir(root)
             .stderr(Stdio::null());
         platform::detach_process_group(&mut command);
         if let Ok(out) = command.output()
@@ -366,7 +446,7 @@ impl FileIndex {
             return files;
         }
         let mut found: Vec<String> = Vec::new();
-        let mut stack = vec![self.root.clone()];
+        let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -384,7 +464,7 @@ impl FileIndex {
                     continue;
                 }
                 let rel = path
-                    .strip_prefix(&self.root)
+                    .strip_prefix(root)
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace(char::from(92), "/");
@@ -429,15 +509,21 @@ impl FileIndex {
             }
         };
         let files = self.files.len();
+        let absolute = Path::new(query).is_absolute();
+        let (files_lower, dirs_lower) = if absolute {
+            (&self.lower, &self.dirs_lower)
+        } else {
+            (&self.search_lower, &self.search_dirs_lower)
+        };
         let mut scored: Vec<(u8, usize, usize)> = Vec::new();
-        for (i, lower) in self.lower.iter().enumerate() {
+        for (i, lower) in files_lower.iter().enumerate() {
             if let Some(r) = rank(lower) {
-                scored.push((r, self.files[i].chars().count(), i));
+                scored.push((r, lower.chars().count(), i));
             }
         }
-        for (i, lower) in self.dirs_lower.iter().enumerate() {
+        for (i, lower) in dirs_lower.iter().enumerate() {
             if let Some(r) = rank(lower) {
-                scored.push((r, self.dirs[i].chars().count(), files + i));
+                scored.push((r, lower.chars().count(), files + i));
             }
         }
         scored.sort();

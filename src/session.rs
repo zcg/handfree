@@ -1104,6 +1104,141 @@ pub fn read_trust_answer(prompt: &str) -> TrustAnswer {
     }
 }
 
+// ---- additional folders for @ file completion ------------------------------------------------------------------ //
+
+fn project_key(project: &Path) -> String {
+    fs::canonicalize(project)
+        .unwrap_or_else(|_| project.to_path_buf())
+        .display()
+        .to_string()
+}
+
+/// Expand only the current user's home (`~` / `~/...`), never another account's.
+fn own_home_path(raw: &str) -> Result<PathBuf, String> {
+    if !raw.starts_with('~') {
+        return Ok(PathBuf::from(raw));
+    }
+    let rest = &raw[1..];
+    if !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\') {
+        return Err("Use ~ for only your own home directory, or give an explicit path.".into());
+    }
+    let rest = rest.trim_start_matches(['/', '\\']);
+    Ok(if rest.is_empty() {
+        home::user_home()
+    } else {
+        home::user_home().join(rest)
+    })
+}
+
+/// Folders the person added for @ completion in this project, including any now missing.
+pub fn additional_directories(project: &Path) -> Vec<PathBuf> {
+    let settings = settings::load_settings();
+    let Some(paths) = settings
+        .get("additional_directories")
+        .and_then(|v| v.get(project_key(project)))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths.iter().filter_map(Value::as_str) {
+        let path = PathBuf::from(path);
+        if path.is_absolute() && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Add or remove an additional folder for this project's @ completion; returns the folders now saved.
+pub fn set_additional_directory(
+    project: &Path,
+    cwd: &Path,
+    raw: &str,
+    remove: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let mut raw = raw.trim();
+    if raw.len() >= 2 {
+        let bytes = raw.as_bytes();
+        if bytes[0] == bytes[raw.len() - 1] && matches!(bytes[0], b'"' | b'\'') {
+            raw = &raw[1..raw.len() - 1];
+        }
+    }
+    if raw.is_empty() {
+        return Err("Which folder?".into());
+    }
+    let expanded = own_home_path(raw)?;
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    let absolute = fs::canonicalize(&joined).unwrap_or_else(|_| joined.clone());
+    if !remove && !absolute.is_dir() {
+        return Err(format!("{} is not a folder.", absolute.display()));
+    }
+    if !remove && project_key(&absolute) == project_key(project) {
+        return Err("That is already the project folder.".into());
+    }
+    let _lock = settings::lock().map_err(|e| format!("cannot lock settings: {e}"))?;
+    let mut data = settings::read_settings()?;
+    let mut saved = data
+        .get("additional_directories")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let key = project_key(project);
+    let mut paths = additional_directories(project);
+    if remove {
+        let entry = if paths.contains(&joined) {
+            joined
+        } else {
+            absolute
+        };
+        if let Some(at) = paths.iter().position(|p| *p == entry) {
+            paths.remove(at);
+        }
+    } else if !paths.contains(&absolute) {
+        paths.push(absolute);
+    }
+    if paths.is_empty() {
+        saved.shift_remove(&key);
+    } else {
+        saved.insert(
+            key,
+            json!(
+                paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    data.insert("additional_directories".into(), Value::Object(saved));
+    settings::write_settings(&data).map_err(|e| format!("cannot write settings: {e}"))?;
+    Ok(paths)
+}
+
+/// The roots an @ file index searches: the working folder, then each existing added folder that is still real.
+pub fn file_search_roots(cwd: &Path, project: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = vec![cwd.to_path_buf()];
+    let Some(project) = project else {
+        return roots;
+    };
+    for path in additional_directories(project) {
+        if roots.contains(&path) || !path.is_dir() {
+            continue;
+        }
+        if fs::canonicalize(&path)
+            .map(|real| real == path)
+            .unwrap_or(false)
+        {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

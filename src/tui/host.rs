@@ -871,7 +871,8 @@ impl Interactive {
     /// Says a turn is done: a system notification or a bell, when the terminal is not in the foreground and
     /// the `notify` setting allows it (`off` silences both; `bell` only rings).
     fn notify_turn_end(&self) {
-        if crate::platform::notify::foreground_is_terminal() {
+        // Windows can tell whether this terminal owns the foreground; Unix has no cheap check, so notify always.
+        if cfg!(windows) && crate::platform::notify::foreground_is_terminal() {
             return;
         }
         let setting = settings::load_settings();
@@ -879,21 +880,20 @@ impl Interactive {
             .get("notify")
             .and_then(Value::as_str)
             .unwrap_or("system");
-        if mode == "off" {
-            return;
-        }
-        // A terminal has no taskbar window of its own: Windows and Linux ring the terminal bell. A tray balloon
-        // there left an unclickable icon in the tray for the whole session (and FreeHand's terminal does the same:
-        // only macOS gets a system notification).
-        if mode == "bell" || !cfg!(target_os = "macos") {
-            crate::platform::notify::beep();
+        if mode.eq_ignore_ascii_case("off") || mode.eq_ignore_ascii_case("none") {
             return;
         }
         let title = session::info(&self.dir)
             .map(|info| info.title)
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "Freehand".to_string());
-        crate::platform::notify::notify(&title, "The model is done.");
+        // Codex/Grok style: OSC 9 / OSC 777 / OSC 99 to the terminal itself, or BEL where the terminal has no
+        // notification protocol. No hidden Win32 window and no tray icon is ever created by a terminal session.
+        let mode = match mode {
+            "system" | "auto" => "system",
+            other => other,
+        };
+        crate::platform::notify::terminal_notify(&title, "The model is done.", mode);
     }
 
     /// The share of the context window the session is using. `None` only when no usable window is configured:
@@ -1143,10 +1143,99 @@ impl Interactive {
     /// draws it.
     pub fn parts(&self) -> (inputs::FileIndex, inputs::ProjectHistory, ScreenLog) {
         (
-            inputs::FileIndex::new(&self.cwd),
+            inputs::FileIndex::new(&self.cwd).with_project(self.project_path().as_deref()),
             inputs::ProjectHistory::new(&crate::home::home().join("history"), &self.cwd),
             ScreenLog::new(),
         )
+    }
+
+    /// The project folder this session belongs to (session.json's project, else its cwd).
+    fn project_path(&self) -> Option<PathBuf> {
+        let info = crate::session::info(&self.dir)?;
+        info.data
+            .get("project")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .or_else(|| info.data.get("cwd").and_then(Value::as_str))
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn additional_directory(&mut self, area: &mut InputArea, arg: &str, remove: bool) {
+        let p = self.palette();
+        let Some(project) = self.project_path() else {
+            Self::say(
+                &mut area.log,
+                p,
+                "Open a project to manage additional folders.",
+                "dim",
+            );
+            return;
+        };
+        let paths = crate::session::additional_directories(&project);
+        let arg = if !arg.trim().is_empty() {
+            arg.trim().to_string()
+        } else if remove {
+            if paths.is_empty() {
+                Self::say(&mut area.log, p, "No additional folders.", "dim");
+                return;
+            }
+            let rows: Vec<(String, String)> = paths
+                .iter()
+                .map(|path| (path.display().to_string(), String::new()))
+                .collect();
+            match super::select(
+                &mut area.log,
+                p,
+                &super::Question {
+                    title: "Remove a folder from @ completion",
+                    subtitle: "",
+                    rows: &rows,
+                    typed: None,
+                    keys: "",
+                },
+                0,
+                false,
+            ) {
+                Pick::Row(i) => rows[i].0.clone(),
+                _ => return,
+            }
+        } else {
+            match super::ask(
+                &mut area.log,
+                p,
+                "Add a folder to @ completion",
+                "A folder searched in @ mentions without changing the working directory",
+                &self.cwd.display().to_string(),
+                false,
+            ) {
+                Some(value) => value,
+                None => return,
+            }
+        };
+        match crate::session::set_additional_directory(&project, &self.cwd, &arg, remove) {
+            Ok(paths) => {
+                let text = if paths.is_empty() {
+                    "No additional folders.".to_string()
+                } else {
+                    format!(
+                        "Additional folders for @ completion:
+{}",
+                        paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(
+                                "
+"
+                            )
+                    )
+                };
+                Self::say(&mut area.log, p, &text, "dim");
+                area.files = inputs::FileIndex::new(&self.cwd).with_project(Some(&project));
+            }
+            Err(e) => Self::say(&mut area.log, p, &e, "err"),
+        }
     }
 
     /// What is waiting for the model's next step: the typed text for the display, the model's text for the
@@ -1812,6 +1901,8 @@ impl Interactive {
                 "Skills: run `handfree skills` in a terminal.",
                 "dim",
             ),
+            "/add-dir" => self.additional_directory(area, rest, false),
+            "/remove-dir" => self.additional_directory(area, rest, true),
             "/diff" | "/undo" => Self::say(
                 &mut area.log,
                 self.palette(),
@@ -3885,6 +3976,11 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
                 "/thinking",
                 "show the model's reasoning summaries or leave them out",
             ),
+            ("/add-dir", "add a folder to @ file completion"),
+            (
+                "/remove-dir",
+                "remove an additional folder from @ completion",
+            ),
             ("/help", "commands and keys"),
         ],
     ),
@@ -3946,6 +4042,11 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     (
         "/skills",
         "the skills a new session here is told about (run `handfree skills`)",
+    ),
+    ("/add-dir", "add a folder to @ file completion"),
+    (
+        "/remove-dir",
+        "remove an additional folder from @ completion",
     ),
 ];
 

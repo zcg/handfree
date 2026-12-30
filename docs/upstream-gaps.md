@@ -26,6 +26,8 @@ the other Rust ports. It follows the shape of `freehand-for-windows`'s compariso
   approximated with the existing shared store and `git gc --auto`.
 - Persistent reasoning for GPT-6.3 Astra and automatic instruction caching are ported; provider-specific catalog
   metadata extras and OpenRouter model metadata beyond pricing are not.
+- Additional folders for file completion are ported for the terminal (`@` completion, `/add-dir`, `/remove-dir`); the
+  browser file picker does not yet show them.
 
 ## HandFree's own additions
 
