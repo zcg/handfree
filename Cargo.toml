@@ -81,7 +81,7 @@ rustls-native-certs = "0.8"
 #    detects Windows Terminal via WT_SESSION, so Shift+Enter is a line break again (Windows Terminal 1.25+).
 # Pinned by commit, not branch. The commit is a descendant of the crossterm commit this tree used before
 # (de206a8), so nothing from that pin is missing. When both PRs land upstream, point this back at crossterm-rs.
-crossterm = { git = "https://github.com/zcg/crossterm", rev = "79f201ff141fc2197ceb91deb14fd0a34474abbd", default-features = false, features = ["bracketed-paste", "events", "osc52"] }
+crossterm = { git = "https://github.com/zcg/crossterm", rev = "c1164c2787b5aa5f870356e4d8ec7ce79f1d4119", default-features = false, features = ["bracketed-paste", "events", "osc52"] }
 # The workbench's terminal: a real PTY on both platforms (ConPTY on Windows, forkpty on Unix), so editors,
 # pagers and top work in the page and resizes reach the shell. Default features are empty; serde support is unused.
 portable-pty = { version = "0.9", default-features = false }
