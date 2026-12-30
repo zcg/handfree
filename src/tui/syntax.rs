@@ -90,7 +90,9 @@ fn role(stack: &ScopeStack) -> Role {
     Role::Text
 }
 
-static CACHE: LazyLock<Mutex<Vec<(String, Vec<Vec<(Role, String)>>)>>> =
+type CachedRow = Vec<(Role, String)>;
+type CachedBlock = Vec<CachedRow>;
+static CACHE: LazyLock<Mutex<Vec<(String, CachedBlock)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Highlights `lines` as `lang` into styled runs, or `None` when the language is unknown, the block exceeds the

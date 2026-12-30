@@ -5,7 +5,7 @@
 //! beside the thread, with no blank rows above or below a block and no trailing spaces.
 //!
 //! Colours follow `style.py:132-137`, the theme FreeHand gives rich: headings bold (h1 also italic and underlined),
-//! `markdown.code` for code, underline accent for a link and dim for its address, italic dim for a block quote,
+//! `markdown.code` for code, underline link teal for a link and dim for its address, italic dim for a block quote,
 //! `markdown.hr` for a rule, and `markdown.table.border` / `markdown.table.header` for a table.
 
 use super::{Line, Style, style};
@@ -62,7 +62,7 @@ fn inline(text: &str, base: &Style, p: &Palette) -> Vec<Run> {
             }) => {
                 let prev = style.clone();
                 style.underline = true;
-                style.fg = Some(p.accent.to_string());
+                style.fg = Some(style::link_colour(p).to_string());
                 link = Some((dest_url.to_string(), link_type, prev));
             }
             Event::End(TagEnd::Link) => {

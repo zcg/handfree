@@ -160,7 +160,8 @@ fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
     out.write_all(b"\x1b[?5522l\x1b[?2004l")?;
     write_keyboard_protocol_pop(out)?;
     out.write_all(MOUSE_OFF)?;
-    out.write_all(b"\x1b[?25h\x1b[?1049l")?;
+    // Back to the main screen, then wipe it and its scrollback so the next prompt starts on a clean terminal.
+    out.write_all(b"\x1b[?25h\x1b[?1049l\x1b[0m\x1b[2J\x1b[3J\x1b[H")?;
     out.flush()
 }
 
@@ -1864,29 +1865,31 @@ impl InputBuffer {
         self.goal = None;
     }
 
-    /// ↑: the row above on the screen, soft wraps included, at the same display column. No history: the wheel
-    /// over the input and Ctrl-P do that.
-    pub fn up(&mut self, width: usize) {
-        self.vertical(-1, width);
+    /// ↑: the row above on the screen, soft wraps included, at the same display column. False at the first row,
+    /// where the caller walks the history (as prompt_toolkit's auto_up does).
+    pub fn up(&mut self, width: usize) -> bool {
+        self.vertical(-1, width)
     }
 
-    /// ↓: the row below on the screen, soft wraps included, at the same display column.
-    pub fn down(&mut self, width: usize) {
-        self.vertical(1, width);
+    /// ↓: the row below on the screen, soft wraps included, at the same display column. False at the last row,
+    /// where the caller walks the history (auto_down).
+    pub fn down(&mut self, width: usize) -> bool {
+        self.vertical(1, width)
     }
 
-    fn vertical(&mut self, step: isize, width: usize) {
+    fn vertical(&mut self, step: isize, width: usize) -> bool {
         let (rows, row, col) = wrap_input(&self.text, width, self.cursor);
         let goal = self.goal.unwrap_or(col);
         let target = row as isize + step;
         if target < 0 || target as usize >= rows.len() {
-            return;
+            return false;
         }
         let (start, end) = rows[target as usize];
         // The first two cells of every row are the prompt; the goal is measured on the screen.
         let line = &self.text[start..end];
         self.cursor = start + style::offset_at(line, goal.saturating_sub(2));
         self.goal = Some(goal);
+        true
     }
 
     pub fn history_up(&mut self) {
@@ -1903,7 +1906,6 @@ impl InputBuffer {
     ///
     /// A wheel notch is a glance back, and a command name is not what a glance is looking for — the wheel used to
     /// stop on `/model`, `/help` and the rest, which is what made scrolling the input look broken.
-    #[cfg(test)]
     pub fn history_wheel(&mut self, older: isize) {
         self.history_step(older, &keep_message);
         self.goal = None;
@@ -1959,7 +1961,6 @@ fn keep_all(_: &str) -> bool {
 }
 
 /// The entries the wheel walks: what the person wrote, never a `/command` or a blank line.
-#[cfg(test)]
 fn keep_message(entry: &str) -> bool {
     let trimmed = entry.trim_start();
     !trimmed.is_empty() && !trimmed.starts_with('/')
@@ -2846,6 +2847,86 @@ impl<'a> InputArea<'a> {
         }
     }
 
+    /// Draw and answer one model question while the turn waits. Options become a picker and free text is always
+    /// accepted; Esc skips the whole request.
+    fn ask_pending_question(&mut self, question: &serde_json::Value) {
+        let p = self.host.palette();
+        let key = question["request_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let items = question["questions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut answers: Vec<String> = Vec::new();
+        let mut skipped = false;
+        for item in &items {
+            let title = item["title"].as_str().unwrap_or_default().to_string();
+            let options = item["options"].as_array().cloned().unwrap_or_default();
+            let choice = if options.is_empty() {
+                ask(
+                    &mut self.log,
+                    p,
+                    &title,
+                    "Your answer (Esc skips all questions)",
+                    "",
+                    false,
+                )
+            } else {
+                let rows: Vec<(String, String)> = options
+                    .iter()
+                    .map(|o| (o.as_str().unwrap_or_default().to_string(), String::new()))
+                    .collect();
+                let q = Question {
+                    title: &title,
+                    subtitle: "Choose one, or type your own answer · Esc skips all questions",
+                    rows: &rows,
+                    typed: Some(("Use “{}”", "your answer")),
+                    keys: "",
+                };
+                match select(&mut self.log, p, &q, 0, true) {
+                    Pick::Row(i) => Some(rows[i].0.clone()),
+                    Pick::Typed(text) => Some(text),
+                    Pick::None => None,
+                }
+            };
+            match choice {
+                Some(answer) if !answer.trim().is_empty() => answers.push(answer),
+                _ => {
+                    skipped = true;
+                    break;
+                }
+            }
+        }
+        let submitted = if skipped { None } else { Some(answers.clone()) };
+        match self.host.answer_question(&key, submitted) {
+            Ok(_) => {
+                if skipped {
+                    self.log.write(
+                        "[2m ? skipped the model's questions[0m
+",
+                    );
+                } else {
+                    for (item, answer) in items.iter().zip(answers.iter()) {
+                        let title = item["title"].as_str().unwrap_or_default();
+                        let line = format!(
+                            "[2m ? {title}[0m
+[2m   → {answer}[0m
+"
+                        );
+                        self.log.write(&line);
+                    }
+                }
+            }
+            Err(e) => {
+                self.flash(&format!("Could not send the answer: {e}"), 3.0);
+            }
+        }
+        self.full_paint = true;
+        self.bar_drawn = None;
+    }
+
     pub fn read(&mut self, prefill: &str) -> Read {
         klog(&format!(
             "READ prefill_bytes={} prefill={}",
@@ -2878,6 +2959,9 @@ impl<'a> InputArea<'a> {
             // It must run on EVERY pass, before the redraw is decided: without it the reply sits in the queue until
             // the next message is sent, while the activity line keeps moving. Do not move it below the fingerprint.
             self.host.drain(&mut self.log);
+            if let Some(question) = self.host.pending_question() {
+                self.ask_pending_question(&question);
+            }
             // A queued message the model's last step never took goes back into the input, where it can be seen.
             let mut returned = false;
             if let Some(text) = self.host.take_unsent() {
@@ -3070,10 +3154,24 @@ impl<'a> InputArea<'a> {
     /// menu instead, which is the other list the input shows.
     /// One wheel notch at screen row `row`: the log when the pointer is over it, the input's history when it is
     /// over the input block. The two never move each other.
-    /// The wheel scrolls the conversation wherever the pointer is. It used to walk the input history over the
-    /// input block, which quietly put a just-sent message back into the box when the pointer rested below the log.
-    pub fn wheel_at(&mut self, _row: usize, _col: usize, up: bool) {
-        self.log.scroll(if up { 3 } else { -3 });
+    pub fn wheel_at(&mut self, row: usize, _col: usize, up: bool) {
+        if row < self.input_top() {
+            self.log.scroll(if up { 3 } else { -3 });
+        } else {
+            self.wheel_history(if up { 1 } else { -1 });
+        }
+    }
+
+    fn wheel_history(&mut self, older: isize) {
+        if self.menu_visible() {
+            let len = self.menu.len();
+            if len > 0 {
+                self.menu_at = (self.menu_at as isize + older).rem_euclid(len as isize) as usize;
+            }
+            return;
+        }
+        self.buffer.history_wheel(older);
+        self.text_changed();
     }
 
     /// One mouse event: the wheel, the scrollbar, and a selection in the log or in the box.
@@ -3473,11 +3571,17 @@ impl<'a> InputArea<'a> {
                         None => self.flash("The model has read it already", 2.0),
                     }
                     self.text_changed();
-                } else {
-                    self.buffer.up(self.width);
+                } else if !self.buffer.up(self.width) {
+                    self.buffer.history_up();
+                    self.text_changed();
                 }
             }
-            KeyCode::Down if !menu => self.buffer.down(self.width),
+            KeyCode::Down if !menu => {
+                if !self.buffer.down(self.width) {
+                    self.buffer.history_down();
+                    self.text_changed();
+                }
+            }
             KeyCode::Left if ctrl => self.buffer.word_left(),
             KeyCode::Right if ctrl => self.buffer.word_right(),
             KeyCode::Left => self.buffer.left(),
@@ -5873,7 +5977,7 @@ mod terminal_tests {
         let text = String::from_utf8(out).expect("the teardown is ASCII");
         let order = [
             "[?5522l", "[?2004l", "[?1006l", "[?1015l", "[?1003l", "[?1002l", "[?1000l", "[?25h",
-            "[?1049l",
+            "[?1049l", "[2J", "[3J", "[H",
         ];
         let mut last = 0;
         for escape in order {
@@ -6074,12 +6178,12 @@ mod editor_tests {
     }
 
     #[test]
-    fn up_at_the_first_line_no_longer_walks_the_history() {
+    fn up_at_the_first_line_reports_no_move_so_the_caller_walks_the_history() {
         let mut b = InputBuffer::new();
         b.set_history(vec!["older".into()]);
         b.text = "typed".into();
         b.cursor = 5;
-        b.up(80);
+        assert!(!b.up(80), "nothing above the first row");
         assert_eq!(b.text, "typed");
         b.history_up();
         assert_eq!(b.text, "older");
@@ -6933,6 +7037,44 @@ fourth line",
     }
 
     /// The wheel walks the messages only: a `/command` in the history is stepped over, while ↑ still takes it.
+    /// The wheel over the input block walks what the person wrote (newest first, commands skipped), leaves the
+    /// log alone, and ↑/↓ walk the history at the first/last row of a one-line input.
+    #[test]
+    fn the_wheel_over_input_walks_history_and_arrows_follow_it() {
+        let mut host = Folding { bodies: Vec::new() };
+        let mut area = area(&mut host, ScreenLog::new());
+        area.width = 60;
+        area.height = 12;
+        area.buffer.set_history(vec![
+            "newest question".to_string(),
+            "/model".to_string(),
+            "older question".to_string(),
+        ]);
+        area.log.offset = 0;
+        let row = area.input_top();
+        area.mouse(mouse(MouseEventKind::ScrollUp, row, 2));
+        assert_eq!(area.buffer.text, "newest question");
+        area.mouse(mouse(MouseEventKind::ScrollUp, row, 2));
+        assert_eq!(area.buffer.text, "older question");
+        assert_eq!(
+            area.log.offset, 0,
+            "the wheel over the input does not scroll the log"
+        );
+        area.mouse(mouse(MouseEventKind::ScrollDown, row, 2));
+        assert_eq!(area.buffer.text, "newest question");
+        area.mouse(mouse(MouseEventKind::ScrollDown, row, 2));
+        assert_eq!(area.buffer.text, "", "back to the draft");
+
+        area.key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
+        assert_eq!(area.buffer.text, "newest question");
+        area.key(KeyEvent::new(KeyCode::Up, KeyModifiers::empty()));
+        assert_eq!(area.buffer.text, "/model", "↑ walks every history entry");
+        area.key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        assert_eq!(area.buffer.text, "newest question");
+        area.key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        assert_eq!(area.buffer.text, "");
+    }
+
     #[test]
     fn the_wheel_walks_messages_and_steps_over_commands() {
         let mut b = InputBuffer::new();

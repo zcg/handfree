@@ -624,7 +624,8 @@ pub fn clear_cancel() {
 pub fn prepare_process() {
     #[cfg(windows)]
     win::ensure_winsock_environment();
-    notify::register_identity();
+    // A terminal process must not give itself an AppUserModelID: Windows can then show an extra unclickable
+    // taskbar/tray entry for it. Notifications (GUI) register the identity when they are actually used.
 }
 
 /// What the environment holds for a socket call, for an error that has to explain itself.

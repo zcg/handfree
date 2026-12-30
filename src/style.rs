@@ -13,6 +13,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {
     pub accent: &'static str,
+    pub link: &'static str,
+    pub link256: &'static str,
     pub text: &'static str,
     pub dim: &'static str,
     pub rule: &'static str,
@@ -34,6 +36,8 @@ pub struct Palette {
 
 pub const DARK: Palette = Palette {
     accent: "#A48BFF",
+    link: "#0096AF",
+    link256: "#00AFD7",
     text: "#F5F5F2",
     dim: "#9C9CA1",
     rule: "#55555C",
@@ -57,6 +61,8 @@ pub const DARK: Palette = Palette {
 // On paper the stops are a little deeper, so that a thin stroke in the lightest of them does not vanish.
 pub const LIGHT: Palette = Palette {
     accent: "#6B3FF2",
+    link: "#007387",
+    link256: "#005F87",
     text: "#0B0B0C",
     dim: "#66666B",
     rule: "#B4B4AE",
@@ -79,6 +85,16 @@ pub const LIGHT: Palette = Palette {
 
 pub fn palette(name: &str) -> &'static Palette {
     if name == "light" { &LIGHT } else { &DARK }
+}
+
+/// A Markdown link's colour: the teal the browser gives links where the terminal draws true colour, the nearest
+/// 256-colour teal otherwise.
+pub fn link_colour(p: &Palette) -> &'static str {
+    if color_depth() == ColorDepth::TrueColor {
+        p.link
+    } else {
+        p.link256
+    }
 }
 
 pub const THEMES: [&str; 3] = ["auto", "dark", "light"];

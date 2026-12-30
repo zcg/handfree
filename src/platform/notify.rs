@@ -196,7 +196,7 @@ mod win_notify {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDI_APPLICATION,
         LoadIconW, MB_ICONINFORMATION, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW,
-        TranslateMessage, WNDCLASSEXW,
+        TranslateMessage, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     struct Request {
@@ -229,8 +229,9 @@ mod win_notify {
                     ..Default::default()
                 };
                 RegisterClassExW(&wc);
+                // A tool window without activation: invisible and never an entry in the taskbar.
                 let hwnd = CreateWindowExW(
-                    0,
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     class.as_ptr(),
                     class.as_ptr(),
                     0,
@@ -256,10 +257,8 @@ mod win_notify {
                 for (slot, ch) in data.szTip.iter_mut().zip(tip.iter()) {
                     *slot = *ch;
                 }
-                if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
-                    DestroyWindow(hwnd);
-                    return;
-                }
+                let mut shown = false;
+                let mut shown_at = std::time::Instant::now();
                 loop {
                     let mut msg: MSG = std::mem::zeroed();
                     while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
@@ -268,6 +267,12 @@ mod win_notify {
                     }
                     match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                         Ok(request) => {
+                            if !shown {
+                                if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+                                    break;
+                                }
+                                shown = true;
+                            }
                             let mut info = data;
                             info.uFlags = NIF_INFO;
                             info.dwInfoFlags = NIIF_INFO;
@@ -280,12 +285,22 @@ mod win_notify {
                                 *slot = *ch;
                             }
                             Shell_NotifyIconW(NIM_MODIFY, &info);
+                            shown_at = std::time::Instant::now();
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // Balloons stay in Action Center on their own; the tray icon is only needed while it
+                            // is being shown, and must never linger as an unclickable icon.
+                            if shown && shown_at.elapsed() > std::time::Duration::from_secs(10) {
+                                Shell_NotifyIconW(NIM_DELETE, &data);
+                                shown = false;
+                            }
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                Shell_NotifyIconW(NIM_DELETE, &data);
+                if shown {
+                    Shell_NotifyIconW(NIM_DELETE, &data);
+                }
                 DestroyWindow(hwnd);
             })
             .ok()?;
@@ -322,7 +337,6 @@ mod win_notify {
     }
 
     pub fn beep() {
-        register_identity();
         unsafe {
             MessageBeep(MB_ICONINFORMATION);
         }

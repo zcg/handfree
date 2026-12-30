@@ -31,7 +31,6 @@ const BRANCH: &str = " ├─ ";
 const CLOSE: &str = " ╰─ ";
 /// What a reply's rows carry under the thread, after its first row's branch.
 const REST: &str = " │  ";
-const SCROLLBACK_LINES: usize = 5000;
 
 /// What a submission is made of: the text, the images as (label, bytes), the attachment labels to show, the
 /// problems found while reading it.
@@ -60,6 +59,18 @@ pub trait Host {
     /// Ctrl-V: the token to insert for the image on the clipboard. `None` when the clipboard holds no image (the
     /// input area says so); an empty token when the image was refused, which the session has already said why.
     fn paste_image(&mut self, log: &mut ScreenLog) -> Option<String>;
+    /// The next question the model is waiting on, as {request_id, questions}, if any.
+    fn pending_question(&mut self) -> Option<serde_json::Value> {
+        None
+    }
+    /// Submit answers (or None to skip) for a pending question.
+    fn answer_question(
+        &mut self,
+        _request_id: &str,
+        _answers: Option<Vec<String>>,
+    ) -> Result<serde_json::Value, String> {
+        Ok(serde_json::Value::Null)
+    }
     fn expand_last(&mut self);
     fn take_back(&mut self) -> Option<String>;
     /// Takes the queued message at `index` out of the queue: it never goes to the model.
@@ -203,6 +214,8 @@ pub struct Interactive {
     status_last_trigger: Option<std::time::Instant>,
     /// `/name` of each skill in this session's folder, for completion inside a message.
     skills: Vec<String>,
+    /// The model's questions to the person (`request_user_input`).
+    questions: Arc<crate::questions::Questions>,
 }
 
 /// Neighbouring `text` delta events are joined before the Markdown stream sees them: a fast model sends many
@@ -261,7 +274,8 @@ impl Interactive {
             .map_err(|e| format!("cannot open the session {}: {e}", dir.display()))?;
         agent.log_to_stderr = false;
         let resumed = agent.start()?;
-        agent.cfg.update(overrides);
+        agent.hooks = Some(crate::hooks::SessionHooks::attach(dir, cwd));
+        settings::apply_run_overrides(&mut agent.cfg, overrides);
         agent.login_hint = login_hint_for(&agent.cfg).into(); // a failed sign-in is fixed from here, without leaving
         let settings = settings::load_settings();
         let theme_setting = settings
@@ -277,6 +291,20 @@ impl Interactive {
             .and_then(meter::Kind::parse)
             .unwrap_or(meter::Kind::Wide);
         let fresh = !resumed || agent.items.is_empty();
+        let inbox = Arc::new(Mutex::new(crate::agent::Inbox::new()));
+        let question_inbox = Arc::clone(&inbox);
+        let questions = crate::questions::Questions::new(
+            None,
+            Some(Arc::new(move |text: String| {
+                question_inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_quiet(text);
+                Ok(())
+            })),
+        );
+        agent.user_input = Some(questions.clone());
+        agent.load_prompt();
         let mut interactive = Interactive {
             dir: dir.to_path_buf(),
             cwd: cwd.to_path_buf(),
@@ -291,7 +319,7 @@ impl Interactive {
             turn_t0: 0.0,
             queued: Vec::new(),
             sent_as: Vec::new(),
-            inbox: Arc::new(Mutex::new(crate::agent::Inbox::new())),
+            inbox,
             images: Vec::new(),
             image_paths: Vec::new(),
             pastes: Vec::new(),
@@ -319,6 +347,7 @@ impl Interactive {
             status_cmd: crate::hooks::StatusLineCommand::new(cwd),
             status_last_trigger: None,
             skills: Vec::new(),
+            questions,
         };
         interactive.trigger_status();
         if first.is_some() && settings::credentials_problem(&interactive.agent.cfg).is_some() {
@@ -361,8 +390,20 @@ impl Interactive {
     fn print(log: &mut ScreenLog, line: &Line) {
         let mut text = String::new();
         for (st, part) in &line.parts {
+            // Tabs are widened and control bytes dropped here for every log line: one raw tab makes the frame's
+            // cell geometry disagree with the terminal and wraps the row, which garbles everything below it.
+            let mut clean = String::with_capacity(part.len());
+            for ch in part.chars() {
+                match ch {
+                    '\r' => {}
+                    '\n' => clean.push('\n'),
+                    '\t' => clean.push_str("    "),
+                    c if c.is_control() => {}
+                    c => clean.push(c),
+                }
+            }
             text.push_str(&st.ansi());
-            text.push_str(part.replace("\r\n", "\n").trim_end_matches('\r'));
+            text.push_str(&clean);
             text.push_str("\x1b[0m");
         }
         text.push('\n');
@@ -544,11 +585,24 @@ impl Interactive {
                 "tool_start" => {
                     let name = data["name"].as_str().unwrap_or_default().to_string();
                     let args = &data["args"];
-                    let shown = args["description"]
-                        .as_str()
-                        .or_else(|| args["command"].as_str())
-                        .unwrap_or(name.as_str())
-                        .to_string();
+                    // A bash call is shown as its first line and a "+N lines" note (as FreeHand's header does):
+                    // printing the whole script, tabs and all, flooded the log and broke the row geometry.
+                    let (shown, extra) = if name == "bash" {
+                        bash_tool_summary(args["command"].as_str().unwrap_or_default())
+                    } else {
+                        let text = args["description"]
+                            .as_str()
+                            .or_else(|| args["command"].as_str())
+                            .unwrap_or(name.as_str());
+                        let cleaned = clean_tool_text(text);
+                        let first = cleaned.lines().next().unwrap_or_default().to_string();
+                        (first, 0)
+                    };
+                    let timeout = if name == "bash" {
+                        args["timeout_s"].as_f64()
+                    } else {
+                        None
+                    };
                     live.doing = if name == "bash" {
                         "Running a command".into()
                     } else {
@@ -557,13 +611,17 @@ impl Interactive {
                     live.tool = Some((name.clone(), shown.clone()));
                     live.writing = false;
                     live.block = None;
-                    lock(events).push(("tool".into(), json!({"name": name, "shown": shown})));
+                    lock(events).push((
+                        "tool".into(),
+                        json!({"name": name, "shown": shown, "extra": extra, "timeout": timeout}),
+                    ));
                 }
                 "tool_end" => {
                     live.tool = None;
                     live.doing = "Thinking".into();
+                    let name = data["name"].as_str().unwrap_or_default().to_string();
                     let result = data["result"].as_str().unwrap_or_default().to_string();
-                    lock(events).push(("result".into(), json!(result)));
+                    lock(events).push(("result".into(), json!({"name": name, "result": result})));
                 }
                 "retry" => {
                     live.doing =
@@ -623,15 +681,53 @@ impl Interactive {
                 "tool" => {
                     self.flush_reply(log, p);
                     let name = data["name"].as_str().unwrap_or_default();
+                    let shown = clean_tool_text(data["shown"].as_str().unwrap_or_default());
+                    let extra = data["extra"].as_u64().unwrap_or(0) as usize;
+                    let mut notes = String::new();
+                    if extra > 0 {
+                        notes.push_str(&format!(
+                            " +{extra} line{}",
+                            if extra == 1 { "" } else { "s" }
+                        ));
+                    }
+                    if let Some(seconds) = data["timeout"].as_f64() {
+                        notes.push_str(&format!(" · timeout {}", duration(seconds)));
+                    }
                     let mut line = Line::new();
                     line.add(BRANCH, Style::fg(p.rule));
-                    line.add(data["shown"].as_str().unwrap_or_default(), Style::default());
+                    if name == "bash" {
+                        line.add("$ ", Style::fg(p.shell));
+                    }
+                    let room = log
+                        .width
+                        .saturating_sub(6 + style::width(&notes) + 2)
+                        .max(12);
+                    line.add(&style::fit(&shown, room), Style::default());
+                    if !notes.is_empty() {
+                        line.add(&notes, Style::fg(p.dim));
+                    }
                     Self::print(log, &line);
-                    let _ = name;
                 }
                 "result" => {
                     self.flush_reply(log, p);
-                    let result = data.as_str().unwrap_or_default();
+                    let (name, raw_result) = if data.is_object() {
+                        (
+                            data["name"].as_str().unwrap_or_default().to_string(),
+                            data["result"].as_str().unwrap_or_default().to_string(),
+                        )
+                    } else {
+                        (String::new(), data.as_str().unwrap_or_default().to_string())
+                    };
+                    let result = if name == "request_user_input" {
+                        let (label, detail) = crate::questions::receipt(&raw_result);
+                        if detail.is_empty() {
+                            label
+                        } else {
+                            format!("{label} · {detail}")
+                        }
+                    } else {
+                        clean_tool_text(&raw_result)
+                    };
                     let mut lines = result.trim_end().split('\n');
                     let first = lines.next().unwrap_or_default();
                     let mut line = Line::new();
@@ -786,7 +882,10 @@ impl Interactive {
         if mode == "off" {
             return;
         }
-        if mode == "bell" {
+        // A terminal has no taskbar window of its own: Windows and Linux ring the terminal bell. A tray balloon
+        // there left an unclickable icon in the tray for the whole session (and FreeHand's terminal does the same:
+        // only macOS gets a system notification).
+        if mode == "bell" || !cfg!(target_os = "macos") {
             crate::platform::notify::beep();
             return;
         }
@@ -916,6 +1015,8 @@ impl Interactive {
         let finished = self.turn_finished.clone();
         let dir = self.dir.clone();
         let inbox = self.inbox.clone();
+        let hooks = self.agent.hooks.clone();
+        let question_box = self.questions.clone();
         let t0 = self.turn_t0;
         let mut text = text;
         if self.fresh {
@@ -940,6 +1041,9 @@ impl Interactive {
             };
             agent.log_to_stderr = false;
             agent.set_inbox(inbox.clone());
+            agent.hooks = hooks;
+            agent.user_input = Some(question_box.clone());
+            agent.load_prompt();
             agent.steerable = true;
             if agent.start().is_err() {
                 if current.load(Ordering::SeqCst) == generation {
@@ -1010,6 +1114,9 @@ impl Interactive {
                     )))
                 }
             };
+            let solved =
+                matches!(&outcome, Ok(o) if matches!(o.status.as_str(), "replied" | "done"));
+            question_box.finish_turn(solved);
             if current.load(Ordering::SeqCst) == generation {
                 report(outcome, &events, t0);
             }
@@ -1424,7 +1531,7 @@ impl Interactive {
                 Self::say(
                     &mut area.log,
                     self.palette(),
-                    "? on an empty input lists the keys.",
+                    "? on an empty input lists the keys. When the model asks a question it appears in place of the input: choose an option or type an answer; Esc skips it.",
                     "dim",
                 );
             }
@@ -1494,7 +1601,7 @@ impl Interactive {
             "/model" => self.model_picker(area, rest),
             "/provider" => self.provider_menu(area),
             "/effort" => {
-                let levels = ["low", "medium", "high", "xhigh", "max"];
+                let levels = crate::control::model_efforts(&self.agent.cfg, None);
                 let rows: Vec<(String, String)> = levels
                     .iter()
                     .map(|l| (l.to_string(), String::new()))
@@ -1766,6 +1873,10 @@ impl Interactive {
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.cwd.clone());
+        if let Some(hooks) = &self.agent.hooks {
+            hooks.end();
+        }
+        self.questions.clear();
         let mut fresh = Interactive::open(dir, &cwd, &Map::new(), None)?;
         let (files, history, mut log) = fresh.parts();
         log.width = area.width.max(40);
@@ -2197,6 +2308,24 @@ impl Interactive {
             };
             rows.push((name.clone(), Self::model_detail_in(&contexts, &note, &name)));
         }
+        let names: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        let prices = crate::pricing::standard_prices(&names);
+        if !prices.is_empty() {
+            subtitle.push_str(
+                "
+Standard USD / 1M tokens · read/write = cache",
+            );
+        }
+        for row in rows.iter_mut() {
+            if let Some(price) = prices.get(&row.0) {
+                let hint = crate::pricing::price_hint(price);
+                row.1 = if row.1.is_empty() {
+                    hint
+                } else {
+                    format!("{} · {hint}", row.1)
+                };
+            }
+        }
         if let Some(error) = &error {
             subtitle.push_str(&format!(" · {error}"));
         }
@@ -2460,6 +2589,24 @@ impl Interactive {
                 shown
             };
             rows.push((name.clone(), Self::model_detail_in(&contexts, &note, &name)));
+        }
+        let names: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+        let prices = crate::pricing::standard_prices(&names);
+        if !prices.is_empty() {
+            subtitle.push_str(
+                "
+Standard USD / 1M tokens · read/write = cache",
+            );
+        }
+        for row in rows.iter_mut() {
+            if let Some(price) = prices.get(&row.0) {
+                let hint = crate::pricing::price_hint(price);
+                row.1 = if row.1.is_empty() {
+                    hint
+                } else {
+                    format!("{} · {hint}", row.1)
+                };
+            }
         }
         if let Some(error) = &error {
             subtitle.push_str(&format!(" · {error}"));
@@ -3159,6 +3306,10 @@ impl Interactive {
         // palette for the first frame instead of leaving old colours in the log.
         area.probe_theme_now();
         this.banner(&mut area.log);
+        if let Some(notice) = crate::updates::notice() {
+            Self::say(&mut area.log, this.palette(), &notice, "dim");
+        }
+        crate::updates::check_later();
         // A session opened by id — `handfree resume`, `--resume`, `-c` — arrives with its transcript loaded,
         // and the screen used to show only the banner: the conversation was there for the model and nowhere
         // for the person. It is drawn here, under a line that says which session this is.
@@ -3230,24 +3381,13 @@ impl Interactive {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
+        if let Some(hooks) = &this.agent.hooks {
+            hooks.end();
+        }
         super::tui_live(false);
         let mut out = std::io::stdout();
         let _ = super::restore_terminal(&mut out);
         let _ = terminal::disable_raw_mode();
-        // the conversation stays in the terminal's scrollback, as other coding agents leave it
-        for line in area
-            .log
-            .lines
-            .iter()
-            .rev()
-            .take(SCROLLBACK_LINES)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            let plain = super::parse_ansi(line).text();
-            println!("{plain}\x1b[0m");
-        }
         let m = &this.agent.meta;
         let get = |k: &str| m.get(k).and_then(Value::as_i64).unwrap_or(0);
         let used = if get("input_tokens") > 0 {
@@ -3356,11 +3496,12 @@ impl Host for Interactive {
         if let Some((name, shown)) = &live.tool
             && name == "bash"
         {
+            let shown = clean_tool_text(shown);
             let mut row = Line::new();
             row.add(&format!("{PIPE}  "), Style::fg(p.rule));
             row.add("$ ", Style::fg(p.shell));
             row.add(
-                &style::fit(shown, width.saturating_sub(8).max(12)),
+                &style::fit(&shown, width.saturating_sub(8).max(12)),
                 Style::default(),
             );
             out.push(row);
@@ -3558,6 +3699,18 @@ impl Host for Interactive {
             return Some(String::new()); // not an image, or above the limit: said in the log
         }
         Some(format!("{token} "))
+    }
+
+    fn pending_question(&mut self) -> Option<Value> {
+        self.questions.snapshot().into_iter().next()
+    }
+
+    fn answer_question(
+        &mut self,
+        request_id: &str,
+        answers: Option<Vec<String>>,
+    ) -> Result<Value, String> {
+        self.questions.answer(request_id, answers)
     }
 
     fn expand_last(&mut self) {}
@@ -3849,6 +4002,32 @@ fn packet_like(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| text.contains(needle))
+}
+
+/// A bash command as one line in the log: its first line and how many more lines follow. A Python script or
+/// heredoc is never drawn whole, and its tabs are widened so the frame's cell geometry matches the terminal's.
+fn bash_tool_summary(command: &str) -> (String, usize) {
+    let command = clean_tool_text(command);
+    let lines: Vec<&str> = command.trim().split('\n').collect();
+    let first = lines.first().copied().unwrap_or_default().to_string();
+    (first, lines.len().saturating_sub(1))
+}
+
+/// A tool command or result as the log may draw it: escape runs and control bytes gone, carriage returns turned
+/// into line breaks, tabs widened so the cell geometry the frame computes matches the terminal.
+fn clean_tool_text(data: &str) -> String {
+    let text = strip_terminal_sequences(data);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Pasted text as the model should read it: the terminal's escape runs gone, a carriage return per line turned
@@ -4264,4 +4443,16 @@ fn adjacent_text_deltas_are_joined_and_other_events_stay_boundaries() {
     assert_eq!(joined[1].0, "tool");
     assert_eq!(joined[2].1.as_str(), Some(" world!"));
     assert_eq!(joined[3].0, "turn");
+}
+
+#[test]
+fn a_multiline_script_is_one_line_plus_a_count_with_control_bytes_gone() {
+    let script = "python - <<'PY'\n\tprint('\x1b[31mred')\n\tprint(2)\nPY";
+    let (first, extra) = bash_tool_summary(script);
+    assert_eq!(first, "python - <<'PY'");
+    assert_eq!(extra, 3);
+    let cleaned = clean_tool_text("a\tb\x1b[31mc\r\nnext");
+    assert_eq!(cleaned, "a    bc\nnext");
+    assert!(!cleaned.contains('\t'));
+    assert!(!cleaned.contains('\x1b'));
 }
