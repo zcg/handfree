@@ -398,16 +398,18 @@ function joinPath(root, relative) {
 // "none" is thinking off; a model that only turns thinking on or off is offered ["none", "high"]: off and on.
 const effortName = (effort, offered) => (effort === "none" ? "Off"
   : effort === "high" && offered?.length === 2 && offered[0] === "none" ? "On"
-  : ({ xhigh: "Extra high" })[effort] || cap(effort));
+  : ({ xhigh: "Extra high", persistent: "Persistent" })[effort] || cap(effort));
 // The levels in order, as the server has them (session.fit_effort): the nearest offered one, a higher one on a tie,
 // and thinking is never turned off in place of a level.
 const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 function fitEffort(effort, offered) {
   if (!offered?.length || offered.includes(effort)) return effort;
   const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
-  const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
+  // A long-running mode is never a nearby level of fixed effort.
+  const on = offered.filter((e) => e !== "none" && e !== "persistent");
+  if (!on.length) return offered.includes("none") ? "none" : effort;
   const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
-  return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
+  return on.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
     && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));
 }
 
@@ -903,7 +905,11 @@ function addTool(name, args) {
   const description = name === "bash" ? toolDescription(args) : "";
   const cmd = el("span", description ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
-  else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
+  else if (name === "bash") {
+    const lines = String(args.command ?? "").split("
+");
+    cmd.append(icon("prompt"), lines[0] + (lines.length > 1 ? ` +${lines.length - 1} lines` : ""));
+  }
   else cmd.textContent = `${name} ${JSON.stringify(args)}`;
   const status = el("span", "status", "running");
   summary.append(cmd, status);
@@ -1041,7 +1047,9 @@ function drawRetry() {
     const title = el("div", "retry-title");
     const label = el("span", "retry-label");
     label.setAttribute("role", "status");
-    title.append(label, el("span", "retry-count"), el("span", "retry-countdown"));
+    const mark = el("span", "mark");
+    mark.append(icon("alert"));
+    title.append(mark, label, el("span", "retry-count"), el("span", "retry-countdown"));
     const stopButton = el("button", "link", "Stop");
     stopButton.type = "button";
     stopButton.addEventListener("click", () => stop());
@@ -1745,6 +1753,9 @@ function showEvent(ev) {
     case "suggestion":
       if (!view.replaying) window.freehandSuggestions?.display(ev);
       break;
+    case "questions_changed":
+      if (view.state) setState({ ...view.state, questions: ev.questions || [] });
+      break;
     case "hello":
     case "idle":
       setState(ev.state);
@@ -2011,9 +2022,15 @@ function showEvent(ev) {
       view.workDescription = "";
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
-        const receipt = add(withLinks(el("div", "receipt " + (ev.status === "interrupted" ? "" : "err")), text));
+        const failed = ev.status !== "interrupted";
+        const receipt = add(el("div", "receipt " + (failed ? "err" : "")));
+        if (failed) {                                   // the mark alone is red: a paragraph of red is hard to read
+          const mark = el("span", "mark");
+          mark.append(icon("alert"));
+          receipt.append(mark, withLinks(el("span", "said"), text));
+        } else withLinks(receipt, text);
         if (ev.status === "error" && view.asked) {      // as ChatGPT has it: the same message once more
-          const again = el("button", "link again", "Try again");
+          const again = el("button", "again", "Try again");
           again.type = "button";
           again.title = "Rewind the conversation to before your last message and send it again";
           const { n, text: asked } = view.asked;
@@ -2759,14 +2776,87 @@ function setStopping(on) {
   view.state = { ...view.state, stopping: Boolean(on && view.state.busy) };
   drawStopping();
 }
+function drawQuestions(state) {
+  const box = $("questions");
+  if (!box) return;
+  const requests = Array.isArray(state?.questions) ? state.questions : [];
+  if (!requests.length || !view.session) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  const req = requests[0];
+  box.replaceChildren();
+  const form = el("form", "question-card");
+  form.append(el("h3", "question-title", requests.length > 1 ? "Questions from the model" : "Question from the model"));
+  const groups = [];
+  (req.questions || []).forEach((q, i) => {
+    const field = el("fieldset", "question-field");
+    field.append(el("legend", "", q.title || ""));
+    const options = Array.isArray(q.options) ? q.options : [];
+    let custom = null;
+    options.forEach((option, k) => {
+      const label = el("label", "question-option");
+      const radio = el("input", "");
+      radio.type = "radio";
+      radio.name = `question-${i}`;
+      radio.value = option;
+      label.append(radio, document.createTextNode(option));
+      field.append(label);
+    });
+    custom = el("input", "question-input");
+    custom.type = "text";
+    custom.placeholder = options.length ? "Or type another answer…" : "Your answer";
+    custom.name = `question-${i}-text`;
+    field.append(custom);
+    groups.push({ field, custom, options, name: `question-${i}` });
+    form.append(field);
+  });
+  const actions = el("div", "question-actions");
+  const skip = el("button", "btn", "Skip");
+  skip.type = "button";
+  const send = el("button", "btn ink", "Send answer");
+  send.type = "submit";
+  actions.append(skip, send);
+  form.append(actions);
+  const submit = async (answers) => {
+    skip.disabled = send.disabled = true;
+    try {
+      await api(at("answer"), { id: req.request_id, answers });
+      if (view.state && Array.isArray(view.state.questions)) {
+        setState({ ...view.state, questions: view.state.questions.filter((q) => q.request_id !== req.request_id) });
+      }
+    } catch (err) {
+      skip.disabled = send.disabled = false;
+      notice(err.message || "The answer could not be sent.");
+    }
+  };
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const answers = groups.map(({ field, custom, name }) => {
+      const picked = field.querySelector(`input[name="${name}"]:checked`);
+      return (custom.value.trim() || (picked ? picked.value : "")).trim();
+    });
+    if (answers.some((a) => !a)) {
+      notice("Answer each question before submitting.");
+      return;
+    }
+    void submit(answers);
+  });
+  skip.addEventListener("click", () => void submit(null));
+  box.append(form);
+}
+
 function setState(state) {
   view.state = state;
   if (syncModels() && state) prefetchModels();
   syncWaiting(state);
+  drawQuestions(state);
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
   const busy = atWork(state);
   if (!$("title").isContentEditable) {                // being renamed: what the person types stays
-    $("title").textContent = state?.title || (document.documentElement.lang === "zh-CN" ? "新建会话" : "New conversation");
+    $("title").textContent = state?.title || (window.freehandI18n?.translate("New conversation") || "New conversation");
   }
   $("title").classList.toggle("archived", Boolean(state && state.archived));
   drawTitle();
@@ -5960,7 +6050,8 @@ async function openSettings(tab = null, adding = null) {
   window.freehandWorkbench?.resetModels(adding);
   const progressSession = view.session;
   const communicationScopes = {progress_updates: progressSession ? "current" : "defaults",
-    next_question: progressSession ? "current" : "defaults"};
+    next_question: progressSession ? "current" : "defaults",
+    request_user_input: progressSession ? "current" : "defaults"};
   const mcpDraft = { name: "", target: "", pairs: "" };
   await openDialog((box, done) => {
     const alive = () => dialog.open && dialogResolve === done;
@@ -6113,6 +6204,12 @@ async function openSettings(tab = null, adding = null) {
             + "billed. Suggestions never send themselves.",
           restart: "Restart the local service to use next-question suggestions. Reloading the window only refreshes "
             + "the interface.",
+        });
+        communicationSetting("request_user_input", {
+          title: "Proactive questions", default: true,
+          saved: "Proactive questions saved", apply: "Apply proactive questions to",
+          detail: "Lets the model ask you one to three short questions when a missing choice materially affects the outcome. On by default.",
+          restart: "Restart the local service to use proactive questions. Reloading the window only refreshes the interface.",
         });
         const editors = el("select");
         for (const [value, name] of [["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"],

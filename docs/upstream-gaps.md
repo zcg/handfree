@@ -1,7 +1,7 @@
 # Comparison with upstream FreeHand and other Rust ports
 
-This page records where HandFree stands against Microsoft's Python FreeHand (base 0.1.5, synced through
-`e8dfbed` — FreeHand 0.1.6 and the fixes after it; see `CHANGELOG.md` and `PORTING.tsv`) and what was borrowed from
+This page records where HandFree stands against Microsoft's Python FreeHand (base 0.2.2, aligned through
+`9ef36e8` — FreeHand 0.2.0–0.2.2; see `CHANGELOG.md` and `PORTING.tsv`) and what was borrowed from
 the other Rust ports. It follows the shape of `freehand-for-windows`'s comparison page.
 
 ## Not ported (out of scope)
@@ -13,6 +13,19 @@ the other Rust ports. It follows the shape of `freehand-for-windows`'s compariso
 | Page | Model brand icons (`/api/model-icons` answers none) | Cosmetic |
 | Benchmarks | `integrations/harbor.py` | Python benchmark adapter; `scripts/bench.py` measures the CLI locally instead |
 | Persistence | SQLite UI state | HandFree keeps `workbench_state.json` (same two tables' worth of data, atomic file writes, revisions map) |
+
+## Upstream 0.2.2 items still partial or out of scope
+
+- Interactive questions: the tool, terminal form, browser card, controller API, receipts and async answers are ported;
+  cross-tab draft sampling and the full multi-question paged exchange layout are simplified.
+- Desktop/native GUI: the web interface has FreeHand's 16 language packs; the GPUI desktop window keeps its own
+  Chinese/English switch. Model brand icons and automatic desktop/PyPI installer updates are not ported (the terminal
+  and GUI show a daily update notice instead).
+- Snapshots: bounded file (10 MB) and per-turn (100 MB) sizes, 100-checkpoint/30-day retention, free-space guard and
+  daily background maintenance are ported; FreeHand's per-checkpoint reference reconciliation in snapshot_gc.py is
+  approximated with the existing shared store and `git gc --auto`.
+- Persistent reasoning for GPT-6.3 Astra and automatic instruction caching are ported; provider-specific catalog
+  metadata extras and OpenRouter model metadata beyond pricing are not.
 
 ## HandFree's own additions
 

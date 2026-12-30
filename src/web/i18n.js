@@ -258,11 +258,164 @@
     [/^(\d+) files? changed$/, "$1 个文件有改动"], [/^(\d+) files?$/, "$1 个文件"],
     [/^(\d+) sessions?$/, "$1 个会话"], [/^(\d+)m$/, "$1 分钟"], [/^(\d+)h$/, "$1 小时"],
   ];
+  let language = "en", messages = null, revision = 0;
+  // English keys for dynamic labels in the other language packs; the zh-only regexes above stay for Chinese.
+  const multilingualPatterns = [
+    [/^Enter sends · (⌘|Ctrl\+)Enter queues · Shift\+Enter new line$/,
+      "Enter sends · $1Enter queues · Shift+Enter new line"],
+    [/^(\d+) of (\d+)$/, "$1 of $2"],
+    [new RegExp("^(?:The files could not be restored: )?Cannot restore files: nested Git repository at "
+      + "([\\s\\S]+)\\. The checkpoint does not contain its files or history\\. "
+      + "No files were changed; checkpoints were kept\\. "
+      + "Restore other files individually or use Git for this repository\\.$"),
+      "Cannot restore files: nested Git repository at $1. The checkpoint does not contain its files or "
+      + "history. No files were changed; checkpoints were kept. Restore other files individually or use Git "
+      + "for this repository."],
+    [/^Read only · (.+)$/, "Read only · $1"],
+    [/^Retrying in (\d+)s$/, "Retrying in $1s"],
+    [/^Asked (\d+) questions$/, "Asked $1 questions"],
+    [/^Reconnecting (\d+\/\d+)$/, "Reconnecting $1"],
+    [/^Retrying request (\d+\/\d+)$/, "Retrying request $1"],
+    [/^Retrying empty reply (\d+\/\d+)$/, "Retrying empty reply $1"],
+    [/^Changes since “(.+)”$/, "Changes since “$1”"],
+    [/^(\d+) files? ·$/, "$1 files · ", "$1 file · "],
+    [/^since “(.+)”$/, " since “$1”"],
+    [/^Worked for (.+)$/, "Worked for $1"],
+    [/^(\d+) commands?$/, "$1 commands", "$1 command"],
+    [/^(\d+) failed$/, "$1 failed"],
+    [/^(\d+) stopped$/, "$1 stopped"],
+    [/^Ran (\d+) commands?$/, "Ran $1 commands", "Ran $1 command"],
+    [/^· (\d+) failed$/, "· $1 failed"],
+    [/^(\d+) files? changed$/, "$1 files changed", "$1 file changed"],
+    [/^(\d+) files?$/, "$1 files", "$1 file"],
+    [/^(\d+) sessions?$/, "$1 sessions", "$1 session"],
+    [/^(\d+)m$/, "$1 min"],
+    [/^(\d+)h$/, "$1 h"],
+    [/^(\d+)d$/, "$1 d"],
+    [new RegExp("^(.+)\\nEither way, commands run with your permissions: Freehand has no sandbox\\. "
+      + "Use a container for code you do not trust\\.$"),
+      "$1\nEither way, commands run with your permissions: Freehand has no sandbox. Use a container for "
+      + "code you do not trust."],
+    [new RegExp("^“(.+)”\\nIt is moved to the trash folder in Freehand's home, not erased\\. "
+      + "The files it changed stay as they are\\.$"),
+      "“$1”\nIt is moved to the trash folder in Freehand's home, not erased. The files it changed stay as "
+      + "they are."],
+    [/^(\d+) files? restored$/, "$1 files restored", "$1 file restored"],
+    [/^Reverted (\d+) files?$/, "Reverted $1 files", "Reverted $1 file"],
+    [/^Delete “(.+)”\?$/, "Delete “$1”?"],
+    [/^Restore “(.+)”\?$/, "Restore “$1”?"],
+    [/^Revert “(.+)”\?$/, "Revert “$1”?"],
+    [/^Reverted “(.+)”$/, "Reverted “$1”"],
+    [/^Deleted “(.+)”$/, "Deleted “$1”"],
+    [/^Restored “(.+)”$/, "Restored “$1”"],
+    [/^(\d+) files? put back$/, "$1 files put back", "$1 file put back"],
+    [/^The files could not be restored: Cannot restore (.+): a folder is in the way\. No files were changed\.$/,
+      "The files could not be restored: Cannot restore $1: a folder is in the way. No files were changed."],
+    [/^Model: (.+), for this new session$/, "Model: $1, for this new session"],
+    [/^Model: (.+), from your next message$/, "Model: $1, from your next message"],
+    [/^“(.+)” is done$/, "“$1” is done"],
+    [/^Add to favorites \((.+)\)$/, "Add to favorites ($1)"],
+    [/^Remove from favorites \((.+)\)$/, "Remove from favorites ($1)"],
+    [/^Hide the sidebar \((.+)\)$/, "Hide the sidebar ($1)"],
+    [/^Show the sidebar \((.+)\)$/, "Show the sidebar ($1)"],
+    [/^Sessions, projects and actions \((.+)\)$/, "Sessions, projects and actions ($1)"],
+    [new RegExp("^((?:OpenAI|Anthropic|OpenRouter|Google Gemini|DeepSeek|Moonshot Kimi|Alibaba Qwen|Z\\.ai GLM"
+      + "|Zhipu GLM|MiniMax|xAI|Groq|Mistral)(?: \\(CN\\))?) API key$"), "$1 API key"],
+    [/^More providers \((\d+)\)…$/, "More providers ($1)…"],
+    [/^New sessions use the (.+) API at (.+)\.$/, "New sessions use the $1 API at $2."],
+    [/^New sessions use the (.+) API\.$/, "New sessions use the $1 API."],
+    [/^No file has changed since “(.+)”\.$/, "No file has changed since “$1”."],
+    [/^\$([\d.,]+) estimated · (\d+) sessions?$/, "USD $1 estimated · $2 sessions",
+      "USD $1 estimated · $2 session"],
+    [/^([\d,]+) input tokens · ([\d,]+) output tokens$/, "$1 input tokens · $2 output tokens"],
+    [/^(.+) in managed workspaces · (.+) disk space available$/, "$1 in managed workspaces · $2 disk space available"],
+    [/^(\d+)% left$/, "$1% left"],
+    [/^Resets in (.+)$/, "Resets in $1"],
+    [/^(\d+)h limit$/, "$1h limit"],
+    [/^(\d+)-day limit$/, "$1-day limit"],
+    [/^Weekly limit$/, "Weekly limit"],
+    [/^(.+) · Through your gateway$/, "$1 · Through your gateway"],
+    [/^(.+) · The (.+) API, at (.+)$/, "$1 · The $2 API, at $3"],
+    [/^(.+) · The (.+) API$/, "$1 · The $2 API"],
+    [/^The (.+) API, through your gateway$/, "The $1 API, through your gateway"],
+    [/^The (.+) API, at (.+)$/, "The $1 API, at $2"],
+    [/^The (.+) API$/, "The $1 API"],
+    [/^New conversation in (.+)$/, "New conversation in $1"],
+    [/^Running: (\d+)$/, "Running: $1"],
+    [/^Needs review: (\d+)$/, "Needs review: $1"],
+    [/^(\d+) conversations? working$/, "$1 conversations working", "$1 conversation working"],
+    [/^(\d+) questions for you$/, "$1 questions for you"],
+    [/^Questions (\d+–\d+)$/, "Questions $1"],
+    [/^Waiting for answers (\d+–\d+)$/, "Waiting for answers $1"],
+    [/^(\d+) to answer$/, "$1 to answer"],
+    [/^(\d+) conversations? finished since you last looked$/,
+      "$1 conversations finished since you last looked", "$1 conversation finished since you last looked"],
+    [/^New conversations will use (.+) with (.+)$/, "New conversations will use $1 with $2"],
+    [/^Saved (.+) as (.+)'s default; new conversations will use (.+)$/,
+      "Saved $1 as $2's default; new conversations will use $3"],
+    [/^New conversations will use (.+)$/, "New conversations will use $1"],
+    [/^Paste ([A-Z][A-Z0-9_]*)…$/, "Paste $1…"],
+    [/^(.+) saved; new conversations will use it$/, "$1 saved; new conversations will use it"],
+    [/^Remove (.+)\?$/, "Remove $1?"],
+    [/^(.+) removed$/, "$1 removed"],
+    [/^(.+) added$/, "$1 added"],
+    [/^Put every file back as it was since “(.+)”$/, "Put every file back as it was since “$1”"],
+    [/^No file has changed since “(.+)”\. What the model edits shows up here, to review before you keep it\.$/,
+      "No file has changed since “$1”. What the model edits shows up here, to review before you keep it."],
+    [/^(.+), given to the model at the start of every conversation$/,
+      "$1, given to the model at the start of every conversation"],
+    [/^Not written yet\. Write (.+) and the model reads it at the start of every conversation\.$/,
+      "Not written yet. Write $1 and the model reads it at the start of every conversation."],
+    [/^The service could not list models \(HTTP (\d+)\)\. Try again later\.$/,
+      "The service could not list models (HTTP $1). Try again later."],
+    [new RegExp("^Model list endpoint not found or unsupported \\(HTTP (404|405)\\)\\. "
+      + "Check the address; a model ID can still be entered manually\\.$"),
+      "Model list endpoint not found or unsupported (HTTP $1). "
+      + "Check the address; a model ID can still be entered manually."],
+  ];
+
+
+  const languages = new Map([
+    ["en", "English"], ["zh", "简体中文"], ["zh-TW", "繁體中文"], ["ja", "日本語"], ["ko", "한국어"],
+    ["es", "Español"], ["fr", "Français"], ["de", "Deutsch"], ["pt-BR", "Português (Brasil)"], ["ru", "Русский"],
+    ["it", "Italiano"], ["tr", "Türkçe"], ["vi", "Tiếng Việt"], ["id", "Bahasa Indonesia"],
+    ["pl", "Polski"], ["uk", "Українська"],
+  ]);
+  function browserLanguage() {
+    for (const tag of navigator.languages?.length ? navigator.languages : [navigator.language]) {
+      const [base] = tag.split("-");
+      if (base === "zh") return new Intl.Locale(tag).maximize().script === "Hant" ? "zh-TW" : "zh";
+      if (base === "pt") return "pt-BR";
+      if (languages.has(base)) return base;
+    }
+    return "en";
+  }
+  function formatMatch(template, match) {
+    return template.replace(/\$(\d+)/g, (_, index) => match[Number(index)] ?? "");
+  }
   const translate = (source) => {
     const key = source.trim();
-    if (zh[key]) return zh[key];
-    for (const [re, to] of patterns) if (re.test(key)) return key.replace(re, to);
-    return null;
+    const pack = language === "zh" ? zh : messages;
+    if (!pack) return source;
+    if (Object.hasOwn(pack, key)) return pack[key];
+    if (language === "zh") {
+      for (const [re, to] of patterns) if (re.test(key)) return key.replace(re, to);
+    } else {
+      for (const [re, id, singular] of multilingualPatterns) {
+        const match = re.exec(key);
+        if (!match) continue;
+        const name = singular && match.at(-1) === "1" ? singular : id;
+        const template = pack[name];
+        if (template) return formatMatch(template, match);
+      }
+    }
+    const shortcut = key.match(/^(.+) \(([^)]+)\)$/);
+    if (shortcut && Object.hasOwn(pack, shortcut[1])) return `${pack[shortcut[1]]} ${shortcut[2]}`;
+    return source;
+  };
+  const tr = (en, ...values) => {
+    const template = translate(en);
+    return values.length ? template.replace(/\$(\d+)/g, (_, i) => values[Number(i) - 1] ?? "") : template;
   };
   Object.assign(zh, { "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高" });
@@ -533,7 +686,7 @@
       "尚未创建。写好 $1 后，模型会在每个会话开始时读取。"],
   );
   const originals = new WeakMap();
-  let language = "en", scheduled = false;
+  let scheduled = false;
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
   const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
@@ -550,10 +703,8 @@
         if (node.parentElement?.closest(excluded)) continue;
         let source = originals.get(node) || node.nodeValue;
         if (node.nodeValue !== source && node.nodeValue !== translate(source)) source = node.nodeValue;
-        const translated = translate(source);
-        if (!translated) continue;
-        originals.set(node, source);
-        const value = language === "zh" ? translated : source;
+        const value = language === "en" ? source : translate(source);
+        if (value !== source) originals.set(node, source); else originals.delete(node);
         if (node.nodeValue !== value) node.nodeValue = value;
       }
       for (const node of root.querySelectorAll("[placeholder],[aria-label],[title]")) {
@@ -564,11 +715,15 @@
           let original = node.getAttribute(originalKey) || now;
           // set anew by the page since (a tooltip that says what is current): that is the original now
           if (now !== null && now !== original && now !== translate(original)) original = now;
-          // a tooltip with a key in it ("Hide the sidebar (⌘B)") is found by pattern, as text is
-          const to = original === null ? null : translate(original);
-          if (!to) { if (node.hasAttribute(originalKey)) node.removeAttribute(originalKey); continue; }
-          node.setAttribute(originalKey, original);
-          node.setAttribute(key, language === "zh" ? to : original);
+          if (original === null) continue;
+          const value = language === "en" ? original : translate(original);
+          if (value === original) {
+            node.removeAttribute(originalKey);
+            if (now !== original) node.setAttribute(key, original);
+          } else {
+            node.setAttribute(originalKey, original);
+            if (now !== value) node.setAttribute(key, value);
+          }
         }
       }
     }
@@ -577,9 +732,21 @@
     if (!scheduled) { scheduled = true; requestAnimationFrame(update); }
   });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-  window.freehandLanguage = (value) => {
-    language = value;
-    document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
+  window.freehandI18n = { languages, browserLanguage, translate, tr };
+  window.freehandLanguage = async (value) => {
+    const request = ++revision;
+    let code = languages.has(value) ? value : "en";
+    let pack = null;
+    if (code === "zh") pack = zh;
+    else if (code !== "en") {
+      try { pack = (await import(`./locale-${code}.js`)).default; }
+      catch { code = "en"; }
+      if (request !== revision) return;
+    }
+    language = code;
+    messages = pack;
+    document.documentElement.lang = code === "zh" ? "zh-CN" : code;
+    window.dispatchEvent(new Event("freehand-language"));
     update();
   };
 })();

@@ -3,6 +3,61 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Aligns with official FreeHand 0.2.2 through `9ef36e8`, updates the crossterm fork to upstream master (2026-12-26), and
+fixes the terminal issues reported from daily use.
+
+### Fixed
+
+- Terminal input area: the mouse wheel over the input walks the sent-message history again (stepping over `/commands`),
+  and ↑/↓ move through the history at the first/last row of the input; moving between wrapped rows inside a multi-line
+  input still works.
+- A bash command that is a Python script or heredoc is drawn as its first line plus a `+N lines` note, never as the
+  whole script. Every log line widens tabs and drops control bytes before drawing, so tabs or escapes can no longer
+  corrupt the frame geometry.
+- Ctrl-D/`/quit` leaves a clean terminal: the old scrollback is no longer reprinted after restoring the terminal, and
+  the screen plus scrollback are cleared before the shell prompt returns.
+- The terminal exit path clears both screen and scrollback (`2J`, `3J`, home) after leaving the alternate screen.
+- Persistent MCP servers now run once per project folder (their cwd, git root or current folder is part of the daemon
+  signature), instead of sharing one daemon across projects.
+- Provider retries: `credit_balance_exhausted` is non-retryable and reports no credit; HTTP 413 payload errors are no
+  longer mistaken for context overflow; HTTP 5xx context-overflow responses are not retried with `Retry-After`;
+  OpenRouter BYOK spend is counted; streamed Chat tool calls assemble correctly when `index` is omitted or reused.
+- Context exhaustion (`model_context_window_exceeded`) stops the turn without running or replaying partial output.
+- Reasoning items removed by the Responses API are pruned from the transcript; message `phase` is preserved; an
+  append-only mid-turn image edit keeps the reasoning prefix.
+- Transcript edits: offline edits stay provisional on resume, mid-turn tool calls and results are saved as they run,
+  and a rejected edit restores the last accepted transcript plus the current turn's messages/tool results.
+- Terminal Markdown links use the browser link teal; resumed sessions pick up the selected model's context window;
+  session hooks now include `on_session_end` and pair start/end across folder/session switches; git push never pushes a
+  branch started from `origin/main` onto `main`.
+- Interactive `request_user_input`: model can ask 1–3 short questions (options or free text), wait or continue and
+  answer asynchronously; terminal shows a picker/form, browser shows a question card, settings add a Proactive
+  questions switch, and config defaults it on.
+- Web interface: FreeHand's 16 language packs (English, 简体中文, 繁體中文, 日本語, 한국어, Español, Français, Deutsch,
+  Português (Brasil), Русский, Italiano, Türkçe, Tiếng Việt, Bahasa Indonesia, Polski, Українська).
+- Persistent reasoning for `gpt-6.3-astra` on OpenAI's Responses API with an API key (deadline replay, clock tool,
+  compaction deadline preservation, `/effort persistent`, `--effort persistent`) and automatic instruction caching on
+  Astra.
+- Snapshot safety: 10 MB per-file limit, 100 MB per-turn budget, 512 MB free-space guard, 100-checkpoint/30-day
+  retention and a daily background maintenance sweep; partial downloads are skipped.
+- Daily update notice in the terminal and desktop status (`handfree <version> is available: handfree update`), stored
+  in `update.json`, at most one check a day; `update_check: false` or `FREEHAND_NO_UPDATE_CHECK=1` turns it off.
+- Windows terminal no longer registers a taskbar AppUserModelID or shows the tray balloon notification (which left a
+  transparent, unclickable tray icon); it rings the system bell like FreeHand. The GUI notifier now creates its
+  hidden tool window and tray icon only while showing a balloon and removes it afterwards.
+
+### Changed
+
+- crossterm dependency moved to `zcg/crossterm` rev `c1164c2`, which merges upstream master through 2026-12-26 (ESC ESC
+  as Alt+Esc, keypad Begin/Enter, modifyOtherKeys, decimal keyboard-enhancement flags, F15–F20, mouse NaN/unknown SGR
+  handling, Windows Ctrl/Alt/surrogate fixes and negative console-size clamping) while keeping the Windows VT input
+  and Windows Kitty keyboard patches.
+- Terminal model picker shows standard input/cache/output USD prices per million tokens.
+- Web: sent messages are right-aligned bubbles, failed turns use a warning mark instead of red text, Markdown tables
+  keep rows without outer pipes, and links/attachments in replies render more cleanly.
+
 ## [0.4.1] - 2026-12-22
 
 Syncs official FreeHand 0.1.6 and the fixes after it through `e8dfbed` (#300, #488, #570, #739, #770, #772, #803,

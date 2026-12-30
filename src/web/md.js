@@ -905,7 +905,12 @@ function markdown(source) {
       flush();
       const head = cells(line);
       const rows = [];
-      for (i += 2; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) rows.push(cells(lines[i]));
+      for (i += 2; i < lines.length && lines[i].includes("|"); i++) {
+        const row = cells(lines[i]);
+        // Outer pipes are optional. A pipe inside code or math alone does not make a row.
+        if (row.length === 1 && !/^\s*\|.*\|\s*$/.test(lines[i])) break;
+        rows.push(row);
+      }
       i--;
       out.push('<div class="table"><table><thead><tr>' + head.map((c) => `<th>${inline(c)}</th>`).join("")
                + "</tr></thead><tbody>"
