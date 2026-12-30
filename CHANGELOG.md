@@ -3,7 +3,7 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-30
 
 Aligns with official FreeHand 0.2.2 through `9ef36e8`, updates the crossterm fork to upstream master (2026-12-26), and
 fixes the terminal issues reported from daily use.
