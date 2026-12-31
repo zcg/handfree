@@ -50,7 +50,6 @@ the other Rust ports. It follows the shape of `freehand-for-windows`'s compariso
   auto-theme probe, row-level frame diffing, logical-line search across soft wraps, paste folding, vim keys.
 - Clipboard: native Win32 reads (`CF_HDROP`, `CF_UNICODETEXT`, `CF_DIB`/`CF_DIBV5` including `BI_BITFIELDS`),
   PowerShell only as a fallback.
-- Model picker cache (fresh 600 s in memory, stale-while-revalidate, one background refresh per connection).
 
 ## Regressions checked from `freehand-for-windows`'s fix list
 
