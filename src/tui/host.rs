@@ -2333,8 +2333,8 @@ impl Interactive {
         }
     }
 
-    /// The list a picker offers: a fresh in-memory cache first, a stale answer at once while a background
-    /// refresh runs, the saved/cached list otherwise, and only a cold connection waits for the network.
+    /// The list a picker offers: opening `/model` asks the connection for its current list right away (bounded
+    /// by `PICKER_TIMEOUT`) and only falls back to the saved list when that request fails.
     fn picker_models(
         &self,
         token: Option<&str>,

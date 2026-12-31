@@ -3181,8 +3181,8 @@ impl Controller {
     /// The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
     /// works, it is set when the turn is over: a turn does not change model halfway.
     /// Model ids the desktop picker can offer: the session's current model, the connection's saved list, then
-    /// the provider's cached/listed models. A cold connection is fetched once (bounded by `PICKER_TIMEOUT`); a
-    /// warm cache answers immediately, which is why the GUI calls this on a locked request rather than per frame.
+    /// the provider's current models, fetched when the picker opens (bounded by `PICKER_TIMEOUT`). On failure the
+    /// saved list is used and the error returned. The GUI calls this on a background thread, never per frame.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn model_choices(&self) -> (Vec<String>, Option<String>) {
         let (cfg, token) = {

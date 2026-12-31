@@ -3,6 +3,14 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.1] - 2026-12-30
+
+- `/model` and every other model picker now ask the connection for its current model list on every open instead of
+  trusting a 10-minute memory cache, so a model or parameter changed on the gateway shows up immediately; only a
+  failed request falls back to the saved list with the error shown.
+- GUI Trash groups deleted conversations by project folder, each project starts collapsed and opens on click, and
+  the page scrolls correctly when a project holds many conversations.
+
 ## [0.5.0] - 2026-12-30
 
 Aligns with official FreeHand 0.2.2 through `9ef36e8`, updates the crossterm fork to upstream master (2026-12-26), and

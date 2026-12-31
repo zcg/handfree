@@ -240,6 +240,8 @@ pub(super) struct SettingsState {
     pub usage_loading: bool,
     pub trash: Vec<Value>,
     pub trash_loaded: bool,
+    /// Project folders the Trash page has opened. Every project starts collapsed.
+    pub trash_open: std::collections::HashSet<String>,
     pub workspaces: Vec<Value>,
     pub workspaces_free: Value,
     pub workspaces_loaded: bool,
@@ -314,6 +316,7 @@ impl SettingsState {
             usage_loading: false,
             trash: Vec::new(),
             trash_loaded: false,
+            trash_open: std::collections::HashSet::new(),
             workspaces: Vec::new(),
             workspaces_free: Value::Null,
             workspaces_loaded: false,
@@ -1004,6 +1007,7 @@ impl AppState {
             .max_w(px(920.0))
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap(px(12.0))
             .p(px(28.0))
             .child(page_intro(
@@ -1015,7 +1019,14 @@ impl AppState {
         let body = div().flex().flex_1().min_w(px(0.0)).min_h_0().child(
             scroll_viewer(("handfree-settings-scroll", self.settings.tab as usize))
                 .flex_1()
-                .child(div().w_full().flex().justify_center().child(page)),
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .items_start()
+                        .child(page),
+                ),
         );
         div()
             .flex()
@@ -3436,7 +3447,12 @@ impl AppState {
                 )
                 .into_any_element();
         }
-        let mut col = div().flex().flex_col().gap(px(8.0));
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(8.0));
         if self.settings.trash.is_empty() {
             col = col.child(
                 card().child(
@@ -3446,59 +3462,176 @@ impl AppState {
                 ),
             );
         }
-        for (index, item) in self.settings.trash.iter().enumerate() {
-            let id = item["id"].as_str().unwrap_or("").to_string();
-            let title = item["title"]
-                .as_str()
-                .filter(|t| !t.is_empty())
-                .unwrap_or("Conversation")
-                .to_string();
-            let cwd = item["cwd"].as_str().unwrap_or("").to_string();
+        // One group per project folder, in folder order. Within a project the newest conversation is first.
+        let mut groups: std::collections::BTreeMap<String, Vec<Value>> =
+            std::collections::BTreeMap::new();
+        for item in &self.settings.trash {
+            let cwd = item["cwd"].as_str().unwrap_or("").trim().to_string();
+            groups.entry(cwd).or_default().push(item.clone());
+        }
+        for items in groups.values_mut() {
+            items.sort_by(|a, b| {
+                let key = |v: &Value| match &v["updated"] {
+                    Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                    Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                key(b)
+                    .partial_cmp(&key(a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        b["updated"]
+                            .as_str()
+                            .unwrap_or("")
+                            .cmp(a["updated"].as_str().unwrap_or(""))
+                    })
+            });
+        }
+        for (group_index, (cwd, items)) in groups.iter().enumerate() {
+            let project = if cwd.is_empty() {
+                self.tr("No project", "未指定项目").to_string()
+            } else {
+                Path::new(cwd)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| cwd.clone())
+            };
+            let open = self.settings.trash_open.contains(cwd);
             let view = cx.entity().clone();
-            let restore_id = id.clone();
-            let restore = button(("trash-restore", index), self.tr("Restore", "恢复"))
+            let toggle_key = cwd.clone();
+            let count = items.len();
+            let mut header = div()
+                .id(("trash-group", group_index))
+                .w_full()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(8.0))
+                .bg(colors.ctrl_fill_secondary)
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    let key = toggle_key.clone();
+                    view.update(cx, |app, cx| {
+                        if !app.settings.trash_open.remove(&key) {
+                            app.settings.trash_open.insert(key);
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(
+                    fluent_text(if open { "▾" } else { "▸" })
+                        .size(13.0)
+                        .color(colors.text_secondary),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            fluent_text(project)
+                                .style(TypeStyle::BodyStrong)
+                                .size(13.0)
+                                .color(colors.text_primary),
+                        )
+                        .child(
+                            fluent_text(if cwd.is_empty() {
+                                self.tr("No project folder", "没有项目目录").to_string()
+                            } else {
+                                cwd.clone()
+                            })
+                            .size(11.0)
+                            .color(colors.text_secondary),
+                        ),
+                )
+                .child(
+                    fluent_text(format!("{} {count}", self.tr("conversations:", "会话数：")))
+                        .size(11.0)
+                        .secondary(),
+                );
+            if !open {
+                header = header.child(
+                    fluent_text(self.tr("Show", "展开"))
+                        .size(11.0)
+                        .color(colors.accent_default),
+                );
+            }
+            col = col.child(header);
+            if !open {
+                continue;
+            }
+            for (item_index, item) in items.iter().enumerate() {
+                let index = group_index * 1000 + item_index;
+                let id = item["id"].as_str().unwrap_or("").to_string();
+                let title = item["title"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("Conversation")
+                    .to_string();
+                let updated = item["updated"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        item["updated"]
+                            .as_f64()
+                            .map(|n| format!("{n:.0}"))
+                            .unwrap_or_default()
+                    });
+                let view = cx.entity().clone();
+                let restore_id = id.clone();
+                let restore = button(("trash-restore", index), self.tr("Restore", "恢复"))
+                    .subtle()
+                    .on_click(move |_, cx| {
+                        let id = restore_id.clone();
+                        view.update(cx, |app, cx| {
+                            app.settings.post_action(
+                                "trash-changed",
+                                "restore",
+                                json!({ "id": id }),
+                            );
+                            cx.notify();
+                        });
+                    });
+                let view = cx.entity().clone();
+                let purge_id = id.clone();
+                let confirming = self.settings.confirm_trash.as_deref() == Some(id.as_str());
+                let delete = button(
+                    ("trash-delete", index),
+                    if confirming {
+                        self.tr("Confirm delete", "确认永久删除").to_string()
+                    } else {
+                        self.tr("Delete permanently", "永久删除").to_string()
+                    },
+                )
                 .subtle()
                 .on_click(move |_, cx| {
-                    let id = restore_id.clone();
+                    let id = purge_id.clone();
                     view.update(cx, |app, cx| {
-                        app.settings
-                            .post_action("trash-changed", "restore", json!({ "id": id }));
+                        if app.settings.confirm_trash.as_deref() == Some(id.as_str()) {
+                            app.settings.confirm_trash = None;
+                            app.settings.post_action(
+                                "trash-changed",
+                                "purge",
+                                json!({ "id": id, "confirm": id }),
+                            );
+                        } else {
+                            app.settings.confirm_trash = Some(id);
+                        }
                         cx.notify();
                     });
                 });
-            let view = cx.entity().clone();
-            let purge_id = id.clone();
-            let confirming = self.settings.confirm_trash.as_deref() == Some(id.as_str());
-            let delete = button(
-                ("trash-delete", index),
-                if confirming {
-                    "Confirm delete"
-                } else {
-                    "Delete permanently"
-                },
-            )
-            .subtle()
-            .on_click(move |_, cx| {
-                let id = purge_id.clone();
-                view.update(cx, |app, cx| {
-                    if app.settings.confirm_trash.as_deref() == Some(id.as_str()) {
-                        app.settings.confirm_trash = None;
-                        app.settings.post_action(
-                            "trash-changed",
-                            "purge",
-                            json!({ "id": id, "confirm": id }),
-                        );
-                    } else {
-                        app.settings.confirm_trash = Some(id);
-                    }
-                    cx.notify();
-                });
-            });
-            col = col.child(
-                div()
+                let mut line = div()
                     .id(("trash-row", index))
                     .w_full()
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(12.0))
                     .px(px(14.0))
@@ -3517,12 +3650,13 @@ impl AppState {
                                     .style(TypeStyle::BodyStrong)
                                     .size(13.0)
                                     .color(colors.text_primary),
-                            )
-                            .child(fluent_text(cwd).size(11.0).color(colors.text_secondary)),
-                    )
-                    .child(restore)
-                    .child(delete),
-            );
+                            ),
+                    );
+                if !updated.is_empty() {
+                    line = line.child(fluent_text(updated).size(11.0).color(colors.text_secondary));
+                }
+                col = col.child(line.child(restore).child(delete));
+            }
         }
         col.child(notice_line(&self.settings.conn_notice, colors))
             .into_any_element()
