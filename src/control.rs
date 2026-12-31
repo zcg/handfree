@@ -877,6 +877,8 @@ struct State {
     steer_off: bool,
     /// The completed turn a suggestion may be asked for; changes with every finished turn.
     suggestion_turn: Option<String>,
+    /// While a queued turn uses its own reasoning effort, the chat's own level.
+    chat_effort: Option<String>,
 }
 
 /// An image on its way to the service: its MIME type, and its bytes.
@@ -917,6 +919,26 @@ struct Inner {
     /// What `state()` reads of the agent, kept here so that a request never waits for the turn: a turn holds
     /// the agent for as long as it runs, and the page asks for the state many times while it does.
     view: Option<(Config, Map<String, Value>, usize)>,
+}
+
+/// The model and connection of the queued message up next, when the chat's latest choice is another.
+fn next_model(inner: &Inner, cfg: &Config) -> Option<(String, String)> {
+    if inner.deferred.is_empty() || inner.waiting.iter().any(|e| e["mode"] == "steer") {
+        return None;
+    }
+    let entry = inner.waiting.iter().find(|e| e["mode"] == "queue")?;
+    let model = entry.get("model").and_then(Value::as_str)?;
+    if model.is_empty() {
+        return None;
+    }
+    let cfg_model = cfg.get("model").as_str().unwrap_or_default();
+    let cfg_conn = cfg.text("connection_id")
+        .filter(|c| !c.is_empty()).unwrap_or("current");
+    let chosen_model = inner.pending.get("model").and_then(Value::as_str).unwrap_or(cfg_model);
+    let chosen_conn = inner.pending.get("connection").and_then(Value::as_str).unwrap_or(cfg_conn);
+    let connection = entry.get("connection").and_then(Value::as_str).unwrap_or("current");
+    ((model, connection) != (chosen_model, chosen_conn))
+        .then(|| (model.to_string(), connection.to_string()))
 }
 
 /// The session's agent. It is only ever touched while this controller's lock is held, and the observer it carries
@@ -1215,6 +1237,7 @@ impl Controller {
                     elsewhere_since: None,
                     steer_off: false,
                     suggestion_turn: None,
+                    chat_effort: None,
                 },
                 buffer: VecDeque::with_capacity(BUFFER_MAX),
                 seq: 0,
@@ -1356,6 +1379,20 @@ impl Controller {
         lock(&self.inner).state.busy
     }
 
+    pub fn seq(&self) -> i64 {
+        lock(&self.inner).seq
+    }
+
+    pub fn set_seq(&self, seq: i64) {
+        lock(&self.inner).seq = seq;
+    }
+
+    /// A turn running, or messages queued behind it: cannot be swapped out for an update.
+    pub fn has_work(&self) -> bool {
+        let inner = lock(&self.inner);
+        inner.state.busy || !inner.state.queued.is_empty() || !inner.state.waiting.is_empty()
+    }
+
     pub fn elsewhere(&self) -> bool {
         lock(&self.inner).state.elsewhere
     }
@@ -1464,7 +1501,8 @@ impl Controller {
             "archived": info.as_ref().is_some_and(|s| truthy(s.data.get("archived").unwrap_or(&Value::Null))),
             "image_max_bytes": crate::attachments::budget(&cfg),
             "model": model,
-            "reasoning_effort": cfg.get("reasoning_effort"),
+            "reasoning_effort": state.chat_effort.clone().map(Value::String).unwrap_or_else(|| cfg.get("reasoning_effort").clone()),
+            "turn_effort": cfg.get("reasoning_effort"),
             "efforts": model_efforts(&cfg, pending_model.as_str()),
             "compaction": cfg.get("compaction"),
             "progress_updates": cfg.get("progress_updates") == &Value::Bool(true),
@@ -1839,7 +1877,8 @@ impl Controller {
         let count = images.len();
         // Read before `inner` is taken: the turn holds the agent for as long as it runs and its observer
         // takes `inner`, so a thread holding `inner` and waiting for the agent would wait for the observer.
-        let problem = settings::credentials_problem(&self.view().0);
+        let (view_cfg, _, _) = self.view();
+        let problem = settings::credentials_problem(&view_cfg);
         let mut images = Some(images);
         let queued = {
             let mut inner = lock(&self.inner);
@@ -1857,14 +1896,43 @@ impl Controller {
                     })
                     .collect();
                 inner.queued.push(text.clone());
-                inner.waiting.push(json!({"id": home::uuid4_hex(), "text": text, "mode": mode, "images": attachments}));
+                let mut entry = json!({"id": home::uuid4_hex(), "text": text, "mode": mode, "images": attachments});
                 // A steer goes into the running response when one can take it; whatever cannot waits for the next
                 // step, as does everything queued outright.
                 if mode == "queue" {
+                    let model = inner
+                        .pending
+                        .get("model")
+                        .cloned()
+                        .unwrap_or_else(|| view_cfg.get("model").clone());
+                    let connection = inner
+                        .pending
+                        .get("connection")
+                        .cloned()
+                        .unwrap_or_else(|| view_cfg.get("connection_id").clone())
+                        .as_str()
+                        .map(str::to_string)
+                        .filter(|c| !c.is_empty() && c != "null")
+                        .unwrap_or_else(|| "current".to_string());
+                    entry["model"] = model.clone();
+                    entry["connection"] = json!(connection);
+                    let offered = model_efforts(&view_cfg, model.as_str());
+                    if !offered.is_empty() {
+                        entry["efforts"] = json!(offered);
+                        let effort = inner
+                            .pending
+                            .get("reasoning_effort")
+                            .and_then(Value::as_str)
+                            .or(inner.state.chat_effort.as_deref())
+                            .or_else(|| view_cfg.text("reasoning_effort"))
+                            .unwrap_or("high");
+                        entry["reasoning_effort"] = json!(fit_effort(effort, &offered));
+                    }
                     inner
                         .deferred
                         .push((text.clone(), images.take().unwrap_or_default()));
                 }
+                inner.waiting.push(entry);
                 inner.state.queued = inner.queued.clone();
                 inner.state.waiting = inner.waiting.clone();
                 true
@@ -1903,6 +1971,36 @@ impl Controller {
         let handle = std::thread::spawn(move || me.work(text, images.unwrap_or_default()));
         *lock(&self.worker) = Some(handle);
         Ok("started")
+    }
+
+    /// A queued message may choose its own reasoning effort for the turn it becomes.
+    pub fn set_queue_effort(&self, queue_id: &str, effort: &str) -> Result<()> {
+        let (cfg, _, _) = self.view();
+        let mut inner = lock(&self.inner);
+        let Some(index) = inner
+            .waiting
+            .iter()
+            .position(|e| e["id"].as_str() == Some(queue_id) && e["mode"].as_str() == Some("queue"))
+        else {
+            return Err(ControlError::new(
+                "This message is no longer waiting for a separate turn.",
+            ));
+        };
+        let model = inner.waiting[index]
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let offered = model_efforts(&cfg, model.as_deref());
+        if !offered.iter().any(|e| e == effort) {
+            return Err(ControlError::new(
+                "Choose a reasoning effort supported by this model.",
+            ));
+        }
+        inner.waiting[index]["reasoning_effort"] = json!(effort);
+        inner.state.waiting = inner.waiting.clone();
+        drop(inner);
+        self.emit(json!({"type": "queue_changed", "state": self.state()}));
+        Ok(())
     }
 
     pub fn unqueue(&self, text: &str, queue_id: &str) -> Result<()> {
@@ -2127,43 +2225,70 @@ impl Controller {
     fn work(self: Arc<Self>, text: String, images: Vec<(String, Vec<u8>)>) {
         let mut message = Some(text);
         let mut images = images;
+        let mut effort: Option<String> = None;
+        let mut early_problem: Option<String> = None;
         while let Some(text) = message.take() {
-            if !self.turn(&text, &images) {
+            if !self.turn_with_effort(&text, &images, effort.as_deref()) {
                 break;
+            }
+            let (cfg, _, _) = self.view();
+            if lock(&self.inner).state.stopping {
+                break;
+            }
+            let (own, changed) = {
+                let inner = lock(&self.inner);
+                let own = next_model(&inner, &cfg);
+                let changed = !inner.pending.is_empty() || own.is_some();
+                (own, changed)
+            };
+            if changed {
+                let problem = match own {
+                    Some((model, connection)) => self.borrow_model(&model, &connection),
+                    None => self.apply_pending(),
+                };
+                if let Some(problem) = problem {
+                    early_problem = Some(problem);
+                    break;
+                }
             }
             let mut inner = lock(&self.inner);
             let next = inner.deferred.first().cloned();
-            if let Some((next_text, next_images)) = next {
-                inner.deferred.remove(0);
-                let entry = inner
-                    .waiting
-                    .iter()
-                    .position(|e| e["text"] == next_text.as_str())
-                    .map(|i| inner.waiting.remove(i));
-                // forget_waiting takes one copy of the text out of what the page shows, not every copy.
-                if let Some(at) = inner.queued.iter().position(|q| *q == next_text) {
-                    inner.queued.remove(at);
-                }
-                inner.state.queued = inner.queued.clone();
-                inner.state.waiting = inner.waiting.clone();
-                if let Some(entry) = &entry {
-                    remove_queue_pictures(&self.dir, std::slice::from_ref(entry));
-                }
-                let pics: Vec<Value> = next_images
-                    .iter()
-                    .filter_map(|(_, data)| image_part(data))
-                    .map(|p| p["image_url"].clone())
-                    .collect();
-                let event = json!({"type": "user", "text": next_text, "images": next_images.len(),
-                                   "queue_id": entry.as_ref().map(|e| e["id"].clone()).unwrap_or(Value::Null),
-                                   "pics": pics, "n": self.asked_count()});
-                drop(inner);
-                self.emit(event);
-                images = next_images;
-                message = Some(next_text);
-            } else {
-                break;
+            let Some((next_text, next_images)) = next else { break };
+            inner.deferred.remove(0);
+            let entry = inner
+                .waiting
+                .iter()
+                .position(|e| e["text"] == next_text.as_str())
+                .map(|i| inner.waiting.remove(i));
+            if let Some(at) = inner.queued.iter().position(|q| *q == next_text) {
+                inner.queued.remove(at);
             }
+            inner.state.queued = inner.queued.clone();
+            inner.state.waiting = inner.waiting.clone();
+            if let Some(entry) = &entry {
+                remove_queue_pictures(&self.dir, std::slice::from_ref(entry));
+            }
+            let next_effort = entry
+                .as_ref()
+                .and_then(|e| e.get("reasoning_effort"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let pics: Vec<Value> = next_images
+                .iter()
+                .filter_map(|(_, data)| image_part(data))
+                .map(|p| p["image_url"].clone())
+                .collect();
+            let event = json!({"type": "user", "text": next_text, "images": next_images.len(),
+                               "queue_id": entry.as_ref().map(|e| e["id"].clone()).unwrap_or(Value::Null),
+                               "pics": pics, "n": self.asked_count()});
+            drop(inner);
+            if changed {
+                self.emit(json!({"type": "queue_changed", "state": self.state()}));
+            }
+            self.emit(event);
+            effort = next_effort;
+            images = next_images;
+            message = Some(next_text);
         }
         self.questions.finish_turn(true);
         self.questions.clear();
@@ -2202,7 +2327,7 @@ impl Controller {
             self.emit(json!({"type": "returned", "texts": returned.0.iter().map(|r| r["text"].clone()).collect::<Vec<_>>(), "images": returned.1}));
         }
         // The model or effort chosen while the turn ran is set now that it is over (what could not be, said).
-        let problem = self.apply_pending();
+        let problem = early_problem.or_else(|| self.apply_pending());
         {
             let agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
             self.remember_view(&agent);
@@ -3103,29 +3228,16 @@ impl Controller {
         &self,
         raw: &str,
     ) -> std::result::Result<(Vec<u8>, &'static str), (u16, String)> {
-        let workdir = self.workdir();
-        let workdir = workdir.canonicalize().unwrap_or(workdir);
         let cleaned = raw.strip_prefix("file://").unwrap_or(raw);
-        let path = crate::workbench::expand_user(cleaned);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            workdir.join(path)
-        };
-        let path = path.canonicalize().unwrap_or(path);
-        let roots = [
-            workdir.clone(),
-            self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone()),
-            std::env::temp_dir()
-                .canonicalize()
-                .unwrap_or_else(|_| std::env::temp_dir()),
-            PathBuf::from("/tmp"),
-        ];
-        let allowed = roots.iter().any(|r| path == *r || path.starts_with(r))
-            || crate::workbench::in_related_worktree(&workdir, &path);
-        if !path.is_file() || !allowed {
-            return Err((404, "No such image here.".into()));
-        }
+        let path = crate::server::linked_file(self, cleaned).map_err(|e| {
+            (
+                e.status,
+                e.payload["error"]
+                    .as_str()
+                    .unwrap_or("No such image here.")
+                    .to_string(),
+            )
+        })?;
         if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > IMAGE_FILE_MAX {
             return Err((413, "The image is too large to show.".into()));
         }
@@ -3218,6 +3330,10 @@ impl Controller {
     }
 
     pub fn configure(&self, key: &str, value: &Value) -> Result<()> {
+        self.configure_ex(key, value, true)
+    }
+
+    pub fn configure_ex(&self, key: &str, value: &Value, remember: bool) -> Result<()> {
         let value = value.clone();
         if key == "reasoning_effort" {
             let cfg = self.view().0;
@@ -3317,6 +3433,9 @@ impl Controller {
             self.remember_view(&agent);
         }
         self.mine(); // a switch of API is journaled
+        if !remember {
+            return Ok(());
+        }
         if matches!(key, "model" | "reasoning_effort") {
             self.save_session_setting(key, &value);
         } else {
@@ -3343,6 +3462,79 @@ impl Controller {
                 .unwrap_or_else(|e| e.into_inner())
                 .log(&format!("{key} was not saved as the default: {problem}"));
         }
+    }
+
+    /// Run the next queued message on its own model. The chat's choice stays pending until the queue is done.
+    fn borrow_model(&self, model: &str, connection: &str) -> Option<String> {
+        let cfg = self.view().0;
+        let here = cfg.text("connection_id")
+            .filter(|c| !c.is_empty()).unwrap_or("current").to_string();
+        {
+            let mut inner = lock(&self.inner);
+            inner.pending.entry("model").or_insert_with(|| cfg.get("model").clone());
+            inner.pending.entry("connection").or_insert_with(|| json!(here));
+            if cfg.text("reasoning_effort").is_some() {
+                inner.pending.entry("reasoning_effort")
+                    .or_insert_with(|| cfg.get("reasoning_effort").clone());
+            }
+            inner.state.pending = inner.pending.clone();
+        }
+        if (model, connection) == (cfg.get("model").as_str().unwrap_or_default(), here.as_str()) {
+            return None;
+        }
+        match self.configure_ex("model", &json!(model), false) {
+            Ok(()) => None,
+            Err(exc) => {
+                self.apply_pending(); // the message comes back; the chat keeps its own choice
+                Some(exc.message)
+            }
+        }
+    }
+
+    /// A queued choice belongs to the whole turn, not to the session or messages queued while it runs.
+    fn turn_with_effort(self: &Arc<Self>, message: &str, images: &[(String, Vec<u8>)], effort: Option<&str>) -> bool {
+        let cfg = self.view().0;
+        let offered = if effort.is_some() { model_efforts(&cfg, None) } else { Vec::new() };
+        let level = if offered.is_empty() { String::new() } else { fit_effort(effort.unwrap_or_default(), &offered) };
+        let current = cfg.text("reasoning_effort").unwrap_or("high").to_string();
+        if level.is_empty() || level == current {
+            return self.turn(message, images);
+        }
+        let mut changes = Map::new();
+        changes.insert("reasoning_effort".into(), json!(level));
+        {
+            let mut inner = lock(&self.inner);
+            inner.state.chat_effort = Some(current.clone());
+            if let Some((cached, _, _)) = inner.view.as_mut() { cached.update(&changes); }
+        }
+        {
+            let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            agent.cfg.update(&changes);
+        }
+        let result = self.turn(message, images);
+        let mut restore = Map::new();
+        restore.insert("reasoning_effort".into(), json!(current));
+        {
+            let mut agent = self.agent.0.lock().unwrap_or_else(|e| e.into_inner());
+            agent.cfg.update(&restore);
+            let mut inner = lock(&self.inner);
+            if let Some((cached, _, _)) = inner.view.as_mut() { cached.update(&restore); }
+            inner.state.chat_effort = None;
+        }
+        result
+    }
+
+    /// Under the controller lock: don't lose state that cannot be rebuilt from disk.
+    pub fn can_evict(&self) -> bool {
+        if self.suggestions.pending() || !self.questions.snapshot().is_empty() {
+            return false;
+        }
+        if let Some(gate) = lock(&self.last_snap).clone() && !gate_is_ready(&gate) {
+            return false;
+        }
+        let inner = lock(&self.inner);
+        !(inner.state.busy || inner.state.elsewhere || !inner.listeners.is_empty()
+            || !inner.state.pending.is_empty())
     }
 
     /// The model or effort chosen while the turn ran, set now that it is over; what could not be, said.

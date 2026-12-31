@@ -63,32 +63,47 @@ pub fn newer() -> Option<String> {
     (found > current).then_some(latest)
 }
 
-/// Ask GitHub for the latest release in the background, at most once a day.
-pub fn check_later() {
+fn check_once() {
     if !enabled() || checked_today(&state()) {
         return;
     }
+    let mut state = state();
+    if checked_today(&state) {
+        return;
+    }
+    state.insert("checked".into(), json!(home::now()));
+    let _ = home::atomic_write_json(
+        &home::home().join("update.json"),
+        &Value::Object(state.clone()),
+    );
+    let Ok(data) = crate::auth::get_json(INDEX, None, Duration::from_secs(10)) else {
+        return;
+    };
+    let Some(tag) = data["tag_name"].as_str() else {
+        return;
+    };
+    let latest = tag.strip_prefix('v').unwrap_or(tag);
+    if version(latest).is_some() {
+        state.insert("latest".into(), json!(latest));
+        let _ = home::atomic_write_json(&home::home().join("update.json"), &Value::Object(state));
+    }
+}
+
+/// Check once, or keep checking daily until the interactive session ends. A full-day wait can miss time spent
+/// asleep; the shared timestamp decides when one of the running terminals can contact the release index again.
+pub fn check_later() {
+    if !enabled() {
+        return;
+    }
     std::thread::spawn(|| {
-        let mut state = state();
-        if checked_today(&state) {
-            return;
-        }
-        state.insert("checked".into(), json!(home::now()));
-        let _ = home::atomic_write_json(
-            &home::home().join("update.json"),
-            &Value::Object(state.clone()),
-        );
-        let Ok(data) = crate::auth::get_json(INDEX, None, Duration::from_secs(10)) else {
-            return;
-        };
-        let Some(tag) = data["tag_name"].as_str() else {
-            return;
-        };
-        let latest = tag.strip_prefix('v').unwrap_or(tag);
-        if version(latest).is_some() {
-            state.insert("latest".into(), json!(latest));
-            let _ =
-                home::atomic_write_json(&home::home().join("update.json"), &Value::Object(state));
+        loop {
+            if !enabled() {
+                return;
+            }
+            if !checked_today(&state()) {
+                check_once();
+            }
+            std::thread::sleep(Duration::from_secs(15 * 60));
         }
     });
 }

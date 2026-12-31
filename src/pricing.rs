@@ -143,17 +143,20 @@ pub fn builtin(model: &str) -> Option<Value> {
     Some(entry)
 }
 
-/// The model's own name without a gateway or provider prefix: gw-gpt-6-astra -> gpt-6-astra,
-/// deepseek/deepseek-reasoner -> deepseek-reasoner, my-gateway-claude-opus-5-5 -> claude-opus-5-5.
-pub fn base_model(model: &str) -> String {
+fn model_slug(model: &str) -> &str {
     let name = model.split('@').next().unwrap_or("");
-    let slug = name
-        .rsplit('/')
+    name.rsplit('/')
         .next()
         .unwrap_or("")
         .split(':')
         .next()
-        .unwrap_or("");
+        .unwrap_or("")
+}
+
+/// The model's own name without a gateway or provider prefix: gw-gpt-6-astra -> gpt-6-astra,
+/// deepseek/deepseek-reasoner -> deepseek-reasoner, my-gateway-claude-opus-5-5 -> claude-opus-5-5.
+pub fn base_model(model: &str) -> String {
+    let slug = model_slug(model);
     let low = slug.to_lowercase();
     if PRICING.iter().any(|(n, _, _)| *n == low) {
         return low;
@@ -180,20 +183,42 @@ pub fn base_model(model: &str) -> String {
         .map_or_else(|| slug.to_string(), str::to_string)
 }
 
+/// Prefer the service's exact price, then the longest matching name in the synced catalog.
+pub fn catalog_pricing(model: &str, models: &serde_json::Map<String, Value>) -> Option<Value> {
+    let pricing = |key: &str| {
+        models
+            .get(key)
+            .and_then(|e| e.get("pricing"))
+            .filter(|p| p.is_object())
+            .cloned()
+    };
+    if let Some(found) = pricing(model) {
+        return Some(found);
+    }
+    let slug = model_slug(model);
+    // A new model may not be in PRICING yet. Probe suffixes instead of scanning the catalog for each model.
+    let mut name = slug.to_string();
+    while !name.is_empty() {
+        if let Some(found) = pricing(&name) {
+            return Some(found);
+        }
+        if let Some(found) = pricing(&name.to_lowercase()) {
+            return Some(found);
+        }
+        match name.split_once('-') {
+            Some((_, rest)) => name = rest.to_string(),
+            None => break,
+        }
+    }
+    // Keep recognizing family names even without a separating hyphen.
+    pricing(&base_model(model))
+}
+
 /// Pricing from models.json (`handfree models --sync`), for a model the table does not have.
 pub fn cached_pricing(model: &str) -> Option<Value> {
     let data = crate::home::read_json(&crate::home::home().join("models.json"))?;
     let models = data.get("models")?.as_object()?;
-    let bm = base_model(model);
-    [model.to_string(), bm.clone(), bm.to_lowercase()]
-        .iter()
-        .find_map(|key| {
-            models
-                .get(key)
-                .and_then(|e| e.get("pricing"))
-                .filter(|p| p.is_object())
-                .cloned()
-        })
+    catalog_pricing(model, models)
 }
 
 /// The rates for a session: its own `pricing_per_token`, else the table, else models.json.
@@ -277,16 +302,7 @@ pub fn standard_prices(models: &[String]) -> HashMap<String, [String; 4]> {
         if rate.is_none()
             && let Some(entries) = catalog.get("models").and_then(Value::as_object)
         {
-            for key in [model.clone(), base.clone(), base.to_lowercase()] {
-                if let Some(pricing) = entries
-                    .get(&key)
-                    .and_then(|e| e.get("pricing"))
-                    .filter(|p| p.is_object())
-                {
-                    rate = Some(pricing.clone());
-                    break;
-                }
-            }
+            rate = catalog_pricing(model, entries);
         }
         if let Some(rate) = rate {
             out.insert(model.clone(), fields.map(|field| amount(&rate[field])));
@@ -341,6 +357,22 @@ mod tests {
         assert!((estimate("gpt-6-astra", 300_000, 0, 0, 0).unwrap() - at_standard).abs() < 1e-9);
         assert!((estimate("gw-gpt-6-astra", 300_000, 0, 0, 0).unwrap() - at_standard).abs() < 1e-9);
         assert_eq!(estimate("nonesuch", 1, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn catalog_pricing_probes_suffixes_behind_a_gateway_prefix() {
+        let all = json!({"kimi-k3.1-pro": {"pricing": {"input": 2.0}},
+                         "kimi-k3.1": {"pricing": {"input": 3.0}}});
+        let models = all.as_object().unwrap();
+        assert_eq!(
+            catalog_pricing("gw-prod-kimi-k3.1-pro", models).unwrap()["input"],
+            2.0
+        );
+        assert_eq!(
+            catalog_pricing("team/Kimi-K3.1", models).unwrap()["input"],
+            3.0
+        );
+        assert!(catalog_pricing("nonesuch", models).is_none());
     }
 
     #[test]

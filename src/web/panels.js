@@ -430,10 +430,14 @@
   // what a new conversation is created with: its worktree, then the person's setup scripts in it
   window.freehandNewSession = () => (view.nextWorktree && view.cwd ? { worktree: view.nextWorktree } : {});
   addEventListener("freehand-session-created", (event) => {
-    if (!event.detail.worktree) return;
+    const { id, worktree } = event.detail;
+    if (!worktree || !id) return;
     view.nextWorktree = null;
     const setup = scripts.filter((s) => s.setup);
-    setTimeout(() => guard(async () => { for (const s of setup) await terminal.start(s.command, s.name); })(), 300);
+    // The user can switch conversations before setup starts or between scripts.
+    setTimeout(guard(async () => {
+      for (const s of setup) await terminal.start(s.command, s.name, id);
+    }), 300);
   });
 
   // ---- the side panel's tabs ----------------------------------------------------------------------------------------
@@ -598,13 +602,13 @@
       const found = await get("terminals", { session: sid });
       if (!live(version, sid)) return;
       list = found.items;
-      if (!list.length) { await start(null, null, version); return; }
+      if (!list.length) { await start(); return; }
       if (!current || !list.some((t) => t.id === current.id)) choose(list[0]); else drawTermTabs();
     }
-    async function start(command, label, version = revision) {
-      if (!view.session) { return show(); }
-      const sid = view.session;
-      if (dock.hidden) { dock.hidden = false; layout(); }
+    async function start(command, label, sid = view.session) {
+      if (!sid) { return show(); }
+      const version = revision;
+      if (sid === view.session && dock.hidden) { dock.hidden = false; layout(); }
       let pending = command ? null : starting.get(sid);
       if (!pending) {
         pending = post("terminal", { action: "start", session: sid,

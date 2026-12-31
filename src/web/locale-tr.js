@@ -232,6 +232,27 @@ export default {
       + "authentication for a local server."]:
     "Otomatik mod, OpenAI’ın kendi uç noktasında ChatGPT’yi tercih eder. Uyumlu hizmetler için API "
       + "anahtarı kullanın. Yerel sunucular için kimlik doğrulamayı kapatın.",
+  "Notify only": "Yalnızca bildir",
+  "Install on quit": "Çıkışta yükle",
+  "Check for updates without downloading them.": "Güncellemeleri indirmeden denetle.",
+  "Freehand $1 downloaded": "Freehand $1 indirildi",
+  "Freehand $1 is available": "Freehand $1 kullanıma hazır",
+  "Install and restart": "Yükle ve yeniden başlat",
+  "Automatic updates are on. Freehand may save your work and restart, even in the background.":
+    "Otomatik güncellemeler açık. Freehand arka planda bile çalışmanızı kaydedip yeniden başlayabilir.",
+  "Restarts after saving your work. In the foreground you have 30 seconds to postpone.":
+    "Çalışmanız kaydedildikten sonra yeniden başlar. Ön plandayken ertelemek için 30 saniyeniz vardır.",
+  "Only check when I ask.": "Yalnızca istediğimde denetle.",
+  "Freehand $1 will restart in $2 s": "Freehand $1 için $2 sn sonra yeniden başlatılacak",
+  "Later": "Daha sonra",
+  "Waiting for work to finish. Freehand will retry automatically.":
+    "Çalışma bitince Freehand otomatik olarak yeniden deneyecek.",
+  "Close integrated terminals to update without interrupting them.":
+    "Güncellemenin kesintiye yol açmaması için tümleşik terminalleri kapatın.",
+  "Finish editing or save your drafts before restarting.":
+    "Yeniden başlatmadan önce düzenlemeyi bitirin veya taslakları kaydedin.",
+  "Postponed for 6 hours. You can update now.": "6 saat ertelendi. Şimdi de güncelleyebilirsiniz.",
+  "Could not install the update. Try again later.": "Güncelleme yüklenemedi. Daha sonra yeniden deneyin.",
   "Automatic updates": "Otomatik güncellemeler",
   "Available": "Kullanılabilir",
   "Available models": "Kullanılabilir modeller",
@@ -1689,7 +1710,11 @@ export default {
   "Not a text file": "Metin dosyası değil",
   "Could not read this file": "Bu dosya okunamadı",
   "This image could not be read back": "Bu görsel geri okunamadı",
-  "take back": "geri al",
+  "Up next": "Sıradaki",
+  "Show less": "Daha az göster",
+  "Collapse": "Daralt",
+  "Take back": "Geri al",
+  "$1 more": "$1 tane daha",
   "Back to the question, before the model reads it": "Model okumadan önce soruya dön",
   "Back into the input, before the model reads it": "Model okumadan önce giriş alanına geri al",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

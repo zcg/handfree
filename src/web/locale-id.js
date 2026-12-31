@@ -235,6 +235,27 @@ export default {
       + "authentication for a local server."]:
     "Mode otomatis mengutamakan ChatGPT untuk endpoint resmi OpenAI. Gunakan kunci API untuk "
       + "layanan yang kompatibel, atau pilih tanpa autentikasi untuk server lokal.",
+  "Notify only": "Hanya beri tahu",
+  "Install on quit": "Instal saat keluar",
+  "Check for updates without downloading them.": "Periksa pembaruan tanpa mengunduhnya.",
+  "Freehand $1 downloaded": "Freehand $1 diunduh",
+  "Freehand $1 is available": "Freehand $1 tersedia",
+  "Install and restart": "Instal dan mulai ulang",
+  "Automatic updates are on. Freehand may save your work and restart, even in the background.":
+    "Pembaruan otomatis aktif. Freehand dapat menyimpan pekerjaan dan memulai ulang bahkan di latar belakang.",
+  "Restarts after saving your work. In the foreground you have 30 seconds to postpone.":
+    "Dimulai ulang setelah pekerjaan disimpan. Di latar depan, Anda punya 30 detik untuk menunda.",
+  "Only check when I ask.": "Periksa hanya atas permintaan saya.",
+  "Freehand $1 will restart in $2 s": "Mulai ulang untuk Freehand $1 dalam $2 dtk",
+  "Later": "Nanti",
+  "Waiting for work to finish. Freehand will retry automatically.":
+    "Freehand akan mencoba lagi setelah pekerjaan selesai.",
+  "Close integrated terminals to update without interrupting them.":
+    "Tutup terminal terintegrasi agar tidak terganggu oleh pembaruan.",
+  "Finish editing or save your drafts before restarting.":
+    "Selesaikan pengeditan atau simpan draf sebelum memulai ulang.",
+  "Postponed for 6 hours. You can update now.": "Ditunda 6 jam. Anda dapat memperbarui sekarang.",
+  "Could not install the update. Try again later.": "Pembaruan gagal dipasang. Coba lagi nanti.",
   "Automatic updates": "Pembaruan otomatis",
   "Available": "Tersedia",
   "Available models": "Model yang tersedia",
@@ -1701,7 +1722,11 @@ export default {
   "Not a text file": "Bukan file teks",
   "Could not read this file": "Tidak dapat membaca file ini",
   "This image could not be read back": "Gambar ini tidak dapat dibaca kembali",
-  "take back": "tarik kembali",
+  "Up next": "Berikutnya",
+  "Show less": "Tampilkan lebih sedikit",
+  "Collapse": "Ciutkan",
+  "Take back": "Tarik kembali",
+  "$1 more": "$1 lagi",
   "Back to the question, before the model reads it": "Kembali ke pertanyaan sebelum model membacanya",
   "Back into the input, before the model reads it": "Kembalikan ke kolom input sebelum model membacanya",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

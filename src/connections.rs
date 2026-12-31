@@ -331,11 +331,15 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchErr
                 if !gw.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "api_base" | "api_key_env" | "accounts" | "anthropic_api_base"
+                        "api_base" | "api_key_env" | "accounts" | "anthropic_api_base" | "model_providers"
                     )
                 }) {
                     return Err(WorkbenchError::new(GATEWAY_SHAPE, 400));
                 }
+                crate::settings::validate_model_providers(
+                    gw.get("model_providers").unwrap_or(&json!({})),
+                )
+                .map_err(|e| WorkbenchError::new(e, 400))?;
                 endpoint(gw.get("api_base").unwrap_or(&Value::Null))?;
                 if let Some(other) = gw.get("anthropic_api_base") {
                     endpoint(other)?;
@@ -438,10 +442,18 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<(), WorkbenchErr
                     400,
                 )?;
             }
-            "bash_timeout_s" | "retry_budget_s" => {
+            "bash_timeout_s" => {
                 let ok =
                     value.is_number() && (1.0..=86400.0).contains(&value.as_f64().unwrap_or(0.0));
                 require(ok, &format!("{key} must be 1\u{2013}86400 seconds."), 400)?;
+            }
+            "retry_budget_s" => {
+                // A wait cap, not a timeout: 0 and fractional seconds are meaningful, with no upper bound.
+                let ok = value
+                    .as_f64()
+                    .is_some_and(|v| v.is_finite() && v >= 0.0)
+                    && !value.is_string();
+                require(ok, "retry_budget_s must be 0 or more seconds.", 400)?;
             }
             "request_max_retries" | "stream_max_retries" => {
                 let ok = is_int(value) && (0..=100).contains(&value.as_i64().unwrap_or(-1));
@@ -1040,5 +1052,40 @@ mod saved_models_tests {
             saved_models(cfg.as_object().unwrap()),
             Some(vec!["model-a".to_string(), "model-b".to_string()])
         );
+    }
+}
+
+#[cfg(test)]
+mod new_validation_tests {
+    use super::*;
+
+    #[test]
+    fn retry_budget_accepts_zero_and_fractions_and_rejects_negatives() {
+        for value in [json!(0), json!(0.25), json!(12)] {
+            let map = json!({"retry_budget_s": value}).as_object().cloned().unwrap();
+            assert!(validate_advanced(&map).is_ok(), "{value}");
+        }
+        for value in [json!(-1), json!(-0.1), json!("1")] {
+            let map = json!({"retry_budget_s": value}).as_object().cloned().unwrap();
+            assert!(validate_advanced(&map).is_err(), "{value}");
+        }
+        let map = json!({"bash_timeout_s": 0}).as_object().cloned().unwrap();
+        assert!(validate_advanced(&map).is_err());
+    }
+
+    #[test]
+    fn gateway_model_providers_are_validated() {
+        let good = json!({"gateway": {"api_base": "http://127.0.0.1:4000/v1",
+            "model_providers": {"private-*": "openai-chat"}}})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert!(validate_advanced(&good).is_ok());
+        let bad = json!({"gateway": {"api_base": "http://127.0.0.1:4000/v1",
+            "model_providers": {"x": "bogus"}}})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert!(validate_advanced(&bad).is_err());
     }
 }

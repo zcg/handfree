@@ -27,7 +27,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Every file of the page, read once at startup: the page a server hands out is the one it was started with, so an
@@ -161,6 +161,8 @@ const LINE_MAX: usize = 8 * 1024;
 const IMAGE_MAX: usize = crate::attachments::OUTPUT_MAX;
 const FILES_MAX: usize = 20000;
 const MAX_LISTED: usize = 60;
+/// Keep recently viewed histories warm without polling every chat ever opened.
+const MAX_IDLE_CONTROLLERS: usize = 8;
 const DOWNLOAD_MAX: u64 = 100_000_000;
 const TEXT_PREVIEW_MAX: u64 = 2_000_000;
 const PREVIEW_MAX: u64 = 30_000_000;
@@ -329,7 +331,7 @@ fn percent_encode(text: &str, keep: &str) -> String {
 ///
 /// Resolve symlinks before checking the same roots and registered Git worktrees used for reply images.
 /// A link in a reply is not permission to read or open unrelated files elsewhere on the machine.
-fn linked_file(controller: &Controller, raw: &str) -> Api<PathBuf> {
+pub(crate) fn linked_file(controller: &Controller, raw: &str) -> Api<PathBuf> {
     resolve_linked(&controller.workdir(), &controller.dir, raw)
 }
 
@@ -364,6 +366,28 @@ fn resolve_linked(workdir: &Path, session_dir: &Path, raw: &str) -> Api<PathBuf>
     resolve_linked_in(&workdir, &roots, raw)
 }
 
+/// Recheck the canonical path from the authorized root, without following any further links.
+fn checked_reply_file(root: &Path, path: &Path) -> Option<PathBuf> {
+    let checked = crate::safepath::check_within(root, path, false).ok()?;
+    if checked != path {
+        return None;
+    }
+    let info = fs::symlink_metadata(&checked).ok()?;
+    info.file_type().is_file().then_some(checked)
+}
+
+fn realpath_loose(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(real) = parent.canonicalize()
+    {
+        return real.join(name);
+    }
+    path.to_path_buf()
+}
+
 /// `resolve_linked` with the roots spelled out, so the check itself can be exercised without a session.
 fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBuf> {
     let bad = || ApiError::new(400, "That is not a local file path.");
@@ -372,7 +396,6 @@ fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBu
     }
     let mut raw = raw.to_string();
     if raw.to_lowercase().starts_with("file:") {
-        // scheme://netloc/path
         let rest = &raw[5..];
         let after = rest.trim_start_matches('/');
         let (netloc, path) = match after.find('/') {
@@ -398,15 +421,10 @@ fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBu
         let drive = cfg!(windows)
             && scheme.len() == 1
             && scheme.chars().all(|c| c.is_ascii_alphabetic())
-            && raw[colon + 1..].starts_with(['/', '\\']);
+            && raw[colon + 1..].starts_with(['/', char::from(92)]);
         let looks_like_scheme = !scheme.is_empty()
-            && scheme
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+            && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
         if looks_like_scheme && !drive {
             return Err(bad());
         }
@@ -415,38 +433,58 @@ fn resolve_linked_in(workdir: &Path, roots: &[PathBuf], raw: &str) -> Api<PathBu
     if raw.starts_with("//") || raw.starts_with('\\') || raw.chars().any(|c| (c as u32) < 32) {
         return Err(bad());
     }
-    let path = workbench::expand_user(&raw);
-    let path = if path.is_absolute() {
-        path
+    let source = workbench::expand_user(&raw);
+    let path = if source.is_absolute() {
+        source.clone()
     } else {
-        workdir.join(path)
+        workdir.join(&source)
     };
-    // Resolve before checking, and refuse what cannot be resolved: the root test below is textual, so a literal
-    // path still carrying `..` passes `starts_with(workdir)` while pointing outside it. canonicalize is what turns
-    // the path the model wrote into the path the system would open, and a link that no longer resolves is not a
-    // file to read either way.
-    let within = |path: &Path| -> bool {
-        roots.iter().any(|r| path == r || path.starts_with(r))
-            || workbench::in_related_worktree(workdir, path)
-    };
-    let path = match path.canonicalize() {
-        Ok(path) => path,
-        Err(_) => {
-            // Nothing to resolve, so the written path is what is judged: a model that guessed a path is told it has
-            // no business there, not that a file it was never allowed to name has vanished.
-            return Err(if within(&path) { missing() } else { outside() });
+    let canonical = realpath_loose(&path);
+    let root = roots
+        .iter()
+        .find(|r| canonical == **r || canonical.starts_with(r))
+        .cloned()
+        .or_else(|| workbench::related_worktree_root(workdir, &canonical));
+    if let Some(root) = &root
+        && let Some(checked) = checked_reply_file(root, &canonical)
+    {
+        return Ok(checked);
+    }
+    // Relative reply links fall back to the session directory, preferring the working directory above.
+    if !source.is_absolute()
+        && roots.len() >= 2
+        && let Some(session) = roots.get(1)
+    {
+        use std::path::Component;
+        let mut parts: Vec<Component> = source.components().collect();
+        if parts.len() >= 2
+            && parts[0] == Component::ParentDir
+            && let Component::Normal(name) = parts[1]
+            && Some(name) == session.file_name()
+        {
+            parts.drain(0..2);
         }
-    };
-    if !within(&path) {
-        return Err(outside());
+        if !parts.is_empty()
+            && parts
+                .iter()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            let mut candidate = session.clone();
+            for part in parts {
+                if let Component::Normal(name) = part {
+                    candidate.push(name);
+                }
+            }
+            let candidate = realpath_loose(&candidate);
+            if let Some(checked) = checked_reply_file(session, &candidate) {
+                return Ok(checked);
+            }
+        }
     }
-    if !path.is_file() {
-        return Err(ApiError::new(
-            404,
-            "This file no longer exists, or is not a regular file.",
-        ));
+    if root.is_some() {
+        return Err(missing());
     }
-    Ok(path)
+    Err(outside())
 }
 
 fn suffix_of(path: &Path) -> String {
@@ -792,6 +830,49 @@ fn valid_ticket_scope(scope: &str) -> bool {
             })
 }
 
+#[derive(Default)]
+struct UpdateState {
+    pending_replies: usize,
+    update_epoch: i64,
+    update_users: usize,
+    updating: bool,
+}
+
+struct UpdateGate {
+    state: Mutex<UpdateState>,
+    cv: Condvar,
+}
+
+impl UpdateGate {
+    fn new() -> UpdateGate {
+        UpdateGate { state: Mutex::new(UpdateState::default()), cv: Condvar::new() }
+    }
+}
+
+/// Admitted a request while an update is not replacing the service.
+struct ServiceUse<'a>(&'a UpdateGate);
+
+impl Drop for ServiceUse<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.update_users = state.update_users.saturating_sub(1);
+        self.0.cv.notify_all();
+    }
+}
+
+/// Reserves a reply before work starts so shutdown cannot slip between the two.
+struct PendingReply<'a>(&'a UpdateGate);
+
+impl Drop for PendingReply<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.pending_replies = state.pending_replies.saturating_sub(1);
+        if state.pending_replies == 0 {
+            self.0.cv.notify_all();
+        }
+    }
+}
+
 pub struct Hub {
     cwd: PathBuf,
     token: String,
@@ -800,6 +881,7 @@ pub struct Hub {
     signin: Mutex<Map<String, Value>>,
     build: Arc<Mutex<String>>,
     workbench: Arc<Workbench>,
+    updates: UpdateGate,
     previews: Mutex<HashMap<String, PathBuf>>,
     preview_url: Mutex<Option<String>>,
     stopping: AtomicBool,
@@ -809,14 +891,70 @@ pub struct Hub {
 struct HubShared {
     cwd: PathBuf,
     controllers: Mutex<HashMap<String, Arc<Controller>>>,
+    /// Sessions held by a request being handled on each thread; never evicted while it runs.
+    requests: Mutex<HashMap<std::thread::ThreadId, HashSet<String>>>,
+    seq_floor: Mutex<i64>,
     build: Arc<Mutex<String>>,
     busy: AtomicBool,
+}
+
+fn mark_held(shared: &HubShared, sid: &str) {
+    let id = std::thread::current().id();
+    let mut requests = lock(&shared.requests);
+    if let Some(held) = requests.get_mut(&id) {
+        held.insert(sid.to_string());
+    }
+}
+
+/// Called under no controller lock. Never blocks a request waiting on another session's turn.
+fn trim_idle(shared: &HubShared) {
+    let held: HashSet<String> = lock(&shared.requests).values().flatten().cloned().collect();
+    let mut controllers = lock(&shared.controllers);
+    if controllers.len() <= MAX_IDLE_CONTROLLERS {
+        return;
+    }
+    let ids: Vec<String> = controllers.keys().cloned().collect();
+    for sid in ids {
+        if controllers.len() <= MAX_IDLE_CONTROLLERS {
+            break;
+        }
+        if held.contains(&sid) {
+            continue;
+        }
+        let Some(c) = controllers.get(&sid).cloned() else { continue };
+        if !c.can_evict() {
+            continue;
+        }
+        // An EventSource reconnecting with an old Last-Event-ID must get a snapshot, not an empty replay.
+        let next = c.seq().saturating_add(1);
+        let mut floor = lock(&shared.seq_floor);
+        if *floor < next {
+            *floor = next;
+        }
+        drop(floor);
+        c.close();
+        controllers.remove(&sid);
+    }
+}
+
+/// Marks the request thread in flight and evicts idle controllers when it ends.
+struct RequestHold<'a>(&'a Hub);
+
+impl Drop for RequestHold<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.shared.requests).remove(&std::thread::current().id());
+        trim_idle(&self.0.shared);
+    }
 }
 
 impl HubApi for HubShared {
     fn controller(&self, sid: &str) -> workbench::Result<Arc<Controller>> {
         let found = lock(&self.controllers).get(sid).cloned();
-        found.ok_or_else(|| WorkbenchError::coded("No such session.", 404, "error"))
+        if let Some(c) = found {
+            mark_held(self, sid);
+            return Ok(c);
+        }
+        Err(WorkbenchError::coded("No such session.", 404, "error"))
     }
 
     fn controllers(&self) -> Vec<Arc<Controller>> {
@@ -864,6 +1002,8 @@ impl Hub {
         let shared = Arc::new(HubShared {
             cwd: cwd.clone(),
             controllers: Mutex::new(HashMap::new()),
+            requests: Mutex::new(HashMap::new()),
+            seq_floor: Mutex::new(0),
             build: Arc::new(Mutex::new(String::new())),
             busy: AtomicBool::new(false),
         });
@@ -875,6 +1015,7 @@ impl Hub {
             signin: Mutex::new(Map::new()),
             build: Arc::clone(&shared.build),
             workbench: Arc::new(Workbench::new(Arc::clone(&shared) as Arc<dyn HubApi>)),
+            updates: UpdateGate::new(),
             previews: Mutex::new(HashMap::new()),
             preview_url: Mutex::new(None),
             stopping: AtomicBool::new(false),
@@ -895,6 +1036,70 @@ impl Hub {
 
     pub fn busy(&self) -> bool {
         lock(self.controllers()).values().any(|c| c.busy())
+    }
+
+    fn using_service(&self, activity: bool) -> Api<ServiceUse<'_>> {
+        let mut state = lock(&self.updates.state);
+        if state.updating {
+            return Err(ApiError::new(409, "Handfree is restarting for an update."));
+        }
+        state.update_users += 1;
+        if activity {
+            state.update_epoch += 1;
+        }
+        drop(state);
+        Ok(ServiceUse(&self.updates))
+    }
+
+    fn pending_reply(&self) -> PendingReply<'_> {
+        lock(&self.updates.state).pending_replies += 1;
+        PendingReply(&self.updates)
+    }
+
+    /// Only work owned by this service can be interrupted by replacing it.
+    fn update_status(&self, stop: Option<&str>) -> (Option<String>, String) {
+        let mut state = lock(&self.updates.state);
+        // The client may already have read a reply whose writer has not returned. Only shutdown drains those.
+        if stop.is_some() && state.pending_replies > 0 && state.update_users == 0 {
+            let (guard, _) = self
+                .updates
+                .cv
+                .wait_timeout_while(state, Duration::from_secs(1), |s| s.pending_replies > 0)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if state.pending_replies > 0 {
+                return (None, "work".into());
+            }
+        }
+        if state.updating || state.update_users > 0 {
+            return (None, "work".into());
+        }
+        if self.workbench.terminals_running() {
+            return (None, "terminal".into());
+        }
+        {
+            let signin = lock(&self.signin);
+            let active = signin
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.is_empty())
+                && !truthy(signin.get("done").unwrap_or(&Value::Null))
+                && !truthy(signin.get("error").unwrap_or(&Value::Null));
+            if active {
+                return (None, "work".into());
+            }
+        }
+        if lock(self.controllers()).values().any(|c| c.has_work()) {
+            return (None, "work".into());
+        }
+        let ticket = state.update_epoch.to_string();
+        if let Some(stop) = stop {
+            if stop != ticket {
+                return (None, "work".into());
+            }
+            state.updating = true;
+        }
+        (Some(ticket), String::new())
     }
 
     fn folder(&self, raw: Option<&Value>) -> Api<PathBuf> {
@@ -933,8 +1138,10 @@ impl Hub {
     }
 
     fn controller(&self, sid: &str) -> Api<Arc<Controller>> {
-        if let Some(found) = lock(self.controllers()).get(sid) {
-            return Ok(Arc::clone(found));
+        if let Some(found) = lock(self.controllers()).get(sid).cloned() {
+            mark_held(&self.shared, sid);
+            trim_idle(&self.shared);
+            return Ok(found);
         }
         let d = home::sessions_dir().join(sid);
         if sid.contains('/')
@@ -952,10 +1159,18 @@ impl Hub {
         let controller = Controller::open_with_questions(&d, &cwd, true)?;
         let mut controllers = lock(self.controllers());
         // Another request may have opened it in the meantime: one controller per session.
-        if let Some(found) = controllers.get(sid) {
-            return Ok(Arc::clone(found));
+        if let Some(found) = controllers.get(sid).cloned() {
+            drop(controllers);
+            mark_held(&self.shared, sid);
+            trim_idle(&self.shared);
+            return Ok(found);
         }
+        let floor = *lock(&self.shared.seq_floor);
+        controller.set_seq(floor);
         controllers.insert(sid.to_string(), Arc::clone(&controller));
+        drop(controllers);
+        mark_held(&self.shared, sid);
+        trim_idle(&self.shared);
         Ok(controller)
     }
 
@@ -1453,13 +1668,12 @@ impl Hub {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.cwd.clone());
         let controller = Controller::open_with_questions(&d, &cwd, true)?;
-        lock(self.controllers()).insert(
-            d.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            Arc::clone(&controller),
-        );
-        Ok(controller)
+        let sid = d
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        lock(self.controllers()).insert(sid.clone(), Arc::clone(&controller));
+        self.controller(&sid)
     }
 
     /// Take a session out of the list. Its directory is moved to trash/ under Freehand's home, not deleted.
@@ -2241,6 +2455,8 @@ impl Server {
     }
 
     fn handle(&self, stream: &mut TcpStream, request: Request) {
+        lock(&self.hub.shared.requests).insert(std::thread::current().id(), HashSet::new());
+        let _hold = RequestHold(&self.hub);
         if request.method == "GET" {
             self.get(stream, request);
         } else {
@@ -2366,7 +2582,13 @@ impl Server {
                     .header("Content-Security-Policy", "sandbox; frame-ancestors 'self'"));
             }
             ["api", "ping"] => {
-                json!({"build": lock(&hub.build).clone(), "version": crate::cli::VERSION, "busy": hub.busy() || self.workbench.terminals_running(), "pid": std::process::id()})
+                let mut status = json!({"build": lock(&hub.build).clone(), "version": crate::cli::VERSION, "busy": hub.busy() || self.workbench.terminals_running(), "pid": std::process::id()});
+                if q.get("update").map(String::as_str) == Some("1") {
+                    let (ticket, blocked) = hub.update_status(None);
+                    status["update_ticket"] = ticket.map_or(Value::Null, Value::String);
+                    status["update_blocked"] = json!(blocked);
+                }
+                status
             }
             ["api", "state"] => {
                 let limit = q
@@ -2844,6 +3066,20 @@ impl Server {
             ));
         };
         let data = Value::Object(data.clone());
+        if parts.as_slice() == ["api", "shutdown"] && data.get("update_ticket").is_some() {
+            let ticket = crate::export::pystr(data.get("update_ticket").unwrap_or(&Value::Null));
+            if hub.update_status(Some(&ticket)).0.is_none() {
+                return Err(ApiError::new(409, "Handfree is in use."));
+            }
+            hub.stopping.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            return Ok(json!({"ok": true}));
+        }
+        // Flushing the desktop's own drafts is necessary even as the last step of a restart.
+        let passive = parts.as_slice() == ["api", "model-icons"]
+            || parts.as_slice() == ["api", "workbench", "state"];
+        let _pending_reply = hub.pending_reply();
+        let _using = hub.using_service(!passive)?;
         match parts.as_slice() {
             ["api", "model-icons"] => Ok(json!({"icons": Value::Object(Map::new())})),
             ["api", "workbench", action] => Ok(self.workbench.post(action, &data)?),
@@ -3184,6 +3420,13 @@ impl Server {
                             _ => return Err(ApiError::new(400, "Answers must be strings.")),
                         };
                         c.answer_questions(&id, answers).map_err(ApiError::from)?;
+                        Ok(json!({"ok": true}))
+                    }
+                    "queue-effort" => {
+                        c.set_queue_effort(
+                            &crate::export::pystr(data.get("queue_id").unwrap_or(&Value::Null)),
+                            &crate::export::pystr(data.get("reasoning_effort").unwrap_or(&Value::Null)),
+                        )?;
                         Ok(json!({"ok": true}))
                     }
                     "unqueue" => {
@@ -4065,5 +4308,45 @@ mod auth_tests {
 
         drop(server);
         let _ = fs::remove_dir_all(&cwd);
+    }
+}
+
+#[cfg(test)]
+mod reply_file_session_tests {
+    use super::*;
+
+    #[test]
+    fn relative_reply_links_prefer_workdir_and_fall_back_to_the_session() {
+        let root = std::env::temp_dir().join(format!(
+            "handfree-reply-links-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work = root.join("work");
+        let session = root.join("s1234");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        fs::write(work.join("notes.md"), "work").unwrap();
+        fs::write(session.join("notes.md"), "session").unwrap();
+        let work_c = work.canonicalize().unwrap();
+        let session_c = session.canonicalize().unwrap();
+        let roots = [work_c.clone(), session_c.clone()];
+        // Exists in both: the working directory wins.
+        assert_eq!(
+            resolve_linked_in(&work_c, &roots, "notes.md").unwrap(),
+            work_c.join("notes.md")
+        );
+        fs::remove_file(work.join("notes.md")).unwrap();
+        // Only in the session directory: the relative reply link falls back there.
+        assert_eq!(
+            resolve_linked_in(&work_c, &roots, "notes.md").unwrap(),
+            session_c.join("notes.md")
+        );
+        assert!(resolve_linked_in(&work_c, &roots, "../s1234/notes.md").is_ok());
+        assert!(resolve_linked_in(&work_c, &roots, "../other/secret.txt").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

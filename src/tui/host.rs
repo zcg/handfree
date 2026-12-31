@@ -119,6 +119,14 @@ pub trait Host {
     fn skill_commands(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The outcome of a turn that ended since the last call: (ok, message).
+    fn take_program_outcome(&mut self) -> Option<(bool, String)> {
+        None
+    }
+    /// The session's title, shown in the terminal's status pill while working or done.
+    fn program_title(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What the agent's observer tells the session while a turn runs.
@@ -216,6 +224,8 @@ pub struct Interactive {
     skills: Vec<String>,
     /// The model's questions to the person (`request_user_input`).
     questions: Arc<crate::questions::Questions>,
+    /// The outcome of the turn that just ended, for the terminal's program status.
+    program_outcome: Option<(bool, String)>,
 }
 
 /// Neighbouring `text` delta events are joined before the Markdown stream sees them: a fast model sends many
@@ -348,6 +358,7 @@ impl Interactive {
             status_last_trigger: None,
             skills: Vec::new(),
             questions,
+            program_outcome: None,
         };
         interactive.trigger_status();
         if first.is_some() && settings::credentials_problem(&interactive.agent.cfg).is_some() {
@@ -855,6 +866,7 @@ impl Interactive {
                             session::auto_title(&dir);
                         });
                     }
+                    self.program_outcome = Some((ok, if ok { String::new() } else { text.clone() }));
                     if ok {
                         self.notify_turn_end();
                     }
@@ -3396,6 +3408,7 @@ Standard USD / 1M tokens · read/write = cache",
         // Ask the terminal for its background before the banner is drawn, so an auto theme picks the right
         // palette for the first frame instead of leaving old colours in the log.
         area.probe_theme_now();
+        area.terminal_status.arm();
         this.banner(&mut area.log);
         if let Some(notice) = crate::updates::notice() {
             Self::say(&mut area.log, this.palette(), &notice, "dim");
@@ -3884,6 +3897,16 @@ impl Host for Interactive {
         self.skills.clone()
     }
 
+    fn take_program_outcome(&mut self) -> Option<(bool, String)> {
+        self.program_outcome.take()
+    }
+
+    fn program_title(&self) -> Option<String> {
+        session::info(&self.dir)
+            .map(|info| info.title)
+            .filter(|t| !t.trim().is_empty())
+    }
+
     fn tick_status(&mut self) {
         let Some(refresh) = self.status_cmd.refresh_s() else {
             return;
@@ -3911,24 +3934,39 @@ impl Host for Interactive {
     }
 
     fn for_history(&self, text: &str) -> String {
-        let mut text = self.expand_pastes(text);
-        for (n, path) in &self.image_paths {
-            text = text.replace(&format!("[Image #{n}]"), &format!("\"{path}\""));
-        }
-        // a clipboard image, which nothing can bring back, is left out
-        while let Some(at) = text.find("[Image #") {
-            let tail = &text[at + 8..];
+        let text = self.expand_pastes(text);
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("[Image #") {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 8..];
             let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
             if digits.is_empty() || !tail[digits.len()..].starts_with(']') {
-                break;
+                out.push_str("[Image #");
+                rest = tail;
+                continue;
             }
-            let end = at + 8 + digits.len() + 1;
-            let after = text[end..]
-                .strip_prefix(' ')
-                .map_or(end, |rest| text.len() - rest.len());
-            text.replace_range(at..after, "");
+            let n: usize = digits.parse().unwrap_or(0);
+            let mut end = at + 8 + digits.len() + 1;
+            let had_space = rest[end..].starts_with(' ');
+            if had_space {
+                end += 1;
+            }
+            if let Some((_, path)) = self.image_paths.iter().find(|(slot, _)| *slot == n) {
+                out.push_str(&format!("\"{path}\""));
+                if had_space {
+                    out.push(' ');
+                }
+            } else if (1..=self.images.len()).contains(&n) {
+                // A clipboard image, which nothing can bring back, is left out.
+            } else {
+                // Literal labels are ordinary text, not unrecoverable clipboard attachments.
+                out.push_str(&rest[at..end]);
+            }
+            rest = &rest[end..];
         }
-        text
+        out.push_str(rest);
+        out
     }
 
     fn reflow(&mut self, _width: usize) {}

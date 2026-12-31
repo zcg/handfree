@@ -205,6 +205,24 @@ export default {
   ["Automatic prefers ChatGPT on OpenAI's own endpoint. Use API key for compatible services, or no "
       + "authentication for a local server."]:
     "自動模式在 OpenAI 官方介面優先使用 ChatGPT 登入；相容服務選擇 API 金鑰，本機服務可選擇無需認證。",
+  "Notify only": "僅通知",
+  "Install on quit": "結束時安裝",
+  "Check for updates without downloading them.": "只檢查更新，不自動下載。",
+  "Freehand $1 downloaded": "已下載 Freehand $1",
+  "Freehand $1 is available": "Freehand $1 可用",
+  "Install and restart": "安裝並重新啟動",
+  "Automatic updates are on. Freehand may save your work and restart, even in the background.":
+    "已開啟自動更新。即使在背景執行，Freehand 也可能儲存工作後自動重新啟動。",
+  "Restarts after saving your work. In the foreground you have 30 seconds to postpone.":
+    "儲存工作後自動重新啟動。視窗在前景時，你有 30 秒可以選擇稍後。",
+  "Only check when I ask.": "只在你手動檢查時查詢更新。",
+  "Freehand $1 will restart in $2 s": "Freehand 將在 $2 秒後重新啟動並更新至 $1",
+  "Later": "稍後",
+  "Waiting for work to finish. Freehand will retry automatically.": "等候工作完成，完成後將自動重試。",
+  "Close integrated terminals to update without interrupting them.": "為避免中斷指令，請先關閉整合式終端機。",
+  "Finish editing or save your drafts before restarting.": "請先完成編輯或儲存草稿，再重新啟動。",
+  "Postponed for 6 hours. You can update now.": "已延後 6 小時，亦可立即更新。",
+  "Could not install the update. Try again later.": "無法安裝更新，請稍後再試。",
   "Automatic updates": "自動更新",
   "Available": "可用",
   "Available models": "可用模型",
@@ -1484,7 +1502,11 @@ export default {
   "Not a text file": "不是文字檔",
   "Could not read this file": "無法讀取此檔案",
   "This image could not be read back": "無法重新讀取這張圖片",
-  "take back": "收回",
+  "Up next": "下一則",
+  "Show less": "收合",
+  "Collapse": "收合",
+  "Take back": "收回",
+  "$1 more": "還有 $1 則",
   "Back to the question, before the model reads it": "在模型讀取前，回到問題",
   "Back into the input, before the model reads it": "在模型讀取前，收回至輸入框",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

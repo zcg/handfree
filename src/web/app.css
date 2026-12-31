@@ -170,7 +170,7 @@ svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-widt
 .side-head:hover { color: var(--muted); }
 .side-head > .i { width: 11px; height: 11px; flex: none; transform: rotate(90deg); transition: transform .12s;
                   opacity: 0; }
-.side-head:hover > .i, .side-head:focus-visible > .i, section.folded > .side-head > .i { opacity: 1; }
+.side-head:hover > .i, .side-head:has(h2 :focus-visible) > .i, section.folded > .side-head > .i { opacity: 1; }
 section.folded > .side-head > .i { transform: none; }
 .side-head.stuck-top { box-shadow: 0 1px 0 var(--hair); border-radius: 0; }
 .side-head.stuck-bottom { box-shadow: 0 -1px 0 var(--hair); border-radius: 0; }
@@ -358,8 +358,10 @@ main:has(#log > .welcome) #dock { margin-bottom: auto; }
 .you .pics img, .note.queued .pics img { height: 84px; max-width: min(240px, 100%); object-fit: cover;
                  object-position: top left;
                  border-radius: 8px; border: 1px solid var(--hair); }
-.you .acts { position: absolute; right: 2px; top: calc(100% + 2px); display: flex; gap: 2px; opacity: 0;
-             transition: opacity .12s; }
+/* Padding keeps the row hovered as the pointer crosses the gap to the time or a button. */
+.you .acts { position: absolute; right: 2px; top: 100%; padding-top: 2px; display: flex; align-items: center;
+             gap: 2px; opacity: 0; transition: opacity .12s; }
+.you .acts time { margin-right: 3px; font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .you:hover .acts, .you .acts:focus-within { opacity: 1; }
 .you .acts .act { display: inline-flex; padding: 4px; border-radius: 6px; color: var(--faint); }
 .you .acts .act:hover { background: var(--hover); color: var(--ink); }
@@ -421,7 +423,7 @@ main:has(#log > .welcome) #dock { margin-bottom: auto; }
 .say .foot .act:hover { background: var(--hover); color: var(--ink); }
 .say .foot time { margin-left: 6px; font-variant-numeric: tabular-nums; }
 .code { margin: 12px 0; border: 1px solid var(--hair); border-radius: 10px; background: var(--codebg);
-        overflow: hidden; }
+        overflow: clip; }
 .code-bar { display: flex; justify-content: space-between; align-items: center; padding: 5px 12px 0;
             font-size: 11.5px; color: var(--faint); min-height: 20px; }
 .code-bar button { font: inherit; color: inherit; opacity: 0; }
@@ -841,10 +843,14 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
 .card .ask, dialog .row .ask { font-size: 12.5px; color: var(--soft); margin-right: auto; }
 .lede.warn { color: var(--amber); margin-top: 8px; }
 
-#toasts { position: fixed; inset: auto; left: 50%; bottom: max(24px, env(safe-area-inset-bottom));
+#toasts { position: fixed; inset: auto; left: 50%;
+          --offset: max(24px, env(safe-area-inset-bottom));
+          bottom: var(--offset); max-height: min(40dvh, calc(100dvh - var(--offset) - 12px));
           transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; align-items: center;
           width: max-content; max-width: min(520px, calc(100vw - 32px)); margin: 0; padding: 0; border: 0;
           background: transparent; color: var(--ink); overflow: visible; z-index: 50; pointer-events: none; }
+#toasts.scrolling { overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; scrollbar-width: thin; }
+#toasts > .toast { flex: none; }
 #toasts[popover]:not(:popover-open) { display: none; }
 #toasts::backdrop { background: transparent; pointer-events: none; }
 /* a notice at the foot: a dark, quiet capsule over either theme, the way system HUDs read */
@@ -1021,7 +1027,12 @@ a, .file-open { color: var(--link); }
 .btn[aria-pressed="true"], .code-bar button[aria-pressed="true"] { background: var(--press); color: var(--ink); }
 .pop [role="menuitem"] { min-height: 32px; }
 .you .acts, .say .foot { gap: 3px; }
-.code-bar { padding: 4px 8px 0 14px; min-height: 32px; }
+/* Copy stays in reach while a long block scrolls by. `overflow: clip` above keeps the chat as the scroller. */
+.code-bar { padding: 4px 8px 0 14px; min-height: 32px; position: sticky; top: 0; z-index: 1;
+  background: var(--codebg); }
+#log .code-bar { top: -20px; }                        /* past the chat's own top padding, or code shows above it */
+.code .code .code-bar { position: static; }           /* an example inside a Markdown preview: the outer bar stays */
+
 .code-tools { display: inline-flex; align-items: center; gap: 2px; }
 .code-bar button { opacity: .7; }
 .code.wrap pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1222,6 +1233,7 @@ dialog.picture[open]::backdrop { background-color: rgba(10, 10, 14, .78); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(10px) scale(.96); } }
 .toast.out { opacity: 0; transform: translateY(4px) scale(.98); }
 .toast { pointer-events: auto; display: flex; align-items: center; gap: 10px; }
+.toast.update-countdown { flex-wrap: wrap; justify-content: center; column-gap: 18px; }
 .toast button { flex: none; color: #9ec1ff; font-weight: 600; padding: 4px 9px; margin: -4px -9px -4px 2px;
   border-radius: 8px; background: transparent; transition: background var(--quick), color var(--quick); }
 .toast button:hover { background: rgba(255, 255, 255, .1); color: #fff; }
@@ -1266,6 +1278,9 @@ input[type="search"]::-webkit-search-cancel-button:hover { color: var(--ink); }
 /* "New session" is where you are only while no session is open; otherwise it is one more place to go */
 .new { background: none; color: var(--soft); }
 .new[aria-current="page"] { background: var(--press); color: var(--ink); }
+/* Let the shortcut fade back with the row, not before its background clears. */
+.new kbd { transition: color var(--quick) ease-out; }
+.new:is([aria-current="page"], :hover, :active) kbd { color: var(--muted); }
 /* scrollbars in the page's greys where the system does not overlay its own */
 #log, #sessions, #drawer-body, .tabs .pane, .tabs nav, .palette-results, .pop, .menu { scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--faint) 55%, transparent) transparent; }
@@ -1798,23 +1813,78 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
 
 
 /* Pending input is not part of the transcript, so streaming and work folds cannot bury it. */
-#outbox { max-height: 30vh; overflow-y: auto; margin-bottom: 8px; padding: 0; }
-/* One fixed line box for the chevron, the text and the button: baseline alignment would follow the larger chevron. */
-#outbox .queued { display: flex; flex-wrap: nowrap; align-items: flex-start; gap: 12px; color: var(--muted);
-  line-height: 20px; }
-#outbox details { flex: 1; min-width: 0; position: relative; }
-#outbox summary { cursor: pointer; display: grid; grid-template-columns: 12px minmax(0, 1fr); align-items: start;
-  column-gap: 6px; list-style: none; }
+#outbox { max-height: 30vh; overflow-y: auto; overscroll-behavior: contain; margin-bottom: 7px;
+  padding: 0 6px 0 13px; counter-reset: waiting; }
+#outbox .queued { flex-wrap: nowrap; align-items: flex-start; margin: 0; gap: 12px; counter-increment: waiting;
+  color: var(--ink); font-size: 14px; line-height: 20px; }
+#outbox .queue-lead { display: inline-flex; gap: 7px; height: 28px; align-items: center; flex: none;
+  font-weight: 700; font-size: 12.5px; white-space: nowrap; }
+#outbox .queue-lead .i { stroke-width: 2.25; }
+#outbox .queue-lead::after { content: ""; margin-left: 5px; width: 1px; height: 15px;
+  background: color-mix(in srgb, var(--ink) 18%, transparent); }
+#outbox .queued + .queued { margin-top: 5px; padding-top: 4px; border-top: 1px solid var(--hair); }
+#outbox .queued + .queued .queue-lead { display: none; }
+#outbox .queued + .queued::before { content: counter(waiting); min-width: 16px; line-height: 28px;
+  text-align: center; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+#outbox details { flex: 1; min-width: 0; }
+#outbox summary { display: block; cursor: pointer; padding: 4px 0; list-style: none; }
 #outbox summary::-webkit-details-marker { display: none; }
-#outbox summary::before { content: "›"; text-align: center; font-size: 16px; line-height: 20px; height: 20px;
-  color: var(--faint); }
-#outbox details[open] > summary { position: absolute; top: 0; left: 0; width: 12px; display: block; }
-#outbox details[open] > summary::before { display: block; transform: rotate(90deg); }
-#outbox details[open] .queue-preview { display: none; }
 #outbox .queue-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
-#outbox .queue-body { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); padding-left: 18px; }
+#outbox details[open] .queue-preview, #outbox details:not([open]) .queue-collapse { display: none; }
+#outbox .queue-collapse { color: var(--muted); font-size: 11.5px; }
+#outbox .queue-body { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); padding: 2px 0 6px; }
+#outbox .queue-effort { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; color: var(--ink);
+  height: 28px; flex: none; }
+#outbox .queue-model { display: inline-flex; align-items: center; flex: none; height: 28px; white-space: nowrap;
+  color: var(--ink); }
+#outbox .queue-model .name { display: inline-flex; align-items: center; gap: 5px; }
+#outbox .queue-model svg, #outbox .queue-model img { width: 14px; height: 14px; }
+/* Hidden ones take no room, so a long message keeps the whole line. Opening it shows them without a pointer. */
+#outbox .queue-settings { display: inline-flex; flex: none; gap: 10px; }
+#outbox .queue-settings:empty,
+#outbox .queued:not(:hover, :focus-within, :has(details[open], [aria-haspopup][aria-expanded=true]))
+  :is(.same, .queue-settings:not(:has(> :not(.same)))) { display: none; }
+/* An open message reads across the whole row, under its controls. */
+#outbox .queued:has(details[open]) { flex-wrap: wrap; row-gap: 0; }
+#outbox .queued:has(details[open]) details { order: 2; flex-basis: 100%; }
+#outbox .queued:has(details[open]) .queue-settings { margin-left: auto; }
+#outbox .queued:has(details[open]) .queue-settings:empty + .link { margin-left: auto; }
+#outbox .queued:has(details[open]) .queue-lead::after { display: none; }
+/* What folds the list or an open message stays in reach while it scrolls. */
+#outbox .queued:first-child:not(:has(details[open])), #outbox details[open] summary {
+  position: sticky; top: 0; z-index: 1; background: var(--bg); }
+#outbox .queue-effort svg { width: 12px; height: 12px; color: var(--muted); }
+#outbox .queue-effort:hover svg, #outbox .queue-effort[aria-expanded=true] svg { color: inherit; }
+#outbox .queue-effort[aria-expanded=true] svg { transform: rotate(180deg); }
+@media (prefers-reduced-motion: no-preference) {
+  #outbox .queue-effort svg { transition: transform .15s ease; }
+}
 #outbox .link { flex-shrink: 0; }
 #outbox .pics img { height: 64px; }
+#outbox .queue-more { display: inline-flex; align-items: center; flex: none; gap: 7px; height: 28px;
+  padding: 0 8px 0 12px; border-radius: 8px; background: var(--fill-strong); color: var(--soft);
+  font-size: 11.5px; white-space: nowrap; }
+#outbox .queue-more .i { width: 15px; height: 15px; }
+#outbox .queue-more[aria-expanded=true] .i { transform: rotate(180deg); }
+#outbox .link:hover, #outbox .queue-more:hover { color: var(--ink); background: var(--press); }
+#outbox :focus-visible { outline-offset: -2px; }
+@media (max-width: 560px) {
+  #outbox { padding: 0 2px 0 5px; }
+  #outbox .queued { gap: 6px; font-size: 13px; }
+  #outbox .queue-lead { gap: 5px; font-size: 11.5px; }
+  #outbox .queue-lead::after { margin-left: 2px; }
+  #outbox .queue-more { padding: 0 5px 0 8px; gap: 3px; }
+  /* Beside the model's name nothing of the message would be left. */
+  #outbox .queued { flex-wrap: wrap; row-gap: 0; }
+  #outbox .queued .queue-settings { order: 1; flex-basis: 100%; }
+  #outbox .queued:has(details[open]) .link { margin-left: auto; }
+}
+@media (pointer: coarse) {
+  #outbox .link, #outbox .queue-more, #outbox .queue-lead, #outbox .queue-effort { height: 36px; }
+  #outbox .link { width: 36px; }
+  #outbox .queued + .queued::before { line-height: 36px; }
+  #outbox summary { padding: 8px 0; }
+}
 
 /* Connection explanations need a full line on a phone, not a narrow column beside a fixed-width input. */
 @media (max-width: 760px) {

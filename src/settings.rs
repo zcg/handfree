@@ -144,7 +144,32 @@ pub fn settings_path() -> PathBuf {
 /// where and why, so nothing goes on as if the settings were the defaults (and nothing writes over the file).
 pub fn read_settings() -> Result<Map<String, Value>, String> {
     let path = settings_path();
-    let text = match std::fs::read(&path) {
+    // Windows can briefly deny reads while a state file is replaced. Do not treat it as missing or corrupt.
+    let mut last = None;
+    let raw = {
+        let mut found = None;
+        for attempt in 0..40 {
+            match std::fs::read(&path) {
+                Err(e)
+                    if cfg!(windows)
+                        && e.kind() == std::io::ErrorKind::PermissionDenied
+                        && attempt < 39 =>
+                {
+                    last = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(if attempt < 20 { 5 } else { 20 }));
+                }
+                other => {
+                    found = Some(other);
+                    break;
+                }
+            }
+        }
+        match found {
+            Some(other) => other,
+            None => Err(last.unwrap_or_else(|| std::io::Error::other("settings could not be read"))),
+        }
+    };
+    let text = match raw {
         Ok(raw) => String::from_utf8(raw)
             .map_err(|e| format!("{} cannot be read ({e}).", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
@@ -236,9 +261,97 @@ pub fn save_setting(key: &str, value: Value) -> Result<(), String> {
         .map_err(|e| format!("{} cannot be written ({e}).", settings_path().display()))
 }
 
+/// What `gateway.model_providers` may hold: model IDs or prefixes ending in `*` mapped to a protocol.
+pub fn validate_model_providers(rules: &Value) -> Result<(), String> {
+    let message = "gateway.model_providers must map model IDs or prefixes ending in * to openai-responses, openai-chat or anthropic.";
+    let Some(rules) = rules.as_object() else {
+        return Err(message.into());
+    };
+    for (pattern, provider) in rules {
+        let shaped = !pattern.is_empty()
+            && pattern.chars().count() <= 1000
+            && pattern.trim() == pattern
+            && !pattern.chars().rev().skip(1).any(|c| c == '*')
+            && provider
+                .as_str()
+                .is_some_and(|p| matches!(p, "openai-responses" | "openai-chat" | "anthropic"));
+        if !shaped {
+            return Err(message.into());
+        }
+    }
+    Ok(())
+}
+
+/// A gateway can prefix a model with a deployment name. Match whole family names, including versions like Qwen3.
+fn gateway_chat_family(slug: &str) -> bool {
+    const FAMILIES: [&str; 17] = [
+        "deepseek", "kimi", "moonshot", "qwen", "qwq", "glm", "chatglm", "minimax", "grok", "gpt-oss",
+        "llama", "gemma", "phi", "mistral", "mixtral", "codestral", "devstral",
+    ];
+    const MORE: [&str; 2] = ["ministral", "pixtral"];
+    let low = slug.to_lowercase();
+    for i in 0..low.len() {
+        if i > 0 && !matches!(low.as_bytes()[i - 1], b'-' | b'.' | b'_') {
+            continue;
+        }
+        let rest = &low[i..];
+        let hit = FAMILIES.iter().chain(MORE.iter()).any(|family| {
+            rest.strip_prefix(family).is_some_and(|after| {
+                after.is_empty()
+                    || after.starts_with(['-', '.', '_', ':'])
+                    || after.as_bytes()[0].is_ascii_digit()
+            })
+        });
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// The protocol a gateway uses for `model`, before account pinning. Exact IDs win, then the longest matching
+/// prefix ending in `*`, then the built-in family defaults.
+pub fn gateway_provider(model: &str, gw: &Map<String, Value>) -> String {
+    if let Some(rules) = gw.get("model_providers").and_then(Value::as_object) {
+        if let Some(provider) = rules.get(model).and_then(Value::as_str) {
+            return provider.to_string();
+        }
+        let mut best: Option<(&str, &str)> = None;
+        for (pattern, provider) in rules {
+            let Some(prefix) = pattern.strip_suffix('*') else { continue };
+            if model.starts_with(prefix)
+                && provider.as_str().is_some()
+                && best.is_none_or(|(key, _)| pattern.len() > key.len())
+            {
+                best = Some((pattern, provider.as_str().unwrap_or_default()));
+            }
+        }
+        if let Some((_, provider)) = best {
+            return provider.to_string();
+        }
+    }
+    if model.to_lowercase().contains("claude-") {
+        return "anthropic".into();
+    }
+    let slug = model
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if model.to_lowercase().contains("gemini-") || gateway_chat_family(slug) {
+        return "openai-chat".into();
+    }
+    "openai-responses".into()
+}
+
 /// Provider settings for `model` through a gateway. A `provider` in the gateway is taken as given; without one the
-/// protocol is guessed from the model's name: Claude models take the Messages API at the base without /v1 (or at
-/// `anthropic_api_base`), Gemini models Chat Completions, the rest the Responses API.
+/// protocol follows `gateway_provider`: Claude models take the Messages API at the base without /v1 (or at
+/// `anthropic_api_base`), common chat families Chat Completions, the rest the Responses API.
 pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Map<String, Value> {
     let base = gw
         .get("api_base")
@@ -256,15 +369,16 @@ pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Map<String, Value>
         .map(str::trim)
         .filter(|p| !p.is_empty());
     let (provider, api_base) = if let Some(explicit) = explicit {
-        (explicit, json!(base))
-    } else if model.contains("claude-") {
-        let anthropic = gw.get("anthropic_api_base").filter(|v| truthy(v)).cloned();
-        let stripped = base.strip_suffix("/v1").unwrap_or(&base).to_string();
-        ("anthropic", anthropic.unwrap_or_else(|| json!(stripped)))
-    } else if model.contains("gemini-") {
-        ("openai-chat", json!(base))
+        (explicit.to_string(), json!(base))
     } else {
-        ("openai-responses", json!(base))
+        let provider = gateway_provider(model, gw);
+        if provider == "anthropic" {
+            let anthropic = gw.get("anthropic_api_base").filter(|v| truthy(v)).cloned();
+            let stripped = base.strip_suffix("/v1").unwrap_or(&base).to_string();
+            (provider, anthropic.unwrap_or_else(|| json!(stripped)))
+        } else {
+            (provider, json!(base))
+        }
     };
     route.insert("provider".into(), json!(provider));
     if provider != "anthropic" {
@@ -733,6 +847,30 @@ mod tests {
             gateway_route("gpt-6-sol", &gw)["api_base"],
             "http://127.0.0.1:4000/v1"
         );
+    }
+
+    #[test]
+    fn gateway_routes_chat_families_and_honours_model_overrides() {
+        let gw = json!({"api_base": "http://127.0.0.1:4000/v1",
+            "model_providers": {"private-*": "openai-chat", "private-large": "openai-responses",
+                                "team-writer": "anthropic"}})
+            .as_object()
+            .cloned()
+            .unwrap();
+        for model in [
+            "gw-prod-kimi-k3.1-pro", "team/Qwen3-Coder", "gw-deepseek-v4", "gw/gpt-oss-120b",
+            "gw-Mistral-Large", "gw-glm-5", "gw-llama-4", "gw-gemma-3", "gw-phi-4",
+        ] {
+            assert_eq!(gateway_route(model, &gw)["provider"], "openai-chat", "{model}");
+        }
+        assert_eq!(gateway_route("claude-opus-5-5", &gw)["provider"], "anthropic");
+        assert_eq!(gateway_route("gpt-6-sol", &gw)["provider"], "openai-responses");
+        assert_eq!(gateway_route("private-small", &gw)["provider"], "openai-chat");
+        assert_eq!(gateway_route("private-large", &gw)["provider"], "openai-responses");
+        assert_eq!(gateway_route("team-writer", &gw)["provider"], "anthropic");
+        assert!(validate_model_providers(&json!({"bad*name": "openai-chat"})).is_err());
+        assert!(validate_model_providers(&json!({"x": "bogus"})).is_err());
+        assert!(validate_model_providers(&json!({"x": "openai-chat"})).is_ok());
     }
 
     #[test]

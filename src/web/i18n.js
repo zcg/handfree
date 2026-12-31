@@ -685,11 +685,30 @@
     [/^Not written yet\. Write (.+) and the model reads it at the start of every conversation\.$/,
       "尚未创建。写好 $1 后，模型会在每个会话开始时读取。"],
   );
+  Object.assign(zh, {
+    "Notify only": "仅提醒", "Install on quit": "退出时安装",
+    "Check for updates without downloading them.": "只检查更新，不自动下载。",
+    "Freehand $1 downloaded": "已下载 Freehand $1", "Freehand $1 is available": "Freehand $1 可用",
+    "Install and restart": "安装并重启",
+    "Automatic updates are on. Freehand may save your work and restart, even in the background.":
+      "已开启自动更新。即使在后台，Freehand 也可能保存工作后自动重启。",
+    "Restarts after saving your work. In the foreground you have 30 seconds to postpone.":
+      "保存工作后自动重启。窗口在前台时，你有 30 秒可以选择稍后。",
+    "Only check when I ask.": "只在你手动检查时查询更新。",
+    "Freehand $1 will restart in $2 s": "Freehand 将在 $2 秒后重启并更新到 $1",
+    "Later": "稍后",
+    "Waiting for work to finish. Freehand will retry automatically.": "正在等待任务完成，完成后会自动重试。",
+    "Close integrated terminals to update without interrupting them.": "为避免中断命令，请先关闭集成终端。",
+    "Finish editing or save your drafts before restarting.": "请先完成编辑或保存草稿，再重启。",
+    "Postponed for 6 hours. You can update now.": "已推迟 6 小时，也可以立即更新。",
+    "Could not install the update. Try again later.": "安装失败，请稍后重试。",
+    "Up next": "下一条", "Show less": "收起", "Collapse": "收起", "Take back": "撤回", "$1 more": "还有 $1 条",
+  });
   const originals = new WeakMap();
   let scheduled = false;
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
-  const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
+  const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.queue-preview,.queue-body,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"

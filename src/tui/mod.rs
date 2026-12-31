@@ -27,6 +27,7 @@ pub mod host;
 pub mod markdown;
 #[cfg(feature = "syntax")]
 pub mod syntax;
+pub mod program_status;
 pub mod theme_probe;
 
 /// Set while the interface owns the terminal, so a panic is reported without tearing the screen down.
@@ -159,6 +160,7 @@ fn restore_terminal(out: &mut impl Write) -> std::io::Result<()> {
     // order is the part that matters.
     out.write_all(b"\x1b[?5522l\x1b[?2004l")?;
     write_keyboard_protocol_pop(out)?;
+    program_status::write_clear(out)?;
     out.write_all(MOUSE_OFF)?;
     // Back to the main screen, then wipe it and its scrollback so the next prompt starts on a clean terminal.
     out.write_all(b"\x1b[?25h\x1b[?1049l\x1b[0m\x1b[2J\x1b[3J\x1b[H")?;
@@ -2156,6 +2158,8 @@ pub struct InputArea<'a> {
     input_drawn: Option<(usize, usize, usize)>,
     /// Watches for the terminal's OSC 11 background reply without letting it reach the input.
     probe: theme_probe::Probe,
+    /// OSC 7501 program status, OSC 9;4 progress and the tab title while a turn runs.
+    terminal_status: program_status::TerminalStatus,
     /// The bytes each screen row was last painted with, so an unchanged row is not written again.
     row_cache: Vec<Vec<u8>>,
     /// Paint every row on the next frame: first frame, resize, Ctrl-L, or a scrollbar appearing or going.
@@ -2211,6 +2215,7 @@ impl<'a> InputArea<'a> {
             input_drawn: None,
             bar_drawn: None,
             probe: theme_probe::Probe::default(),
+            terminal_status: program_status::TerminalStatus::new(),
             row_cache: Vec::new(),
             full_paint: true,
             status_shown: None,
@@ -2859,6 +2864,16 @@ impl<'a> InputArea<'a> {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        let blocked = items
+            .first()
+            .and_then(|item| item["title"].as_str())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or("Question")
+            .to_string();
+        self.terminal_status.set(
+            program_status::ProgramState::Blocked(program_status::BlockedKind::Question),
+            Some(blocked),
+        );
         let mut answers: Vec<String> = Vec::new();
         let mut skipped = false;
         for item in &items {
@@ -2927,6 +2942,24 @@ impl<'a> InputArea<'a> {
         self.bar_drawn = None;
     }
 
+    /// Tell the terminal what is happening: working while a turn runs, then done or error once it ends.
+    fn refresh_program_status(&mut self) {
+        if let Some((ok, text)) = self.host.take_program_outcome() {
+            if ok {
+                self.terminal_status
+                    .set(program_status::ProgramState::Done, self.host.program_title());
+            } else {
+                let first = text.lines().next().unwrap_or("Error").trim().to_string();
+                let message = if first.is_empty() { "Error".to_string() } else { first };
+                self.terminal_status
+                    .set(program_status::ProgramState::Error, Some(message));
+            }
+        } else if self.host.busy() {
+            self.terminal_status
+                .set(program_status::ProgramState::Working, self.host.program_title());
+        }
+    }
+
     pub fn read(&mut self, prefill: &str) -> Read {
         klog(&format!(
             "READ prefill_bytes={} prefill={}",
@@ -2959,8 +2992,15 @@ impl<'a> InputArea<'a> {
             // It must run on EVERY pass, before the redraw is decided: without it the reply sits in the queue until
             // the next message is sent, while the activity line keeps moving. Do not move it below the fingerprint.
             self.host.drain(&mut self.log);
+            self.refresh_program_status();
             if let Some(question) = self.host.pending_question() {
                 self.ask_pending_question(&question);
+                if self.host.busy() {
+                    self.terminal_status
+                        .set(program_status::ProgramState::Working, self.host.program_title());
+                } else {
+                    self.refresh_program_status();
+                }
             }
             // A queued message the model's last step never took goes back into the input, where it can be seen.
             let mut returned = false;
@@ -3008,7 +3048,8 @@ impl<'a> InputArea<'a> {
                 }
             }
             self.probe.tick();
-            while self.done.is_none() && self.probe.has_ready() {
+            self.terminal_status.tick();
+            while self.done.is_none() && (self.probe.has_ready() || self.terminal_status.has_ready()) {
                 if self.step() {
                     moved = true;
                 }
@@ -3017,7 +3058,7 @@ impl<'a> InputArea<'a> {
                 moved |= self.step();
             }
             while self.done.is_none()
-                && (self.probe.has_ready() || event::poll(Duration::ZERO).unwrap_or(false))
+                && (self.probe.has_ready() || self.terminal_status.has_ready() || event::poll(Duration::ZERO).unwrap_or(false))
             {
                 if self.step() {
                     moved = true;
@@ -3237,12 +3278,21 @@ impl<'a> InputArea<'a> {
 
     /// Take one terminal event and act on it.
     fn step(&mut self) -> bool {
-        let ev = if let Some(ev) = self.probe.pop_ready() {
+        let ev = if let Some(ev) = self.terminal_status.pop_ready() {
             ev
         } else {
-            let Ok(ev) = event::read() else { return false };
-            self.probe.feed(ev);
-            let Some(ev) = self.probe.pop_ready() else {
+            let ev = if let Some(ev) = self.probe.pop_ready() {
+                ev
+            } else {
+                let Ok(ev) = event::read() else { return false };
+                self.probe.feed(ev);
+                let Some(ev) = self.probe.pop_ready() else {
+                    return false;
+                };
+                ev
+            };
+            self.terminal_status.feed(ev);
+            let Some(ev) = self.terminal_status.pop_ready() else {
                 return false;
             };
             ev

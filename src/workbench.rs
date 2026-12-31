@@ -580,8 +580,8 @@ pub(crate) fn git_root(cwd: &Path) -> Result<PathBuf> {
         .unwrap_or_else(|_| PathBuf::from(top.trim())))
 }
 
-/// Allows a resolved file only in another live, registered worktree of cwd's repository.
-pub fn in_related_worktree(cwd: &Path, path: &Path) -> bool {
+/// The live, registered sibling worktree of cwd's repository that contains `path`, if any.
+pub fn related_worktree_root(cwd: &Path, path: &Path) -> Option<PathBuf> {
     let identity = |folder: &Path| -> Option<(PathBuf, PathBuf)> {
         let out = git(
             folder,
@@ -600,11 +600,11 @@ pub fn in_related_worktree(cwd: &Path, path: &Path) -> bool {
         ))
     };
     let Ok(listing) = git(cwd, &["worktree", "list", "--porcelain", "-z"], 2) else {
-        return false;
+        return None;
     };
     // NUL framing preserves spaces, quotes and Unicode; truncated output must not grant access.
     if !listing.ends_with("\0\0") {
-        return false;
+        return None;
     }
     let source = identity(cwd);
     for block in listing.split("\0\0") {
@@ -631,14 +631,14 @@ pub fn in_related_worktree(cwd: &Path, path: &Path) -> bool {
         if !path.starts_with(&root) {
             continue;
         }
-        let Some(source) = &source else { return false };
+        let Some(source) = &source else { return None };
         if root == source.0 {
             continue;
         }
         // A stale registration or a replaced/symlinked directory is not an authorization.
-        return identity(&root).as_ref() == Some(&(root.clone(), source.1.clone()));
+        return (identity(&root).as_ref() == Some(&(root.clone(), source.1.clone()))).then_some(root);
     }
-    false
+    None
 }
 
 /// `git status`, read only. Submodules are compared by the commit they are at, not by running a status in each
@@ -1467,6 +1467,8 @@ impl Workbench {
                 let patch = read_git(
                     &git_root(&cwd)?,
                     &[
+                        "-c",
+                        "core.quotePath=false",
                         "show",
                         "--no-ext-diff",
                         "--no-textconv",
@@ -1529,6 +1531,8 @@ impl Workbench {
                     }
                 } else {
                     let mut args = vec![
+                        "-c",
+                        "core.quotePath=false",
                         "diff",
                         "--no-ext-diff",
                         "--no-textconv",

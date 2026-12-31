@@ -38,6 +38,10 @@ impl Suggestions {
         }
     }
 
+    pub fn pending(&self) -> bool {
+        self.saved.lock().unwrap_or_else(|e| e.into_inner())["status"] == "pending"
+    }
+
     fn save(&self, value: Value) {
         *self.saved.lock().unwrap_or_else(|e| e.into_inner()) = value.clone();
         let _ = crate::home::atomic_write_json(&self.path, &value);

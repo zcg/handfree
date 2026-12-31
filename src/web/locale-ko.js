@@ -212,6 +212,24 @@ export default {
   ["Automatic prefers ChatGPT on OpenAI's own endpoint. Use API key for compatible services, or no "
       + "authentication for a local server."]:
     "자동 모드에서는 OpenAI 공식 엔드포인트에 ChatGPT 인증을 우선 사용합니다. 호환 서비스에는 API 키를 사용하고, 로컬 서버에는 인증 없음을 선택하세요.",
+  "Notify only": "알림만",
+  "Install on quit": "종료 시 설치",
+  "Check for updates without downloading them.": "업데이트를 다운로드하지 않고 확인만 합니다.",
+  "Freehand $1 downloaded": "Freehand $1 다운로드 완료",
+  "Freehand $1 is available": "Freehand $1 사용 가능",
+  "Install and restart": "설치 후 다시 시작",
+  "Automatic updates are on. Freehand may save your work and restart, even in the background.":
+    "자동 업데이트가 켜져 있습니다. Freehand는 백그라운드에서도 작업을 저장하고 다시 시작할 수 있습니다.",
+  "Restarts after saving your work. In the foreground you have 30 seconds to postpone.":
+    "작업을 저장하고 다시 시작합니다. 창이 앞에 있을 때는 30초 안에 연기할 수 있습니다.",
+  "Only check when I ask.": "요청할 때만 확인합니다.",
+  "Freehand $1 will restart in $2 s": "$2초 후 다시 시작하여 Freehand $1 설치",
+  "Later": "나중에",
+  "Waiting for work to finish. Freehand will retry automatically.": "작업이 끝나면 Freehand가 자동으로 다시 시도합니다.",
+  "Close integrated terminals to update without interrupting them.": "업데이트로 중단되지 않도록 통합 터미널을 닫으세요.",
+  "Finish editing or save your drafts before restarting.": "편집을 마치거나 초안을 저장한 다음 다시 시작하세요.",
+  "Postponed for 6 hours. You can update now.": "6시간 연기했습니다. 지금 업데이트할 수도 있습니다.",
+  "Could not install the update. Try again later.": "업데이트를 설치하지 못했습니다. 나중에 다시 시도하세요.",
   "Automatic updates": "자동 업데이트",
   "Available": "사용 가능",
   "Available models": "사용 가능한 모델",
@@ -1538,7 +1556,11 @@ export default {
   "Not a text file": "텍스트 파일이 아님",
   "Could not read this file": "이 파일을 읽을 수 없음",
   "This image could not be read back": "이 이미지를 다시 읽을 수 없음",
-  "take back": "회수",
+  "Up next": "다음",
+  "Show less": "간략히 보기",
+  "Collapse": "접기",
+  "Take back": "회수",
+  "$1 more": "외 $1개",
   "Back to the question, before the model reads it": "모델이 읽기 전에 질문으로 돌아가기",
   "Back into the input, before the model reads it": "모델이 읽기 전에 입력란으로 되돌리기",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

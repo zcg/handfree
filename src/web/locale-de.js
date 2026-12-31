@@ -241,6 +241,27 @@ export default {
       + "authentication for a local server."]:
     "Bei „Automatisch“ wird am offiziellen OpenAI-Endpunkt ChatGPT bevorzugt. Wähle für kompatible "
       + "Dienste „API-Schlüssel“ und für einen lokalen Server „Keine Authentifizierung“.",
+  "Notify only": "Nur benachrichtigen",
+  "Install on quit": "Beim Beenden installieren",
+  "Check for updates without downloading them.": "Nach Updates suchen, ohne sie herunterzuladen.",
+  "Freehand $1 downloaded": "Freehand $1 heruntergeladen",
+  "Freehand $1 is available": "Freehand $1 ist verfügbar",
+  "Install and restart": "Installieren und neu starten",
+  "Automatic updates are on. Freehand may save your work and restart, even in the background.":
+    "Automatische Updates sind aktiv. Freehand kann auch im Hintergrund deine Arbeit speichern und neu starten.",
+  "Restarts after saving your work. In the foreground you have 30 seconds to postpone.":
+    "Startet nach dem Speichern neu. Im Vordergrund bleiben 30 Sekunden zum Verschieben.",
+  "Only check when I ask.": "Nur auf Anfrage prüfen.",
+  "Freehand $1 will restart in $2 s": "Neustart für Freehand $1 in $2 s",
+  "Later": "Später",
+  "Waiting for work to finish. Freehand will retry automatically.":
+    "Nach Abschluss der Arbeit versucht Freehand es erneut.",
+  "Close integrated terminals to update without interrupting them.":
+    "Integrierte Terminals vor dem Update schließen, um sie nicht zu unterbrechen.",
+  "Finish editing or save your drafts before restarting.":
+    "Vor dem Neustart Bearbeitung abschließen oder Entwürfe speichern.",
+  "Postponed for 6 hours. You can update now.": "Um 6 Stunden verschoben. Ein Update ist jetzt möglich.",
+  "Could not install the update. Try again later.": "Installation fehlgeschlagen. Später erneut versuchen.",
   "Automatic updates": "Automatische Updates",
   "Available": "Verfügbar",
   "Available models": "Verfügbare Modelle",
@@ -1730,7 +1751,11 @@ export default {
   "Not a text file": "Keine Textdatei",
   "Could not read this file": "Diese Datei konnte nicht gelesen werden",
   "This image could not be read back": "Dieses Bild konnte nicht wieder eingelesen werden",
-  "take back": "zurückholen",
+  "Up next": "Als Nächstes",
+  "Show less": "Weniger anzeigen",
+  "Collapse": "Einklappen",
+  "Take back": "Zurückholen",
+  "$1 more": "Weitere $1",
   "Back to the question, before the model reads it": "Zurück zur Frage, bevor das Modell sie liest",
   "Back into the input, before the model reads it": "Zurück ins Eingabefeld, bevor das Modell die Nachricht liest",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

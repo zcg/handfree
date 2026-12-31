@@ -3,6 +3,59 @@
 All notable changes to handfree are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.2] - 2026-12-31
+
+Syncs Microsoft FreeHand through `c40513b` (43 commits after `9ef36e8`), and adds terminal status reporting for
+terminals such as REX (OSC 7501, OSC 9;4 progress, and a working/idle window title, following pi-rust's protocol).
+
+### Added
+
+- Gateway model routing: `claude-` names take Anthropic Messages; Gemini, DeepSeek, Kimi, Moonshot, Qwen, QwQ, GLM,
+  ChatGLM, MiniMax, Grok, GPT-OSS, Llama, Gemma, Phi and the Mistral family take Chat Completions; other names take
+  Responses. `gateway.model_providers` maps exact model IDs or `prefix-*` patterns to a protocol (exact wins, then
+  longest prefix), validated in connection/advanced settings.
+- Queued messages keep their own model and reasoning effort: each queue entry records its model, connection, offered
+  efforts and effort; `queue-effort` lets the page change a waiting entry's effort; a queued turn runs on its own
+  model/effort while the chat's pending choice stays for after the queue.
+- Terminal status reporting in the TUI: probes OSC 7501 support at startup, reports `working`, `done`, `error` and
+  `blocked` (with question title) with the session title and `app=handfree`, writes OSC 9;4 progress in the tab bar,
+  and sets the tab title to `handfree ⟳` while working. `show_terminal_progress` or
+  `HANDFREE_PROGRAM_STATUS=1|0` controls it; the status is cleared on exit.
+- Web: pasting a copied hyperlink inserts the visible URL; send time on hover for user messages; the queue shows the
+  next message and collapses the rest with a count; model/effort labels for queued rows; Markdown preview resolves
+  relative links from the document's directory; sent image previews are released when leaving a conversation.
+- Web: cross-tab draft edits are picked up when reopening a chat; an unacknowledged send keeps a recovery draft until
+  the event stream shows the message arrived; leading spaces that make a slash command literal are preserved on retry.
+- Snapshots copy borrowed project objects that the project has not committed (amended/staged-then-unstaged content),
+  and check that all saved objects exist before restoring or deleting anything.
+- Server: reply links and images prefer the working directory and fall back to the session directory (including
+  `../<session>/` labels); idle session controllers are capped at 8 with request-held protection; `/api/ping?update=1`
+  and ticket-guarded `/api/shutdown` expose and enforce safe update restart state.
+- Windows settings reads retry briefly while the config file is being replaced.
+
+### Fixed
+
+- `retry_budget_s` accepts 0 and fractional seconds; `bash_timeout_s` stays 1–86400.
+- Git diffs and commit patches run with `core.quotePath=false`, so Cyrillic and other non-ASCII filenames show
+  correctly; missing-newline markers stay out of diff line numbers.
+- Workbench: commit message drafts survive rejected commits and persist across reloads; the latest selected diff,
+  folder and panel tab win when responses arrive out of order; Git diff line numbers open review feedback; setup
+  scripts run in the new worktree's session even after switching chats.
+- Web: a late settings/title response no longer changes another conversation; Stop stays visible; long-conversation
+  search loads pages in one batch (fast find); toasts keep the newest three scrollable and stay reachable in small
+  windows; About actions wrap; sidebar section toggles are real buttons with accessible names.
+- Web terminal: clipped main-screen output is restored when the window widens; pending wrap survives style/query
+  sequences; saved cursors stay on screen after resize; cursor stays visible when overwriting wide characters;
+  combining marks attach to the preceding cell.
+- TUI history keeps literal `[Image #N]` text that is not an attachment; update checks keep running daily during an
+  interactive session.
+
+### Not ported (out of scope or desktop-specific)
+
+- Electron installer/update UI (`desktop/`), Electron document thumbnails and js-yaml bump: HandFree uses its native
+  GUI; the web update protocol endpoints above are ported, the Electron controls are not.
+- `freehand web --background` daemon Ctrl+C restoration: HandFree has no background web-server mode.
+
 ## [0.5.1] - 2026-12-30
 
 - `/model` and every other model picker now ask the connection for its current model list on every open instead of

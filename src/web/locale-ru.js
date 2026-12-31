@@ -234,6 +234,27 @@ export default {
       + "authentication for a local server."]:
     "В автоматическом режиме для официального эндпоинта OpenAI предпочтителен вход через ChatGPT. "
       + "Для совместимых сервисов используйте ключ API, а для локального сервера отключите аутентификацию.",
+  "Notify only": "Только уведомлять",
+  "Install on quit": "Установить при выходе",
+  "Check for updates without downloading them.": "Проверять обновления, не загружая их.",
+  "Freehand $1 downloaded": "Freehand $1 загружен",
+  "Freehand $1 is available": "Доступен Freehand $1",
+  "Install and restart": "Установить и перезапустить",
+  "Automatic updates are on. Freehand may save your work and restart, even in the background.":
+    "Автообновление включено. Freehand может сохранить вашу работу и перезапуститься даже в фоновом режиме.",
+  "Restarts after saving your work. In the foreground you have 30 seconds to postpone.":
+    "Перезапуск после сохранения работы. В активном окне есть 30 секунд, чтобы отложить его.",
+  "Only check when I ask.": "Проверять только по запросу.",
+  "Freehand $1 will restart in $2 s": "Перезапуск для установки Freehand $1 через $2 с",
+  "Later": "Позже",
+  "Waiting for work to finish. Freehand will retry automatically.":
+    "Freehand повторит попытку после завершения работы.",
+  "Close integrated terminals to update without interrupting them.":
+    "Закройте встроенные терминалы, чтобы обновление не прервало их работу.",
+  "Finish editing or save your drafts before restarting.":
+    "Завершите правки или сохраните черновики перед перезапуском.",
+  "Postponed for 6 hours. You can update now.": "Отложено на 6 часов. Обновить можно и сейчас.",
+  "Could not install the update. Try again later.": "Не удалось установить обновление. Повторите попытку позже.",
   "Automatic updates": "Автоматические обновления",
   "Available": "Доступно",
   "Available models": "Доступные модели",
@@ -1694,7 +1715,11 @@ export default {
   "Not a text file": "Не текстовый файл",
   "Could not read this file": "Не удалось прочитать файл",
   "This image could not be read back": "Не удалось повторно прочитать изображение",
-  "take back": "отозвать",
+  "Up next": "Далее",
+  "Show less": "Свернуть",
+  "Collapse": "Свернуть",
+  "Take back": "Отозвать",
+  "$1 more": "Ещё $1",
   "Back to the question, before the model reads it": "Вернуться к вопросу, пока модель его не прочитала",
   "Back into the input, before the model reads it": "Вернуть в поле ввода, пока модель не прочитала сообщение",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":

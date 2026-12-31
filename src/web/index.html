@@ -31,7 +31,7 @@
     <nav class="primary-nav" aria-label="Navigation">
       <button id="new" class="new" type="button" aria-current="page"><span>New conversation</span>
         <kbd data-key="N"></kbd></button>
-      <button id="quick" class="nav-action" type="button" title="Quick switcher" aria-label="Quick switcher"></button>
+      <button id="quick" class="nav-action" type="button" title="Quick switcher"></button>
       <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations">
         <span>Activity</span>
         <span class="badge running" role="img" hidden></span>
@@ -43,11 +43,11 @@
     </label>
     <nav id="sessions" aria-label="Sessions">
       <section id="pinned" aria-labelledby="pinned-heading" hidden>
-        <div class="side-head"><h2 id="pinned-heading">Pinned</h2></div>
+        <div class="side-head"><h2 id="pinned-heading"><button type="button">Pinned</button></h2></div>
         <div id="pinned-list"></div>
       </section>
       <section id="conversations" aria-labelledby="conversations-heading">
-        <div class="side-head"><h2 id="conversations-heading">Conversations</h2>
+        <div class="side-head"><h2 id="conversations-heading"><button type="button">Conversations</button></h2>
           <span class="side-tools">
             <button id="new-conversation" class="icon" type="button" title="New conversation without a project"
                     aria-label="New conversation"></button>
@@ -56,7 +56,7 @@
         <div id="conversation-list"></div>
       </section>
       <section id="projects" aria-labelledby="projects-heading">
-        <div class="side-head"><h2 id="projects-heading">Projects</h2>
+        <div class="side-head"><h2 id="projects-heading"><button type="button">Projects</button></h2>
           <span class="side-tools">
             <button id="add-project" class="icon" type="button" title="Add a project: a folder to work in"
                     aria-label="Add a project"></button>

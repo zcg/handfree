@@ -13,7 +13,7 @@ use crate::home::{self, FileLock};
 use crate::proc::{self, RunError};
 use crate::pyjson;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -675,6 +675,7 @@ impl Snapshots {
             if cancel_aware && crate::cancel::requested() {
                 return Err(SnapshotError::cancelled());
             }
+            self.keep_uncommitted()?;
             self.git_unlocked(&[
                 "commit",
                 "-q",
@@ -715,6 +716,173 @@ impl Snapshots {
             return;
         }
         let _ = fs::write(info.join("alternates"), format!("{}\n", objects.display()));
+    }
+
+    /// The project's object directory, when the snapshot store borrows it.
+    fn project_objects(&self) -> Option<PathBuf> {
+        let alternates = self.git_dir.join("objects").join("info").join("alternates");
+        let text = fs::read_to_string(alternates).ok()?;
+        let objects = PathBuf::from(text.trim());
+        objects.is_dir().then_some(objects)
+    }
+
+    /// The project's HEAD tree for this folder, when it has a commit.
+    fn project_tree(&self) -> Option<String> {
+        let out = self.git_in(&self.workdir, &["rev-parse", "--verify", "-q", "HEAD:./"])?;
+        out.ok().then(|| proc::text(&out.stdout).trim().to_string())
+    }
+
+    fn project_has(&self, oid: &str) -> bool {
+        self.git_in(&self.workdir, &["cat-file", "-e", oid])
+            .is_some_and(|out| out.ok())
+    }
+
+    /// Copy what the checkpoint borrows and the project has not committed: the project's next `git gc` may
+    /// delete that. What is in HEAD stays borrowed, as the reflog holds it for 30 days even when the commit
+    /// is amended away.
+    fn keep_uncommitted(&self) -> Result<(), SnapshotError> {
+        if self.project_objects().is_none() {
+            return Ok(());
+        }
+        let staged = self.git_unlocked(&["ls-files", "--stage", "-z"])?;
+        let changed: Option<HashSet<String>> = if self.git_dir.join("HEAD").exists() {
+            let out = self.git_unlocked(&["diff", "--cached", "--name-only", "-z", "HEAD"])?;
+            Some(
+                out.split('\0')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let mut oids: Vec<String> = Vec::new();
+        for row in staged.split('\0') {
+            let Some((meta, path)) = row.split_once('\t') else {
+                continue;
+            };
+            if changed.as_ref().is_some_and(|set| !set.contains(path)) {
+                continue;
+            }
+            let mut parts = meta.split(' ');
+            let _mode = parts.next();
+            let Some(oid) = parts.next() else { continue };
+            oids.push(oid.to_string());
+        }
+        oids.sort();
+        oids.dedup();
+        let mut borrowed: Vec<String> = oids
+            .into_iter()
+            .filter(|oid| self.project_has(oid))
+            .collect();
+        if borrowed.is_empty() {
+            return Ok(());
+        }
+        if let Some(tree) = self.project_tree()
+            && let Some(out) = self.git_in(
+                &self.workdir,
+                &["ls-tree", "-r", "-z", "--full-tree", tree.as_str()],
+            )
+            && out.ok()
+        {
+            let in_head: HashSet<String> = proc::text(&out.stdout)
+                .split('\0')
+                .filter_map(|row| row.split_once('\t'))
+                .filter_map(|(meta, _)| meta.split(' ').nth(2).map(str::to_string))
+                .collect();
+            borrowed.retain(|oid| !in_head.contains(oid));
+        }
+        self.keep_objects(&borrowed)?;
+        Ok(())
+    }
+
+    /// Pack copies of `oids` here. `git gc` drops an object the project has too, unless its pack is marked.
+    fn keep_objects(&self, oids: &[String]) -> Result<Option<PathBuf>, SnapshotError> {
+        if oids.is_empty() {
+            return Ok(None);
+        }
+        let packs = self.git_dir.join("objects").join("pack");
+        fs::create_dir_all(&packs).map_err(|e| SnapshotError(e.to_string()))?;
+        let mut sorted = oids.to_vec();
+        sorted.sort();
+        let input: String = sorted.iter().map(|oid| format!("{oid}\n")).collect();
+        let base = packs.join("pack");
+        let name = self
+            .git_with_input(
+                &["pack-objects", "-q", base.to_str().unwrap_or("pack")],
+                &input,
+            )?
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let mark = packs.join(format!("pack-{name}.keep"));
+        let _ = fs::write(&mark, b"");
+        Ok(Some(mark))
+    }
+
+    /// A git command in the private repository with its input on stdin.
+    fn git_with_input(&self, args: &[&str], input: &str) -> Result<String, SnapshotError> {
+        use std::io::Write;
+        let mut command = Command::new(GIT[0]);
+        command.args(&GIT[1..]);
+        command.args(["-c", "core.autocrlf=false"]);
+        command
+            .arg(format!("--git-dir={}", self.git_dir.display()))
+            .arg(format!("--work-tree={}", self.workdir.display()))
+            .args(IDENTITY)
+            .args(args)
+            .current_dir(&self.workdir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        proc::without_git_env(&mut command);
+        let mut child = command.spawn().map_err(|e| SnapshotError(e.to_string()))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| SnapshotError(e.to_string()))?;
+        if out.status.success() {
+            Ok(proc::text(&out.stdout))
+        } else {
+            let shown = if out.stderr.is_empty() {
+                proc::text(&out.stdout)
+            } else {
+                proc::text(&out.stderr)
+            };
+            Err(SnapshotError(proc::truncate_chars(shown.trim(), 500)))
+        }
+    }
+
+    /// Git deletes the file in place before it finds that it cannot read the one to put there.
+    fn check_saved(&self, sources: &BTreeMap<&str, Vec<&str>>) -> Result<(), SnapshotError> {
+        let mut lost: Vec<String> = Vec::new();
+        for (commit, paths) in sources {
+            let wanted: Vec<String> = paths.iter().map(|p| (*p).to_string()).collect();
+            let saved = self.tree(commit, &wanted)?;
+            for (path, version) in saved {
+                if let Version::Entry(mode, oid) = version
+                    && mode != "160000"
+                    && self.git(&["cat-file", "-e", &oid]).is_err()
+                {
+                    lost.push(path);
+                }
+            }
+        }
+        if !lost.is_empty() {
+            let shown = if lost.len() > 10 {
+                format!("{} and {} more", lost[..10].join(", "), lost.len() - 10)
+            } else {
+                lost.join(", ")
+            };
+            return Err(SnapshotError(format!(
+                "Cannot restore {shown}: the saved content is gone, probably because Git cleaned up the project's repository. No files were changed; checkpoints were kept."
+            )));
+        }
+        Ok(())
     }
 
     /// Whether the nested repository at `path` (a folder of the work tree) has a commit yet.
@@ -1337,6 +1505,7 @@ impl Snapshots {
                 }
             }
         }
+        self.check_saved(&by_source)?;
         for (source, paths) in by_source {
             for chunk in paths.chunks(200) {
                 // `:(literal)` before every path: git reads a name with `*` or `?` in it as a glob, and would then
@@ -1381,6 +1550,9 @@ impl Snapshots {
                 None => self.changes_since(commit)?,
             };
             self.check_restore(&changes)?;
+            let mut sources: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            sources.insert(commit, changes.iter().filter(|(state, _)| state != "A").map(|(_, path)| path.as_str()).collect());
+            self.check_saved(&sources)?;
             let mut to_checkout: Vec<&str> = Vec::new();
             for (state, path) in &changes {
                 if state == "A" {

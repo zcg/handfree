@@ -237,6 +237,26 @@ export default {
       + "authentication for a local server."]:
     "Chế độ tự động ưu tiên ChatGPT khi dùng điểm cuối của chính OpenAI. Dùng khóa API cho các dịch "
       + "vụ tương thích hoặc chọn không xác thực cho máy chủ cục bộ.",
+  "Notify only": "Chỉ thông báo",
+  "Install on quit": "Cài đặt khi thoát",
+  "Check for updates without downloading them.": "Kiểm tra bản cập nhật mà không tải xuống.",
+  "Freehand $1 downloaded": "Đã tải Freehand $1",
+  "Freehand $1 is available": "Đã có Freehand $1",
+  "Install and restart": "Cài đặt và khởi động lại",
+  "Automatic updates are on. Freehand may save your work and restart, even in the background.":
+    "Đã bật cập nhật tự động. Freehand có thể lưu công việc và khởi động lại ngay cả khi chạy nền.",
+  "Restarts after saving your work. In the foreground you have 30 seconds to postpone.":
+    "Khởi động lại sau khi lưu công việc. Khi cửa sổ ở phía trước, bạn có 30 giây để hoãn.",
+  "Only check when I ask.": "Chỉ kiểm tra khi tôi yêu cầu.",
+  "Freehand $1 will restart in $2 s": "Khởi động lại để cài Freehand $1 sau $2 giây",
+  "Later": "Để sau",
+  "Waiting for work to finish. Freehand will retry automatically.": "Freehand sẽ tự thử lại khi công việc hoàn tất.",
+  "Close integrated terminals to update without interrupting them.":
+    "Đóng các terminal tích hợp để không làm gián đoạn chúng khi cập nhật.",
+  "Finish editing or save your drafts before restarting.":
+    "Hoàn tất chỉnh sửa hoặc lưu bản nháp trước khi khởi động lại.",
+  "Postponed for 6 hours. You can update now.": "Đã hoãn 6 giờ. Bạn có thể cập nhật ngay.",
+  "Could not install the update. Try again later.": "Không cài được bản cập nhật. Hãy thử lại sau.",
   "Automatic updates": "Cập nhật tự động",
   "Available": "Có sẵn",
   "Available models": "Mô hình có sẵn",
@@ -1685,7 +1705,11 @@ export default {
   "Not a text file": "Không phải tệp văn bản",
   "Could not read this file": "Không thể đọc tệp này",
   "This image could not be read back": "Không thể đọc lại ảnh này",
-  "take back": "thu hồi",
+  "Up next": "Tiếp theo",
+  "Show less": "Hiện ít hơn",
+  "Collapse": "Thu gọn",
+  "Take back": "Thu hồi",
+  "$1 more": "Còn $1 nữa",
   "Back to the question, before the model reads it": "Quay lại câu hỏi trước khi mô hình đọc",
   "Back into the input, before the model reads it": "Đưa lại vào ô nhập trước khi mô hình đọc",
   "Write a command after ! to run it in your shell (!! keeps its output from the model).":
